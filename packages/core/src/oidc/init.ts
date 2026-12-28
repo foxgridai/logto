@@ -71,6 +71,7 @@ import {
   markAppLevelAccessControlCheckedForOidcContext,
 } from './application-access-control.js';
 import { getExtraTokenClaimsForAuthenticationContext } from './authentication-context-claims.js';
+import { assignCimdDefaultScope } from './cimd/default-scope.js';
 import { buildClientIdMetadataDocumentFeature, shouldTreatAsCimdClient } from './cimd/index.js';
 import { filterResourceScopesForTheCimdClient } from './cimd/resource-scopes.js';
 import { getOidcScopesNoLongerAllowed } from './client-scope.js';
@@ -753,7 +754,11 @@ export default function initOidc(
 
       return grant;
     },
-    extraParams: Object.values(ExtraParamsKey),
+    extraParams: {
+      ...Object.fromEntries(Object.values(ExtraParamsKey).map((key) => [key, null])),
+      // DEV: Default scope for CIMD clients
+      ...(EnvSet.values.isDevFeaturesEnabled && { scope: assignCimdDefaultScope(envSet) }),
+    },
     extraTokenClaims: async (ctx, token) => {
       const authenticationContextClaims = getExtraTokenClaimsForAuthenticationContext(ctx, token);
       const [tokenExchangeClaims, organizationApiResourceClaims, jwtCustomizedClaims] =
