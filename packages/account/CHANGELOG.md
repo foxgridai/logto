@@ -1,5 +1,15 @@
 # @logto/account
 
+## 0.9.1
+
+### Patch Changes
+
+- c88d5ad: fix the default country calling code of the phone number input for Arabic, Czech and Swedish
+
+  Arabic defaulted to Argentina (+54), Czech to the United States (+1) and Swedish to El Salvador (+503). They now default to Egypt (+20), Czechia (+420) and Sweden (+46). A region in the language tag, such as `es-MX`, still takes precedence.
+
+- 86a50ad: ignore keyboard actions during IME composition in interactive inputs and controls
+
 ## 0.9.0
 
 ### Minor Changes
