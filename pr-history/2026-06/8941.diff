@@ -1,0 +1,719 @@
+diff --git a/packages/core/src/libraries/sign-in-experience/index.ts b/packages/core/src/libraries/sign-in-experience/index.ts
+index 080d7b3c3de75a54a3a348f730fe126176560ef4..c1ed62c7ca98c5f8d1009dabf66b8b768c68197d 100644
+--- a/packages/core/src/libraries/sign-in-experience/index.ts
++++ b/packages/core/src/libraries/sign-in-experience/index.ts
+@@ -66,6 +66,7 @@ export const createSignInExperienceLibrary = (
+     applicationSignInExperiences: { safeFindSignInExperienceByApplicationId },
+     captchaProviders: { findCaptchaProvider },
+     customProfileFields: { findAllCustomProfileFields },
++    users: { findUsernameCaseConflicts, countUsernameCaseConflicts },
+     organizations,
+   } = queries;
+ 
+@@ -340,10 +341,24 @@ export const createSignInExperienceLibrary = (
+     };
+   };
+ 
++  /**
++   * Username case-sensitivity conflicts: groups of usernames that would clash if the tenant
++   * switched to a case-insensitive policy. Returns the total group count plus a capped sample,
++   * powering the diagnostic GET endpoint and the PATCH `/sign-in-exp` 409 guard.
++   */
++  const findCaseConflicts = async (limit: number) => {
++    const [totalConflicts, samples] = await Promise.all([
++      countUsernameCaseConflicts(),
++      findUsernameCaseConflicts(limit),
++    ]);
++    return { totalConflicts, samples };
++  };
++
+   return {
+     validateLanguageInfo,
+     removeUnavailableSocialConnectorTargets,
+     getFullSignInExperience,
+     findCaptchaPublicConfig,
++    findCaseConflicts,
+   };
+ };
+diff --git a/packages/core/src/queries/user.ts b/packages/core/src/queries/user.ts
+index cddfd8e0d066144e4856bec669d8f02f885a1458..28090759ad8621962f14fd74bd97e7d4e757d68b 100644
+--- a/packages/core/src/queries/user.ts
++++ b/packages/core/src/queries/user.ts
+@@ -185,6 +185,35 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+       ${conditionalSql(excludeUserId, (id) => sql`and ${fields.id}<>${id}`)}
+     `);
+ 
++  /**
++   * Groups of usernames that collide once compared case-insensitively (i.e. would clash under a
++   * case-insensitive policy). Each row is one `lower(username)` value shared by more than one user,
++   * with the colliding user ids. Ordered oldest-group-first and capped by `limit` for sampling.
++   */
++  const findUsernameCaseConflicts = async (limit: number) =>
++    pool.any<{ usernameLower: string; userIds: string[] }>(sql`
++      select lower(${fields.username}) as "usernameLower",
++             array_agg(${fields.id}) as "userIds"
++      from ${table}
++      where ${fields.username} is not null
++      group by lower(${fields.username})
++      having count(*) > 1
++      order by min(${fields.createdAt})
++      limit ${limit}
++    `);
++
++  /** Total number of case-insensitive username collision groups (see {@link findUsernameCaseConflicts}). */
++  const countUsernameCaseConflicts = async () =>
++    pool.oneFirst<number>(sql`
++      select count(*)::int from (
++        select 1
++        from ${table}
++        where ${fields.username} is not null
++        group by lower(${fields.username})
++        having count(*) > 1
++      ) as conflicts
++    `);
++
+   const hasUserWithId = async (id: string) =>
+     pool.exists(sql`
+       select ${fields.id}
+@@ -443,6 +472,8 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     findUserByWebAuthnCredential,
+     findUserByIdentity,
+     hasUser,
++    findUsernameCaseConflicts,
++    countUsernameCaseConflicts,
+     hasUserWithId,
+     hasUserWithEmail,
+     hasUserWithPhone,
+diff --git a/packages/core/src/routes/sign-in-experience/index.test.ts b/packages/core/src/routes/sign-in-experience/index.test.ts
+index a959e8c7e486f43d9e4026a4028c186a64ad0ca0..d7d51138621db491225a3d86be20191d19ad7e5c 100644
+--- a/packages/core/src/routes/sign-in-experience/index.test.ts
++++ b/packages/core/src/routes/sign-in-experience/index.test.ts
+@@ -1,4 +1,5 @@
+ /* eslint-disable max-lines */
++import { defaultUsernamePolicy } from '@logto/core-kit';
+ import {
+   ForgotPasswordMethod,
+   MfaFactor,
+@@ -1000,4 +1001,84 @@ describe('PATCH /sign-in-exp customUiCsp', () => {
+     ).resolves.toMatchObject({ status: 400 });
+   });
+ });
++
++describe('PATCH /sign-in-exp username policy', () => {
++  const findCaseConflicts = jest.fn();
++
++  const buildRequester = (currentCaseSensitive = true) =>
++    createRequester({
++      authedRoutes: signInExperiencesRoutes,
++      tenantContext: new MockTenant(
++        undefined,
++        {
++          signInExperiences: {
++            updateDefaultSignInExperience: async (
++              data: Partial<CreateSignInExperience>
++            ): Promise<SignInExperience> => ({ ...mockSignInExperience, ...data }),
++            findDefaultSignInExperience: jest.fn().mockResolvedValue({
++              ...mockSignInExperience,
++              usernamePolicy: { ...defaultUsernamePolicy, caseSensitive: currentCaseSensitive },
++            }),
++          },
++          customPhrases: { findAllCustomLanguageTags: async () => [] },
++        },
++        { getLogtoConnectors: jest.fn().mockResolvedValue([]) },
++        { signInExperiences: { validateLanguageInfo: jest.fn(), findCaseConflicts } }
++      ),
++    });
++
++  beforeEach(() => {
++    // The `usernamePolicy` body field (and therefore the 409 guard) is only honored with dev features on.
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- Toggle EnvSet without reloading mocked modules.
++    (EnvSet.values as { isDevFeaturesEnabled: boolean }).isDevFeaturesEnabled = true;
++  });
++
++  afterEach(() => {
++    findCaseConflicts.mockReset();
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- Restore EnvSet after each feature-gate test.
++    (EnvSet.values as { isDevFeaturesEnabled: boolean }).isDevFeaturesEnabled =
++      originalIsDevFeaturesEnabled;
++  });
++
++  it('returns 409 when flipping to case-insensitive while conflicts exist', async () => {
++    findCaseConflicts.mockResolvedValueOnce({
++      totalConflicts: 1,
++      samples: [{ usernameLower: 'foo', userIds: ['u1', 'u2'] }],
++    });
++
++    const response = await buildRequester()
++      .patch('/sign-in-exp')
++      .send({ usernamePolicy: { ...defaultUsernamePolicy, caseSensitive: false } });
++
++    expect(response.status).toBe(409);
++    expect(findCaseConflicts).toHaveBeenCalled();
++  });
++
++  it('updates successfully when flipping to case-insensitive without conflicts', async () => {
++    findCaseConflicts.mockResolvedValueOnce({ totalConflicts: 0, samples: [] });
++
++    const response = await buildRequester()
++      .patch('/sign-in-exp')
++      .send({ usernamePolicy: { ...defaultUsernamePolicy, caseSensitive: false } });
++
++    expect(response.status).toBe(200);
++    expect(findCaseConflicts).toHaveBeenCalled();
++  });
++
++  it('skips the conflict check when the policy is already case-insensitive', async () => {
++    // The tenant is already case-insensitive (no case-sensitive -> case-insensitive transition), so
++    // the guard must not run the scan even though conflicts would be reported.
++    findCaseConflicts.mockResolvedValueOnce({
++      totalConflicts: 3,
++      samples: [{ usernameLower: 'foo', userIds: ['u1', 'u2'] }],
++    });
++
++    const response = await buildRequester(false)
++      .patch('/sign-in-exp')
++      .send({ usernamePolicy: { ...defaultUsernamePolicy, caseSensitive: false } });
++
++    expect(response.status).toBe(200);
++    expect(findCaseConflicts).not.toHaveBeenCalled();
++  });
++});
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/routes/sign-in-experience/index.ts b/packages/core/src/routes/sign-in-experience/index.ts
+index 2fe215f79f708b3a8d89cc76b45fd46a10e59b31..8940fd22fbdb556436c20cc210a7b5b8d05171d6 100644
+--- a/packages/core/src/routes/sign-in-experience/index.ts
++++ b/packages/core/src/routes/sign-in-experience/index.ts
+@@ -32,6 +32,7 @@ import type { ManagementApiRouter, RouterInitArgs } from '../types.js';
+ 
+ import customUiAssetsRoutes from './custom-ui-assets/index.js';
+ import { hasCustomUiCspSources, normalizeCustomUiCsp } from './custom-ui-csp.js';
++import usernamePolicyRoutes from './username-policy.js';
+ 
+ const isMfaEnabled = (mfa: Optional<SignInExperience['mfa']>): boolean =>
+   Boolean(mfa?.factors && mfa.factors.length > 0);
+@@ -53,7 +54,7 @@ export default function signInExperiencesRoutes<T extends ManagementApiRouter>(
+   const { findUserById } = queries.users;
+   const { normalizeProfileFields } = libraries.customProfileFields;
+   const {
+-    signInExperiences: { validateLanguageInfo },
++    signInExperiences: { validateLanguageInfo, findCaseConflicts },
+     quota,
+   } = libraries;
+   const { getLogtoConnectors } = connectors;
+@@ -101,7 +102,7 @@ export default function signInExperiencesRoutes<T extends ManagementApiRouter>(
+         )
+         .partial(),
+       response: signInExperienceResponseGuard,
+-      status: [200, 400, 404, 422, 403],
++      status: [200, 400, 404, 422, 403, 409],
+     }),
+     // eslint-disable-next-line complexity
+     async (ctx, next) => {
+@@ -153,6 +154,29 @@ export default function signInExperiencesRoutes<T extends ManagementApiRouter>(
+         findDefaultSignInExperience(),
+       ]);
+ 
++      // Flipping usernames to case-insensitive would merge accounts that differ only by case, so
++      // reject the flip while such conflicts exist. Only the actual case-sensitive ->
++      // case-insensitive transition needs checking: a tenant that is already case-insensitive
++      // cannot have accumulated case conflicts (uniqueness was enforced case-insensitively), so we
++      // skip the (potentially expensive) scan otherwise. The `usernamePolicy` write is itself
++      // dev-gated, so this guard is too.
++      if (
++        EnvSet.values.isDevFeaturesEnabled &&
++        usernamePolicy?.caseSensitive === false &&
++        currentSettings.usernamePolicy.caseSensitive
++      ) {
++        const { totalConflicts, samples } = await findCaseConflicts(20);
++        if (totalConflicts > 0) {
++          throw new RequestError(
++            {
++              code: 'sign_in_experiences.username_policy_case_conflicts_exist',
++              status: 409,
++            },
++            { totalConflicts, samples }
++          );
++        }
++      }
++
+       // Remove unavailable connectors
+       const filteredSocialSignInConnectorTargets = socialSignInConnectorTargets?.filter((target) =>
+         connectors.some(
+@@ -452,5 +476,11 @@ export default function signInExperiencesRoutes<T extends ManagementApiRouter>(
+   );
+ 
+   customUiAssetsRoutes(...args);
++
++  // Username policy conflict-detection API is gated until the feature ships, so the endpoint is
++  // absent (not just hidden) when dev features are off — keeping prod and its OpenAPI doc clean.
++  if (EnvSet.values.isDevFeaturesEnabled) {
++    usernamePolicyRoutes(...args);
++  }
+ }
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/routes/sign-in-experience/username-policy.openapi.json b/packages/core/src/routes/sign-in-experience/username-policy.openapi.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7981c683a16956c966809b3eb2172536d6a2b14
+--- /dev/null
++++ b/packages/core/src/routes/sign-in-experience/username-policy.openapi.json
+@@ -0,0 +1,16 @@
++{
++  "paths": {
++    "/api/sign-in-exp/username-policy/case-sensitivity-conflicts": {
++      "get": {
++        "tags": ["Dev feature"],
++        "summary": "Get username case-sensitivity conflicts",
++        "description": "List groups of usernames that collide when compared case-insensitively (i.e. usernames that would clash if the tenant switched to a case-insensitive username policy), with the total group count and a capped sample. Useful for surfacing conflicts before disabling case sensitivity.",
++        "responses": {
++          "200": {
++            "description": "The total number of case-insensitive username collision groups and a sample of them."
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/packages/core/src/routes/sign-in-experience/username-policy.test.ts b/packages/core/src/routes/sign-in-experience/username-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..910c878651eb04da81de089950bd2e52040aa530
+--- /dev/null
++++ b/packages/core/src/routes/sign-in-experience/username-policy.test.ts
+@@ -0,0 +1,61 @@
++import { createMockUtils, pickDefault } from '@logto/shared/esm';
++
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const findCaseConflicts = jest.fn();
++
++// The conflict-detection route is only registered when dev features are enabled, so mock EnvSet
++// with the flag on before importing the routes.
++await mockEsmWithActual('#src/env-set/index.js', () => ({
++  EnvSet: {
++    values: {
++      isDevFeaturesEnabled: true,
++      isCloud: false,
++      isProduction: false,
++      isUnitTest: true,
++    },
++  },
++}));
++
++const signInExperiencesRoutes = await pickDefault(import('./index.js'));
++
++describe('GET /sign-in-exp/username-policy/case-sensitivity-conflicts', () => {
++  const requester = createRequester({
++    authedRoutes: signInExperiencesRoutes,
++    tenantContext: new MockTenant(undefined, undefined, undefined, {
++      signInExperiences: { findCaseConflicts },
++    }),
++  });
++
++  afterEach(() => {
++    findCaseConflicts.mockReset();
++  });
++
++  it('returns the conflict count and samples', async () => {
++    findCaseConflicts.mockResolvedValueOnce({
++      totalConflicts: 2,
++      samples: [{ usernameLower: 'foo', userIds: ['u1', 'u2'] }],
++    });
++
++    const response = await requester.get('/sign-in-exp/username-policy/case-sensitivity-conflicts');
++
++    expect(response.status).toBe(200);
++    expect(response.body).toMatchObject({
++      totalConflicts: 2,
++      samples: [{ usernameLower: 'foo', userIds: ['u1', 'u2'] }],
++    });
++    expect(findCaseConflicts).toHaveBeenCalledWith(20);
++  });
++
++  it('forwards the limit query to the library', async () => {
++    findCaseConflicts.mockResolvedValueOnce({ totalConflicts: 0, samples: [] });
++
++    await requester.get('/sign-in-exp/username-policy/case-sensitivity-conflicts?limit=5');
++
++    expect(findCaseConflicts).toHaveBeenCalledWith(5);
++  });
++});
+diff --git a/packages/core/src/routes/sign-in-experience/username-policy.ts b/packages/core/src/routes/sign-in-experience/username-policy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..83fb5d110a151da6823d804e395be2982f8ab685
+--- /dev/null
++++ b/packages/core/src/routes/sign-in-experience/username-policy.ts
+@@ -0,0 +1,33 @@
++import { z } from 'zod';
++
++import koaGuard from '#src/middleware/koa-guard.js';
++
++import type { ManagementApiRouter, RouterInitArgs } from '../types.js';
++
++export default function usernamePolicyRoutes<T extends ManagementApiRouter>(
++  ...[router, { libraries }]: RouterInitArgs<T>
++) {
++  const { findCaseConflicts } = libraries.signInExperiences;
++
++  /**
++   * Diagnostic endpoint for the console: reports usernames that would collide under a
++   * case-insensitive policy, so an operator can resolve them before flipping `caseSensitive` off
++   * (a flip that would otherwise be rejected with 409 on PATCH `/sign-in-exp`).
++   */
++  router.get(
++    '/sign-in-exp/username-policy/case-sensitivity-conflicts',
++    koaGuard({
++      query: z.object({ limit: z.coerce.number().int().min(1).max(100).default(20) }),
++      response: z.object({
++        totalConflicts: z.number().int().min(0),
++        samples: z.object({ usernameLower: z.string(), userIds: z.string().array() }).array(),
++      }),
++      status: [200],
++    }),
++    async (ctx, next) => {
++      const { limit } = ctx.guard.query;
++      ctx.body = await findCaseConflicts(limit);
++      return next();
++    }
++  );
++}
+diff --git a/packages/core/src/routes/swagger/utils/operation-id.ts b/packages/core/src/routes/swagger/utils/operation-id.ts
+index 178353d5c7fcbad0652bf013d24cebd486f27226..4fc7ddc3b8db13025869ed77b1f2ffd9c57aae8b 100644
+--- a/packages/core/src/routes/swagger/utils/operation-id.ts
++++ b/packages/core/src/routes/swagger/utils/operation-id.ts
+@@ -31,6 +31,8 @@ const devFeatureCustomRoutes: Readonly<RouteDictionary> = Object.freeze({
+   'get /configs/oidc/session': 'GetOidcSessionConfig',
+   'patch /configs/oidc/session': 'UpdateOidcSessionConfig',
+   'patch /users/:userId/password/expiration': 'UpdateUserPasswordExpiration',
++  'get /sign-in-exp/username-policy/case-sensitivity-conflicts':
++    'GetUsernameCaseSensitivityConflicts',
+ });
+ 
+ export const customRoutes: Readonly<RouteDictionary> = Object.freeze({
+diff --git a/packages/integration-tests/src/api/sign-in-experience.ts b/packages/integration-tests/src/api/sign-in-experience.ts
+index 7d0aafddfb460359a6342c25fc14069643f854df..58de148d15a196f77e3dbb5bb038a98c9e46967a 100644
+--- a/packages/integration-tests/src/api/sign-in-experience.ts
++++ b/packages/integration-tests/src/api/sign-in-experience.ts
+@@ -15,3 +15,18 @@ export const updateSignInExperience = async (
+       json: signInExperience,
+     })
+     .json<SignInExperience>();
++
++export type UsernameCaseSensitivityConflicts = {
++  totalConflicts: number;
++  samples: Array<{ usernameLower: string; userIds: string[] }>;
++};
++
++export const getUsernameCaseSensitivityConflicts = async (
++  limit = 20,
++  api: KyInstance = authedAdminApi
++) =>
++  api
++    .get('sign-in-exp/username-policy/case-sensitivity-conflicts', {
++      searchParams: { limit },
++    })
++    .json<UsernameCaseSensitivityConflicts>();
+diff --git a/packages/integration-tests/src/tests/api/sign-in-experience.username-policy.test.ts b/packages/integration-tests/src/tests/api/sign-in-experience.username-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed5400ddeb51971854512b3f9e0c80c878c37092
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/sign-in-experience.username-policy.test.ts
+@@ -0,0 +1,59 @@
++import { defaultUsernamePolicy } from '@logto/core-kit';
++
++import {
++  deleteUser,
++  getUsernameCaseSensitivityConflicts,
++  updateSignInExperience,
++} from '#src/api/index.js';
++import { createUserByAdmin, expectRejects } from '#src/helpers/index.js';
++import { devFeatureTest, generateUsername } from '#src/utils.js';
++
++// Dev-gated: the conflict-detection endpoint is only registered when dev features are enabled.
++devFeatureTest.describe('GET /sign-in-exp/username-policy/case-sensitivity-conflicts', () => {
++  it('reports usernames that collide case-insensitively', async () => {
++    const base = generateUsername();
++    const { totalConflicts: before } = await getUsernameCaseSensitivityConflicts(100);
++
++    // Created under the default case-sensitive policy, so both coexist while colliding on lower().
++    const lower = await createUserByAdmin({ username: base.toLowerCase() });
++    const upper = await createUserByAdmin({ username: base.toUpperCase() });
++
++    const after = await getUsernameCaseSensitivityConflicts(100);
++    expect(after.totalConflicts).toBe(before + 1);
++    const sample = after.samples.find(({ usernameLower }) => usernameLower === base.toLowerCase());
++    expect(sample?.userIds).toEqual(expect.arrayContaining([lower.id, upper.id]));
++
++    await deleteUser(lower.id);
++    await deleteUser(upper.id);
++
++    const { totalConflicts: restored } = await getUsernameCaseSensitivityConflicts(100);
++    expect(restored).toBe(before);
++  });
++});
++
++// Dev-gated: the PATCH `usernamePolicy` body field and the 409 guard only activate under dev
++// features (the write path strips `usernamePolicy` otherwise).
++devFeatureTest.describe('PATCH /sign-in-exp case-sensitivity conflict guard', () => {
++  afterAll(async () => {
++    await updateSignInExperience({ usernamePolicy: defaultUsernamePolicy });
++  });
++
++  it('rejects flipping to case-insensitive while conflicts exist with 409', async () => {
++    await updateSignInExperience({
++      usernamePolicy: { ...defaultUsernamePolicy, caseSensitive: true },
++    });
++    const base = generateUsername();
++    const lower = await createUserByAdmin({ username: base.toLowerCase() });
++    const upper = await createUserByAdmin({ username: base.toUpperCase() });
++
++    await expectRejects(
++      updateSignInExperience({
++        usernamePolicy: { ...defaultUsernamePolicy, caseSensitive: false },
++      }),
++      { code: 'sign_in_experiences.username_policy_case_conflicts_exist', status: 409 }
++    );
++
++    await deleteUser(lower.id);
++    await deleteUser(upper.id);
++  });
++});
+diff --git a/packages/phrases/src/locales/ar/errors/sign-in-experiences.ts b/packages/phrases/src/locales/ar/errors/sign-in-experiences.ts
+index 7123b08918a30d33f0ce27d1a07783ef070e226a..7e609f59d3332959ae519e53065fb053c17bbe3c 100644
+--- a/packages/phrases/src/locales/ar/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/ar/errors/sign-in-experiences.ts
+@@ -42,6 +42,9 @@ const sign_in_experiences = {
+     'سياسة انتهاء صلاحية كلمة المرور غير مفعلة. قم بتفعيلها في إعدادات تجربة تسجيل الدخول قبل إنهاء صلاحية كلمات المرور.',
+   password_expiration_invalid_period_days:
+     'عند تفعيل انتهاء صلاحية كلمة المرور، يجب أن تكون reminderPeriodDays أقل من validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/de/errors/sign-in-experiences.ts b/packages/phrases/src/locales/de/errors/sign-in-experiences.ts
+index 1f9906f7661aef82b6608f1642a6422100db7246..9af105806b163caab7f61e5b00bae526138b5535 100644
+--- a/packages/phrases/src/locales/de/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/de/errors/sign-in-experiences.ts
+@@ -46,6 +46,9 @@ const sign_in_experiences = {
+     'Die Passwort-Ablaufrichtlinie ist nicht aktiviert. Aktivieren Sie diese in den Einstellungen für das Anmeldeerlebnis, bevor Sie Passwörter ablaufen lassen.',
+   password_expiration_invalid_period_days:
+     'Wenn die Passwortablaufregel aktiviert ist, muss reminderPeriodDays kleiner als validPeriodDays sein.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/en/errors/sign-in-experiences.ts b/packages/phrases/src/locales/en/errors/sign-in-experiences.ts
+index c00f703a85a9e9f30c826e29a93bb25cae7064a6..f49a9ef4fad4045b8d4c0a9addbd3af6c87b7956 100644
+--- a/packages/phrases/src/locales/en/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/en/errors/sign-in-experiences.ts
+@@ -42,6 +42,8 @@ const sign_in_experiences = {
+     'Password expiration policy is not enabled. Enable it in the sign-in experience settings before expiring passwords.',
+   password_expiration_invalid_period_days:
+     'Reminder period days must be less than valid period days when password expiration is enabled.',
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/es/errors/sign-in-experiences.ts b/packages/phrases/src/locales/es/errors/sign-in-experiences.ts
+index 32a8b80bddef48c36a3c174c32d2af9fd71b58d3..f6b8f2042434885a6c80831d2509a1bddcbc3aa0 100644
+--- a/packages/phrases/src/locales/es/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/es/errors/sign-in-experiences.ts
+@@ -45,6 +45,9 @@ const sign_in_experiences = {
+     'La política de expiración de contraseña no está habilitada. Habilítela en la configuración de la experiencia de inicio de sesión antes de que las contraseñas expiren.',
+   password_expiration_invalid_period_days:
+     'Cuando la expiración de contraseña está habilitada, reminderPeriodDays debe ser menor que validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/fr/errors/sign-in-experiences.ts b/packages/phrases/src/locales/fr/errors/sign-in-experiences.ts
+index 556e11bd68f845762544d125fbf4ab6b79e74bef..30c156466fd4695338278eb2b1387f4c87d7ec58 100644
+--- a/packages/phrases/src/locales/fr/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/fr/errors/sign-in-experiences.ts
+@@ -47,6 +47,9 @@ const sign_in_experiences = {
+     "La politique d'expiration du mot de passe n'est pas activée. Activez-la dans les paramètres de l'expérience de connexion avant de faire expirer les mots de passe.",
+   password_expiration_invalid_period_days:
+     'Lorsque l’expiration du mot de passe est activée, reminderPeriodDays doit être inférieur à validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/it/errors/sign-in-experiences.ts b/packages/phrases/src/locales/it/errors/sign-in-experiences.ts
+index db9c2b3f8bafcf5abe8d5480afc4f853a21b9536..fec623cda1419d4183cbd4eea84ffaf17c3e0ce1 100644
+--- a/packages/phrases/src/locales/it/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/it/errors/sign-in-experiences.ts
+@@ -45,6 +45,9 @@ const sign_in_experiences = {
+     "La politica di scadenza della password non è abilitata. Abilitala nelle impostazioni dell'esperienza di accesso prima di far scadere le password.",
+   password_expiration_invalid_period_days:
+     'Quando la scadenza della password è abilitata, reminderPeriodDays deve essere minore di validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/ja/errors/sign-in-experiences.ts b/packages/phrases/src/locales/ja/errors/sign-in-experiences.ts
+index 5846264ebfa62d53947e94a1a253ef905a9d3f81..61dd0a03c47e733edbb2ca1e7285000ca7c20fe7 100644
+--- a/packages/phrases/src/locales/ja/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/ja/errors/sign-in-experiences.ts
+@@ -45,6 +45,9 @@ const sign_in_experiences = {
+     'パスワードの有効期限ポリシーが有効になっていません。パスワードを期限切れにする前に、サインイン体験の設定で有効にしてください。',
+   password_expiration_invalid_period_days:
+     'パスワード有効期限が有効な場合、reminderPeriodDays は validPeriodDays より小さくする必要があります。',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/ko/errors/sign-in-experiences.ts b/packages/phrases/src/locales/ko/errors/sign-in-experiences.ts
+index 33a464d146852c60fe2ec4ae1cbbb851ccbd9b87..2a45e5a396c68e5b7630cb8f2c0353382095e56d 100644
+--- a/packages/phrases/src/locales/ko/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/ko/errors/sign-in-experiences.ts
+@@ -42,6 +42,9 @@ const sign_in_experiences = {
+     '비밀번호 만료 정책이 활성화되지 않았습니다. 비밀번호를 만료시키기 전에 로그인 경험 설정에서 이를 활성화하세요.',
+   password_expiration_invalid_period_days:
+     '비밀번호 만료가 활성화된 경우 reminderPeriodDays는 validPeriodDays보다 작아야 합니다.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/pl-pl/errors/sign-in-experiences.ts b/packages/phrases/src/locales/pl-pl/errors/sign-in-experiences.ts
+index 713fc646205d08fc0a1aa0cbbd24244004202efd..66b60eab944bb6c612d43ceeb1c1475812fa0e84 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/sign-in-experiences.ts
+@@ -44,6 +44,9 @@ const sign_in_experiences = {
+     'Polityka wygasania haseł nie jest włączona. Włącz ją w ustawieniach logowania przed wygaszeniem haseł.',
+   password_expiration_invalid_period_days:
+     'Gdy wygaśnięcie hasła jest włączone, reminderPeriodDays musi być mniejsze niż validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/pt-br/errors/sign-in-experiences.ts b/packages/phrases/src/locales/pt-br/errors/sign-in-experiences.ts
+index 04b0395438a52a9e56589e1f53f1eb1b5a6dde4e..35f1dd2395064049dd77ffcdbde417db112fe83e 100644
+--- a/packages/phrases/src/locales/pt-br/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/pt-br/errors/sign-in-experiences.ts
+@@ -45,6 +45,9 @@ const sign_in_experiences = {
+     'A política de expiração de senha não está ativada. Ative-a nas configurações de experiência de login antes de expirar senhas.',
+   password_expiration_invalid_period_days:
+     'Quando a expiração de senha estiver habilitada, reminderPeriodDays deve ser menor que validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/pt-pt/errors/sign-in-experiences.ts b/packages/phrases/src/locales/pt-pt/errors/sign-in-experiences.ts
+index e4d7eec0de1c1a20f8ede6668cec0dbb97ac10f4..1fee838f6ce6382ef31012387cb9135ac47038ac 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/sign-in-experiences.ts
+@@ -45,6 +45,9 @@ const sign_in_experiences = {
+     'A política de expiração de palavra-passe não está ativada. Ative-a nas definições de experiência de início de sessão antes de expirar palavras-passe.',
+   password_expiration_invalid_period_days:
+     'Quando a expiração de palavra-passe estiver ativada, reminderPeriodDays deve ser inferior a validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/ru/errors/sign-in-experiences.ts b/packages/phrases/src/locales/ru/errors/sign-in-experiences.ts
+index 2737b973f30a82e96900d88c3328a79677a70a46..e4b343bfc431b81ddffdd950591d83c0fd4e9644 100644
+--- a/packages/phrases/src/locales/ru/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/ru/errors/sign-in-experiences.ts
+@@ -46,6 +46,9 @@ const sign_in_experiences = {
+     'Политика истечения срока действия пароля не включена. Включите ее в настройках входа в систему перед истечением срока действия паролей.',
+   password_expiration_invalid_period_days:
+     'Когда включено истечение срока действия пароля, reminderPeriodDays должен быть меньше validPeriodDays.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/th/errors/sign-in-experiences.ts b/packages/phrases/src/locales/th/errors/sign-in-experiences.ts
+index 955ad803ca97d370a4508149d47ff6156853f702..e882813f527c7717eab165771ae00f939bd36390 100644
+--- a/packages/phrases/src/locales/th/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/th/errors/sign-in-experiences.ts
+@@ -44,6 +44,9 @@ const sign_in_experiences = {
+     'นโยบายการหมดอายุของรหัสผ่านไม่ได้เปิดใช้งาน โปรดเปิดใช้งานในการตั้งค่าประสบการณ์การลงชื่อเข้าใช้ก่อนที่จะกำหนดวันหมดอายุของรหัสผ่าน',
+   password_expiration_invalid_period_days:
+     'เมื่อเปิดใช้การหมดอายุรหัสผ่าน reminderPeriodDays ต้องน้อยกว่า validPeriodDays',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/tr-tr/errors/sign-in-experiences.ts b/packages/phrases/src/locales/tr-tr/errors/sign-in-experiences.ts
+index f41a49ee60b742611895e63db6c9e12c8b7e8f03..787e4f6979b47e9afa77cab3f2c137a8cf1e2f5f 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/sign-in-experiences.ts
+@@ -44,6 +44,9 @@ const sign_in_experiences = {
+     'Parola sona erme politikası etkinleştirilmemiş. Parolaların süresini doldurmadan önce oturum açma deneyimi ayarlarından etkinleştirin.',
+   password_expiration_invalid_period_days:
+     'Parola süresi dolma politikası etkin olduğunda, reminderPeriodDays değeri validPeriodDays değerinden küçük olmalıdır.',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/zh-cn/errors/sign-in-experiences.ts b/packages/phrases/src/locales/zh-cn/errors/sign-in-experiences.ts
+index 4379129ad001767ebdaa9d9b871f79b07c75478f..7fffb7a17f5d9d8c0c93788e372f0a481e5ac8ac 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/sign-in-experiences.ts
+@@ -34,6 +34,9 @@ const sign_in_experiences = {
+   password_expiration_not_enabled: '密码过期策略未启用。在过期密码前，请在登录体验设置中启用它。',
+   password_expiration_invalid_period_days:
+     '启用密码过期策略时，reminderPeriodDays 必须小于 validPeriodDays。',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/zh-hk/errors/sign-in-experiences.ts b/packages/phrases/src/locales/zh-hk/errors/sign-in-experiences.ts
+index 5bd9ce6189a640d1bdab4c71fe8465d4321fd892..ce5b7ef551c67c480af445b7e19462087a11c0dc 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/sign-in-experiences.ts
+@@ -36,6 +36,9 @@ const sign_in_experiences = {
+   password_expiration_not_enabled: '密碼過期策略未啟用。在過期密碼前，請在登錄體驗設置中啟用它。',
+   password_expiration_invalid_period_days:
+     '啟用密碼到期策略時，reminderPeriodDays 必須小於 validPeriodDays。',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);
+diff --git a/packages/phrases/src/locales/zh-tw/errors/sign-in-experiences.ts b/packages/phrases/src/locales/zh-tw/errors/sign-in-experiences.ts
+index 358a5bc5c6ebe41a656d1039e1150ede65acc64d..bed5b0e95ee4384ff2688851831b8afee0d12db1 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/sign-in-experiences.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/sign-in-experiences.ts
+@@ -35,6 +35,9 @@ const sign_in_experiences = {
+   password_expiration_not_enabled: '密碼過期策略未啟用。在過期密碼前，請在登錄體驗設置中啟用它。',
+   password_expiration_invalid_period_days:
+     '啟用密碼到期策略時，reminderPeriodDays 必須小於 validPeriodDays。',
++  /** UNTRANSLATED */
++  username_policy_case_conflicts_exist:
++    'Cannot switch to case-insensitive usernames while usernames that differ only by case exist. Resolve the conflicts and try again.',
+ };
+ 
+ export default Object.freeze(sign_in_experiences);

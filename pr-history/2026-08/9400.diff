@@ -1,0 +1,365 @@
+diff --git a/packages/core/src/oidc/cimd/index.ts b/packages/core/src/oidc/cimd/index.ts
+index ac9ded77a5cc18aa447ba80d9f4dfafb60c4c5f7..7b33d66ae5fb51d599465588cfff89370a48fbf3 100644
+--- a/packages/core/src/oidc/cimd/index.ts
++++ b/packages/core/src/oidc/cimd/index.ts
+@@ -148,9 +148,10 @@ export const buildClientIdMetadataDocumentFeature = (
+          *
+          * - `scope` carries the tenant's user-scope ceiling so enforcement runs through
+          *   the provider's native `check_scope` like third-party applications, which
+-         *   also covers PAR.
+-         *   TODO: @xiaoyijun enforce the resource and organization scope ceilings on the
+-         *   resource-server filter path (LOG-13927, LOG-13930).
++         *   also covers PAR. The resource and organization-resource ceilings apply on the
++         *   resource-server filter path (`getResourceServerInfo` in `init.ts`), and the
++         *   organization-scope ceiling caps organization role scopes on the refresh
++         *   grant's organization token path.
+          * - `grant_types`: a remote document must not self-grant client_credentials,
+          *   device code, or token exchange, which registered applications only get by
+          *   type or explicit opt-in.
+diff --git a/packages/core/src/oidc/grants/refresh-token.test.ts b/packages/core/src/oidc/grants/refresh-token.test.ts
+index 6e9616fdbf2e64c19834e8cd20ff184b9506e6f8..521ba5bd05917dcb0d403fa6530794736b0b07d3 100644
+--- a/packages/core/src/oidc/grants/refresh-token.test.ts
++++ b/packages/core/src/oidc/grants/refresh-token.test.ts
+@@ -466,7 +466,10 @@ describe('refresh token grant for CIMD clients', () => {
+   const buildCimdHandler = (tenant: MockTenant, envSet: EnvSet = cimdEnvSet) =>
+     buildHandler(envSet, tenant.queries, { assertUserHasApplicationAccess });
+ 
+-  const createCimdPreparedContext = (params = validOidcContext.params) => {
++  const createCimdPreparedContext = (
++    params = validOidcContext.params,
++    grantOverrides?: Partial<Grant> & Record<string, unknown>
++  ) => {
+     const ctx = createOidcContext({
+       ...validOidcContext,
+       params,
+@@ -474,7 +477,7 @@ describe('refresh token grant for CIMD clients', () => {
+       client: cimdClient,
+     });
+     stubRefreshToken(ctx, { clientId: cimdClientId });
+-    stubGrant(ctx, { clientId: cimdClientId });
++    stubGrant(ctx, { clientId: cimdClientId, ...grantOverrides });
+     stubAccount(ctx);
+     return ctx;
+   };
+@@ -498,27 +501,72 @@ describe('refresh token grant for CIMD clients', () => {
+     expect(findApplicationById.called).toBe(false);
+   });
+ 
+-  it('should reject organization token requests until the grant-scoped check lands', async () => {
++  it('should throw if the organization is not authorized on the grant', async () => {
+     const ctx = createCimdPreparedContext();
+     const tenant = new MockTenant();
+ 
+-    const membershipExists = Sinon.stub(tenant.queries.organizations.relations.users, 'exists');
++    Sinon.stub(tenant.queries.organizations.relations.users, 'exists').resolves(true);
++    const grantOrganizationExists = Sinon.stub(
++      tenant.queries.cimd.grantOrganizations,
++      'exists'
++    ).resolves(false);
+     const findApplicationById = Sinon.stub(tenant.queries.applications, 'findApplicationById');
+     const userConsentOrganizationExists = Sinon.stub(
+       tenant.queries.applications.userConsentOrganizations,
+       'exists'
+     );
+ 
+-    await expect(buildCimdHandler(tenant)(ctx)).rejects.toThrow(
+-      createAccessDeniedError('organization tokens are not supported for CIMD clients', 403)
++    await expect(buildCimdHandler(tenant)(ctx)).rejects.toMatchError(
++      createAccessDeniedError('organization access is not granted to the application', 403)
+     );
+ 
+-    expect(assertUserHasApplicationAccess).not.toHaveBeenCalled();
+-    expect(membershipExists.called).toBe(false);
++    // The check keys on the grant behind the refresh token, off the application relations.
++    expect(grantOrganizationExists.calledOnceWith(grantId, 'some_org_id')).toBe(true);
+     expect(findApplicationById.called).toBe(false);
+     expect(userConsentOrganizationExists.called).toBe(false);
+   });
+ 
++  it('should bound the organization token scopes by the grant record and the tenant ceiling', async () => {
++    // The Grant recorded only `foo` under the organization resource.
++    const ctx = createCimdPreparedContext(validOidcContext.params, {
++      getResourceScope: jest.fn().mockReturnValue('foo'),
++    });
++    const tenant = new MockTenant();
++
++    Sinon.stub(tenant.queries.organizations.relations.users, 'exists').resolves(true);
++    Sinon.stub(tenant.queries.cimd.grantOrganizations, 'exists').resolves(true);
++    Sinon.stub(tenant.queries.organizations.relations.usersRoles, 'getUserScopes').resolves([
++      { tenantId: 'default', id: 'foo', name: 'foo', description: 'foo' },
++      { tenantId: 'default', id: 'bar', name: 'bar', description: 'bar' },
++      { tenantId: 'default', id: 'baz', name: 'baz', description: 'baz' },
++    ]);
++    // `foo` and `bar` sit inside the tenant-wide organization-scope ceiling.
++    Sinon.stub(tenant.queries.cimd.organizationScopes, 'findAll').resolves([
++      { tenantId: 'default', id: 'foo', name: 'foo', description: 'foo' },
++      { tenantId: 'default', id: 'bar', name: 'bar', description: 'bar' },
++    ]);
++    Sinon.stub(tenant.queries.organizations, 'getMfaStatus').resolves({
++      isMfaRequired: false,
++      hasMfaConfigured: false,
++    });
++
++    const entityStub = Sinon.stub(ctx.oidc, 'entity');
++    await expect(buildCimdHandler(tenant)(ctx)).resolves.toBeUndefined();
++
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- `entity()` args are typed `unknown`; the assertions below narrow them
++    const [key, value] = entityStub.lastCall.args;
++    expect(key).toBe('AccessToken');
++    expect(value).toMatchObject({
++      accountId,
++      clientId: cimdClientId,
++      grantId,
++      // Requested `foo bar` ∩ role scopes ∩ ceiling (`foo bar`) ∩ grant record (`foo`):
++      // `bar` survives the ceiling but was never granted under the organization resource.
++      scope: 'foo',
++      aud: 'urn:logto:organization:some_org_id',
++    });
++  });
++
+   it('should keep the application access check for a url client id when CIMD is not effectively enabled', async () => {
+     const ctx = createCimdPreparedContext();
+     const tenant = new MockTenant();
+diff --git a/packages/core/src/oidc/grants/refresh-token.ts b/packages/core/src/oidc/grants/refresh-token.ts
+index 3a53dc736f79db05e052ea7397e6617426e65ffc..623a6e7f9de9ee517d55d1d508a7ba016fa99b7a 100644
+--- a/packages/core/src/oidc/grants/refresh-token.ts
++++ b/packages/core/src/oidc/grants/refresh-token.ts
+@@ -30,7 +30,7 @@
+  *   from the v8 fork; upstream relies on the grant lookup failing instead.
+  */
+ 
+-import { UserScope } from '@logto/core-kit';
++import { ReservedResource, UserScope } from '@logto/core-kit';
+ import { noop } from '@silverhand/essentials';
+ import { errors, type Provider } from 'oidc-provider';
+ 
+@@ -325,10 +325,32 @@ export const buildHandler: Handler = (envSet, queries, appAccess) => async (ctx)
+   // the logic is handled in `getResourceServerInfo` and `extraTokenClaims`, see the init file of oidc-provider.
+   if (organizationId && !params.resource) {
+     /* === RFC 0001 === */
+-    /** All available scopes for the user in the organization. */
+-    const availableScopes = await queries.organizations.relations.usersRoles
++    /** All the scopes granted to the user through organization roles. */
++    const roleScopeNames = await queries.organizations.relations.usersRoles
+       .getUserScopes(organizationId, account.accountId)
+       .then((scopes) => scopes.map(({ name }) => name));
++    /**
++     * CIMD clients bound organization role scopes twice: by the Grant's organization-resource
++     * record and by the tenant-wide `cimd_organization_scopes` ceiling (the organization-scope
++     * counterpart of the resource-server ceiling filter in `init.ts`). The Grant intersection is
++     * load-bearing — scope names are not unique across resources, and the flat refresh-token
++     * scope set passed to `handleOrganizationToken` cannot carry the organization resource's
++     * boundary, so without it a name granted for an unrelated API resource would issue the
++     * same-named organization scope. Registered applications are governed by their own consent
++     * configuration.
++     */
++    const availableScopes = isCimdClient(envSet, client.clientId)
++      ? await queries.cimd.organizationScopes.findAll().then((ceiling) => {
++          const ceilingNames = new Set(ceiling.map(({ name }) => name));
++          // `getResourceScope` returns `''` when the Grant carries no record for the resource.
++          const grantedOrganizationScopes = new Set(
++            grant.getResourceScope(ReservedResource.Organization).split(' ').filter(Boolean)
++          );
++          return roleScopeNames.filter(
++            (name) => ceilingNames.has(name) && grantedOrganizationScopes.has(name)
++          );
++        })
++      : roleScopeNames;
+     await handleOrganizationToken({
+       envSet,
+       availableScopes,
+diff --git a/packages/core/src/oidc/grants/utils.ts b/packages/core/src/oidc/grants/utils.ts
+index a301efa3f2cf7a63ffd6d5467ee142b50e7a0719..e3d03fff142d18f6d1e782ac7735d139d51824c7 100644
+--- a/packages/core/src/oidc/grants/utils.ts
++++ b/packages/core/src/oidc/grants/utils.ts
+@@ -17,23 +17,71 @@ import {
+ 
+ const { InvalidGrant, InvalidClient, AccessDenied } = errors;
+ 
++/** Build the 403 denial the RFC 0001 organization access checks answer with. */
++const accessDenied = (message: string) => {
++  const error = new AccessDenied(message);
++  // eslint-disable-next-line @silverhand/fp/no-mutation -- oidc-provider errors take the HTTP status by assignment after construction
++  error.statusCode = 403;
++  return error;
++};
++
++type OrganizationAccessOptions = {
++  envSet: EnvSet;
++  queries: Queries;
++  account: Account;
++  isThirdParty?: boolean;
++};
++
++/**
++ * Whether the user has granted this organization to this client.
++ *
++ * The CIMD test must come first: `isThirdPartyApplication`'s not-found fallback reads the
++ * identifier URL as first-party, which would skip the user-to-client grant check entirely.
++ */
++const isOrganizationGrantedToClient = async (
++  ctx: KoaContextWithOIDC,
++  clientId: string,
++  organizationId: string,
++  { envSet, queries, account, isThirdParty }: OrganizationAccessOptions
++): Promise<boolean> => {
++  /**
++   * CIMD organization access is grant-scoped, keyed on the grant behind the current refresh
++   * token. Caller contract: organization tokens are only obtainable through the refresh grant —
++   * CIMD `grant_types` are pinned to authorization_code + refresh_token and the fork's token
++   * endpoint gates every grant type through `grantTypeAllowed`, so the client-credentials and
++   * token-exchange callers never reach here with a CIMD client — and the refresh grant asserts
++   * `grantId` before validating the grant, so the entity is always present. Fail closed if it
++   * ever is not: at an authorization boundary a broken contract must not be distinguishable
++   * from a plain denial.
++   */
++  if (isCimdClient(envSet, clientId)) {
++    const grantId = ctx.oidc.entities.RefreshToken?.grantId;
++
++    return grantId !== undefined && queries.cimd.grantOrganizations.exists(grantId, organizationId);
++  }
++
++  // Registered third-party applications carry the cross-grant consent relation.
++  if (isThirdParty ?? (await isThirdPartyApplication(queries, clientId))) {
++    return isOrganizationConsentedToApplication(
++      queries,
++      clientId,
++      account.accountId,
++      organizationId
++    );
++  }
++
++  // First-party applications are implicitly granted every organization the user belongs to.
++  return true;
++};
++
+ /**
+  * Implement access check for RFC 0001
+  */
+ export const checkOrganizationAccess = async (
+   ctx: KoaContextWithOIDC,
+-  {
+-    envSet,
+-    queries,
+-    account,
+-    isThirdParty,
+-  }: {
+-    envSet: EnvSet;
+-    queries: Queries;
+-    account: Account;
+-    isThirdParty?: boolean;
+-  }
++  options: OrganizationAccessOptions
+ ): Promise<{ organizationId?: string }> => {
++  const { queries, account } = options;
+   const { client, params } = ctx.oidc;
+ 
+   assertThat(params, new InvalidGrant('parameters must be available'));
+@@ -42,22 +90,6 @@ export const checkOrganizationAccess = async (
+   const organizationId = cond(Boolean(params.organization_id) && String(params.organization_id));
+ 
+   if (organizationId) {
+-    /**
+-     * Organization grants are keyed to registered applications
+-     * (`application_user_consent_organizations`), so no user has ever granted an organization to
+-     * a CIMD client — and the accidental alternative would silently pass `isThirdPartyApplication`,
+-     * whose not-found fallback reads the identifier URL as first-party. Membership alone is a
+-     * user-to-organization relation, not a substitute for the user-to-client grant, so fail
+-     * closed instead of skipping the consent check.
+-     */
+-    if (isCimdClient(envSet, client.clientId)) {
+-      // TODO: @xiaoyijun replace the rejection with the grant-scoped organization check (LOG-13930)
+-      const error = new AccessDenied('organization tokens are not supported for CIMD clients');
+-      // eslint-disable-next-line @silverhand/fp/no-mutation -- oidc-provider errors take the HTTP status by assignment after construction
+-      error.statusCode = 403;
+-      throw error;
+-    }
+-
+     // Check membership
+     if (
+       !(await queries.organizations.relations.users.exists({
+@@ -65,26 +97,12 @@ export const checkOrganizationAccess = async (
+         userId: account.accountId,
+       }))
+     ) {
+-      const error = new AccessDenied('user is not a member of the organization');
+-      // eslint-disable-next-line @silverhand/fp/no-mutation
+-      error.statusCode = 403;
+-      throw error;
++      throw accessDenied('user is not a member of the organization');
+     }
+ 
+-    // Check if the organization is granted (third-party application only) by the user
+-    if (
+-      (isThirdParty ?? (await isThirdPartyApplication(queries, client.clientId))) &&
+-      !(await isOrganizationConsentedToApplication(
+-        queries,
+-        client.clientId,
+-        account.accountId,
+-        organizationId
+-      ))
+-    ) {
+-      const error = new AccessDenied('organization access is not granted to the application');
+-      // eslint-disable-next-line @silverhand/fp/no-mutation
+-      error.statusCode = 403;
+-      throw error;
++    // Check if the organization is granted to the client by the user
++    if (!(await isOrganizationGrantedToClient(ctx, client.clientId, organizationId, options))) {
++      throw accessDenied('organization access is not granted to the application');
+     }
+ 
+     // Check if the organization requires MFA and the user has MFA enabled
+@@ -93,10 +111,7 @@ export const checkOrganizationAccess = async (
+       account.accountId
+     );
+     if (isMfaRequired && !hasMfaConfigured) {
+-      const error = new AccessDenied('organization requires MFA but user has no MFA configured');
+-      // eslint-disable-next-line @silverhand/fp/no-mutation
+-      error.statusCode = 403;
+-      throw error;
++      throw accessDenied('organization requires MFA but user has no MFA configured');
+     }
+   }
+ 
+diff --git a/packages/core/src/queries/cimd.ts b/packages/core/src/queries/cimd.ts
+index 057599e214840d009c0e424fffbce11097f78ffa..95243f4aba6d53d393c92e90721a4bb4e5cb319f 100644
+--- a/packages/core/src/queries/cimd.ts
++++ b/packages/core/src/queries/cimd.ts
+@@ -1,5 +1,6 @@
+ import { type UserScope } from '@logto/core-kit';
+ import {
++  CimdGrantOrganizations,
+   CimdOrganizationResourceScopes,
+   CimdOrganizationScopes,
+   CimdResourceScopes,
+@@ -140,9 +141,30 @@ const createOrganizationResourceScopeQueries = (pool: CommonQueryMethods) => {
+   return { insert, findAll, delete: deleteByScopeId };
+ };
+ 
++const cimdGrantOrganizations = convertToIdentifiers(CimdGrantOrganizations, true);
++
++const createGrantOrganizationQueries = (pool: CommonQueryMethods) => {
++  /**
++   * Whether the organization was authorized on the given grant. Row presence is only an
++   * additional condition on top of a provider-validated live grant, never a validity source:
++   * rows live as long as the Grant *row*, which can outlast the grant's validity by up to the
++   * pruning retention. The consent-side insert lands with LOG-13930.
++   */
++  const exists = async (grantId: string, organizationId: string) =>
++    pool.exists(sql`
++      select 1
++      from ${cimdGrantOrganizations.table}
++      where ${cimdGrantOrganizations.fields.grantId} = ${grantId}
++      and ${cimdGrantOrganizations.fields.organizationId} = ${organizationId}
++    `);
++
++  return { exists };
++};
++
+ export const createCimdQueries = (pool: CommonQueryMethods) => ({
+   userScopes: createUserScopeQueries(pool),
+   resourceScopes: createResourceScopeQueries(pool),
+   organizationScopes: createOrganizationScopeQueries(pool),
+   organizationResourceScopes: createOrganizationResourceScopeQueries(pool),
++  grantOrganizations: createGrantOrganizationQueries(pool),
+ });

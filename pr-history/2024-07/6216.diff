@@ -1,0 +1,755 @@
+diff --git a/packages/core/src/oidc/grants/client-credentials.ts b/packages/core/src/oidc/grants/client-credentials.ts
+index 5bf06f889acb1bc5dd2b2807e269e38a538b17fc..7dffd2be47aba36ff255166d0058ef913629c52a 100644
+--- a/packages/core/src/oidc/grants/client-credentials.ts
++++ b/packages/core/src/oidc/grants/client-credentials.ts
+@@ -19,12 +19,9 @@
+  * The commit hash of the original file is `0c52469f08b0a4a1854d90a96546a3f7aa090e5e`.
+  */
+ 
+-import { buildOrganizationUrn } from '@logto/core-kit';
+ import { cond } from '@silverhand/essentials';
+ import type Provider from 'oidc-provider';
+ import { errors } from 'oidc-provider';
+-import epochTime from 'oidc-provider/lib/helpers/epoch_time.js';
+-import dpopValidate from 'oidc-provider/lib/helpers/validate_dpop.js';
+ import instance from 'oidc-provider/lib/helpers/weak_cache.js';
+ import checkResource from 'oidc-provider/lib/shared/check_resource.js';
+ 
+@@ -32,7 +29,7 @@ import { type EnvSet } from '#src/env-set/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+-import { getSharedResourceServerData, reversedResourceAccessTokenTtl } from '../resource.js';
++import { handleClientCertificate, handleDPoP, handleOrganizationToken } from './utils.js';
+ 
+ const { AccessDenied, InvalidClient, InvalidGrant, InvalidScope, InvalidTarget } = errors;
+ 
+@@ -51,7 +48,7 @@ export const buildHandler: (
+   // eslint-disable-next-line complexity
+ ) => Parameters<Provider['registerGrantType']>[1] = (envSet, queries) => async (ctx, next) => {
+   const { client, params } = ctx.oidc;
+-  const { ClientCredentials, ReplayDetection } = ctx.oidc.provider;
++  const { ClientCredentials } = ctx.oidc.provider;
+ 
+   assertThat(client, new InvalidClient('client must be available'));
+ 
+@@ -62,8 +59,6 @@ export const buildHandler: (
+     scopes: statics,
+   } = instance(ctx.oidc.provider).configuration();
+ 
+-  const dPoP = await dpopValidate(ctx);
+-
+   /* === RFC 0006 === */
+   // The value type is `unknown`, which will swallow other type inferences. So we have to cast it
+   // to `Boolean` first.
+@@ -132,26 +127,17 @@ export const buildHandler: (
+   // If it's present, the flow falls into the `checkResource` and `if (resourceServer)` block above.
+   if (organizationId && !resourceServer) {
+     /* === RFC 0006 === */
+-    const audience = buildOrganizationUrn(organizationId);
+     const availableScopes = await queries.organizations.relations.appsRoles
+       .getApplicationScopes(organizationId, client.clientId)
+       .then((scope) => scope.map(({ name }) => name));
+ 
+-    /** The intersection of the available scopes and the requested scopes. */
+-    const issuedScopes = availableScopes.filter((scope) => scopes.includes(scope)).join(' ');
+-
+-    token.aud = audience;
+-    // Note: the original implementation uses `new provider.ResourceServer` to create the resource
+-    // server. But it's not available in the typings. The class is actually very simple and holds
+-    // no provider-specific context. So we just create the object manually.
+-    // See https://github.com/panva/node-oidc-provider/blob/cf2069cbb31a6a855876e95157372d25dde2511c/lib/helpers/resource_server.js
+-    token.resourceServer = {
+-      ...getSharedResourceServerData(envSet),
+-      accessTokenTTL: reversedResourceAccessTokenTtl,
+-      audience,
+-      scope: availableScopes.join(' '),
+-    };
+-    token.scope = issuedScopes;
++    await handleOrganizationToken({
++      envSet,
++      availableScopes,
++      accessToken: token,
++      organizationId,
++      scope: new Set(scopes),
++    });
+     /* === End RFC 0006 === */
+   }
+ 
+@@ -166,23 +152,8 @@ export const buildHandler: (
+     token.setThumbprint('x5t', cert);
+   }
+ 
+-  if (dPoP) {
+-    // @ts-expect-error -- code from oidc-provider
+-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
+-    const unique: unknown = await ReplayDetection.unique(
+-      client.clientId,
+-      dPoP.jti,
+-      epochTime() + 300
+-    );
+-
+-    assertThat(unique, new InvalidGrant('DPoP proof JWT Replay detected'));
+-
+-    // @ts-expect-error -- code from oidc-provider
+-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
+-    token.setThumbprint('jkt', dPoP.thumbprint);
+-  } else if (ctx.oidc.client?.dpopBoundAccessTokens) {
+-    throw new InvalidGrant('DPoP proof JWT not provided');
+-  }
++  await handleDPoP(ctx, token);
++  await handleClientCertificate(ctx, token);
+ 
+   ctx.oidc.entity('ClientCredentials', token);
+   const value = await token.save();
+diff --git a/packages/core/src/oidc/grants/refresh-token.test.ts b/packages/core/src/oidc/grants/refresh-token.test.ts
+index 69d8e21b77f2ca037f1b154672892c6a7a98f88a..8ec1f459f9285c0bfa3d44211e36ec5befce5eb8 100644
+--- a/packages/core/src/oidc/grants/refresh-token.test.ts
++++ b/packages/core/src/oidc/grants/refresh-token.test.ts
+@@ -191,16 +191,6 @@ describe('refresh token grant', () => {
+     );
+   });
+ 
+-  it('should throw when refresh token has no organization scope', async () => {
+-    const ctx = createOidcContext(validOidcContext);
+-    stubRefreshToken(ctx, {
+-      scopes: new Set(),
+-    });
+-    await expect(mockHandler()(ctx, noop)).rejects.toMatchError(
+-      new errors.InsufficientScope('refresh token missing required scope', UserScope.Organizations)
+-    );
+-  });
+-
+   it('should throw when refresh token has no grant id or the grant cannot be found', async () => {
+     const ctx = createOidcContext(validOidcContext);
+     const findRefreshToken = stubRefreshToken(ctx, {
+@@ -311,6 +301,36 @@ describe('refresh token grant', () => {
+     );
+   });
+ 
++  it('should throw when refresh token has no organization scope', async () => {
++    const ctx = createOidcContext({
++      ...validOidcContext,
++      params: {
++        ...validOidcContext.params,
++        scope: '',
++      },
++    });
++    const tenant = new MockTenant();
++    stubRefreshToken(ctx, {
++      scopes: new Set(),
++    });
++    stubGrant(ctx);
++    Sinon.stub(tenant.queries.organizations.relations.users, 'exists').resolves(true);
++    Sinon.stub(tenant.queries.applications, 'findApplicationById').resolves(mockApplication);
++    Sinon.stub(tenant.queries.organizations.relations.usersRoles, 'getUserScopes').resolves([
++      { tenantId: 'default', id: 'foo', name: 'foo', description: 'foo' },
++      { tenantId: 'default', id: 'bar', name: 'bar', description: 'bar' },
++      { tenantId: 'default', id: 'baz', name: 'baz', description: 'baz' },
++    ]);
++    Sinon.stub(tenant.queries.organizations, 'getMfaStatus').resolves({
++      isMfaRequired: false,
++      hasMfaConfigured: false,
++    });
++
++    await expect(mockHandler(tenant)(ctx, noop)).rejects.toMatchError(
++      new errors.InsufficientScope('refresh token missing required scope', UserScope.Organizations)
++    );
++  });
++
+   it('should not explode when everything looks fine', async () => {
+     const ctx = createPreparedContext();
+     const tenant = new MockTenant();
+diff --git a/packages/core/src/oidc/grants/refresh-token.ts b/packages/core/src/oidc/grants/refresh-token.ts
+index 87677f4f03458e0b1b1e9c7e5795d70067d26d96..9d885d58fcadbb2721dbdea3ba56842c9b8f50be 100644
+--- a/packages/core/src/oidc/grants/refresh-token.ts
++++ b/packages/core/src/oidc/grants/refresh-token.ts
+@@ -19,19 +19,14 @@
+  * The commit hash of the original file is `cf2069cbb31a6a855876e95157372d25dde2511c`.
+  */
+ 
+-import { type X509Certificate } from 'node:crypto';
+-
+-import { UserScope, buildOrganizationUrn } from '@logto/core-kit';
+-import { type Optional, isKeyInObject, cond } from '@silverhand/essentials';
++import { UserScope } from '@logto/core-kit';
++import { isKeyInObject } from '@silverhand/essentials';
+ import type Provider from 'oidc-provider';
+ import { errors } from 'oidc-provider';
+ import difference from 'oidc-provider/lib/helpers/_/difference.js';
+-import certificateThumbprint from 'oidc-provider/lib/helpers/certificate_thumbprint.js';
+-import epochTime from 'oidc-provider/lib/helpers/epoch_time.js';
+ import filterClaims from 'oidc-provider/lib/helpers/filter_claims.js';
+ import resolveResource from 'oidc-provider/lib/helpers/resolve_resource.js';
+ import revoke from 'oidc-provider/lib/helpers/revoke.js';
+-import dpopValidate from 'oidc-provider/lib/helpers/validate_dpop.js';
+ import validatePresence from 'oidc-provider/lib/helpers/validate_presence.js';
+ import instance from 'oidc-provider/lib/helpers/weak_cache.js';
+ 
+@@ -40,11 +35,11 @@ import type Queries from '#src/tenants/Queries.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+ import {
+-  getSharedResourceServerData,
+-  isThirdPartyApplication,
+-  reversedResourceAccessTokenTtl,
+-  isOrganizationConsentedToApplication,
+-} from '../resource.js';
++  handleClientCertificate,
++  handleDPoP,
++  handleOrganizationToken,
++  checkOrganizationAccess,
++} from './utils.js';
+ 
+ const { InvalidClient, InvalidGrant, InvalidScope, InsufficientScope, AccessDenied } = errors;
+ 
+@@ -75,7 +70,7 @@ export const buildHandler: (
+   // eslint-disable-next-line complexity
+ ) => Parameters<Provider['registerGrantType']>[1] = (envSet, queries) => async (ctx, next) => {
+   const { client, params, requestParamScopes, provider } = ctx.oidc;
+-  const { RefreshToken, Account, AccessToken, Grant, ReplayDetection, IdToken } = provider;
++  const { RefreshToken, Account, AccessToken, Grant, IdToken } = provider;
+ 
+   assertThat(params, new InvalidGrant('parameters must be available'));
+   assertThat(client, new InvalidClient('client must be available'));
+@@ -86,15 +81,9 @@ export const buildHandler: (
+   const {
+     rotateRefreshToken,
+     conformIdTokenClaims,
+-    features: {
+-      mTLS: { getCertificate },
+-      userinfo,
+-      resourceIndicators,
+-    },
++    features: { userinfo, resourceIndicators },
+   } = providerInstance.configuration();
+ 
+-  const dPoP = await dpopValidate(ctx);
+-
+   // @gao: I believe the presence of the param is validated by required parameters of this grant.
+   // Add `String` to make TS happy.
+   let refreshTokenValue = String(params.refresh_token);
+@@ -112,35 +101,6 @@ export const buildHandler: (
+     throw new InvalidGrant('refresh token is expired');
+   }
+ 
+-  let cert: Optional<string | X509Certificate>;
+-  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- the original code uses `||`
+-  if (client.tlsClientCertificateBoundAccessTokens || refreshToken['x5t#S256']) {
+-    cert = getCertificate(ctx);
+-    if (!cert) {
+-      throw new InvalidGrant('mutual TLS client certificate not provided');
+-    }
+-  }
+-
+-  if (!dPoP && client.dpopBoundAccessTokens) {
+-    throw new InvalidGrant('DPoP proof JWT not provided');
+-  }
+-
+-  if (refreshToken['x5t#S256'] && refreshToken['x5t#S256'] !== certificateThumbprint(cert!)) {
+-    throw new InvalidGrant('failed x5t#S256 verification');
+-  }
+-
+-  /* === RFC 0001 === */
+-  // The value type is `unknown`, which will swallow other type inferences. So we have to cast it
+-  // to `Boolean` first.
+-  const organizationId = cond(Boolean(params.organization_id) && String(params.organization_id));
+-  if (
+-    organizationId && // Validate if the refresh token has the required scope from RFC 0001.
+-    !refreshToken.scopes.has(UserScope.Organizations)
+-  ) {
+-    throw new InsufficientScope('refresh token missing required scope', UserScope.Organizations);
+-  }
+-  /* === End RFC 0001 === */
+-
+   if (!refreshToken.grantId) {
+     throw new InvalidGrant('grantId not found');
+   }
+@@ -177,22 +137,6 @@ export const buildHandler: (
+     }
+   }
+ 
+-  if (dPoP) {
+-    // @ts-expect-error -- code from oidc-provider
+-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
+-    const unique: unknown = await ReplayDetection.unique(
+-      client.clientId,
+-      dPoP.jti,
+-      epochTime() + 300
+-    );
+-
+-    assertThat(unique, new errors.InvalidGrant('DPoP proof JWT Replay detected'));
+-  }
+-
+-  if (refreshToken.jkt && (!dPoP || refreshToken.jkt !== dPoP.thumbprint)) {
+-    throw new InvalidGrant('failed jkt verification');
+-  }
+-
+   ctx.oidc.entity('RefreshToken', refreshToken);
+   ctx.oidc.entity('Grant', grant);
+ 
+@@ -215,45 +159,14 @@ export const buildHandler: (
+     throw new InvalidGrant('refresh token already used');
+   }
+ 
+-  /* === RFC 0001 === */
+-  if (organizationId) {
+-    // Check membership
+-    if (
+-      !(await queries.organizations.relations.users.exists({
+-        organizationId,
+-        userId: account.accountId,
+-      }))
+-    ) {
+-      const error = new AccessDenied('user is not a member of the organization');
+-      error.statusCode = 403;
+-      throw error;
+-    }
+-
+-    // Check if the organization is granted (third-party application only) by the user
+-    if (
+-      (await isThirdPartyApplication(queries, client.clientId)) &&
+-      !(await isOrganizationConsentedToApplication(
+-        queries,
+-        client.clientId,
+-        account.accountId,
+-        organizationId
+-      ))
+-    ) {
+-      const error = new AccessDenied('organization access is not granted to the application');
+-      error.statusCode = 403;
+-      throw error;
+-    }
++  const { organizationId } = await checkOrganizationAccess(ctx, queries, account);
+ 
+-    // Check if the organization requires MFA and the user has MFA enabled
+-    const { isMfaRequired, hasMfaConfigured } = await queries.organizations.getMfaStatus(
+-      organizationId,
+-      account.accountId
+-    );
+-    if (isMfaRequired && !hasMfaConfigured) {
+-      const error = new AccessDenied('organization requires MFA but user has no MFA configured');
+-      error.statusCode = 403;
+-      throw error;
+-    }
++  /* === RFC 0001 === */
++  if (
++    organizationId && // Validate if the refresh token has the required scope from RFC 0001.
++    !refreshToken.scopes.has(UserScope.Organizations)
++  ) {
++    throw new InsufficientScope('refresh token missing required scope', UserScope.Organizations);
+   }
+   /* === End RFC 0001 === */
+ 
+@@ -304,17 +217,8 @@ export const buildHandler: (
+     scope: undefined!,
+   });
+ 
+-  if (client.tlsClientCertificateBoundAccessTokens) {
+-    // @ts-expect-error -- code from oidc-provider
+-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
+-    at.setThumbprint('x5t', cert);
+-  }
+-
+-  if (dPoP) {
+-    // @ts-expect-error -- code from oidc-provider
+-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
+-    at.setThumbprint('jkt', dPoP.thumbprint);
+-  }
++  await handleDPoP(ctx, at, refreshToken);
++  await handleClientCertificate(ctx, at, refreshToken);
+ 
+   if (at.gty && !at.gty.endsWith(gty)) {
+     at.gty = `${at.gty} ${gty}`;
+@@ -328,27 +232,17 @@ export const buildHandler: (
+   // the logic is handled in `getResourceServerInfo` and `extraTokenClaims`, see the init file of oidc-provider.
+   if (organizationId && !params.resource) {
+     /* === RFC 0001 === */
+-    const audience = buildOrganizationUrn(organizationId);
+     /** All available scopes for the user in the organization. */
+     const availableScopes = await queries.organizations.relations.usersRoles
+       .getUserScopes(organizationId, account.accountId)
+       .then((scopes) => scopes.map(({ name }) => name));
+-
+-    /** The intersection of the available scopes and the requested scopes. */
+-    const issuedScopes = availableScopes.filter((name) => scope.has(name)).join(' ');
+-
+-    at.aud = audience;
+-    // Note: the original implementation uses `new provider.ResourceServer` to create the resource
+-    // server. But it's not available in the typings. The class is actually very simple and holds
+-    // no provider-specific context. So we just create the object manually.
+-    // See https://github.com/panva/node-oidc-provider/blob/cf2069cbb31a6a855876e95157372d25dde2511c/lib/helpers/resource_server.js
+-    at.resourceServer = {
+-      ...getSharedResourceServerData(envSet),
+-      accessTokenTTL: reversedResourceAccessTokenTtl,
+-      audience,
+-      scope: availableScopes.join(' '),
+-    };
+-    at.scope = issuedScopes;
++    await handleOrganizationToken({
++      envSet,
++      availableScopes,
++      accessToken: at,
++      organizationId,
++      scope,
++    });
+     /* === End RFC 0001 === */
+   } else {
+     const resource = await resolveResource(
+diff --git a/packages/core/src/oidc/grants/token-exchange/index.ts b/packages/core/src/oidc/grants/token-exchange/index.ts
+index f672bad78e6ea1e00dbf441e1e8a22434cc640ee..669e1ee49d69f71c180809a08093c346d6a7eede 100644
+--- a/packages/core/src/oidc/grants/token-exchange/index.ts
++++ b/packages/core/src/oidc/grants/token-exchange/index.ts
+@@ -6,7 +6,7 @@
+ 
+ import { buildOrganizationUrn } from '@logto/core-kit';
+ import { GrantType } from '@logto/schemas';
+-import { cond, trySafe } from '@silverhand/essentials';
++import { trySafe } from '@silverhand/essentials';
+ import type Provider from 'oidc-provider';
+ import { errors } from 'oidc-provider';
+ import resolveResource from 'oidc-provider/lib/helpers/resolve_resource.js';
+@@ -22,6 +22,7 @@ import {
+   getSharedResourceServerData,
+   reversedResourceAccessTokenTtl,
+ } from '../../resource.js';
++import { handleClientCertificate, handleDPoP, checkOrganizationAccess } from '../utils.js';
+ 
+ import { handleActorToken } from './actor-token.js';
+ import { TokenExchangeTokenType, type TokenExchangeAct } from './types.js';
+@@ -93,39 +94,9 @@ export const buildHandler: (
+     throw new InvalidGrant('refresh token invalid (referenced account not found)');
+   }
+ 
+-  // TODO: (LOG-9501) Implement general security checks like dPop
+   ctx.oidc.entity('Account', account);
+ 
+-  /* === RFC 0001 === */
+-  // The value type is `unknown`, which will swallow other type inferences. So we have to cast it
+-  // to `Boolean` first.
+-  const organizationId = cond(Boolean(params.organization_id) && String(params.organization_id));
+-
+-  if (organizationId) {
+-    // Check membership
+-    if (
+-      !(await queries.organizations.relations.users.exists({
+-        organizationId,
+-        userId: account.accountId,
+-      }))
+-    ) {
+-      const error = new AccessDenied('user is not a member of the organization');
+-      error.statusCode = 403;
+-      throw error;
+-    }
+-
+-    // Check if the organization requires MFA and the user has MFA enabled
+-    const { isMfaRequired, hasMfaConfigured } = await queries.organizations.getMfaStatus(
+-      organizationId,
+-      account.accountId
+-    );
+-    if (isMfaRequired && !hasMfaConfigured) {
+-      const error = new AccessDenied('organization requires MFA but user has no MFA configured');
+-      error.statusCode = 403;
+-      throw error;
+-    }
+-  }
+-  /* === End RFC 0001 === */
++  const { organizationId } = await checkOrganizationAccess(ctx, queries, account);
+ 
+   const accessToken = new AccessToken({
+     accountId: account.accountId,
+@@ -137,6 +108,9 @@ export const buildHandler: (
+     scope: undefined!,
+   });
+ 
++  await handleDPoP(ctx, accessToken);
++  await handleClientCertificate(ctx, accessToken);
++
+   /** The scopes requested by the client. If not provided, use the scopes from the refresh token. */
+   const scope = requestParamScopes;
+   const resource = await resolveResource(
+diff --git a/packages/core/src/oidc/grants/utils.ts b/packages/core/src/oidc/grants/utils.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1242cd1b275fe76dd7a3fd88d25bb1a0067496ef
+--- /dev/null
++++ b/packages/core/src/oidc/grants/utils.ts
+@@ -0,0 +1,191 @@
++import { buildOrganizationUrn } from '@logto/core-kit';
++import { cond } from '@silverhand/essentials';
++import type Provider from 'oidc-provider';
++import { type Account, errors, type KoaContextWithOIDC } from 'oidc-provider';
++import certificateThumbprint from 'oidc-provider/lib/helpers/certificate_thumbprint.js';
++import epochTime from 'oidc-provider/lib/helpers/epoch_time.js';
++import dpopValidate from 'oidc-provider/lib/helpers/validate_dpop.js';
++import instance from 'oidc-provider/lib/helpers/weak_cache.js';
++
++import { type EnvSet } from '#src/env-set/index.js';
++import type Queries from '#src/tenants/Queries.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import {
++  getSharedResourceServerData,
++  isOrganizationConsentedToApplication,
++  isThirdPartyApplication,
++  reversedResourceAccessTokenTtl,
++} from '../resource.js';
++
++const { InvalidGrant, InvalidClient, AccessDenied } = errors;
++
++/**
++ * Handle DPoP bound access tokens.
++ */
++export const handleDPoP = async (
++  ctx: KoaContextWithOIDC,
++  token: InstanceType<Provider['AccessToken']> | InstanceType<Provider['ClientCredentials']>,
++  originalToken?: InstanceType<Provider['RefreshToken']>
++) => {
++  const { client } = ctx.oidc;
++  assertThat(client, new InvalidClient('client must be available'));
++
++  const dPoP = await dpopValidate(ctx);
++
++  if (dPoP) {
++    // @ts-expect-error -- code from oidc-provider
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
++    const unique: unknown = await ReplayDetection.unique(
++      client.clientId,
++      dPoP.jti,
++      epochTime() + 300
++    );
++
++    assertThat(unique, new InvalidGrant('DPoP proof JWT Replay detected'));
++
++    // @ts-expect-error -- code from oidc-provider
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
++    token.setThumbprint('jkt', dPoP.thumbprint);
++  } else if (client.dpopBoundAccessTokens) {
++    throw new InvalidGrant('DPoP proof JWT not provided');
++  }
++
++  if (originalToken?.jkt && (!dPoP || originalToken.jkt !== dPoP.thumbprint)) {
++    throw new InvalidGrant('failed jkt verification');
++  }
++};
++
++/**
++ * Handle client certificate bound access tokens.
++ */
++export const handleClientCertificate = async (
++  ctx: KoaContextWithOIDC,
++  token: InstanceType<Provider['AccessToken']> | InstanceType<Provider['ClientCredentials']>,
++  originalToken?: InstanceType<Provider['RefreshToken']>
++) => {
++  const { client, provider } = ctx.oidc;
++  assertThat(client, new InvalidClient('client must be available'));
++
++  const providerInstance = instance(provider);
++  const {
++    features: {
++      mTLS: { getCertificate },
++    },
++  } = providerInstance.configuration();
++
++  // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
++  if (client.tlsClientCertificateBoundAccessTokens || originalToken?.['x5t#S256']) {
++    const cert = getCertificate(ctx);
++
++    if (!cert) {
++      throw new InvalidGrant('mutual TLS client certificate not provided');
++    }
++    // @ts-expect-error -- code from oidc-provider
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-call
++    token.setThumbprint('x5t', cert);
++
++    if (originalToken?.['x5t#S256'] && originalToken['x5t#S256'] !== certificateThumbprint(cert)) {
++      throw new InvalidGrant('failed x5t#S256 verification');
++    }
++  }
++};
++
++/**
++ * Implement access check for RFC 0001
++ */
++export const checkOrganizationAccess = async (
++  ctx: KoaContextWithOIDC,
++  queries: Queries,
++  account: Account
++): Promise<{ organizationId?: string }> => {
++  const { client, params } = ctx.oidc;
++
++  assertThat(params, new InvalidGrant('parameters must be available'));
++  assertThat(client, new InvalidClient('client must be available'));
++
++  const organizationId = cond(Boolean(params.organization_id) && String(params.organization_id));
++
++  if (organizationId) {
++    // Check membership
++    if (
++      !(await queries.organizations.relations.users.exists({
++        organizationId,
++        userId: account.accountId,
++      }))
++    ) {
++      const error = new AccessDenied('user is not a member of the organization');
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      error.statusCode = 403;
++      throw error;
++    }
++
++    // Check if the organization is granted (third-party application only) by the user
++    if (
++      (await isThirdPartyApplication(queries, client.clientId)) &&
++      !(await isOrganizationConsentedToApplication(
++        queries,
++        client.clientId,
++        account.accountId,
++        organizationId
++      ))
++    ) {
++      const error = new AccessDenied('organization access is not granted to the application');
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      error.statusCode = 403;
++      throw error;
++    }
++
++    // Check if the organization requires MFA and the user has MFA enabled
++    const { isMfaRequired, hasMfaConfigured } = await queries.organizations.getMfaStatus(
++      organizationId,
++      account.accountId
++    );
++    if (isMfaRequired && !hasMfaConfigured) {
++      const error = new AccessDenied('organization requires MFA but user has no MFA configured');
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      error.statusCode = 403;
++      throw error;
++    }
++  }
++
++  return { organizationId };
++};
++
++/**
++ * Implement organization token for RFC 0001
++ */
++export const handleOrganizationToken = async ({
++  envSet,
++  availableScopes,
++  accessToken: at,
++  organizationId,
++  scope,
++}: {
++  envSet: EnvSet;
++  availableScopes: string[];
++  accessToken: InstanceType<Provider['AccessToken']> | InstanceType<Provider['ClientCredentials']>;
++  organizationId: string;
++  scope: Set<string>;
++}): Promise<void> => {
++  /* eslint-disable @silverhand/fp/no-mutation */
++  const audience = buildOrganizationUrn(organizationId);
++
++  /** The intersection of the available scopes and the requested scopes. */
++  const issuedScopes = availableScopes.filter((name) => scope.has(name)).join(' ');
++
++  at.aud = audience;
++  // Note: the original implementation uses `new provider.ResourceServer` to create the resource
++  // server. But it's not available in the typings. The class is actually very simple and holds
++  // no provider-specific context. So we just create the object manually.
++  // See https://github.com/panva/node-oidc-provider/blob/cf2069cbb31a6a855876e95157372d25dde2511c/lib/helpers/resource_server.js
++  at.resourceServer = {
++    ...getSharedResourceServerData(envSet),
++    accessTokenTTL: reversedResourceAccessTokenTtl,
++    audience,
++    scope: availableScopes.join(' '),
++  };
++  at.scope = issuedScopes;
++
++  /* eslint-enable @silverhand/fp/no-mutation */
++};
+diff --git a/packages/integration-tests/src/tests/api/oidc/refresh-token-grant.test.ts b/packages/integration-tests/src/tests/api/oidc/refresh-token-grant.test.ts
+index 0577f4d3d1d49231d85716be6e58d6c3b014cbfc..c0cbdfc0a06e0e7d8c99b7160bc448f34244d7dd 100644
+--- a/packages/integration-tests/src/tests/api/oidc/refresh-token-grant.test.ts
++++ b/packages/integration-tests/src/tests/api/oidc/refresh-token-grant.test.ts
+@@ -242,13 +242,6 @@ describe('`refresh_token` grant (for organization tokens)', () => {
+       expect(response.access_token).not.toContain('.');
+     });
+ 
+-    it('should return error when organizations scope is not requested', async () => {
+-      const client = await initClient({ scopes: [] });
+-      await expect(client.fetchOrganizationToken('1')).rejects.toMatchError(
+-        grantErrorContaining('oidc.insufficient_scope', 'refresh token missing required scope', 403)
+-      );
+-    });
+-
+     it('should return access denied when organization id is invalid', async () => {
+       const client = await initClient();
+       await expect(client.fetchOrganizationToken('1')).rejects.toMatchError(accessDeniedError);
+@@ -273,6 +266,17 @@ describe('`refresh_token` grant (for organization tokens)', () => {
+       await expect(client.fetchOrganizationToken(org.id)).rejects.toMatchError(accessDeniedError);
+     });
+ 
++    it('should return error when organizations scope is not requested', async () => {
++      const org = await organizationApi.create({ name: 'org' });
++      await organizationApi.addUsers(org.id, [userId]);
++
++      const client = await initClient({ scopes: [] });
++      await expect(client.fetchOrganizationToken(org.id)).rejects.toMatchError(
++        grantErrorContaining('oidc.insufficient_scope', 'refresh token missing required scope', 403)
++      );
++      await organizationApi.deleteUser(org.id, userId);
++    });
++
+     it('should issue organization scopes even organization resource is not requested (handled by SDK)', async () => {
+       const { orgs } = await initOrganizations();
+ 
+diff --git a/packages/integration-tests/src/tests/api/oidc/token-exchange.test.ts b/packages/integration-tests/src/tests/api/oidc/token-exchange.test.ts
+index 92aefa80a634593b5645a4ec50be621b86e7f543..a6ec845f421da9f40042a22ed06ea8ad1a3bdd10 100644
+--- a/packages/integration-tests/src/tests/api/oidc/token-exchange.test.ts
++++ b/packages/integration-tests/src/tests/api/oidc/token-exchange.test.ts
+@@ -207,6 +207,47 @@ describe('Token Exchange', () => {
+     });
+   });
+ 
++  describe('get access token for resource', () => {
++    it('should exchange an access token with resource as `aud`', async () => {
++      const { subjectToken } = await createSubjectToken(testUserId);
++
++      const { access_token } = await oidcApi
++        .post('token', {
++          headers: formUrlEncodedHeaders,
++          body: new URLSearchParams({
++            client_id: testApplicationId,
++            grant_type: GrantType.TokenExchange,
++            subject_token: subjectToken,
++            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            resource: testApiResourceInfo.indicator,
++          }),
++        })
++        .json<{ access_token: string }>();
++
++      expect(getAccessTokenPayload(access_token)).toHaveProperty(
++        'aud',
++        testApiResourceInfo.indicator
++      );
++    });
++
++    it('should fail with invalid resource', async () => {
++      const { subjectToken } = await createSubjectToken(testUserId);
++
++      await expect(
++        oidcApi.post('token', {
++          headers: formUrlEncodedHeaders,
++          body: new URLSearchParams({
++            client_id: testApplicationId,
++            grant_type: GrantType.TokenExchange,
++            subject_token: subjectToken,
++            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            resource: 'invalid_resource',
++          }),
++        })
++      ).rejects.toThrow();
++    });
++  });
++
+   describe('get access token for organization', () => {
+     const scopeName = `read:${randomString()}`;
+ 

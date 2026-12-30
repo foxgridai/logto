@@ -1,0 +1,2506 @@
+diff --git a/.changeset/normalize-rendered-email-templates.md b/.changeset/normalize-rendered-email-templates.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7fd523999e5ade083d7085137c24de4e9cf4255
+--- /dev/null
++++ b/.changeset/normalize-rendered-email-templates.md
+@@ -0,0 +1,15 @@
++---
++"@logto/connector-kit": minor
++"@logto/connector-sendgrid-email": patch
++"@logto/connector-aliyun-dm": patch
++"@logto/connector-aws-ses": patch
++"@logto/connector-mailgun": patch
++"@logto/connector-smtp": patch
++"@logto/connector-smtp2go-email": patch
++"@logto/connector-mailjunky": patch
++"@logto/connector-mock-email": patch
++---
++
++normalize and validate rendered email template fields across email connectors
++
++Add `renderTemplate`, `renderEmailTemplate`, `parseMailbox`, and post-render optional field guards in `@logto/connector-kit` so template fields are interpolated before validation, and harden `parseSendFrom` to reject invalid override addresses and unresolved placeholders. Update all email connectors to use the shared renderer so empty, whitespace-only, unresolved, or invalid rendered optional fields (such as `replyTo`, `sendFrom`, and Mailgun delivery options) cleanly fall back to connector defaults or are omitted instead of being sent to email providers. In SMTP and Mailgun, name-only `sendFrom` values in i18n email templates are now combined with the configured sender address, and Mailgun `DeliveryConfig.replyTo` now supports Handlebars interpolation and validation.
+diff --git a/packages/connectors/connector-aliyun-dm/src/index.test.ts b/packages/connectors/connector-aliyun-dm/src/index.test.ts
+index 048592e91bb5040ba04e574011ca41df9dc3f550..057a4d483cbc5bd6b64a848f6a7f6af0db5e79ed 100644
+--- a/packages/connectors/connector-aliyun-dm/src/index.test.ts
++++ b/packages/connectors/connector-aliyun-dm/src/index.test.ts
+@@ -142,4 +142,28 @@ describe('sendMessage()', () => {
+     expect(parameters).toEqual(expect.objectContaining({ ReplyToAddress: 'false' }));
+     expect(parameters).not.toHaveProperty('ReplyAddress');
+   });
++
++  it('should fall back to the configured fromAlias when sendFrom renders to empty or whitespace', async () => {
++    const connector = await createConnector({
++      getConfig: vi.fn().mockResolvedValue({
++        ...mockedConfigWithAllRequiredTemplates,
++        fromAlias: 'Default Alias',
++      }),
++      getI18nEmailTemplate: vi.fn().mockResolvedValue({
++        ...mockGenericI18nEmailTemplate,
++        sendFrom: '  {{application.name}}  ',
++      }),
++    });
++    await connector.sendMessage({
++      to: 'to@email.com',
++      type: TemplateType.Generic,
++      payload: { code: '1234', application: {} },
++    });
++    expect(singleSendMail).toHaveBeenCalledWith(
++      expect.objectContaining({
++        FromAlias: 'Default Alias',
++      }),
++      expect.anything()
++    );
++  });
+ });
+diff --git a/packages/connectors/connector-aliyun-dm/src/index.ts b/packages/connectors/connector-aliyun-dm/src/index.ts
+index f55fbf0e539a86b1f67a5d065580042345842443..208c210eb134b7a5d8bd7cffc1e8ef5e2e398cef 100644
+--- a/packages/connectors/connector-aliyun-dm/src/index.ts
++++ b/packages/connectors/connector-aliyun-dm/src/index.ts
+@@ -15,7 +15,7 @@ import {
+   ConnectorType,
+   validateConfig,
+   parseJson,
+-  replaceSendMessageHandlebars,
++  renderEmailTemplate,
+   getConfigTemplateByType,
+ } from '@logto/connector-kit';
+ 
+@@ -31,6 +31,9 @@ import {
+ // (e.g. `+`) as `InvalidReplyAddress.Malformed`, so validate it before sending.
+ const replyAddressGuard = z.string().regex(/^[\w.-]+@[\w-]+(\.[\w-]+)+$/);
+ 
++const resolveAliyunReplyAddress = (email?: string): string | undefined =>
++  email && replyAddressGuard.safeParse(email).success ? email : undefined;
++
+ const sendMessage =
+   (
+     getConfig: GetConnectorConfig,
+@@ -60,14 +63,13 @@ const sendMessage =
+       )
+     );
+ 
+-    // The i18n email template may customize the reply-to address. Skip it unless it renders to a
+-    // valid address for Aliyun (e.g. an unresolved placeholder or a `+` alias is not one).
+-    const renderedReplyTo = customTemplate?.replyTo
+-      ? replaceSendMessageHandlebars(customTemplate.replyTo, payload).trim()
+-      : '';
+-    const replyAddress = replyAddressGuard.safeParse(renderedReplyTo).success
+-      ? renderedReplyTo
+-      : undefined;
++    const { subject, content, sendFrom, replyTo } = renderEmailTemplate(
++      customTemplate ?? { subject: template.subject, content: template.content },
++      payload
++    );
++    // The i18n email template may customize the reply-to address. Skip it unless it also satisfies
++    // Aliyun's stricter address character set (e.g. a `+` alias is rejected).
++    const replyAddress = resolveAliyunReplyAddress(replyTo?.email);
+ 
+     try {
+       const httpResponse = await singleSendMail(
+@@ -79,11 +81,9 @@ const sendMessage =
+           ...(replyAddress && { ReplyAddress: replyAddress }),
+           AddressType: '1',
+           ToAddress: to,
+-          FromAlias: customTemplate?.sendFrom
+-            ? replaceSendMessageHandlebars(customTemplate.sendFrom, payload)
+-            : fromAlias,
+-          Subject: replaceSendMessageHandlebars(template.subject, payload),
+-          HtmlBody: replaceSendMessageHandlebars(template.content, payload),
++          FromAlias: sendFrom ?? fromAlias,
++          Subject: subject,
++          HtmlBody: content,
+         },
+         accessKeySecret
+       );
+diff --git a/packages/connectors/connector-aws-ses/src/index.test.ts b/packages/connectors/connector-aws-ses/src/index.test.ts
+index 2b29f2404a4649e58d05c0df1900bc6d4d6a87a8..00c9ccb8ba24611fba99858aad86854c53b60f11 100644
+--- a/packages/connectors/connector-aws-ses/src/index.test.ts
++++ b/packages/connectors/connector-aws-ses/src/index.test.ts
+@@ -296,20 +296,23 @@ describe('sendMessage()', () => {
+     });
+   });
+ 
+-  it('should fall back to the configured address when sendFrom has no valid address', async () => {
+-    const connector = await createConnector({
+-      getConfig,
+-      getI18nEmailTemplate: vi
+-        .fn()
+-        .mockResolvedValue({ ...mockGenericI18nEmailTemplate, sendFrom: 'Foo <not-an-email>' }),
+-    });
+-    await connector.sendMessage({
+-      to: 'to@email.com',
+-      type: TemplateType.Generic,
+-      payload: { code: '1234' },
+-    });
+-    expect(vi.mocked(SESv2Client.prototype.send).mock.lastCall?.[0]).toMatchObject({
+-      input: { FromEmailAddress: mockedConfig.emailAddress },
+-    });
+-  });
++  it.each(['Foo <not-an-email>', 'support@{{domain}}', '  {{application.name}}  '])(
++    'should fall back to the configured address when sendFrom %j renders empty or has no valid address',
++    async (sendFrom) => {
++      const connector = await createConnector({
++        getConfig,
++        getI18nEmailTemplate: vi
++          .fn()
++          .mockResolvedValue({ ...mockGenericI18nEmailTemplate, sendFrom }),
++      });
++      await connector.sendMessage({
++        to: 'to@email.com',
++        type: TemplateType.Generic,
++        payload: { code: '1234', application: {} },
++      });
++      expect(vi.mocked(SESv2Client.prototype.send).mock.lastCall?.[0]).toMatchObject({
++        input: { FromEmailAddress: mockedConfig.emailAddress },
++      });
++    }
++  );
+ });
+diff --git a/packages/connectors/connector-aws-ses/src/index.ts b/packages/connectors/connector-aws-ses/src/index.ts
+index 6e2ad5431bbaf556d4607ce43fe9bb51b8ac5509..17a5aa94b4cc7520799b6b4f5af92157557f74b1 100644
+--- a/packages/connectors/connector-aws-ses/src/index.ts
++++ b/packages/connectors/connector-aws-ses/src/index.ts
+@@ -14,6 +14,7 @@ import {
+   ConnectorErrorCodes,
+   ConnectorType,
+   getConfigTemplateByType,
++  renderEmailTemplate,
+   validateConfig,
+ } from '@logto/connector-kit';
+ 
+@@ -45,9 +46,13 @@ const sendMessage =
+       )
+     );
+ 
++    const renderedTemplate = renderEmailTemplate(
++      customTemplate ?? { subject: template.subject, content: template.content },
++      payload
++    );
+     const client: SESv2Client = makeClient(accessKeyId, accessKeySecret, region);
+-    const emailContent = makeEmailContent(template, payload);
+-    const command: SendEmailCommand = makeCommand(config, emailContent, to, { template, payload });
++    const emailContent = makeEmailContent(renderedTemplate);
++    const command: SendEmailCommand = makeCommand(config, emailContent, to, renderedTemplate);
+ 
+     try {
+       const response: SendEmailCommandOutput = await client.send(command);
+diff --git a/packages/connectors/connector-aws-ses/src/utils.ts b/packages/connectors/connector-aws-ses/src/utils.ts
+index be1e5c599c19fe0d3eb928b273bb2d2a8cac78f4..ea31deaa1d3a29c7d4733df6337377efbd77c601 100644
+--- a/packages/connectors/connector-aws-ses/src/utils.ts
++++ b/packages/connectors/connector-aws-ses/src/utils.ts
+@@ -1,16 +1,9 @@
+-import { z } from 'zod';
+-
+ import type { EmailContent } from '@aws-sdk/client-sesv2';
+ import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
+ import type { AwsCredentialIdentity } from '@aws-sdk/types';
+-import {
+-  type EmailTemplateDetails,
+-  parseSendFrom,
+-  replaceSendMessageHandlebars,
+-  type SendMessagePayload,
+-} from '@logto/connector-kit';
++import { parseSendFrom, type RenderedEmailTemplate } from '@logto/connector-kit';
+ 
+-import type { AwsSesConfig, Template } from './types.js';
++import type { AwsSesConfig } from './types.js';
+ 
+ export const makeClient = (
+   accessKeyId: string,
+@@ -25,24 +18,22 @@ export const makeClient = (
+   return new SESv2Client({ credentials, region });
+ };
+ 
+-export const makeEmailContent = (
+-  template: Template | EmailTemplateDetails,
+-  payload: SendMessagePayload
+-): EmailContent => {
++export const makeEmailContent = ({
++  subject,
++  content,
++}: Pick<RenderedEmailTemplate, 'subject' | 'content'>): EmailContent => {
+   return {
+     Simple: {
+-      Subject: { Data: replaceSendMessageHandlebars(template.subject, payload), Charset: 'utf8' },
++      Subject: { Data: subject, Charset: 'utf8' },
+       Body: {
+         Html: {
+-          Data: replaceSendMessageHandlebars(template.content, payload),
++          Data: content,
+         },
+       },
+     },
+   };
+ };
+ 
+-const emailGuard = z.string().email();
+-
+ /** `parseSendFrom` keeps the quotes of `"Name" <addr>`; strip them and undo the escapes. */
+ const unquote = (name: string): string =>
+   name.length > 1 && name.startsWith('"') && name.endsWith('"')
+@@ -95,23 +86,15 @@ const formatSesMailbox = (email: string, name?: string): string => {
+  * `sendFrom` of the i18n email template is either a full mailbox (`Name <addr>` or `addr`), or just
+  * a display name, which is combined with the configured address (SES rejects a bare name).
+  */
+-const getFromEmailAddress = (
+-  emailAddress?: string,
+-  sendFrom?: string,
+-  payload?: SendMessagePayload
+-): string | undefined => {
+-  const resolved = sendFrom && payload ? replaceSendMessageHandlebars(sendFrom, payload) : '';
+-
+-  if (!resolved.trim()) {
++const getFromEmailAddress = (emailAddress?: string, sendFrom?: string): string | undefined => {
++  if (!sendFrom) {
+     return emailAddress;
+   }
+ 
+-  // The configured address may carry its own display name (`Logto<noreply@logto.io>`).
+-  const configured = emailAddress ? parseSendFrom(emailAddress, emailAddress) : undefined;
+-  const { email, name } = parseSendFrom(resolved, configured?.email ?? '');
++  const { email, name } = parseSendFrom(sendFrom, emailAddress ?? '');
+ 
+-  // The configured address is trusted as is; an address taken from the template must be valid.
+-  if (email !== configured?.email && !emailGuard.safeParse(email).success) {
++  // A bare display name without a configured address cannot form a valid SES sender.
++  if (!email) {
+     return emailAddress;
+   }
+ 
+@@ -122,26 +105,19 @@ export const makeCommand = (
+   config: AwsSesConfig,
+   emailContent: EmailContent,
+   to: string,
+-  {
+-    template,
+-    payload,
+-  }: { template?: Template | EmailTemplateDetails; payload?: SendMessagePayload } = {}
++  template?: Pick<RenderedEmailTemplate, 'sendFrom' | 'replyTo'>
+ ): SendEmailCommand => {
+-  // The i18n email template may customize the sender and the reply-to address.
+-  const sendFrom = template && 'sendFrom' in template ? template.sendFrom : undefined;
+-  const replyTo = template && 'replyTo' in template ? template.replyTo : undefined;
+-
+-  const renderedReplyTo =
+-    replyTo && payload ? replaceSendMessageHandlebars(replyTo, payload).trim() : '';
+-  // An unresolved placeholder (e.g. `{{user.primaryEmail}}` without a user) is not an address.
+-  const replyToAddress = emailGuard.safeParse(renderedReplyTo).success
+-    ? renderedReplyTo
++  const replyToAddress = template?.replyTo
++    ? formatSesMailbox(
++        template.replyTo.email,
++        template.replyTo.name && unquote(template.replyTo.name)
++      )
+     : undefined;
+ 
+   return new SendEmailCommand({
+     Destination: { ToAddresses: [to] },
+     Content: emailContent,
+-    FromEmailAddress: getFromEmailAddress(config.emailAddress, sendFrom, payload),
++    FromEmailAddress: getFromEmailAddress(config.emailAddress, template?.sendFrom),
+     // SES rejects an empty reply-to address, so skip it unless the template renders to a valid address.
+     ...(replyToAddress && { ReplyToAddresses: [replyToAddress] }),
+     FromEmailAddressIdentityArn: config.emailAddressIdentityArn,
+diff --git a/packages/connectors/connector-mailgun/src/index.test.ts b/packages/connectors/connector-mailgun/src/index.test.ts
+index b01898200c63cc360a690a22df3c3a909d5e4c7c..c47d7f4823c5548bb12c94d622837de9205b0412 100644
+--- a/packages/connectors/connector-mailgun/src/index.test.ts
++++ b/packages/connectors/connector-mailgun/src/index.test.ts
+@@ -258,13 +258,13 @@ describe('Maligun connector', () => {
+       to: 'bar@example.com',
+       subject: 'Passcode 123456',
+       html: '<p>Your passcode is 123456</p>',
+-      'h:Reply-To': 'Reply to foo@email.com',
++      'h:Reply-To': 'Reply to <foo@email.com>',
+     });
+ 
+     getI18nEmailTemplate.mockResolvedValue({
+       subject: 'Passcode {{code}}',
+       content: '<p>Your passcode is {{code}}</p>',
+-      replyTo: 'Reply to {{user.primaryEmail}}',
++      replyTo: 'Reply to <{{user.primaryEmail}}>',
+     } satisfies EmailTemplateDetails);
+ 
+     getConfig.mockResolvedValue({
+@@ -285,20 +285,25 @@ describe('Maligun connector', () => {
+     });
+   });
+ 
+-  it('should send text email with custom i18n template', async () => {
+-    nockMessages({
+-      from: `Foo <${baseConfig.from}>`,
+-      to: 'bar@example.com',
+-      subject: 'Passcode 123456',
+-      html: 'Your passcode is 123456',
+-      text: 'Your passcode is 123456',
+-      'h:Reply-To': 'Reply to {{user.primaryEmail}}',
+-    });
++  it('should send text email with custom i18n template and omit unresolved replyTo', async () => {
++    const scope = nock('https://api.mailgun.net')
++      .post(`/v3/${domain}/messages`)
++      .basicAuth({ user: 'api', pass: apiKey })
++      .reply((_, body, callback) => {
++        const params = new URLSearchParams(body);
++        expect(params.get('from')).toBe(`Foo <${baseConfig.from}>`);
++        expect(params.get('to')).toBe('bar@example.com');
++        expect(params.get('subject')).toBe('Passcode 123456');
++        expect(params.get('html')).toBe('Your passcode is 123456');
++        expect(params.get('text')).toBe('Your passcode is 123456');
++        expect(params.has('h:Reply-To')).toBe(false);
++        callback(null, [200, 'OK']);
++      });
+ 
+     getI18nEmailTemplate.mockResolvedValue({
+       subject: 'Passcode {{code}}',
+       content: 'Your passcode is {{code}}',
+-      replyTo: 'Reply to {{user.primaryEmail}}',
++      replyTo: 'Reply to <{{user.primaryEmail}}>',
+       contentType: 'text/plain',
+       sendFrom: `{{application.name}} <${baseConfig.from}>`,
+     } satisfies EmailTemplateDetails);
+@@ -319,5 +324,7 @@ describe('Maligun connector', () => {
+       type: TemplateType.Generic,
+       payload: { code: '123456', application: { name: 'Foo' } },
+     });
++
++    expect(scope.isDone()).toBe(true);
+   });
+ });
+diff --git a/packages/connectors/connector-mailgun/src/index.ts b/packages/connectors/connector-mailgun/src/index.ts
+index 1ddf20dea22e8941a3d9e5e5b034131823dd751b..ca8c2465f234588d286d1b46f864c5d0e7368d52 100644
+--- a/packages/connectors/connector-mailgun/src/index.ts
++++ b/packages/connectors/connector-mailgun/src/index.ts
+@@ -1,5 +1,6 @@
+ import { assert, conditional, trySafe } from '@silverhand/essentials';
+ import { got, HTTPError } from 'got';
++import { z } from 'zod';
+ 
+ import type {
+   GetConnectorConfig,
+@@ -14,9 +15,15 @@ import {
+   ConnectorError,
+   ConnectorErrorCodes,
+   ConnectorType,
++  formatMailbox,
++  optionalHeaderStringGuard,
++  optionalMailboxListGuard,
++  optionalNonEmptyStringGuard,
++  parseSendFrom,
++  renderedEmailTemplateGuard,
++  renderTemplate,
+   validateConfig,
+   TemplateType,
+-  replaceSendMessageHandlebars,
+ } from '@logto/connector-kit';
+ 
+ import { defaultMetadata } from './constant.js';
+@@ -25,12 +32,36 @@ import { type DeliveryConfig, mailgunConfigGuard } from './types.js';
+ const removeUndefinedKeys = (object: Record<string, unknown>) =>
+   Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
+ 
++const renderedDeliveryConfigGuard = z.union([
++  z.object({
++    template: z.string(),
++    variables: z.record(z.unknown()).optional(),
++    subject: optionalHeaderStringGuard,
++    replyTo: optionalMailboxListGuard,
++  }),
++  z.object({
++    html: z.string(),
++    text: optionalNonEmptyStringGuard,
++    subject: optionalHeaderStringGuard,
++    replyTo: optionalMailboxListGuard,
++  }),
++]);
++
++const renderedCustomTemplateGuard = renderedEmailTemplateGuard.extend({
++  replyTo: optionalMailboxListGuard,
++});
++
+ const getDataFromDeliveryConfig = (
+-  { subject, replyTo, ...rest }: DeliveryConfig,
++  deliveryConfig: DeliveryConfig,
+   payload: SendMessagePayload
+ ): Record<string, string | undefined> => {
++  const { subject, replyTo, ...rest } = renderTemplate(
++    deliveryConfig,
++    payload,
++    renderedDeliveryConfigGuard
++  );
+   const commonData = {
+-    subject: subject && replaceSendMessageHandlebars(subject, payload),
++    subject,
+     'h:Reply-To': replyTo,
+   };
+ 
+@@ -44,26 +75,36 @@ const getDataFromDeliveryConfig = (
+ 
+   return {
+     ...commonData,
+-    html: replaceSendMessageHandlebars(rest.html, payload),
+-    text: rest.text && replaceSendMessageHandlebars(rest.text, payload),
++    html: rest.html,
++    text: rest.text,
+   };
+ };
+ 
+ const getDataFromCustomTemplate = (
+-  { replyTo, subject, content, contentType = 'text/html', sendFrom }: EmailTemplateDetails,
+-  payload: SendMessagePayload
++  template: EmailTemplateDetails,
++  payload: SendMessagePayload,
++  fallbackFrom: string
+ ): Record<string, string | undefined> => {
++  const {
++    replyTo,
++    subject,
++    content,
++    contentType = 'text/html',
++    sendFrom,
++  } = renderTemplate(template, payload, renderedCustomTemplateGuard);
++  const from = sendFrom
++    ? parseSendFrom(sendFrom, fallbackFrom, undefined, { loose: true })
++    : undefined;
++
+   return {
+-    subject: replaceSendMessageHandlebars(subject, payload),
+-    'h:Reply-To': replyTo && replaceSendMessageHandlebars(replyTo, payload),
++    subject,
++    'h:Reply-To': replyTo,
+     // Since html can render plain text, we always send the content as html
+-    html: conditional(replaceSendMessageHandlebars(content, payload)),
++    html: conditional(content),
+     // If contentType is text/plain, we will use text instead of html
+-    text: conditional(
+-      contentType === 'text/plain' && replaceSendMessageHandlebars(content, payload)
+-    ),
++    text: conditional(contentType === 'text/plain' && content),
+     // If provided this value will override the from value in the config
+-    from: sendFrom && replaceSendMessageHandlebars(sendFrom, payload),
++    from: from && formatMailbox(from.email, from.name),
+   };
+ };
+ 
+@@ -81,7 +122,7 @@ const sendMessage = (
+     const template = deliveries[type] ?? deliveries[TemplateType.Generic];
+ 
+     const data = customTemplate
+-      ? getDataFromCustomTemplate(customTemplate, payload)
++      ? getDataFromCustomTemplate(customTemplate, payload, from)
+       : // Fallback to the default template if the custom i18n template is not found.
+         template && getDataFromDeliveryConfig(template, payload);
+ 
+diff --git a/packages/connectors/connector-mailgun/src/template-rendering.test.ts b/packages/connectors/connector-mailgun/src/template-rendering.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c2a9afb5bda6bb337c6a9829dfe41e37bd9be34
+--- /dev/null
++++ b/packages/connectors/connector-mailgun/src/template-rendering.test.ts
+@@ -0,0 +1,196 @@
++import nock from 'nock';
++
++import { type EmailTemplateDetails, TemplateType } from '@logto/connector-kit';
++
++import createMailgunConnector from './index.js';
++import { type MailgunConfig } from './types.js';
++
++const getConfig = vi.fn();
++// eslint-disable-next-line unicorn/no-useless-undefined
++const getI18nEmailTemplate = vi.fn().mockResolvedValue(undefined);
++
++const domain = 'example.com';
++const apiKey = 'apiKey';
++const connector = await createMailgunConnector({
++  getConfig,
++  getI18nEmailTemplate,
++});
++const baseConfig: Partial<MailgunConfig> = {
++  domain,
++  apiKey,
++  from: 'foo@example.com',
++};
++
++describe('Mailgun connector template rendering', () => {
++  afterEach(() => {
++    nock.cleanAll();
++    vi.clearAllMocks();
++  });
++
++  it('should preserve configured from and omit invalid replyTo when custom template fields render empty or invalid', async () => {
++    const scope = nock('https://api.mailgun.net')
++      .post(`/v3/${domain}/messages`)
++      .basicAuth({ user: 'api', pass: apiKey })
++      .reply((_, body, callback) => {
++        const params = new URLSearchParams(body);
++        expect(params.get('from')).toBe(baseConfig.from);
++        expect(params.has('h:Reply-To')).toBe(false);
++        callback(null, [200, 'OK']);
++      });
++
++    getI18nEmailTemplate.mockResolvedValueOnce({
++      subject: 'Passcode {{code}}',
++      content: 'Your passcode is {{code}}',
++      replyTo: '{{user.primaryEmail}}',
++      sendFrom: '  {{application.name}}  ',
++    } satisfies EmailTemplateDetails);
++
++    getConfig.mockResolvedValueOnce({
++      ...baseConfig,
++      deliveries: {},
++    });
++
++    await connector.sendMessage({
++      to: 'bar@example.com',
++      type: TemplateType.Generic,
++      payload: { code: '123456', application: {}, user: {} },
++    });
++
++    expect(scope.isDone()).toBe(true);
++  });
++
++  it('should combine display-name-only sendFrom with configured from address', async () => {
++    const scope = nock('https://api.mailgun.net')
++      .post(`/v3/${domain}/messages`)
++      .basicAuth({ user: 'api', pass: apiKey })
++      .reply((_, body, callback) => {
++        const params = new URLSearchParams(body);
++        expect(params.get('from')).toBe(`My App <${baseConfig.from}>`);
++        expect(params.get('to')).toBe('bar@example.com');
++        expect(params.get('subject')).toBe('Passcode 123456');
++        expect(params.get('html')).toBe('Your passcode is 123456');
++        callback(null, [200, 'OK']);
++      });
++
++    getI18nEmailTemplate.mockResolvedValueOnce({
++      subject: 'Passcode {{code}}',
++      content: 'Your passcode is {{code}}',
++      sendFrom: '{{application.name}}',
++    } satisfies EmailTemplateDetails);
++
++    getConfig.mockResolvedValueOnce({
++      ...baseConfig,
++      deliveries: {},
++    });
++
++    await connector.sendMessage({
++      to: 'bar@example.com',
++      type: TemplateType.Generic,
++      payload: { code: '123456', application: { name: 'My App' } },
++    });
++
++    expect(scope.isDone()).toBe(true);
++  });
++
++  it('should omit empty optional delivery fields after rendering', async () => {
++    const scope = nock('https://api.mailgun.net')
++      .post(`/v3/${domain}/messages`)
++      .basicAuth({ user: 'api', pass: apiKey })
++      .reply((_, body, callback) => {
++        const params = new URLSearchParams(body);
++        expect(params.get('from')).toBe(baseConfig.from);
++        expect(params.get('html')).toBe('<p>Code 123456</p>');
++        expect(params.has('subject')).toBe(false);
++        expect(params.has('text')).toBe(false);
++        expect(params.has('h:Reply-To')).toBe(false);
++        callback(null, [200, 'OK']);
++      });
++
++    getConfig.mockResolvedValueOnce({
++      ...baseConfig,
++      deliveries: {
++        [TemplateType.Generic]: {
++          subject: '{{application.name}}',
++          html: '<p>Code {{code}}</p>',
++          text: '{{application.description}}',
++          replyTo: '{{user.primaryEmail}}',
++        },
++      },
++    });
++
++    await connector.sendMessage({
++      to: 'bar@example.com',
++      type: TemplateType.Generic,
++      payload: { code: '123456', application: {}, user: {} },
++    });
++
++    expect(scope.isDone()).toBe(true);
++  });
++
++  it('should prioritize hosted template over inline html when a delivery config contains both', async () => {
++    const scope = nock('https://api.mailgun.net')
++      .post(`/v3/${domain}/messages`)
++      .basicAuth({ user: 'api', pass: apiKey })
++      .reply((_, body, callback) => {
++        const params = new URLSearchParams(body);
++        expect(params.get('template')).toBe('hosted-template');
++        expect(params.get('h:X-Mailgun-Variables')).toBe(
++          JSON.stringify({ app: 'Logto', code: '123456' })
++        );
++        expect(params.has('html')).toBe(false);
++        callback(null, [200, 'OK']);
++      });
++
++    getConfig.mockResolvedValueOnce({
++      ...baseConfig,
++      deliveries: {
++        [TemplateType.Generic]: {
++          template: 'hosted-template',
++          variables: { app: 'Logto' },
++          html: '<p>Fallback html</p>',
++          subject: 'Passcode {{code}}',
++        },
++      },
++    });
++
++    await connector.sendMessage({
++      to: 'bar@example.com',
++      type: TemplateType.Generic,
++      payload: { code: '123456' },
++    });
++
++    expect(scope.isDone()).toBe(true);
++  });
++
++  it('should accept internationalized addresses and comma-separated replyTo lists', async () => {
++    const scope = nock('https://api.mailgun.net')
++      .post(`/v3/${domain}/messages`)
++      .basicAuth({ user: 'api', pass: apiKey })
++      .reply((_, body, callback) => {
++        const params = new URLSearchParams(body);
++        expect(params.get('from')).toBe('support@例え.jp');
++        expect(params.get('h:Reply-To')).toBe('a@x.com, b@x.com');
++        callback(null, [200, 'OK']);
++      });
++
++    getI18nEmailTemplate.mockResolvedValueOnce({
++      subject: 'Passcode {{code}}',
++      content: 'Your passcode is {{code}}',
++      sendFrom: 'support@例え.jp',
++      replyTo: 'a@x.com, b@x.com',
++    } satisfies EmailTemplateDetails);
++
++    getConfig.mockResolvedValueOnce({
++      ...baseConfig,
++      deliveries: {},
++    });
++
++    await connector.sendMessage({
++      to: 'bar@example.com',
++      type: TemplateType.Generic,
++      payload: { code: '123456' },
++    });
++
++    expect(scope.isDone()).toBe(true);
++  });
++});
+diff --git a/packages/connectors/connector-mailjunky/src/index.test.ts b/packages/connectors/connector-mailjunky/src/index.test.ts
+index 1ceea2f97e704b6f04e7def274ef49063c9445d2..47fc4114f60c2700bf81dd3731d728797d8703cf 100644
+--- a/packages/connectors/connector-mailjunky/src/index.test.ts
++++ b/packages/connectors/connector-mailjunky/src/index.test.ts
+@@ -203,6 +203,32 @@ describe('MailJunky connector', () => {
+     }
+   );
+ 
++  it.each(['  {{application.name}}  ', 'support@{{domain}}', 'Foo <not-an-email>'])(
++    'should fall back to configured sender when sendFrom %j renders empty or invalid address',
++    async (sendFrom) => {
++      getI18nEmailTemplate.mockResolvedValue({
++        subject: 'Passcode {{code}}',
++        content: '<p>{{code}}</p>',
++        contentType: 'text/html',
++        sendFrom,
++      });
++
++      nockSend({
++        from: mockedGenericEmailParameters.from,
++      });
++
++      getConfig.mockResolvedValue(mockedConfig);
++
++      await connector.sendMessage({
++        to: toEmail,
++        type: TemplateType.Generic,
++        payload: { code: '123456', application: {} },
++      });
++
++      expect(nock.isDone()).toBe(true);
++    }
++  );
++
+   it('should send plain-text email when custom template contentType is text/plain', async () => {
+     getI18nEmailTemplate.mockResolvedValue({
+       subject: 'Plain {{code}}',
+@@ -378,6 +404,27 @@ describe('MailJunky connector', () => {
+     });
+   });
+ 
++  it.each([
++    ['support@例え.jp', 'support@例え.jp'],
++    ['a@localhost', 'a@localhost'],
++    ['x!y@x.com', 'x!y@x.com'],
++    ['support@example.com (Billing, EU)', '"Billing, EU" <support@example.com>'],
++  ])('should accept loose sendFrom override %j as %j', async (sendFrom, expectedFrom) => {
++    getI18nEmailTemplate.mockResolvedValue({
++      subject: 'Mailbox {{code}}',
++      content: '<p>{{code}}</p>',
++      contentType: 'text/html',
++      sendFrom,
++    });
++    nockSend({ from: expectedFrom, to: toEmail });
++    getConfig.mockResolvedValue(mockedConfig);
++    await connector.sendMessage({
++      to: toEmail,
++      type: TemplateType.Generic,
++      payload: { code: '123456' },
++    });
++  });
++
+   it('should throw when MailJunky returns HTTP error', async () => {
+     nock(apiOrigin).post('/api/v1/emails/send').reply(400, { message: 'bad request' });
+ 
+diff --git a/packages/connectors/connector-mailjunky/src/index.ts b/packages/connectors/connector-mailjunky/src/index.ts
+index 3f5ffefb13573ec0771812e09704a4b3cff099b6..817343f75c81bfc58624fa179edd2adf0bc8f1c5 100644
+--- a/packages/connectors/connector-mailjunky/src/index.ts
++++ b/packages/connectors/connector-mailjunky/src/index.ts
+@@ -1,6 +1,5 @@
+ import { assert, conditional, trySafe } from '@silverhand/essentials';
+ import got, { HTTPError } from 'got';
+-import { z } from 'zod';
+ 
+ import type {
+   CreateConnector,
+@@ -9,7 +8,6 @@ import type {
+   GetI18nEmailTemplate,
+   EmailTemplateDetails,
+   SendMessageFunction,
+-  SendMessagePayload,
+ } from '@logto/connector-kit';
+ import {
+   ConnectorError,
+@@ -18,7 +16,7 @@ import {
+   formatMailbox,
+   getConfigTemplateByType,
+   parseSendFrom,
+-  replaceSendMessageHandlebars,
++  renderEmailTemplate,
+   validateConfig,
+ } from '@logto/connector-kit';
+ import { convert as htmlToText } from 'html-to-text';
+@@ -51,49 +49,32 @@ type BuildMailJunkyBodyInput = {
+   subject: string;
+   content: string;
+   contentType?: 'text/html' | 'text/plain';
+-  payload: SendMessagePayload;
+   fromEmail: string;
+   fromName?: string;
+   replyTo?: string;
+ };
+ 
+-const replyToAddressGuard = z.string().trim().email();
+-
+ const buildParameters = (input: BuildMailJunkyBodyInput): PublicParameters => {
+-  const {
+-    to,
+-    subject,
+-    content,
+-    contentType = 'text/html',
+-    payload,
+-    fromEmail,
+-    fromName,
+-    replyTo,
+-  } = input;
+-  const renderedSubject = replaceSendMessageHandlebars(subject, payload);
+-  const renderedContent = replaceSendMessageHandlebars(content, payload);
+-  const replyToAddress = replyTo
+-    ? replyToAddressGuard.safeParse(replaceSendMessageHandlebars(replyTo, payload))
+-    : undefined;
++  const { to, subject, content, contentType = 'text/html', fromEmail, fromName, replyTo } = input;
+ 
+   const base: PublicParameters = {
+     from: formatMailbox(fromEmail, fromName),
+     to,
+-    subject: renderedSubject,
+-    ...conditional(replyToAddress?.success && { reply_to: replyToAddress.data }),
++    subject,
++    ...conditional(replyTo && { reply_to: replyTo }),
+   };
+ 
+   if (contentType === 'text/plain') {
+     return {
+       ...base,
+-      text: renderedContent,
++      text: content,
+     };
+   }
+ 
+   return {
+     ...base,
+-    html: renderedContent,
+-    text: htmlToPlainTextForEmail(renderedContent),
++    html: content,
++    text: htmlToPlainTextForEmail(content),
+   };
+ };
+ 
+@@ -118,12 +99,15 @@ const sendMessage =
+       fromEmail: string,
+       fromName?: string
+     ): PublicParameters => {
+-      const { subject, content, contentType = 'text/html', sendFrom, replyTo } = details;
+-      const renderedSendFrom = sendFrom
+-        ? replaceSendMessageHandlebars(sendFrom, payload)
+-        : undefined;
+-      const { email: parsedFromEmail, name: parsedFromName } = renderedSendFrom
+-        ? parseSendFrom(renderedSendFrom, fromEmail, fromName)
++      const {
++        subject,
++        content,
++        contentType = 'text/html',
++        sendFrom,
++        replyTo,
++      } = renderEmailTemplate(details, payload);
++      const { email: parsedFromEmail, name: parsedFromName } = sendFrom
++        ? parseSendFrom(sendFrom, fromEmail, fromName, { loose: true })
+         : { email: fromEmail, name: fromName };
+ 
+       return buildParameters({
+@@ -131,10 +115,9 @@ const sendMessage =
+         subject,
+         content,
+         contentType,
+-        payload,
+         fromEmail: parsedFromEmail,
+         fromName: parsedFromName,
+-        replyTo,
++        replyTo: replyTo?.email,
+       });
+     };
+ 
+@@ -143,13 +126,16 @@ const sendMessage =
+       ? buildParametersFromCustomTemplate(customTemplate, config.fromEmail, config.fromName)
+       : (() => {
+           assert(template, new ConnectorError(ConnectorErrorCodes.TemplateNotFound));
++          const { subject, content } = renderEmailTemplate(
++            { subject: template.subject, content: template.content },
++            payload
++          );
+ 
+           return buildParameters({
+             to,
+-            subject: template.subject,
+-            content: template.content,
++            subject,
++            content,
+             contentType: template.type,
+-            payload,
+             fromEmail: config.fromEmail,
+             fromName: config.fromName,
+           });
+diff --git a/packages/connectors/connector-mock-email/src/index.ts b/packages/connectors/connector-mock-email/src/index.ts
+index c0f291c88e679214b57d2724117710656cb1a59f..54772c0679610c2538c77ad7feec580be3fb691c 100644
+--- a/packages/connectors/connector-mock-email/src/index.ts
++++ b/packages/connectors/connector-mock-email/src/index.ts
+@@ -15,7 +15,7 @@ import {
+   validateConfig,
+   ConnectorType,
+   mockConnectorFilePaths,
+-  replaceSendMessageHandlebars,
++  renderEmailTemplate,
+   getConfigTemplateByType,
+ } from '@logto/connector-kit';
+ 
+@@ -41,6 +41,10 @@ const sendMessage =
+       )
+     );
+ 
++    const { subject, content } = renderEmailTemplate(
++      { subject: template.subject, content: template.content },
++      payload
++    );
+     const filePath = mockConnectorFilePaths.Email;
+     await fs.mkdir(path.dirname(filePath), { recursive: true });
+     await fs.writeFile(
+@@ -51,8 +55,8 @@ const sendMessage =
+         type,
+         payload,
+         template,
+-        subject: replaceSendMessageHandlebars(template.subject, payload),
+-        content: replaceSendMessageHandlebars(template.content, payload),
++        subject,
++        content,
+       }) + '\n'
+     );
+ 
+diff --git a/packages/connectors/connector-sendgrid-email/src/index.test.ts b/packages/connectors/connector-sendgrid-email/src/index.test.ts
+index e071a9fb260632d80f8ce8ca6e107293cb67d89a..5c115f301ee47c96cd155fa553b9c54f965f9e73 100644
+--- a/packages/connectors/connector-sendgrid-email/src/index.test.ts
++++ b/packages/connectors/connector-sendgrid-email/src/index.test.ts
+@@ -146,8 +146,8 @@ describe('SendGrid connector', () => {
+       subject: 'Passcode {{code}}',
+       content: '<p>Your passcode is {{code}}</p>',
+       contentType: 'text/html',
+-      sendFrom: '{{application.name}}',
+-      replyTo: 'support@{{domain}}',
++      sendFrom: ' {{application.name}} ',
++      replyTo: ' support@{{domain}} ',
+     });
+ 
+     nock('https://api.sendgrid.com')
+@@ -173,6 +173,65 @@ describe('SendGrid connector', () => {
+     });
+   });
+ 
++  it.each(['{{user.primaryEmail}}', '{{organization.name}}', 'invalid-address'])(
++    'should omit reply_to when %s does not render to a valid email',
++    async (replyTo) => {
++      getI18nEmailTemplate.mockResolvedValueOnce({
++        subject: 'Passcode {{code}}',
++        content: 'Your passcode is {{code}}',
++        replyTo,
++      });
++      getConfig.mockResolvedValue(mockedConfig);
++
++      const scope = nock('https://api.sendgrid.com')
++        .post('/v3/mail/send')
++        .matchHeader('authorization', `Bearer ${mockedConfig.apiKey}`)
++        .reply((_, body, callback) => {
++          expect(body).not.toHaveProperty('reply_to');
++          callback(null, [202]);
++        });
++
++      await connector.sendMessage({
++        to: toEmail,
++        type: TemplateType.Generic,
++        payload: { code: '123456', user: {} },
++      });
++
++      expect(scope.isDone()).toBe(true);
++    }
++  );
++
++  it('should fall back to the configured fromName when sendFrom renders to empty or whitespace', async () => {
++    getI18nEmailTemplate.mockResolvedValueOnce({
++      subject: 'Passcode {{code}}',
++      content: 'Your passcode is {{code}}',
++      contentType: 'text/plain',
++      sendFrom: '  {{application.name}}  ',
++    });
++    getConfig.mockResolvedValue(mockedConfig);
++
++    const scope = nock('https://api.sendgrid.com')
++      .post('/v3/mail/send')
++      .matchHeader('authorization', `Bearer ${mockedConfig.apiKey}`)
++      .reply((_, body, callback) => {
++        expect(body).toEqual({
++          personalizations: [{ to: [{ email: toEmail }] }],
++          from: { email: fromEmail, name: fromName },
++          subject: 'Passcode 123456',
++          content: [{ type: 'text/plain', value: 'Your passcode is 123456' }],
++        });
++        callback(null, [200, 'OK']);
++      });
++
++    await connector.sendMessage({
++      to: toEmail,
++      type: TemplateType.Generic,
++      payload: { code: '123456', application: {} },
++    });
++
++    expect(scope.isDone()).toBe(true);
++  });
++
+   it('should fall back to the configured fromName when the i18n template has no sendFrom', async () => {
+     getI18nEmailTemplate.mockResolvedValue({
+       subject: 'Passcode {{code}}',
+@@ -201,4 +260,29 @@ describe('SendGrid connector', () => {
+       payload: { code: '123456' },
+     });
+   });
++
++  it('should ignore extra unused contentType fields on default templates', async () => {
++    // eslint-disable-next-line unicorn/no-useless-undefined
++    getI18nEmailTemplate.mockResolvedValueOnce(undefined);
++    getConfig.mockResolvedValueOnce({
++      ...mockedConfig,
++      templates: mockedConfig.templates.map((template) => ({
++        ...template,
++        contentType: 'invalid/type',
++      })),
++    });
++
++    const scope = nock('https://api.sendgrid.com')
++      .post('/v3/mail/send')
++      .matchHeader('authorization', `Bearer ${mockedConfig.apiKey}`)
++      .reply(200, 'OK');
++
++    await connector.sendMessage({
++      to: toEmail,
++      type: TemplateType.Generic,
++      payload: { code: '123456' },
++    });
++
++    expect(scope.isDone()).toBe(true);
++  });
+ });
+diff --git a/packages/connectors/connector-sendgrid-email/src/index.ts b/packages/connectors/connector-sendgrid-email/src/index.ts
+index 78af61445ee93c26bb5d5804b7a8edf87010ccb2..c7c7acab9df0c8926463c989991df9c999e4add6 100644
+--- a/packages/connectors/connector-sendgrid-email/src/index.ts
++++ b/packages/connectors/connector-sendgrid-email/src/index.ts
+@@ -15,8 +15,8 @@ import {
+   ConnectorErrorCodes,
+   validateConfig,
+   ConnectorType,
+-  replaceSendMessageHandlebars,
+   getConfigTemplateByType,
++  renderEmailTemplate,
+ } from '@logto/connector-kit';
+ 
+ import { defaultMetadata, endpoint } from './constant.js';
+@@ -29,17 +29,22 @@ const buildParametersFromDefaultTemplate = (
+   template: SendGridMailConfig['templates'][0],
+   payload: SendMessagePayload
+ ): PublicParameters => {
++  const { subject, content } = renderEmailTemplate(
++    { subject: template.subject, content: template.content },
++    payload
++  );
++
+   return {
+     personalizations: [{ to: [{ email: to }] }],
+     from: {
+       email: config.fromEmail,
+       ...conditional(config.fromName && { name: config.fromName }),
+     },
+-    subject: replaceSendMessageHandlebars(template.subject, payload),
++    subject,
+     content: [
+       {
+         type: template.type,
+-        value: replaceSendMessageHandlebars(template.content, payload),
++        value: content,
+       },
+     ],
+   };
+@@ -48,26 +53,30 @@ const buildParametersFromDefaultTemplate = (
+ const buildParametersFromCustomTemplate = (
+   to: string,
+   config: SendGridMailConfig,
+-  { subject, content, sendFrom, replyTo, contentType = 'text/html' }: EmailTemplateDetails,
++  template: EmailTemplateDetails,
+   payload: SendMessagePayload
+ ): PublicParameters => {
+-  const fromName = sendFrom ? replaceSendMessageHandlebars(sendFrom, payload) : config.fromName;
++  const {
++    subject,
++    content,
++    sendFrom,
++    replyTo,
++    contentType = 'text/html',
++  } = renderEmailTemplate(template, payload);
++  const fromName = sendFrom ?? config.fromName;
+ 
+   return {
+     personalizations: [{ to: [{ email: to }] }],
+     from: {
+       email: config.fromEmail,
+-      // If sendFrom is provided, we will replace the handlebars with the payload
+       ...conditional(fromName && { name: fromName }),
+     },
+-    ...conditional(
+-      replyTo && { reply_to: { email: replaceSendMessageHandlebars(replyTo, payload) } }
+-    ),
+-    subject: replaceSendMessageHandlebars(subject, payload),
++    ...conditional(replyTo && { reply_to: replyTo }),
++    subject,
+     content: [
+       {
+         type: contentType === 'text/html' ? ContextType.Html : ContextType.Text,
+-        value: replaceSendMessageHandlebars(content, payload),
++        value: content,
+       },
+     ],
+   };
+diff --git a/packages/connectors/connector-smtp/src/index.test.ts b/packages/connectors/connector-smtp/src/index.test.ts
+index 605f3e13718c783a5486e229e3a084913315e3b0..960c8837965ded15d5e7108defd9312c0fd72965 100644
+--- a/packages/connectors/connector-smtp/src/index.test.ts
++++ b/packages/connectors/connector-smtp/src/index.test.ts
+@@ -197,4 +197,145 @@ describe('Test SMTP connector with custom i18n templates', () => {
+       replyTo: 'test@email.com',
+     });
+   });
++
++  it('should fall back to configured fromEmail and replyTo when custom template fields render empty or invalid', async () => {
++    getI18nEmailTemplate.mockResolvedValue({
++      subject: 'Custom subject {{code}}',
++      content: 'Your verification code is {{code}}',
++      contentType: 'text/plain',
++      replyTo: '{{user.primaryEmail}}',
++      sendFrom: '  {{application.name}}  ',
++    } satisfies EmailTemplateDetails);
++
++    const connector = await createConnector({
++      getConfig: vi.fn().mockResolvedValue({
++        ...mockedConfig,
++        replyTo: 'fallback@test.smtp',
++      }),
++      getI18nEmailTemplate,
++    });
++
++    await connector.sendMessage({
++      to: 'bar',
++      type: TemplateType.SignIn,
++      payload: {
++        code: '234567',
++        user: {},
++        application: {},
++      },
++    });
++
++    expect(sendMail).toHaveBeenCalledWith({
++      from: '<notice@test.smtp>',
++      subject: 'Custom subject 234567',
++      text: 'Your verification code is 234567',
++      to: 'bar',
++      replyTo: 'fallback@test.smtp',
++    });
++  });
++
++  it('should combine display-name-only sendFrom with configured fromEmail', async () => {
++    getI18nEmailTemplate.mockResolvedValue({
++      subject: 'Custom subject {{code}}',
++      content: 'Your verification code is {{code}}',
++      contentType: 'text/plain',
++      sendFrom: '{{application.name}}',
++    } satisfies EmailTemplateDetails);
++
++    const connector = await createConnector({ getConfig, getI18nEmailTemplate });
++
++    await connector.sendMessage({
++      to: 'bar',
++      type: TemplateType.SignIn,
++      payload: {
++        code: '234567',
++        application: { name: 'Test app' },
++      },
++    });
++
++    expect(sendMail).toHaveBeenCalledWith({
++      from: 'Test app <notice@test.smtp>',
++      subject: 'Custom subject 234567',
++      text: 'Your verification code is 234567',
++      to: 'bar',
++      replyTo: undefined,
++    });
++  });
++
++  it('should preserve RFC 5322 comment-style sendFrom and loose addresses/lists', async () => {
++    getI18nEmailTemplate.mockResolvedValue({
++      subject: 'Custom subject {{code}}',
++      content: 'Your verification code is {{code}}',
++      contentType: 'text/plain',
++      sendFrom: 'custom@example.com (Operations)',
++      replyTo: 'a@localhost, support@例え.jp',
++    } satisfies EmailTemplateDetails);
++
++    const connector = await createConnector({ getConfig, getI18nEmailTemplate });
++
++    await connector.sendMessage({
++      to: 'bar',
++      type: TemplateType.SignIn,
++      payload: { code: '234567' },
++    });
++
++    expect(sendMail).toHaveBeenCalledWith({
++      from: 'Operations <custom@example.com>',
++      subject: 'Custom subject 234567',
++      text: 'Your verification code is 234567',
++      to: 'bar',
++      replyTo: 'a@localhost, support@例え.jp',
++    });
++  });
++
++  it('should quote commas in formatted sendFrom display name and keep unquoted comma names in replyTo', async () => {
++    getI18nEmailTemplate.mockResolvedValue({
++      subject: 'Custom subject {{code}}',
++      content: 'Your verification code is {{code}}',
++      contentType: 'text/plain',
++      sendFrom: 'support@example.com (Billing, EU)',
++      replyTo: 'Acme, Inc. <a@x.com>',
++    } satisfies EmailTemplateDetails);
++
++    const connector = await createConnector({ getConfig, getI18nEmailTemplate });
++
++    await connector.sendMessage({
++      to: 'bar',
++      type: TemplateType.SignIn,
++      payload: { code: '234567' },
++    });
++
++    expect(sendMail).toHaveBeenCalledWith({
++      from: '"Billing, EU" <support@example.com>',
++      subject: 'Custom subject 234567',
++      text: 'Your verification code is 234567',
++      to: 'bar',
++      replyTo: 'Acme, Inc. <a@x.com>',
++    });
++  });
++
++  it('should fall back to configured fromEmail when sendFrom retains unresolved handlebars', async () => {
++    getI18nEmailTemplate.mockResolvedValue({
++      subject: 'Custom subject {{code}}',
++      content: 'Your verification code is {{code}}',
++      contentType: 'text/plain',
++      sendFrom: '{{organization.name}}',
++    } satisfies EmailTemplateDetails);
++
++    const connector = await createConnector({ getConfig, getI18nEmailTemplate });
++
++    await connector.sendMessage({
++      to: 'bar',
++      type: TemplateType.SignIn,
++      payload: { code: '234567' },
++    });
++
++    expect(sendMail).toHaveBeenCalledWith({
++      from: '<notice@test.smtp>',
++      subject: 'Custom subject 234567',
++      text: 'Your verification code is 234567',
++      to: 'bar',
++      replyTo: undefined,
++    });
++  });
+ });
+diff --git a/packages/connectors/connector-smtp/src/index.ts b/packages/connectors/connector-smtp/src/index.ts
+index b9e24d67d7ce5a197a10ba0f7db4f7bb753ee398..1ae4c0bb3021b2077c1d1a3cb42aaa5bf2059e7a 100644
+--- a/packages/connectors/connector-smtp/src/index.ts
++++ b/packages/connectors/connector-smtp/src/index.ts
+@@ -14,7 +14,11 @@ import {
+   ConnectorErrorCodes,
+   validateConfig,
+   ConnectorType,
+-  replaceSendMessageHandlebars,
++  formatMailbox,
++  optionalMailboxListGuard,
++  parseSendFrom,
++  renderedEmailTemplateGuard,
++  renderTemplate,
+   getConfigTemplateByType,
+ } from '@logto/connector-kit';
+ import nodemailer from 'nodemailer';
+@@ -24,27 +28,31 @@ import type SMTPTransport from 'nodemailer/lib/smtp-transport';
+ import { defaultMetadata } from './constant.js';
+ import { ContextType, type SmtpConfig, smtpConfigGuard } from './types.js';
+ 
++const renderedSmtpTemplateGuard = renderedEmailTemplateGuard.extend({
++  replyTo: optionalMailboxListGuard,
++});
++
+ const buildMailOptions = (
+   config: SmtpConfig,
+-  template: SmtpConfig['templates'][number] | EmailTemplateDetails,
++  template: Pick<EmailTemplateDetails, 'subject' | 'content'> & Partial<EmailTemplateDetails>,
+   payload: SendMessagePayload,
+   to: string
+ ): Mail.Options => {
++  const { subject, content, contentType, sendFrom, replyTo } = renderTemplate(
++    template,
++    payload,
++    renderedSmtpTemplateGuard
++  );
++  const from = sendFrom
++    ? parseSendFrom(sendFrom, config.fromEmail, undefined, { loose: true })
++    : undefined;
++
+   return {
+     to,
+-    replyTo:
+-      'replyTo' in template && template.replyTo
+-        ? replaceSendMessageHandlebars(template.replyTo, payload)
+-        : config.replyTo,
+-    from:
+-      'sendFrom' in template && template.sendFrom
+-        ? replaceSendMessageHandlebars(template.sendFrom, payload)
+-        : config.fromEmail,
+-    subject: replaceSendMessageHandlebars(template.subject, payload),
+-    [template.contentType === ContextType.Text ? 'text' : 'html']: replaceSendMessageHandlebars(
+-      template.content,
+-      payload
+-    ),
++    replyTo: replyTo ?? config.replyTo,
++    from: from ? formatMailbox(from.email, from.name) : config.fromEmail,
++    subject,
++    [contentType === ContextType.Text ? 'text' : 'html']: content,
+     ...conditional(
+       config.customHeaders &&
+         Object.entries(config.customHeaders).length > 0 && {
+@@ -80,7 +88,16 @@ const sendMessage =
+     // eslint-disable-next-line no-restricted-syntax -- nodemailer's `AuthenticationTypeLogin` types `user`/`pass` as required strings, but at runtime it treats them as optional (skipping auth when absent). Our schema widens these to support relays that authorize by source.
+     const configOptions = smtpConfigGuard.parse(config) as SMTPTransport.Options;
+     const transporter = nodemailer.createTransport(configOptions);
+-    const mailOptions = buildMailOptions(config, template, payload, to);
++    const mailOptions = buildMailOptions(
++      config,
++      customTemplate ?? {
++        subject: template.subject,
++        content: template.content,
++        contentType: template.contentType,
++      },
++      payload,
++      to
++    );
+ 
+     try {
+       return await transporter.sendMail(mailOptions);
+diff --git a/packages/connectors/connector-smtp2go-email/src/index.test.ts b/packages/connectors/connector-smtp2go-email/src/index.test.ts
+index a75f678df97c098439e8181ca73def23d36d6156..d9af11fb8b116db2f64c3370352dfdfb25176d53 100644
+--- a/packages/connectors/connector-smtp2go-email/src/index.test.ts
++++ b/packages/connectors/connector-smtp2go-email/src/index.test.ts
+@@ -165,7 +165,7 @@ describe('SMTP2GO Email connector', () => {
+       subject: 'Custom Passcode {{code}}',
+       content: 'Your passcode is {{code}}',
+       contentType: 'text/plain',
+-      replyTo: 'Reply to {{user.primaryEmail}}',
++      replyTo: 'Reply to <{{user.primaryEmail}}>',
+     });
+ 
+     nockMessages({
+@@ -174,7 +174,7 @@ describe('SMTP2GO Email connector', () => {
+       sender: `${mockedConfig.senderName} <${sender}>`,
+       subject: 'Custom Passcode 123456',
+       text_body: 'Your passcode is 123456',
+-      custom_headers: [{ header: 'Reply-To', value: 'Reply to user@example.com' }],
++      custom_headers: [{ header: 'Reply-To', value: 'Reply to <user@example.com>' }],
+     });
+ 
+     getConfig.mockResolvedValue(mockedConfig);
+@@ -189,6 +189,97 @@ describe('SMTP2GO Email connector', () => {
+     });
+   });
+ 
++  it.each(['{{user.primaryEmail}}', '{{organization.email}}', 'invalid-address'])(
++    'should omit Reply-To header when %s does not render to a valid mailbox',
++    async (replyTo) => {
++      getI18nEmailTemplate.mockResolvedValue({
++        subject: 'Custom Passcode {{code}}',
++        content: 'Your passcode is {{code}}',
++        contentType: 'text/plain',
++        replyTo,
++      });
++
++      const scope = nock('https://api.smtp2go.com')
++        .post('/v3/email/send')
++        .reply((_, body, callback) => {
++          expect(body).not.toHaveProperty('custom_headers');
++          callback(null, [200, { data: { succeeded: 1, failed: 0 } }]);
++        });
++
++      getConfig.mockResolvedValue(mockedConfig);
++
++      await connector.sendMessage({
++        to: toEmail,
++        type: TemplateType.Generic,
++        payload: { code: '123456', user: {} },
++      });
++
++      expect(scope.isDone()).toBe(true);
++    }
++  );
++
++  it.each(['  {{application.name}}  ', 'support@{{domain}}', 'Foo <not-an-email>'])(
++    'should fall back to configured sender when sendFrom %j renders empty or invalid address',
++    async (sendFrom) => {
++      getI18nEmailTemplate.mockResolvedValue({
++        subject: 'Custom Passcode {{code}}',
++        content: 'Your passcode is {{code}}',
++        contentType: 'text/plain',
++        sendFrom,
++      });
++
++      nockMessages({
++        sender: `${mockedConfig.senderName} <${sender}>`,
++      });
++
++      getConfig.mockResolvedValue(mockedConfig);
++
++      await connector.sendMessage({
++        to: toEmail,
++        type: TemplateType.Generic,
++        payload: { code: '123456', application: {} },
++      });
++    }
++  );
++
++  it('should accept loose replyTo lists and ignore extra fields on default templates', async () => {
++    getI18nEmailTemplate.mockResolvedValueOnce({
++      subject: 'Custom Passcode {{code}}',
++      content: 'Your passcode is {{code}}',
++      contentType: 'text/plain',
++      replyTo: 'a@x.com, support@例え.jp',
++    });
++
++    nockMessages({
++      custom_headers: [{ header: 'Reply-To', value: 'a@x.com, support@例え.jp' }],
++    });
++
++    getConfig.mockResolvedValueOnce(mockedConfig);
++
++    await connector.sendMessage({
++      to: toEmail,
++      type: TemplateType.Generic,
++      payload: { code: '123456' },
++    });
++
++    // eslint-disable-next-line unicorn/no-useless-undefined
++    getI18nEmailTemplate.mockResolvedValueOnce(undefined);
++    nockMessages({});
++    getConfig.mockResolvedValueOnce({
++      ...mockedConfig,
++      templates: mockedConfig.templates.map((template) => ({
++        ...template,
++        contentType: 'invalid/type',
++      })),
++    });
++
++    await connector.sendMessage({
++      to: toEmail,
++      type: TemplateType.Generic,
++      payload: { code: '123456' },
++    });
++  });
++
+   it('should preserve statusCode and body on HTTP errors', async () => {
+     nock('https://api.smtp2go.com')
+       .post('/v3/email/send')
+diff --git a/packages/connectors/connector-smtp2go-email/src/index.ts b/packages/connectors/connector-smtp2go-email/src/index.ts
+index 7733036748b20738edd7b9af0770cdf55debe816..122953f216a736fca6678e3be67122f3996a40b8 100644
+--- a/packages/connectors/connector-smtp2go-email/src/index.ts
++++ b/packages/connectors/connector-smtp2go-email/src/index.ts
+@@ -15,25 +15,33 @@ import {
+   ConnectorErrorCodes,
+   validateConfig,
+   ConnectorType,
+-  replaceSendMessageHandlebars,
+   getConfigTemplateByType,
+   formatMailbox,
++  optionalMailboxListGuard,
+   parseSendFrom,
+-  stripHeaderControlChars,
++  renderEmailTemplate,
++  renderedEmailTemplateGuard,
++  renderTemplate,
+ } from '@logto/connector-kit';
+ 
+ import { defaultMetadata, endpoint } from './constant.js';
+ import { ContentType, smtp2goEmailConfigGuard } from './types.js';
+ import type { Smtp2goEmailConfig, Smtp2goEmailRequest } from './types.js';
+ 
++const renderedCustomTemplateGuard = renderedEmailTemplateGuard.extend({
++  replyTo: optionalMailboxListGuard,
++});
++
+ const buildRequestFromDefaultTemplate = (
+   to: string,
+   config: Smtp2goEmailConfig,
+   template: Smtp2goEmailConfig['templates'][0],
+   payload: SendMessagePayload
+ ): Smtp2goEmailRequest => {
+-  const subject = replaceSendMessageHandlebars(template.subject, payload);
+-  const content = replaceSendMessageHandlebars(template.content, payload);
++  const { subject, content } = renderEmailTemplate(
++    { subject: template.subject, content: template.content },
++    payload
++  );
+ 
+   return {
+     api_key: config.apiKey,
+@@ -47,30 +55,29 @@ const buildRequestFromDefaultTemplate = (
+ const buildRequestFromCustomTemplate = (
+   to: string,
+   config: Smtp2goEmailConfig,
+-  { subject, content, sendFrom, replyTo, contentType = 'text/html' }: EmailTemplateDetails,
++  template: EmailTemplateDetails,
+   payload: SendMessagePayload
+ ): Smtp2goEmailRequest => {
+-  const processedSubject = replaceSendMessageHandlebars(subject, payload);
+-  const processedContent = replaceSendMessageHandlebars(content, payload);
+-  const renderedSendFrom = sendFrom ? replaceSendMessageHandlebars(sendFrom, payload) : undefined;
+-  const { email: senderEmail, name: senderName } = renderedSendFrom
+-    ? parseSendFrom(renderedSendFrom, config.sender, config.senderName)
++  const {
++    subject,
++    content,
++    sendFrom,
++    replyTo,
++    contentType = 'text/html',
++  } = renderTemplate(template, payload, renderedCustomTemplateGuard);
++  const { email: senderEmail, name: senderName } = sendFrom
++    ? parseSendFrom(sendFrom, config.sender, config.senderName, { loose: true })
+     : { email: config.sender, name: config.senderName };
+-  const processedReplyTo = replyTo
+-    ? stripHeaderControlChars(replaceSendMessageHandlebars(replyTo, payload)).trim()
+-    : undefined;
+ 
+   return {
+     api_key: config.apiKey,
+     to: [to],
+     sender: formatMailbox(senderEmail, senderName),
+-    subject: processedSubject,
+-    ...(contentType === 'text/html'
+-      ? { html_body: processedContent }
+-      : { text_body: processedContent }),
++    subject,
++    ...(contentType === 'text/html' ? { html_body: content } : { text_body: content }),
+     ...conditional(
+-      processedReplyTo && {
+-        custom_headers: [{ header: 'Reply-To', value: processedReplyTo }],
++      replyTo && {
++        custom_headers: [{ header: 'Reply-To', value: replyTo }],
+       }
+     ),
+   };
+diff --git a/packages/toolkit/connector-kit/src/index.ts b/packages/toolkit/connector-kit/src/index.ts
+index f47bc5973bfbfc05b185791dc7621f25e1dda104..e31884ae707b1ff7f9aa5d303437732dabb8a37e 100644
+--- a/packages/toolkit/connector-kit/src/index.ts
++++ b/packages/toolkit/connector-kit/src/index.ts
+@@ -5,7 +5,6 @@ import { type ZodType, type ZodTypeDef } from 'zod';
+ import {
+   ConnectorError,
+   ConnectorErrorCodes,
+-  type SendMessagePayload,
+   ConnectorType,
+   TemplateType,
+   jsonGuard,
+@@ -15,6 +14,7 @@ import {
+ 
+ export * from './types/index.js';
+ export * from './smtp-mailbox.js';
++export * from './template.js';
+ 
+ export function validateConfig<Output, Input = Output>(
+   config: unknown,
+@@ -60,70 +60,6 @@ export const mockConnectorFilePaths = Object.freeze({
+   [ConnectorType.Email]: '/tmp/logto/mock_email_record.txt',
+ });
+ 
+-/**
+- * Replace all handlebars that match the keys in {@link SendMessagePayload} with the payload
+- * values.
+- *
+- * - If the payload does not contain the root property, the handlebars will not be replaced.
+- * - If the payload contains the root property but does not contain the nested property,
+- *  the handlebars will be replaced with an empty string.
+- *
+- * @param template The template to replace the handlebars with.
+- * @param payload The payload to replace the handlebars with.
+- * @returns The replaced template.
+- *
+- * @example
+- * ```ts
+- * replaceSendMessageKeysWithPayload('Your verification code is {{code}}', { code: '123456' });
+- * // 'Your verification code is 123456'
+- *
+- * replaceSendMessageKeysWithPayload('Your application name is {{application.name}}', { application: { name: 'Logto' } });
+- * // 'Your application name is Logto'
+- *
+- * replaceSendMessageKeysWithPayload('Your application name is {{application.name}}', { application: {}});
+- * // 'Your application name is '
+- * ```
+- *
+- * @example
+- * ```ts
+- * replaceSendMessageKeysWithPayload('Your verification code is {{code}}', {});
+- * // 'Your verification code is {{code}}'
+- *
+- * replaceSendMessageKeysWithPayload('Your application name is {{application.name}}', {});
+- * // 'Your application name is {{application.name}}'
+- * ```
+- */
+-export const replaceSendMessageHandlebars = (
+-  template: string,
+-  payload: SendMessagePayload
+-): string => {
+-  const regex = /{{\s*([\w.]+)\s*}}/g;
+-
+-  return template.replaceAll(regex, (handleBar, key: string) => {
+-    const baseKey = key.split('.')[0];
+-    // If the root variable does not exist in the payload, return the original key
+-    if (!(baseKey && baseKey in payload)) {
+-      return handleBar;
+-    }
+-
+-    const value = getValue(payload, key);
+-
+-    return String(value ?? '');
+-  });
+-};
+-
+-export const getValue = (object: Record<string, unknown>, path: string): unknown | undefined => {
+-  return path.split('.').reduce<unknown | undefined>((current, part) => {
+-    // Return undefined if the current value is not an object
+-    if (!current || typeof current !== 'object') {
+-      return;
+-    }
+-
+-    // eslint-disable-next-line no-restricted-syntax
+-    return (current as Record<string, unknown>)[part];
+-  }, object);
+-};
+-
+ /**
+  * Shared function to get access token by refresh token.
+  * This function provides a standard interface for OAuth/OIDC social connectors
+diff --git a/packages/toolkit/connector-kit/src/smtp-mailbox.test.ts b/packages/toolkit/connector-kit/src/smtp-mailbox.test.ts
+index d72333cdcd0b9220fe8df0a866d2825dfbc579f5..bab2085bc27193a7fc7cc4039806da7d6cefb5b8 100644
+--- a/packages/toolkit/connector-kit/src/smtp-mailbox.test.ts
++++ b/packages/toolkit/connector-kit/src/smtp-mailbox.test.ts
+@@ -1,7 +1,9 @@
+ import { describe, expect, it } from 'vitest';
+ 
+ import {
++  emailAddressGuard,
+   formatMailbox,
++  parseMailbox,
+   parseSendFrom,
+   sanitizeMailboxAddress,
+   sanitizeMailboxDisplayName,
+@@ -52,6 +54,165 @@ describe('parseSendFrom', () => {
+       name: undefined,
+     });
+   });
++
++  it('falls back to configured sender when renderedSendFrom is empty or whitespace', () => {
++    expect(parseSendFrom('', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++    expect(parseSendFrom('   \r\n  ', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++  });
++
++  it('falls back to configured sender when mailbox override has an invalid email', () => {
++    expect(parseSendFrom('Foo <not-an-email>', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++    expect(parseSendFrom('Foo <{{user.primaryEmail}}>', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++  });
++
++  it('falls back to configured sender when bare address override is invalid', () => {
++    expect(parseSendFrom('support@{{domain}}', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++  });
++
++  it('handles fallbackEmail that already includes a display name or angle brackets', () => {
++    expect(parseSendFrom('Custom Name', 'Logto <noreply@logto.io>')).toEqual({
++      email: 'noreply@logto.io',
++      name: 'Custom Name',
++    });
++    expect(parseSendFrom('Foo <invalid>', 'Logto <noreply@logto.io>')).toEqual({
++      email: 'noreply@logto.io',
++      name: 'Logto',
++    });
++    expect(parseSendFrom('Custom Name', '<notice@test.smtp>')).toEqual({
++      email: 'notice@test.smtp',
++      name: 'Custom Name',
++    });
++  });
++
++  it('parses RFC 5322 comment-style mailbox as sender address with display name', () => {
++    expect(parseSendFrom('custom@example.com (Operations)', fallbackEmail, fallbackName)).toEqual({
++      email: 'custom@example.com',
++      name: 'Operations',
++    });
++    expect(parseSendFrom('Acme Corp (US)', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: 'Acme Corp (US)',
++    });
++  });
++
++  it('supports loose addresses when loose option is enabled', () => {
++    expect(parseSendFrom('a@localhost', fallbackEmail, fallbackName, { loose: true })).toEqual({
++      email: 'a@localhost',
++    });
++    expect(
++      parseSendFrom('Support <support@例え.jp>', fallbackEmail, fallbackName, { loose: true })
++    ).toEqual({
++      email: 'support@例え.jp',
++      name: 'Support',
++    });
++    expect(parseSendFrom('user@[127.0.0.1]', fallbackEmail, fallbackName, { loose: true })).toEqual(
++      {
++        email: 'user@[127.0.0.1]',
++      }
++    );
++    expect(parseSendFrom('x!y@x.com', fallbackEmail, fallbackName, { loose: true })).toEqual({
++      email: 'x!y@x.com',
++    });
++  });
++
++  it('falls back to configured sender when sendFrom retains unresolved handlebars', () => {
++    expect(parseSendFrom('{{application.name}}', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++    expect(
++      parseSendFrom('{{application.name}} <support@example.com>', fallbackEmail, fallbackName)
++    ).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++  });
++
++  it('falls back to configured sender on malformed leading bracket', () => {
++    expect(parseSendFrom('<user@example.com', fallbackEmail, fallbackName)).toEqual({
++      email: fallbackEmail,
++      name: fallbackName,
++    });
++  });
++});
++
++describe('emailAddressGuard', () => {
++  it('trims whitespace and strips control characters from valid addresses', () => {
++    expect(emailAddressGuard.parse(' support@example.com\r\n ')).toBe('support@example.com');
++  });
++
++  it.each(['', '   ', '{{user.primaryEmail}}', 'support@{{domain}}', 'invalid-address'])(
++    'rejects invalid address %j',
++    (input) => {
++      expect(emailAddressGuard.safeParse(input).success).toBe(false);
++    }
++  );
++});
++
++describe('parseMailbox', () => {
++  it('parses a bare email address', () => {
++    expect(parseMailbox(' support@example.com ')).toEqual({ email: 'support@example.com' });
++  });
++
++  it('parses a named mailbox and sanitizes display name', () => {
++    expect(parseMailbox('Support <support@example.com>')).toEqual({
++      email: 'support@example.com',
++      name: 'Support',
++    });
++    expect(parseMailbox('My <App> <support@example.com>')).toEqual({
++      email: 'support@example.com',
++      name: 'My App',
++    });
++  });
++
++  it('parses a bracketed email without display name', () => {
++    expect(parseMailbox('<support@example.com>')).toEqual({ email: 'support@example.com' });
++  });
++
++  it('parses comment-style mailboxes and loose addresses', () => {
++    expect(parseMailbox('custom@example.com (Operations)')).toEqual({
++      email: 'custom@example.com',
++      name: 'Operations',
++    });
++    expect(parseMailbox('support@例え.jp', { loose: true })).toEqual({ email: 'support@例え.jp' });
++    expect(parseMailbox('用户@example.com', { loose: true })).toEqual({
++      email: '用户@example.com',
++    });
++    expect(parseMailbox('a@localhost', { loose: true })).toEqual({ email: 'a@localhost' });
++    expect(parseMailbox('user@[127.0.0.1]', { loose: true })).toEqual({
++      email: 'user@[127.0.0.1]',
++    });
++    expect(parseMailbox('x!y@x.com', { loose: true })).toEqual({ email: 'x!y@x.com' });
++  });
++
++  it.each([
++    '',
++    '   ',
++    '{{user.primaryEmail}}',
++    'support@{{domain}}',
++    '{{organization.name}} <support@example.com>',
++    'invalid-address',
++    'Support <not-an-email>',
++    'Reply to foo@example.com',
++    'support@example.com\r\nBcc: evil@example.com',
++  ])('returns undefined for invalid mailbox %j', (input) => {
++    expect(parseMailbox(input)).toBeUndefined();
++  });
+ });
+ 
+ describe('formatMailbox', () => {
+@@ -62,6 +223,21 @@ describe('formatMailbox', () => {
+   it('sanitizes display names with angle brackets', () => {
+     expect(formatMailbox('support@example.com', 'My <App>')).toBe('My App <support@example.com>');
+   });
++
++  it('quotes display names containing commas or semicolons', () => {
++    expect(formatMailbox('support@example.com', 'Billing, EU')).toBe(
++      '"Billing, EU" <support@example.com>'
++    );
++    expect(formatMailbox('support@example.com', 'Ops; Alerts')).toBe(
++      '"Ops; Alerts" <support@example.com>'
++    );
++    expect(formatMailbox('support@example.com', '"Ops, Team"')).toBe(
++      '"Ops, Team" <support@example.com>'
++    );
++    expect(formatMailbox('support@example.com', '"A", "B"')).toBe(
++      '"\\"A\\", \\"B\\"" <support@example.com>'
++    );
++  });
+ });
+ 
+ describe('sanitizeMailboxAddress', () => {
+diff --git a/packages/toolkit/connector-kit/src/smtp-mailbox.ts b/packages/toolkit/connector-kit/src/smtp-mailbox.ts
+index e01d32db2acb5d598758d0808740296a260098d9..f0fa8a51ddb33fef7bff54c3a1253f48ca793902 100644
+--- a/packages/toolkit/connector-kit/src/smtp-mailbox.ts
++++ b/packages/toolkit/connector-kit/src/smtp-mailbox.ts
+@@ -1,3 +1,25 @@
++import { z } from 'zod';
++
++export type EmailMailbox = {
++  email: string;
++  name?: string;
++};
++
++export type ParseMailboxOptions = {
++  /**
++   * When `true`, accept any syntactically plausible `local@domain` address (such as IDN/EAI,
++   * `a@localhost`, IP literals, or RFC 5322 `atext` characters like `!`) instead of Zod's stricter
++   * `.email()` check. Intended for providers that validate addresses themselves.
++   */
++  loose?: boolean;
++};
++
++const unresolvedHandlebarRegex = /{{\s*[\w.]+\s*}}/;
++
++/** Returns `true` when `value` still contains an unresolved Handlebars placeholder. */
++export const hasUnresolvedHandlebar = (value: string): boolean =>
++  unresolvedHandlebarRegex.test(value);
++
+ /** Strip ASCII control characters that must not appear in SMTP header fields (RFC 5322). */
+ export const stripHeaderControlChars = (value: string): string =>
+   [...value]
+@@ -7,6 +29,46 @@ export const stripHeaderControlChars = (value: string): string =>
+     })
+     .join('');
+ 
++/** Validates a bare email address after stripping ASCII control characters and trimming whitespace. */
++export const emailAddressGuard = z
++  .string()
++  .transform((value) => stripHeaderControlChars(value).trim())
++  .pipe(z.string().email());
++
++const isValidLooseDomain = (domain: string): boolean => {
++  if (!domain || domain.startsWith('.') || domain.endsWith('.') || domain.includes('..')) {
++    return false;
++  }
++
++  // Allow `:` only inside RFC 5322 domain literals such as `[IPv6:2001:db8::1]`.
++  const isDomainLiteral = domain.startsWith('[') && domain.endsWith(']') && domain.length > 2;
++  return !domain.includes(':') || isDomainLiteral;
++};
++
++const isLooseEmailAddress = (value: string): boolean => {
++  if (!value || hasUnresolvedHandlebar(value) || /[\s"(),;<>]/.test(value)) {
++    return false;
++  }
++
++  const atIndex = value.indexOf('@');
++  if (atIndex <= 0 || atIndex !== value.lastIndexOf('@')) {
++    return false;
++  }
++
++  return isValidLooseDomain(value.slice(atIndex + 1));
++};
++
++const parseEmailAddress = (value: string, options?: ParseMailboxOptions): string | undefined => {
++  const cleaned = stripHeaderControlChars(value).trim();
++
++  if (options?.loose) {
++    return isLooseEmailAddress(cleaned) ? cleaned : undefined;
++  }
++
++  const result = emailAddressGuard.safeParse(cleaned);
++  return result.success ? result.data : undefined;
++};
++
+ /**
+  * Sanitize a display name for `From: Name <addr>` so CR/LF cannot inject extra headers and
+  * angle brackets cannot break the mailbox token.
+@@ -18,6 +80,16 @@ export const sanitizeMailboxDisplayName = (name: string): string =>
+ export const sanitizeMailboxAddress = (address: string): string =>
+   stripHeaderControlChars(address).replaceAll('<', '').replaceAll('>', '').trim();
+ 
++const isSingleQuotedString = (value: string): boolean => /^"(?:[^"\\]|\\.)*"$/.test(value);
++
++const quoteDisplayNameIfNeeded = (name: string): string => {
++  if (isSingleQuotedString(name) || !/[,;]/.test(name)) {
++    return name;
++  }
++
++  return `"${name.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
++};
++
+ export const formatMailbox = (email: string, name?: string): string => {
+   const sanitizedEmail = sanitizeMailboxAddress(email);
+   if (!name) {
+@@ -25,61 +97,163 @@ export const formatMailbox = (email: string, name?: string): string => {
+   }
+ 
+   const safeName = sanitizeMailboxDisplayName(name);
+-  return safeName.length > 0 ? `${safeName} <${sanitizedEmail}>` : sanitizedEmail;
++  return safeName.length > 0
++    ? `${quoteDisplayNameIfNeeded(safeName)} <${sanitizedEmail}>`
++    : sanitizedEmail;
+ };
+ 
+-/** Parse `Name <email@domain>` without regex to avoid polynomial backtracking on untrusted input. */
+-const parseMailboxFormat = (value: string): { name?: string; email: string } | undefined => {
+-  if (!value.endsWith('>')) {
++const hasBalancedTrailingComment = (segment: string): boolean => {
++  const lastIndex = segment.length - 1;
++  const finalDepth = [...segment].reduce<number | undefined>((depth, character, index) => {
++    if (depth === undefined) {
++      return;
++    }
++
++    const nextDepth = character === '(' ? depth + 1 : character === ')' ? depth - 1 : depth;
++
++    if (nextDepth < 0 || (nextDepth === 0 && index < lastIndex)) {
++      return;
++    }
++
++    return nextDepth;
++  }, 0);
++
++  return finalDepth === 0;
++};
++
++/** Parse `email@domain (Comment)` linearly without regex backtracking. */
++const parseCommentMailboxFormat = (value: string): { name?: string; email: string } | undefined => {
++  if (!value.endsWith(')')) {
+     return undefined;
+   }
+ 
+-  const closeBracket = value.length - 1;
+-  const prefix = value.slice(0, closeBracket);
+-  const lastGtBeforeEnd = prefix.lastIndexOf('>');
+-  const searchFrom = lastGtBeforeEnd === -1 ? 0 : lastGtBeforeEnd + 1;
+-  const openBracket = value.indexOf('<', searchFrom);
++  const openParen = value.indexOf('(');
++  if (openParen <= 0) {
++    return undefined;
++  }
+ 
+-  if (openBracket === -1 || closeBracket <= openBracket) {
++  const email = value.slice(0, openParen).trim();
++  if (!email || !email.includes('@') || /\s/.test(email)) {
+     return undefined;
+   }
+ 
+-  const email = value.slice(openBracket + 1, closeBracket).trim();
+-  if (!email) {
++  if (!hasBalancedTrailingComment(value.slice(openParen))) {
+     return undefined;
+   }
+ 
+-  const name = value.slice(0, openBracket).trim();
++  const name = value.slice(openParen + 1, -1).trim();
+   return { name: name.length > 0 ? name : undefined, email };
+ };
+ 
++/** Parse `Name <email@domain>` or `email@domain (Name)` without regex to avoid polynomial backtracking. */
++const parseMailboxFormat = (value: string): { name?: string; email: string } | undefined => {
++  if (value.endsWith('>')) {
++    const closeBracket = value.length - 1;
++    const prefix = value.slice(0, closeBracket);
++    const lastGtBeforeEnd = prefix.lastIndexOf('>');
++    const searchFrom = lastGtBeforeEnd === -1 ? 0 : lastGtBeforeEnd + 1;
++    const openBracket = value.indexOf('<', searchFrom);
++
++    if (openBracket === -1 || closeBracket <= openBracket) {
++      return undefined;
++    }
++
++    const email = value.slice(openBracket + 1, closeBracket).trim();
++    if (!email) {
++      return undefined;
++    }
++
++    const name = value.slice(0, openBracket).trim();
++    return { name: name.length > 0 ? name : undefined, email };
++  }
++
++  return parseCommentMailboxFormat(value);
++};
++
++/**
++ * Parse an RFC 5322 mailbox (`email`, `Name <email>`, or `email (Name)`). Returns `undefined` when
++ * the value is empty, retains unresolved placeholders, or does not contain a valid email address.
++ */
++export const parseMailbox = (
++  value: string,
++  options?: ParseMailboxOptions
++): EmailMailbox | undefined => {
++  const cleaned = stripHeaderControlChars(value).trim();
++
++  if (!cleaned || hasUnresolvedHandlebar(cleaned)) {
++    return undefined;
++  }
++
++  const parsed = parseMailboxFormat(cleaned);
++
++  if (parsed) {
++    const email = parseEmailAddress(sanitizeMailboxAddress(parsed.email), options);
++
++    if (!email) {
++      return undefined;
++    }
++
++    const name = parsed.name ? sanitizeMailboxDisplayName(parsed.name) : undefined;
++    return {
++      email,
++      ...(name && name.length > 0 && { name }),
++    };
++  }
++
++  const email = parseEmailAddress(cleaned, options);
++
++  return email ? { email } : undefined;
++};
++
++const resolveFallbackMailbox = (fallbackEmail: string, fallbackName?: string): EmailMailbox => {
++  const cleanedFallback = stripHeaderControlChars(fallbackEmail).trim();
++  const parsedFallback = parseMailboxFormat(cleanedFallback);
++
++  if (parsedFallback) {
++    const rawName = fallbackName ?? parsedFallback.name;
++    const safeName = rawName ? sanitizeMailboxDisplayName(rawName) : undefined;
++    return {
++      email: sanitizeMailboxAddress(parsedFallback.email),
++      name: safeName && safeName.length > 0 ? safeName : undefined,
++    };
++  }
++
++  const safeName = fallbackName ? sanitizeMailboxDisplayName(fallbackName) : undefined;
++  return {
++    email: sanitizeMailboxAddress(fallbackEmail),
++    name: safeName && safeName.length > 0 ? safeName : undefined,
++  };
++};
++
+ export const parseSendFrom = (
+   renderedSendFrom: string,
+   fallbackEmail: string,
+-  fallbackName?: string
+-): { email: string; name?: string } => {
++  fallbackName?: string,
++  options?: ParseMailboxOptions
++): EmailMailbox => {
++  const fallback = resolveFallbackMailbox(fallbackEmail, fallbackName);
+   const value = stripHeaderControlChars(renderedSendFrom).trim();
+-  const parsed = parseMailboxFormat(value);
+ 
+-  if (parsed) {
+-    return {
+-      email: sanitizeMailboxAddress(parsed.email),
+-      name: parsed.name ? sanitizeMailboxDisplayName(parsed.name) : undefined,
+-    };
++  if (!value || hasUnresolvedHandlebar(value)) {
++    return fallback;
+   }
+ 
+-  if (value.includes('@') && !value.includes(' ')) {
+-    return { email: sanitizeMailboxAddress(value), name: undefined };
++  const mailbox = parseMailbox(value, options);
++
++  if (mailbox) {
++    return mailbox;
+   }
+ 
+-  const rawDisplay = value.length > 0 ? value : fallbackName;
+-  if (!rawDisplay) {
+-    return { email: sanitizeMailboxAddress(fallbackEmail), name: undefined };
++  const looksLikeAddress =
++    Boolean(parseMailboxFormat(value)) || (value.includes('@') && !value.includes(' '));
++
++  if (looksLikeAddress) {
++    return fallback;
+   }
+ 
+-  const safeName = sanitizeMailboxDisplayName(rawDisplay);
++  const safeName = sanitizeMailboxDisplayName(value);
+   return {
+-    email: sanitizeMailboxAddress(fallbackEmail),
+-    name: safeName.length > 0 ? safeName : undefined,
++    email: fallback.email,
++    name: safeName.length > 0 ? safeName : fallback.name,
+   };
+ };
+diff --git a/packages/toolkit/connector-kit/src/template.test.ts b/packages/toolkit/connector-kit/src/template.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f4eb6f031006ea4f67a371b0ce37a51e0890087
+--- /dev/null
++++ b/packages/toolkit/connector-kit/src/template.test.ts
+@@ -0,0 +1,171 @@
++import { describe, expect, it } from 'vitest';
++import { z } from 'zod';
++
++import {
++  optionalHeaderStringGuard,
++  optionalMailboxGuard,
++  optionalMailboxListGuard,
++  optionalNonEmptyStringGuard,
++  renderEmailTemplate,
++  renderTemplate,
++} from './template.js';
++
++describe('renderTemplate', () => {
++  const customTemplateGuard = z.object({
++    subject: optionalHeaderStringGuard,
++    text: optionalNonEmptyStringGuard,
++    replyTo: optionalMailboxGuard,
++    variables: z.record(z.unknown()).optional(),
++  });
++
++  it('interpolates top-level string fields before validating with the guard', () => {
++    const result = renderTemplate(
++      {
++        subject: ' Welcome {{user.name}} ',
++        text: 'Code: {{code}}',
++        replyTo: 'Support <support@{{domain}}>',
++        variables: { foo: 'bar' },
++      },
++      { code: '123456', domain: 'example.com', user: { name: 'Ada' } },
++      customTemplateGuard
++    );
++
++    expect(result).toEqual({
++      subject: 'Welcome Ada',
++      text: 'Code: 123456',
++      replyTo: { email: 'support@example.com', name: 'Support' },
++      variables: { foo: 'bar' },
++    });
++  });
++
++  it('normalizes optional fields to undefined when interpolation produces empty or invalid values', () => {
++    const result = renderTemplate(
++      {
++        subject: '{{user.name}}',
++        text: '   {{user.bio}}   ',
++        replyTo: '{{user.primaryEmail}}',
++      },
++      { user: {} },
++      customTemplateGuard
++    );
++
++    expect(result).toEqual({
++      subject: undefined,
++      text: undefined,
++      replyTo: undefined,
++    });
++  });
++});
++
++describe('renderEmailTemplate', () => {
++  it('renders all email template fields in one call', () => {
++    const rendered = renderEmailTemplate(
++      {
++        subject: 'Passcode {{code}}',
++        content: '<p>Your passcode is {{code}}</p>',
++        contentType: 'text/html',
++        sendFrom: ' {{application.name}} ',
++        replyTo: ' support@{{domain}} ',
++      },
++      { code: '123456', domain: 'example.com', application: { name: 'Logto' } }
++    );
++
++    expect(rendered).toEqual({
++      subject: 'Passcode 123456',
++      content: '<p>Your passcode is 123456</p>',
++      contentType: 'text/html',
++      sendFrom: 'Logto',
++      replyTo: { email: 'support@example.com' },
++    });
++  });
++
++  it('drops replyTo and sendFrom when rendered values are empty or whitespace-only', () => {
++    const rendered = renderEmailTemplate(
++      {
++        subject: 'Passcode {{code}}',
++        content: 'Your passcode is {{code}}',
++        sendFrom: '  {{application.name}}  ',
++        replyTo: '{{user.primaryEmail}}',
++      },
++      { code: '123456', application: {}, user: {} }
++    );
++
++    expect(rendered).toEqual({
++      subject: 'Passcode 123456',
++      content: 'Your passcode is 123456',
++      contentType: undefined,
++      sendFrom: undefined,
++      replyTo: undefined,
++    });
++  });
++
++  it('drops invalid or unresolved replyTo and unresolved sendFrom', () => {
++    const rendered = renderEmailTemplate(
++      {
++        subject: 'Passcode {{code}}',
++        content: 'Your passcode is {{code}}',
++        sendFrom: '{{application.name}}',
++        replyTo: '{{organization.replyTo}}',
++      },
++      { code: '123456' }
++    );
++
++    expect(rendered).toEqual({
++      subject: 'Passcode 123456',
++      content: 'Your passcode is 123456',
++      contentType: undefined,
++      sendFrom: undefined,
++      replyTo: undefined,
++    });
++  });
++
++  it('supports loose mailbox headers via optionalMailboxListGuard', () => {
++    const guard = z.object({
++      replyTo: optionalMailboxListGuard,
++    });
++
++    expect(
++      renderTemplate({ replyTo: 'support@{{domain}}, a@localhost' }, { domain: '例え.jp' }, guard)
++    ).toEqual({
++      replyTo: 'support@例え.jp, a@localhost',
++    });
++
++    expect(renderTemplate({ replyTo: 'Acme, Inc. <a@x.com>' }, {}, guard)).toEqual({
++      replyTo: 'Acme, Inc. <a@x.com>',
++    });
++
++    expect(renderTemplate({ replyTo: 'support@example.com (Billing, EU)' }, {}, guard)).toEqual({
++      replyTo: 'support@example.com (Billing, EU)',
++    });
++
++    expect(renderTemplate({ replyTo: '{{user.primaryEmail}}' }, {}, guard)).toEqual({
++      replyTo: undefined,
++    });
++
++    expect(
++      renderTemplate({ replyTo: 'Reply to <{{user.primaryEmail}}>' }, { user: {} }, guard)
++    ).toEqual({
++      replyTo: undefined,
++    });
++  });
++
++  it('strips header control characters from sendFrom and replyTo', () => {
++    const rendered = renderEmailTemplate(
++      {
++        subject: 'Passcode {{code}}',
++        content: 'Your passcode is {{code}}',
++        sendFrom: 'Acme\r\nSupport',
++        replyTo: 'Support\r\n <support@example.com>',
++      },
++      { code: '123456' }
++    );
++
++    expect(rendered).toEqual({
++      subject: 'Passcode 123456',
++      content: 'Your passcode is 123456',
++      contentType: undefined,
++      sendFrom: 'AcmeSupport',
++      replyTo: { email: 'support@example.com', name: 'Support' },
++    });
++  });
++});
+diff --git a/packages/toolkit/connector-kit/src/template.ts b/packages/toolkit/connector-kit/src/template.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1afc65c1645c0b53d91a6c599e5a7d607f915aeb
+--- /dev/null
++++ b/packages/toolkit/connector-kit/src/template.ts
+@@ -0,0 +1,185 @@
++import { z, type ZodType, type ZodTypeDef } from 'zod';
++
++import {
++  type EmailMailbox,
++  hasUnresolvedHandlebar,
++  parseMailbox,
++  stripHeaderControlChars,
++} from './smtp-mailbox.js';
++import { type EmailTemplateDetails, type SendMessagePayload } from './types/index.js';
++
++export const getValue = (object: Record<string, unknown>, path: string): unknown | undefined => {
++  return path.split('.').reduce<unknown | undefined>((current, part) => {
++    // Return undefined if the current value is not an object
++    if (!current || typeof current !== 'object') {
++      return;
++    }
++
++    // eslint-disable-next-line no-restricted-syntax -- indexing an already-checked object record by path segment
++    return (current as Record<string, unknown>)[part];
++  }, object);
++};
++
++/**
++ * Replace all handlebars that match the keys in {@link SendMessagePayload} with the payload
++ * values.
++ *
++ * - If the payload does not contain the root property, the handlebars will not be replaced.
++ * - If the payload contains the root property but does not contain the nested property,
++ *  the handlebars will be replaced with an empty string.
++ *
++ * @param template The template to replace the handlebars with.
++ * @param payload The payload to replace the handlebars with.
++ * @returns The replaced template.
++ *
++ * @example
++ * ```ts
++ * replaceSendMessageHandlebars('Your verification code is {{code}}', { code: '123456' });
++ * // 'Your verification code is 123456'
++ *
++ * replaceSendMessageHandlebars('Your application name is {{application.name}}', { application: { name: 'Logto' } });
++ * // 'Your application name is Logto'
++ *
++ * replaceSendMessageHandlebars('Your application name is {{application.name}}', { application: {}});
++ * // 'Your application name is '
++ * ```
++ *
++ * @example
++ * ```ts
++ * replaceSendMessageHandlebars('Your verification code is {{code}}', {});
++ * // 'Your verification code is {{code}}'
++ *
++ * replaceSendMessageHandlebars('Your application name is {{application.name}}', {});
++ * // 'Your application name is {{application.name}}'
++ * ```
++ */
++export const replaceSendMessageHandlebars = (
++  template: string,
++  payload: SendMessagePayload
++): string => {
++  const regex = /{{\s*([\w.]+)\s*}}/g;
++
++  return template.replaceAll(regex, (handleBar, key: string) => {
++    const baseKey = key.split('.')[0];
++    // If the root variable does not exist in the payload, return the original key
++    if (!(baseKey && baseKey in payload)) {
++      return handleBar;
++    }
++
++    const value = getValue(payload, key);
++
++    return String(value ?? '');
++  });
++};
++
++/**
++ * Parses an optional rendered string, trimming whitespace and converting empty or
++ * whitespace-only strings to `undefined`.
++ */
++export const optionalNonEmptyStringGuard = z
++  .string()
++  .transform((value) => {
++    const trimmed = value.trim();
++    return trimmed.length > 0 ? trimmed : undefined;
++  })
++  .optional();
++
++/**
++ * Parses an optional rendered header value (such as a sender display name or subject),
++ * stripping ASCII control characters, trimming whitespace, and converting empty results
++ * to `undefined`.
++ */
++export const optionalHeaderStringGuard = z
++  .string()
++  .transform((value) => {
++    const sanitized = stripHeaderControlChars(value).trim();
++    return sanitized.length > 0 ? sanitized : undefined;
++  })
++  .optional();
++
++/**
++ * Parses an optional rendered sender (`sendFrom`) value, stripping ASCII control characters,
++ * trimming whitespace, and returning `undefined` when empty or retaining unresolved placeholders.
++ */
++export const optionalSendFromGuard = z
++  .string()
++  .transform((value) => {
++    const sanitized = stripHeaderControlChars(value).trim();
++    return sanitized.length > 0 && !hasUnresolvedHandlebar(sanitized) ? sanitized : undefined;
++  })
++  .optional();
++
++/**
++ * Parses an optional rendered RFC 5322 mailbox (`email`, `Name <email>`, or `email (Name)`).
++ * Returns `undefined` when the rendered value is empty, retains unresolved placeholders, or is
++ * not a valid email address.
++ */
++export const optionalMailboxGuard = z
++  .string()
++  .transform((value) => parseMailbox(value))
++  .optional();
++
++/**
++ * Parses an optional rendered RFC 5322 mailbox or mailbox list header (such as `Reply-To`) for
++ * providers that validate addresses themselves (preserving unquoted comma names, comments,
++ * comma-separated lists, `localhost`, and non-ASCII addresses). Returns `undefined` when empty,
++ * missing `@`, or retaining unresolved placeholders.
++ */
++export const optionalMailboxListGuard = z
++  .string()
++  .transform((value) => {
++    const sanitized = stripHeaderControlChars(value).trim();
++    return sanitized.includes('@') && !hasUnresolvedHandlebar(sanitized) ? sanitized : undefined;
++  })
++  .optional();
++
++export type RenderedEmailTemplate = {
++  subject: string;
++  content: string;
++  contentType?: 'text/html' | 'text/plain';
++  replyTo?: EmailMailbox;
++  sendFrom?: string;
++};
++
++export const renderedEmailTemplateGuard = z.object({
++  subject: z.string(),
++  content: z.string(),
++  contentType: z.union([z.literal('text/html'), z.literal('text/plain')]).optional(),
++  replyTo: optionalMailboxGuard,
++  sendFrom: optionalSendFromGuard,
++}) satisfies z.ZodType<RenderedEmailTemplate, z.ZodTypeDef, unknown>;
++
++/**
++ * Interpolate all top-level string fields of a template object with `payload` via
++ * {@link replaceSendMessageHandlebars}, then parse and normalize the rendered object with
++ * `guard`.
++ *
++ * Validating after interpolation ensures optional fields that render to empty strings,
++ * whitespace, or invalid formats resolve to `undefined` instead of leaking into provider
++ * requests.
++ */
++export const renderTemplate = <Output>(
++  template: Record<string, unknown>,
++  payload: SendMessagePayload,
++  guard: ZodType<Output, ZodTypeDef, unknown>
++): Output => {
++  const interpolated = Object.fromEntries(
++    Object.entries(template).map(([key, value]) => [
++      key,
++      typeof value === 'string' ? replaceSendMessageHandlebars(value, payload) : value,
++    ])
++  );
++
++  return guard.parse(interpolated);
++};
++
++/**
++ * Render an {@link EmailTemplateDetails} (or compatible connector template) with `payload`
++ * in a single call: interpolates all template fields first, then validates and normalizes
++ * optional fields (`replyTo`, `sendFrom`) so empty or invalid rendered values resolve to
++ * `undefined`.
++ */
++export const renderEmailTemplate = (
++  template: Pick<EmailTemplateDetails, 'subject' | 'content'> & Partial<EmailTemplateDetails>,
++  payload: SendMessagePayload
++): RenderedEmailTemplate => renderTemplate(template, payload, renderedEmailTemplateGuard);

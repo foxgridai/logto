@@ -1,0 +1,247 @@
+diff --git a/.changeset/secure-oidc-provider-fetch.md b/.changeset/secure-oidc-provider-fetch.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..13b4ee8164b0a3eac6a35e81556670cbb3adfa25
+--- /dev/null
++++ b/.changeset/secure-oidc-provider-fetch.md
+@@ -0,0 +1,10 @@
++---
++"@logto/core": patch
++"@logto/shared": patch
++---
++
++strengthen OIDC provider outbound request security with SSRF protection enabled by default
++
++## Action required
++
++Self-hosted deployments that need to reach trusted relying-party endpoints on private networks must set `OIDC_PROVIDER_SSRF_PROTECTION_DISABLED=true` before starting Logto; otherwise, leave the variable unset.
+diff --git a/.github/workflows/integration-test.yml b/.github/workflows/integration-test.yml
+index 7e95b1e0c31ac3c3bd3541e288a1dc58cb89ea3d..9b8288867bca4b0cd8f4740022927e327c9b55e8 100644
+--- a/.github/workflows/integration-test.yml
++++ b/.github/workflows/integration-test.yml
+@@ -41,6 +41,8 @@ jobs:
+     env:
+       INTEGRATION_TEST: true
+       DEV_FEATURES_ENABLED: ${{ matrix.dev-features-enabled }}
++      # Allow Console tests to use the local backchannel logout mock server.
++      OIDC_PROVIDER_SSRF_PROTECTION_DISABLED: ${{ matrix.target == 'console' }}
+       # Key encryption key (KEK) for the secret vault used in integration tests
+       SECRET_VAULT_KEK: DtPWS09unRXGuRScB60qXqCSsrjd22dUlXt/0oZgxSo=
+       DB_URL: postgres://postgres:postgres@localhost:5432/postgres
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 69bc488aafeb37d4634f82ce02372f88801a2c8e..f4ee5c9685f5ba25c13f3ea818b64b13e210d3c1 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -15,6 +15,9 @@ services:
+       # Optional default grace period, in seconds, for OIDC private key rotation when the API
+       # request omits `rotationGracePeriod`.
+       - PRIVATE_KEY_ROTATION_GRACE_PERIOD
++      # Set to `true` only when trusted OIDC relying-party endpoints resolve to private networks.
++      # SSRF protection for oidc-provider outbound requests is enabled by default.
++      - OIDC_PROVIDER_SSRF_PROTECTION_DISABLED
+       # Mandatory for GitPod to map host env to the container, thus GitPod can dynamically configure the public URL of Logto;
+       # Or, you can leverage it for local testing.
+       - ENDPOINT
+diff --git a/packages/core/src/oidc/fetch.test.ts b/packages/core/src/oidc/fetch.test.ts
+index 09806641f6e742d0fbe38e37c0a493dfeb7f2e85..01a1f8fc3f62bdeb81ad09a49631c1e364574393 100644
+--- a/packages/core/src/oidc/fetch.test.ts
++++ b/packages/core/src/oidc/fetch.test.ts
+@@ -2,7 +2,7 @@ import Sinon from 'sinon';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ 
+-import providerFetch from './fetch.js';
++import fetchWithoutSsrfDispatcher, { getProviderFetchConfig } from './fetch.js';
+ 
+ const dispatcher = Symbol('dispatcher');
+ const requestInit: RequestInit & { dispatcher?: unknown } = {
+@@ -10,31 +10,34 @@ const requestInit: RequestInit & { dispatcher?: unknown } = {
+   dispatcher,
+ };
+ 
+-describe('providerFetch', () => {
++describe('getProviderFetchConfig', () => {
+   afterEach(() => {
+     Sinon.restore();
+   });
+ 
+-  it('should drop the SSRF-protecting dispatcher for self-hosted deployments', async () => {
+-    Sinon.stub(EnvSet, 'values').value({ ...EnvSet.values, isCloud: false });
+-    const fetchStub = Sinon.stub(globalThis, 'fetch').resolves(new Response());
+-
+-    await providerFetch('https://rp.example.com/backchannel-logout', requestInit);
++  it('should preserve the provider native fetch when SSRF protection is enabled', () => {
++    Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      isOidcProviderSsrfProtectionEnabled: true,
++    });
+ 
+-    expect(fetchStub.calledOnce).toBe(true);
+-    const [, init] = fetchStub.firstCall.args;
+-    expect(init).toMatchObject({ method: 'POST' });
+-    expect(init).not.toHaveProperty('dispatcher');
++    expect(getProviderFetchConfig()).toBeUndefined();
+   });
+ 
+-  it('should keep the SSRF-protecting dispatcher in cloud', async () => {
+-    Sinon.stub(EnvSet, 'values').value({ ...EnvSet.values, isCloud: true });
++  it('should drop the SSRF-protecting dispatcher when protection is disabled', async () => {
++    Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      isOidcProviderSsrfProtectionEnabled: false,
++    });
+     const fetchStub = Sinon.stub(globalThis, 'fetch').resolves(new Response());
++    const config = getProviderFetchConfig();
+ 
+-    await providerFetch('https://rp.example.com/backchannel-logout', requestInit);
++    expect(config).toHaveProperty('fetch', fetchWithoutSsrfDispatcher);
++    await config?.fetch('https://rp.example.com/backchannel-logout', requestInit);
+ 
+     expect(fetchStub.calledOnce).toBe(true);
+     const [, init] = fetchStub.firstCall.args;
+-    expect(init).toHaveProperty('dispatcher', dispatcher);
++    expect(init).toMatchObject({ method: 'POST' });
++    expect(init).not.toHaveProperty('dispatcher');
+   });
+ });
+diff --git a/packages/core/src/oidc/fetch.ts b/packages/core/src/oidc/fetch.ts
+index 86f4b982ff3cf0cd69e57cf99b89c34caa186159..da9b09f120b758d30d7077fcacb727ea59a038d1 100644
+--- a/packages/core/src/oidc/fetch.ts
++++ b/packages/core/src/oidc/fetch.ts
+@@ -1,16 +1,17 @@
++import { cond } from '@silverhand/essentials';
++
+ import { EnvSet } from '#src/env-set/index.js';
+ 
+ /**
+- * The `fetch` implementation for the provider's outgoing requests (backchannel logout, client
+- * `jwks_uri`, `sector_identifier_uri`, ...).
++ * The opt-out `fetch` implementation for the provider's outgoing requests (backchannel logout,
++ * client `jwks_uri`, `sector_identifier_uri`, ...).
+  *
+  * Since v9, oidc-provider injects an SSRF-protecting undici dispatcher into these requests that
+  * destroys connections resolving to special-use addresses such as loopback and private ranges.
+  *
+- * Self-hosted Logto deployments commonly reach RPs on private networks, so the dispatcher is
+- * dropped there to keep outgoing requests unrestricted as before. In Cloud, these requests have
+- * no legitimate private-network targets, so the dispatcher is kept to stop tenant-controlled
+- * URIs (e.g. `backchannelLogoutUri`) from reaching internal infrastructure.
++ * Self-hosted deployments can explicitly disable that protection when they must reach trusted RPs
++ * on private networks. In that case, this function drops the dispatcher to keep those requests
++ * unrestricted.
+  */
+ const fetchWithoutSsrfDispatcher: typeof fetch = async (input, init) => {
+   // eslint-disable-next-line no-restricted-syntax -- The `dispatcher` key is an undici extension absent from `RequestInit`
+@@ -18,7 +19,11 @@ const fetchWithoutSsrfDispatcher: typeof fetch = async (input, init) => {
+   return fetch(input, safeInit);
+ };
+ 
+-const providerFetch: typeof fetch = async (input, init) =>
+-  EnvSet.values.isCloud ? fetch(input, init) : fetchWithoutSsrfDispatcher(input, init);
++/**
++ * Keep oidc-provider's native fetch implementation whenever SSRF protection is enabled so future
++ * upstream fetch hardening is inherited automatically. Only override it for the self-hosted opt-out.
++ */
++export const getProviderFetchConfig = () =>
++  cond(!EnvSet.values.isOidcProviderSsrfProtectionEnabled && { fetch: fetchWithoutSsrfDispatcher });
+ 
+-export default providerFetch;
++export default fetchWithoutSsrfDispatcher;
+diff --git a/packages/core/src/oidc/init.ts b/packages/core/src/oidc/init.ts
+index 4f9a611a427a2bf638fbd8ba0ac8b4c8edd13285..15500de7948beba330e392569a3e36cbd7c7742a 100644
+--- a/packages/core/src/oidc/init.ts
++++ b/packages/core/src/oidc/init.ts
+@@ -62,7 +62,7 @@ import {
+   getExtraTokenClaimsForOrganizationApiResource,
+   getExtraTokenClaimsForTokenExchange,
+ } from './extra-token-claims.js';
+-import providerFetch from './fetch.js';
++import { getProviderFetchConfig } from './fetch.js';
+ import { registerGrants } from './grants/index.js';
+ import {
+   findResource,
+@@ -175,7 +175,7 @@ export default function initOidc(
+       introspectionSigningAlgValues: [...supportedSigningAlgs],
+     },
+     conformIdTokenClaims: false,
+-    fetch: providerFetch,
++    ...getProviderFetchConfig(),
+     features: {
+       userinfo: { enabled: true },
+       revocation: { enabled: true },
+diff --git a/packages/shared/src/node/env/GlobalValues.test.ts b/packages/shared/src/node/env/GlobalValues.test.ts
+index d87c17dedbb6ecb100acbdc1d32a1893deaee834..6d580ada07d5dd40f298223398860b31bf3aa42a 100644
+--- a/packages/shared/src/node/env/GlobalValues.test.ts
++++ b/packages/shared/src/node/env/GlobalValues.test.ts
+@@ -1,6 +1,50 @@
+-import { describe, expect, it } from 'vitest';
++import { afterEach, describe, expect, it, vi } from 'vitest';
+ 
+-import { parseNonNegativeIntegerEnv, parseTimeoutEnv } from './GlobalValues.js';
++import GlobalValues, { parseNonNegativeIntegerEnv, parseTimeoutEnv } from './GlobalValues.js';
++
++const createGlobalValues = () => {
++  vi.stubEnv('DB_URL', 'postgres://postgres:password@localhost:5432/logto');
++  return new GlobalValues();
++};
++
++const unsetEnvironmentVariable = (key: string) => {
++  vi.stubEnv(key, '');
++  Reflect.deleteProperty(process.env, key);
++};
++
++describe('OIDC provider SSRF protection', () => {
++  afterEach(() => {
++    vi.unstubAllEnvs();
++  });
++
++  it('is enabled by default in self-hosted deployments', () => {
++    unsetEnvironmentVariable('IS_CLOUD');
++    unsetEnvironmentVariable('OIDC_PROVIDER_SSRF_PROTECTION_DISABLED');
++
++    expect(createGlobalValues().isOidcProviderSsrfProtectionEnabled).toBe(true);
++  });
++
++  it('can be disabled in self-hosted deployments', () => {
++    unsetEnvironmentVariable('IS_CLOUD');
++    vi.stubEnv('OIDC_PROVIDER_SSRF_PROTECTION_DISABLED', 'true');
++
++    expect(createGlobalValues().isOidcProviderSsrfProtectionEnabled).toBe(false);
++  });
++
++  it.each(['', 'false', 'flase'])('stays enabled when the opt-out value is: %s', (value) => {
++    unsetEnvironmentVariable('IS_CLOUD');
++    vi.stubEnv('OIDC_PROVIDER_SSRF_PROTECTION_DISABLED', value);
++
++    expect(createGlobalValues().isOidcProviderSsrfProtectionEnabled).toBe(true);
++  });
++
++  it('stays enabled in Cloud when the environment variable is true', () => {
++    vi.stubEnv('IS_CLOUD', 'true');
++    vi.stubEnv('OIDC_PROVIDER_SSRF_PROTECTION_DISABLED', 'true');
++
++    expect(createGlobalValues().isOidcProviderSsrfProtectionEnabled).toBe(true);
++  });
++});
+ 
+ describe('parseTimeoutEnv', () => {
+   it('returns undefined for missing, blank, or invalid values', () => {
+diff --git a/packages/shared/src/node/env/GlobalValues.ts b/packages/shared/src/node/env/GlobalValues.ts
+index 16f325079347b58bd0056731a69e9ff01475c144..48dfe68ba239f472e959df2d86fb8a6c7fece4a7 100644
+--- a/packages/shared/src/node/env/GlobalValues.ts
++++ b/packages/shared/src/node/env/GlobalValues.ts
+@@ -149,6 +149,15 @@ export default class GlobalValues {
+   /** If the env explicitly indicates it's in the cloud environment. */
+   public readonly isCloud = yes(getEnv('IS_CLOUD'));
+ 
++  /**
++   * Whether oidc-provider protects outbound requests against SSRF.
++   *
++   * Protection is enabled by default and can only be disabled in self-hosted deployments. Features
++   * that resolve unregistered remote clients, such as CIMD, must only be enabled while this is true.
++   */
++  public readonly isOidcProviderSsrfProtectionEnabled =
++    this.isCloud || !yes(getEnv('OIDC_PROVIDER_SSRF_PROTECTION_DISABLED'));
++
+   /** Enables protected app local development without Cloud-only behavior. */
+   public readonly isProtectedAppLocalDevEnabled =
+     !this.isProduction && yes(getEnv('PROTECTED_APP_LOCAL_DEV'));

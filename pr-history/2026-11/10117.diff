@@ -1,0 +1,356 @@
+diff --git a/.changeset/mask-mfa-backup-codes-in-audit-logs.md b/.changeset/mask-mfa-backup-codes-in-audit-logs.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f730d9629e0b1635afc774bd5be82c1d5b92823e
+--- /dev/null
++++ b/.changeset/mask-mfa-backup-codes-in-audit-logs.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": patch
++---
++
++keep MFA backup codes out of audit logs
++
++Audit log entries no longer contain MFA backup codes in plain text. New entries leave them out or mask them when written. The logs API (`GET /api/logs`, `GET /api/logs/{id}`, and `GET /api/hooks/{id}/recent-logs`) also masks them, along with other sensitive fields, in entries saved before this change.
+diff --git a/packages/core/src/middleware/koa-audit-log.ts b/packages/core/src/middleware/koa-audit-log.ts
+index f317f7933e5136846cef9f0cf4a8483d72931a0a..05a53fd4afef0e6ba93b8476c96091ac7db74ad3 100644
+--- a/packages/core/src/middleware/koa-audit-log.ts
++++ b/packages/core/src/middleware/koa-audit-log.ts
+@@ -10,29 +10,12 @@ import RequestError from '#src/errors/RequestError/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import { getInjectedHeaderValues } from '#src/utils/injected-header-mapping.js';
+ import { sanitizeError } from '#src/utils/sanitize-error.js';
+-import {
+-  sanitizeSensitiveDataRecord,
+-  stripNullCharactersFromString,
+-} from '#src/utils/sensitive-data.js';
++import { sanitizeLogContextPayload } from '#src/utils/sensitive-data.js';
+ import { isRecord } from '#src/utils/type.js';
+ 
+ const removeUndefinedKeys = (object: Record<string, unknown>) =>
+   Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
+ 
+-/**
+- * Reapply reserved fields after canonicalizing catch-all keys, so inputs such as `\0key` cannot
+- * collide with the fields that define the log entry.
+- */
+-const sanitizeLogContextPayload = ({
+-  key,
+-  result,
+-  ...payload
+-}: LogContextPayload): LogContextPayload => ({
+-  ...sanitizeSensitiveDataRecord(payload),
+-  key: stripNullCharactersFromString(key),
+-  result,
+-});
+-
+ export class LogEntry {
+   payload: LogContextPayload;
+ 
+diff --git a/packages/core/src/queries/log.test.ts b/packages/core/src/queries/log.test.ts
+index 3b84c45799747c4d766c538589e320d94a1369c9..74341f630eb462cb0cf1601018b275682a1e15c5 100644
+--- a/packages/core/src/queries/log.test.ts
++++ b/packages/core/src/queries/log.test.ts
+@@ -11,7 +11,7 @@ const pool = createMockPool({
+ });
+ 
+ const { createLogQueries } = await import('./log.js');
+-const { countLogs, findLogs, deleteLogsInRange, getHookExecutionStatsByHookId } =
++const { countLogs, findLogs, findLogById, deleteLogsInRange, getHookExecutionStatsByHookId } =
+   createLogQueries(pool);
+ 
+ beforeEach(() => {
+@@ -69,6 +69,43 @@ describe('findLogs()', () => {
+   });
+ });
+ 
++describe('log reads', () => {
++  const storedLog = {
++    id: 'log-1',
++    key: 'Interaction.SignIn.Submit',
++    payload: {
++      key: 'Interaction.SignIn.Submit',
++      result: 'Success',
++      params: { password: 'plain-password' },
++      interaction: {
++        mfa: { backupCode: { type: 'BackupCode', codes: ['a1b2c3d4e5'] } },
++        verificationRecords: [{ id: 'verification-1', backupCodes: ['a1b2c3d4e5'] }],
++      },
++    },
++  };
++  const maskedPayload = {
++    key: 'Interaction.SignIn.Submit',
++    result: 'Success',
++    params: { password: '******' },
++    interaction: {
++      mfa: { backupCode: { type: 'BackupCode', codes: '******' } },
++      verificationRecords: [{ id: 'verification-1', backupCodes: '******' }],
++    },
++  };
++
++  it('masks stored secrets in findLogs()', async () => {
++    mockQuery.mockResolvedValueOnce(createMockQueryResult([storedLog] as never));
++
++    await expect(findLogs(20, 0, {})).resolves.toEqual([{ ...storedLog, payload: maskedPayload }]);
++  });
++
++  it('masks stored secrets in findLogById()', async () => {
++    mockQuery.mockResolvedValueOnce(createMockQueryResult([storedLog] as never));
++
++    await expect(findLogById('log-1')).resolves.toEqual({ ...storedLog, payload: maskedPayload });
++  });
++});
++
+ describe('countLogs()', () => {
+   it('caps the count filtered by a column', async () => {
+     mockQuery.mockImplementationOnce(async (query, values) => {
+diff --git a/packages/core/src/queries/log.ts b/packages/core/src/queries/log.ts
+index 59287b707847b5aa709affb1abc02141c952ac1f..b7251be07f1cc09ec366aebb4012bc6584097736 100644
+--- a/packages/core/src/queries/log.ts
++++ b/packages/core/src/queries/log.ts
+@@ -12,10 +12,17 @@ import { subDays } from 'date-fns';
+ 
+ import { buildFindEntityByIdWithPool } from '#src/database/find-entity-by-id.js';
+ import { buildInsertIntoWithPool } from '#src/database/insert-into.js';
++import { sanitizeLogContextPayload } from '#src/utils/sensitive-data.js';
+ import { conditionalSql, convertToIdentifiers } from '#src/utils/sql.js';
+ 
+ const { table, fields } = convertToIdentifiers(Logs);
+ 
++// Rows written before the current masking rules may still hold secrets, so mask on read as well.
++const sanitizeLog = (log: Log): Log => ({
++  ...log,
++  payload: sanitizeLogContextPayload(log.payload),
++});
++
+ type AllowedKeyPrefix = AuditLogPrefix | WebhookLogPrefix;
+ 
+ type LogCondition = {
+@@ -113,8 +120,8 @@ export const createLogQueries = (pool: CommonQueryMethods) => {
+     return { count: numericCount, isCapped: numericCount > LOGS_COUNT_CAP };
+   };
+ 
+-  const findLogs = async (limit: number, offset: number, logCondition: LogCondition) =>
+-    pool.any<Log>(sql`
++  const findLogs = async (limit: number, offset: number, logCondition: LogCondition) => {
++    const logs = await pool.any<Log>(sql`
+       select ${sql.join(Object.values(fields), sql`,`)}
+       from ${table}
+       ${buildLogConditionSql(logCondition)}
+@@ -123,7 +130,11 @@ export const createLogQueries = (pool: CommonQueryMethods) => {
+       offset ${offset}
+     `);
+ 
+-  const findLogById = buildFindEntityByIdWithPool(pool)(Logs);
++    return logs.map((log) => sanitizeLog(log));
++  };
++
++  const findRawLogById = buildFindEntityByIdWithPool(pool)(Logs);
++  const findLogById = async (id: string) => sanitizeLog(await findRawLogById(id));
+ 
+   const deleteLogsInRange = async (condition: {
+     endTime: number;
+diff --git a/packages/core/src/routes/experience/classes/mfa.test.ts b/packages/core/src/routes/experience/classes/mfa.test.ts
+index 6bf7f3c396b75b74001077e21d4b607fe1b39783..33a718e79db429524a7fb7b5bcb5d33807375b25 100644
+--- a/packages/core/src/routes/experience/classes/mfa.test.ts
++++ b/packages/core/src/routes/experience/classes/mfa.test.ts
+@@ -14,6 +14,7 @@ import {
+   type User,
+ } from '@logto/schemas';
+ 
++import { LogEntry } from '#src/middleware/koa-audit-log.js';
+ import type Libraries from '#src/tenants/Libraries.js';
+ import type Queries from '#src/tenants/Queries.js';
+ 
+@@ -21,6 +22,7 @@ import { type InteractionContext } from '../types.js';
+ 
+ import { type SignInExperienceValidator } from './libraries/sign-in-experience-validator.js';
+ import { Mfa, type MfaData } from './mfa.js';
++import { BackupCodeVerification } from './verifications/backup-code-verification.js';
+ import { EmailCodeVerification, PhoneCodeVerification } from './verifications/code-verification.js';
+ 
+ const { jest } = import.meta;
+@@ -1213,4 +1215,43 @@ describe('Email and Phone MFA explicit enrollment', () => {
+     });
+   });
+ });
++
++describe('Mfa.addBackupCodeByVerificationId', () => {
++  afterEach(() => {
++    jest.restoreAllMocks();
++  });
++
++  it('keeps the generated backup codes out of the audit log', async () => {
++    const record = BackupCodeVerification.create({} as Libraries, {} as Queries, 'user-id');
++    const codes = record.generate();
++    const { mfa } = createMfa({
++      mfaSettings: {
++        policy: MfaPolicy.PromptAtSignInAndSignUp,
++        factors: [MfaFactor.TOTP, MfaFactor.BackupCode],
++      },
++      mfaFactorsEnabledForBinding: [MfaFactor.TOTP, MfaFactor.BackupCode],
++      user: {
++        id: 'user-id',
++        logtoConfig: {},
++        mfaVerifications: [
++          {
++            type: MfaFactor.TOTP,
++            id: 'totp-id',
++            key: 'totp-secret',
++            createdAt: new Date(0).toISOString(),
++          },
++        ],
++      },
++      consumeForBindByType: (() => record) as unknown as InteractionContext['consumeForBindByType'],
++    });
++    mockSignInExperience(mfa);
++    const log = new LogEntry('Interaction.SignIn.BindMfa.BackupCode.Submit');
++
++    await mfa.addBackupCodeByVerificationId(record.id, log);
++
++    expect(log.payload.verification).toEqual(record.toSanitizedJson());
++    expect(log.payload.verification).not.toHaveProperty('backupCodes');
++    expect(mfa.data.backupCode).toEqual({ type: MfaFactor.BackupCode, codes });
++  });
++});
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/routes/experience/classes/mfa.ts b/packages/core/src/routes/experience/classes/mfa.ts
+index 0bef90f43019af3675764ede95cc2cde196972b7..3bc7dd1c945ae5459111f2c0ab85097938e16712 100644
+--- a/packages/core/src/routes/experience/classes/mfa.ts
++++ b/packages/core/src/routes/experience/classes/mfa.ts
+@@ -375,7 +375,7 @@ export class Mfa {
+     );
+ 
+     log?.append({
+-      verification: verificationRecord.toJson(),
++      verification: verificationRecord.toSanitizedJson(),
+     });
+ 
+     await this.checkMfaFactorsEnabledInSignInExperience([MfaFactor.BackupCode]);
+diff --git a/packages/core/src/routes/hooks.openapi.json b/packages/core/src/routes/hooks.openapi.json
+index 372c7f9f48d605a5ff59ddd14ccb661c8ae0ee56..ffeb3db637a253739746e02a4afec7673850c5c2 100644
+--- a/packages/core/src/routes/hooks.openapi.json
++++ b/packages/core/src/routes/hooks.openapi.json
+@@ -156,7 +156,7 @@
+             "description": "Returned when `start_time` or `end_time` is not a finite number, or when `start_time > end_time`."
+           },
+           "200": {
+-            "description": "A list of recent logs for the hook.",
++            "description": "A list of recent logs for the hook. Sensitive values in `payload` are masked the same way as in `GET /api/logs`.",
+             "headers": {
+               "Total-Number": {
+                 "description": "When `enableCap=false`: exact match count. When `enableCap=true`: either the exact count (≤ 10,000) or the saturation sentinel `10001`.",
+diff --git a/packages/core/src/routes/log.openapi.json b/packages/core/src/routes/log.openapi.json
+index 3ef08a0f1016c2cb238c42a81109915a7d5ecc01..4b7a51eee0535b94c574393945903cc6ca69bd5c 100644
+--- a/packages/core/src/routes/log.openapi.json
++++ b/packages/core/src/routes/log.openapi.json
+@@ -47,7 +47,7 @@
+             "description": "Returned when `start_time` or `end_time` is not a finite number, or when `start_time > end_time`."
+           },
+           "200": {
+-            "description": "An array of logs that match the given query.",
++            "description": "An array of logs that match the given query. Sensitive values in `payload`, such as secrets, tokens, passwords and MFA backup codes, are masked as `******`, and script or environment variable fields are left out.",
+             "headers": {
+               "Total-Number": {
+                 "description": "When `enableCap=false`: exact match count. When `enableCap=true`: either the exact count (≤ 10,000) or the saturation sentinel `10001`; inspect `Total-Number-Is-Capped` to distinguish.",
+@@ -128,7 +128,7 @@
+         "description": "Get log details by ID.",
+         "responses": {
+           "200": {
+-            "description": "Log details.",
++            "description": "Log details. Sensitive values in `payload` are masked the same way as in `GET /api/logs`.",
+             "content": {
+               "application/json": {
+                 "schema": {
+diff --git a/packages/core/src/utils/sensitive-data.test.ts b/packages/core/src/utils/sensitive-data.test.ts
+index 3cd68f56b42e73b8b21430c91bc3b60bf2e1ad41..77dc11c653e8bbc7ad8df072a92421ac14ac06f2 100644
+--- a/packages/core/src/utils/sensitive-data.test.ts
++++ b/packages/core/src/utils/sensitive-data.test.ts
+@@ -25,4 +25,20 @@ describe('sanitizeSensitiveDataRecord', () => {
+       note: 'safevalue',
+     });
+   });
++
++  it('masks MFA backup codes and keeps other codes readable', () => {
++    expect(
++      sanitizeSensitiveDataRecord({
++        verification: { type: 'BackupCode', backupCodes: ['a1b2c3d4e5'] },
++        bindMfa: { type: 'BackupCode', codes: ['a1b2c3d4e5'] },
++        customData: { codes: ['promo-1'] },
++        error: { code: 'session.mfa.invalid_backup_code' },
++      })
++    ).toEqual({
++      verification: { type: 'BackupCode', backupCodes: '******' },
++      bindMfa: { type: 'BackupCode', codes: '******' },
++      customData: { codes: ['promo-1'] },
++      error: { code: 'session.mfa.invalid_backup_code' },
++    });
++  });
+ });
+diff --git a/packages/core/src/utils/sensitive-data.ts b/packages/core/src/utils/sensitive-data.ts
+index 52c6e29c9d993c991dd51959f299b0964b1644bc..22a358dfcc87bdba6a2107e598983c633da654f5 100644
+--- a/packages/core/src/utils/sensitive-data.ts
++++ b/packages/core/src/utils/sensitive-data.ts
+@@ -1,10 +1,12 @@
++import { MfaFactor, type LogContextPayload } from '@logto/schemas';
++
+ import { isArray, isRecord } from '#src/utils/type.js';
+ 
+ const sensitiveDataMask = '******';
+ 
+ const nullCharacter = String.fromCodePoint(0);
+ const safeSensitiveDataKeys = new Set(['passwordverified', 'haspassword']);
+-const exactSensitiveDataKeys = new Set(['authorization', 'xfunctionskey', 'token']);
++const exactSensitiveDataKeys = new Set(['authorization', 'xfunctionskey', 'token', 'backupcodes']);
+ const sensitiveDataKeyFragments = [
+   'secret',
+   'password',
+@@ -15,7 +17,7 @@ const sensitiveDataKeyFragments = [
+ ];
+ 
+ /** PostgreSQL rejects U+0000 anywhere in `jsonb`, including object keys. */
+-export const stripNullCharactersFromString = (value: string): string =>
++const stripNullCharactersFromString = (value: string): string =>
+   value.includes(nullCharacter) ? value.replaceAll(nullCharacter, '') : value;
+ 
+ const normalizeSensitiveDataKey = (key: string) =>
+@@ -50,6 +52,13 @@ const isSensitiveDataKey = (key: string, value: unknown) => {
+   );
+ };
+ 
++/**
++ * Logto stores every backup code list next to `type: 'BackupCode'`. Other `codes` keys, such as
++ * ones in custom data or identity provider profiles, stay readable.
++ */
++const isBackupCodeList = (key: string, record: Record<string, unknown>) =>
++  normalizeSensitiveDataKey(key) === 'codes' && record.type === MfaFactor.BackupCode;
++
+ export const sanitizeSensitiveDataRecord = (
+   value: Record<string, unknown>
+ ): Record<string, unknown> =>
+@@ -64,7 +73,7 @@ export const sanitizeSensitiveDataRecord = (
+       return [
+         [
+           sanitizedKey,
+-          isSensitiveDataKey(sanitizedKey, element)
++          isSensitiveDataKey(sanitizedKey, element) || isBackupCodeList(sanitizedKey, value)
+             ? sensitiveDataMask
+             : sanitizeSensitiveData(element),
+         ],
+@@ -87,3 +96,17 @@ const sanitizeSensitiveData = (value: unknown): unknown => {
+ 
+   return value;
+ };
++
++/**
++ * Reapply reserved fields after canonicalizing catch-all keys, so inputs such as `\0key` cannot
++ * collide with the fields that define the log entry.
++ */
++export const sanitizeLogContextPayload = ({
++  key,
++  result,
++  ...payload
++}: LogContextPayload): LogContextPayload => ({
++  ...sanitizeSensitiveDataRecord(payload),
++  key: stripNullCharactersFromString(key),
++  result,
++});

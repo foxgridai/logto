@@ -1,0 +1,340 @@
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index facdd473ae901f508aba1d2574fb8e6717d87b21..6050e31e7fec4853bb7a44a5796479127f5922d0 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -513,6 +513,41 @@
+           }
+         }
+       }
++    },
++    "/api/my-account/mfa-verifications/backup-code/verify": {
++      "post": {
++        "operationId": "VerifyBackupCodeMfa",
++        "summary": "Verify backup code MFA",
++        "tags": ["Dev feature"],
++        "description": "Verify a backup code using the user's existing backup code MFA factor. This endpoint is used to authenticate the user with their backup codes. Once used, the backup code cannot be used again.",
++        "requestBody": {
++          "content": {
++            "application/json": {
++              "schema": {
++                "properties": {
++                  "code": {
++                    "description": "The 10-digit backup code (hex characters a-f and 0-9)."
++                  }
++                }
++              }
++            }
++          }
++        },
++        "responses": {
++          "204": {
++            "description": "The backup code was verified successfully and marked as used."
++          },
++          "400": {
++            "description": "The request body is invalid."
++          },
++          "401": {
++            "description": "Permission denied, insufficient scope or MFA field not enabled."
++          },
++          "422": {
++            "description": "The backup code is invalid, already used, or the user does not have backup codes configured."
++          }
++        }
++      }
+     }
+   }
+ }
+diff --git a/packages/core/src/routes/account/mfa-verifications.ts b/packages/core/src/routes/account/mfa-verifications.ts
+index 88cd840a977ca3be576b7cdf51373941132708b7..6d87a3335b248b578596b957f1af1097c2b75e9c 100644
+--- a/packages/core/src/routes/account/mfa-verifications.ts
++++ b/packages/core/src/routes/account/mfa-verifications.ts
+@@ -441,6 +441,88 @@ export default function mfaVerificationsRoutes<T extends UserRouter>(
+         return next();
+       }
+     );
++
++    router.post(
++      `${accountApiPrefix}/mfa-verifications/backup-code/verify`,
++      koaGuard({
++        body: z.object({
++          code: z.string().regex(/^[\da-f]{10}$/i),
++        }),
++        status: [204, 400, 401, 422],
++      }),
++      async (ctx, next) => {
++        const { id: userId, scopes } = ctx.auth;
++        const { code } = ctx.guard.body;
++        const { fields } = ctx.accountCenter;
++
++        assertThat(
++          fields.mfa === AccountCenterControlValue.Edit ||
++            fields.mfa === AccountCenterControlValue.ReadOnly,
++          'account_center.field_not_enabled'
++        );
++
++        assertThat(
++          scopes.has(UserScope.Identities),
++          new RequestError({ code: 'auth.unauthorized', status: 401 })
++        );
++
++        // Check sign in experience, if backup code factor is enabled
++        const { mfa } = await findDefaultSignInExperience();
++        assertThat(
++          mfa.factors.includes(MfaFactor.BackupCode),
++          'session.mfa.mfa_factor_not_enabled'
++        );
++
++        const user = await findUserById(userId);
++        const backupCodeVerification = user.mfaVerifications.find(
++          (verification) => verification.type === MfaFactor.BackupCode
++        );
++
++        assertThat(
++          backupCodeVerification,
++          new RequestError({ code: 'session.mfa.mfa_factor_not_enabled', status: 422 })
++        );
++
++        // Check if the backup code exists and has not been used
++        const validCode = backupCodeVerification.codes.find(
++          (backupCode) => backupCode.code === code && !backupCode.usedAt
++        );
++
++        assertThat(
++          validCode,
++          new RequestError({ code: 'session.mfa.invalid_backup_code', status: 422 })
++        );
++
++        // Mark the backup code as used
++        const updatedUser = await updateUserById(userId, {
++          mfaVerifications: user.mfaVerifications.map((mfa) => {
++            if (mfa.id !== backupCodeVerification.id || mfa.type !== MfaFactor.BackupCode) {
++              return mfa;
++            }
++
++            return {
++              ...mfa,
++              codes: mfa.codes.map((backupCode) => {
++                if (backupCode.code !== code) {
++                  return backupCode;
++                }
++
++                return {
++                  ...backupCode,
++                  usedAt: new Date().toISOString(),
++                };
++              }),
++            };
++          }),
++        });
++
++        ctx.appendDataHookContext('User.Data.Updated', { user: updatedUser });
++
++        ctx.status = 204;
++
++        return next();
++      }
++    );
+   }
+ }
+ /* eslint-enable max-lines */
+diff --git a/packages/integration-tests/src/api/my-account.ts b/packages/integration-tests/src/api/my-account.ts
+index 18d817f78d1d07697431f294a13816079144c984..030443c194a6a18d426cecc9d9765b7a4b303e9b 100644
+--- a/packages/integration-tests/src/api/my-account.ts
++++ b/packages/integration-tests/src/api/my-account.ts
+@@ -127,3 +127,8 @@ export const verifyTotpMfa = async (api: KyInstance, code: string) =>
+   api.post('api/my-account/mfa-verifications/totp/verify', {
+     json: { code },
+   });
++
++export const verifyBackupCodeMfa = async (api: KyInstance, code: string) =>
++  api.post('api/my-account/mfa-verifications/backup-code/verify', {
++    json: { code },
++  });
+diff --git a/packages/integration-tests/src/tests/api/account/mfa-verification.test.ts b/packages/integration-tests/src/tests/api/account/mfa-verification.test.ts
+index 069ae4f61d4be79f89da7772903689e36a2978b9..7bf402bc989bc6370e543c060ef57d8cc81ec16c 100644
+--- a/packages/integration-tests/src/tests/api/account/mfa-verification.test.ts
++++ b/packages/integration-tests/src/tests/api/account/mfa-verification.test.ts
+@@ -3,7 +3,13 @@ import { MfaFactor } from '@logto/schemas';
+ import { authenticator } from 'otplib';
+ 
+ import { enableAllAccountCenterFields } from '#src/api/account-center.js';
+-import { addMfaVerification, generateTotpSecret, verifyTotpMfa } from '#src/api/my-account.js';
++import {
++  addMfaVerification,
++  generateBackupCodes,
++  generateTotpSecret,
++  verifyBackupCodeMfa,
++  verifyTotpMfa,
++} from '#src/api/my-account.js';
+ import { createVerificationRecordByPassword } from '#src/api/verification-record.js';
+ import { expectRejects } from '#src/helpers/index.js';
+ import {
+@@ -13,7 +19,7 @@ import {
+ } from '#src/helpers/profile.js';
+ import {
+   enableAllPasswordSignInMethods,
+-  enableUserControlledMfaWithTotpAndWebAuthn,
++  enableAllUserControlledMfaFactors,
+   resetMfaSettings,
+ } from '#src/helpers/sign-in-experience.js';
+ import { devFeatureTest } from '#src/utils.js';
+@@ -22,7 +28,7 @@ describe('my-account (mfa verification)', () => {
+   beforeAll(async () => {
+     await enableAllPasswordSignInMethods();
+     await enableAllAccountCenterFields();
+-    await enableUserControlledMfaWithTotpAndWebAuthn();
++    await enableAllUserControlledMfaFactors();
+   });
+ 
+   afterAll(async () => {
+@@ -108,4 +114,150 @@ describe('my-account (mfa verification)', () => {
+       await deleteDefaultTenantUser(user.id);
+     });
+   });
++
++  devFeatureTest.describe('POST /my-account/mfa-verifications/backup-code/verify', () => {
++    devFeatureTest.it('should verify backup code successfully', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Profile, UserScope.Identities],
++      });
++
++      const verificationRecordId = await createVerificationRecordByPassword(api, password);
++
++      // First add TOTP MFA (backup codes cannot be the only MFA factor)
++      const { secret } = await generateTotpSecret(api);
++      await addMfaVerification(api, verificationRecordId, {
++        type: MfaFactor.TOTP,
++        secret,
++      });
++
++      // Generate and add backup codes
++      const { codes } = await generateBackupCodes(api);
++      await addMfaVerification(api, verificationRecordId, {
++        type: MfaFactor.BackupCode,
++        codes,
++      });
++
++      // Verify with first backup code should succeed
++      const response = await verifyBackupCodeMfa(api, codes[0]!);
++      expect(response.status).toBe(204);
++
++      // Verify the same code again should fail (already used)
++      await expectRejects(verifyBackupCodeMfa(api, codes[0]!), {
++        code: 'session.mfa.invalid_backup_code',
++        status: 422,
++      });
++
++      // Verify with second backup code should succeed
++      const response2 = await verifyBackupCodeMfa(api, codes[1]!);
++      expect(response2.status).toBe(204);
++
++      await deleteDefaultTenantUser(user.id);
++    });
++
++    devFeatureTest.it('should fail with invalid backup code format', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Profile, UserScope.Identities],
++      });
++
++      const verificationRecordId = await createVerificationRecordByPassword(api, password);
++
++      // First add TOTP MFA
++      const { secret } = await generateTotpSecret(api);
++      await addMfaVerification(api, verificationRecordId, {
++        type: MfaFactor.TOTP,
++        secret,
++      });
++
++      // Add backup codes
++      const { codes } = await generateBackupCodes(api);
++      await addMfaVerification(api, verificationRecordId, {
++        type: MfaFactor.BackupCode,
++        codes,
++      });
++
++      // Try with invalid format (should be 10 hex characters)
++      await expectRejects(verifyBackupCodeMfa(api, '123456'), {
++        code: 'guard.invalid_input',
++        status: 400,
++      });
++
++      // Try with valid format but non-existent code
++      await expectRejects(verifyBackupCodeMfa(api, '1234567890'), {
++        code: 'session.mfa.invalid_backup_code',
++        status: 422,
++      });
++
++      await deleteDefaultTenantUser(user.id);
++    });
++
++    devFeatureTest.it('should fail when user has no backup codes', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Profile, UserScope.Identities],
++      });
++
++      // Try to verify backup code without having backup codes configured (use valid format)
++      await expectRejects(verifyBackupCodeMfa(api, '1234567890'), {
++        code: 'session.mfa.mfa_factor_not_enabled',
++        status: 422,
++      });
++
++      await deleteDefaultTenantUser(user.id);
++    });
++
++    devFeatureTest.it('should fail without required scope', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Profile], // Missing UserScope.Identities
++      });
++
++      await expectRejects(verifyBackupCodeMfa(api, '1234567890'), {
++        code: 'auth.unauthorized',
++        status: 401,
++      });
++
++      await deleteDefaultTenantUser(user.id);
++    });
++
++    devFeatureTest.it('should fail when trying to reuse already used backup codes', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Profile, UserScope.Identities],
++      });
++
++      const verificationRecordId = await createVerificationRecordByPassword(api, password);
++
++      // First add TOTP MFA
++      const { secret } = await generateTotpSecret(api);
++      await addMfaVerification(api, verificationRecordId, {
++        type: MfaFactor.TOTP,
++        secret,
++      });
++
++      // Generate and add backup codes
++      const { codes } = await generateBackupCodes(api);
++      await addMfaVerification(api, verificationRecordId, {
++        type: MfaFactor.BackupCode,
++        codes,
++      });
++
++      // Use first two backup codes for testing
++      const testCodes = codes.slice(0, 2);
++      for (const code of testCodes) {
++        // eslint-disable-next-line no-await-in-loop -- We need to use codes sequentially to avoid race conditions
++        const response = await verifyBackupCodeMfa(api, code);
++        expect(response.status).toBe(204);
++      }
++
++      // Try to use any code after it's been used
++      await expectRejects(verifyBackupCodeMfa(api, testCodes[0]!), {
++        code: 'session.mfa.invalid_backup_code',
++        status: 422,
++      });
++
++      await deleteDefaultTenantUser(user.id);
++    });
++  });
+ });

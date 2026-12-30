@@ -1,0 +1,3449 @@
+diff --git a/packages/core/src/libraries/session/consent.test.ts b/packages/core/src/libraries/session/consent.test.ts
+index 05befab387b1c538b3ad2d7fd0d5fc2bfb6d416a..5dbe3744ba29a9a6b1e5d7e7ef8de80fb74a4587 100644
+--- a/packages/core/src/libraries/session/consent.test.ts
++++ b/packages/core/src/libraries/session/consent.test.ts
+@@ -5,6 +5,7 @@ import { type Provider } from 'oidc-provider';
+ import { mockUser } from '#src/__mocks__/user.js';
+ import { markAppLevelAccessControlChecked } from '#src/oidc/application-access-control.js';
+ import type Queries from '#src/tenants/Queries.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
+ import { mockEnvSet } from '#src/test-utils/env-set.js';
+ import { GrantMock, createMockProvider } from '#src/test-utils/oidc-provider.js';
+ import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
+@@ -26,6 +27,8 @@ class Grant extends GrantMock {
+ 
+   accountId?: string;
+ 
++  rejected?: { resources?: Record<string, string> };
++
+   constructor() {
+     super();
+     this.id = generateStandardId();
+@@ -68,6 +71,9 @@ type Interaction = Awaited<ReturnType<Provider['interactionDetails']>>;
+ describe('consent', () => {
+   afterEach(() => {
+     jest.clearAllMocks();
++    resetDevFeaturesEnabled();
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- reset the shared Grant mock
++    existGrant.rejected = undefined;
+   });
+ 
+   const baseInteractionDetails = {
+@@ -220,4 +226,49 @@ describe('consent', () => {
+     );
+     expect(grantAddResourceScope).toHaveBeenCalledWith('resource2', 'resource2_scope1');
+   });
++
++  describe('legacy Grant.rejected self-healing', () => {
++    const interactionDetails = {
++      ...baseInteractionDetails,
++      grantId: 'exists',
++    } as unknown as Interaction;
++
++    const consentWithRejectedGrant = async () => {
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- seed the shared Grant mock
++      existGrant.rejected = { resources: { resource1: 'read write' } };
++      const rejectedAtSave: unknown[] = [];
++      grantSave.mockImplementationOnce(async (id) => {
++        // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- capture state at save time
++        rejectedAtSave.push(structuredClone(existGrant.rejected));
++        return id;
++      });
++
++      await consent({
++        ctx: context,
++        provider: createMockProvider(jest.fn().mockResolvedValue(interactionDetails), Grant),
++        envSet: mockEnvSet,
++        queries,
++        interactionDetails,
++        resourceScopesToGrant: { resource1: ['read'] },
++      });
++
++      return rejectedAtSave[0];
++    };
++
++    it('clears granted scopes from Grant.rejected before saving', async () => {
++      setDevFeaturesEnabled(true);
++
++      await expect(consentWithRejectedGrant()).resolves.toEqual({
++        resources: { resource1: 'write' },
++      });
++    });
++
++    it('keeps Grant.rejected untouched when dev features are disabled', async () => {
++      setDevFeaturesEnabled(false);
++
++      await expect(consentWithRejectedGrant()).resolves.toEqual({
++        resources: { resource1: 'read write' },
++      });
++    });
++  });
+ });
+diff --git a/packages/core/src/libraries/session/consent.ts b/packages/core/src/libraries/session/consent.ts
+index 5218c7ff8685cfabd6fb8cbf5a1a1e362044fdea..335d20511d140f13e9493039b9a2bb69da82b64d 100644
+--- a/packages/core/src/libraries/session/consent.ts
++++ b/packages/core/src/libraries/session/consent.ts
+@@ -5,9 +5,10 @@ import type { PromptDetail, Provider } from 'oidc-provider';
+ import { errors } from 'oidc-provider';
+ import { z } from 'zod';
+ 
+-import { type EnvSet } from '#src/env-set/index.js';
++import { EnvSet } from '#src/env-set/index.js';
+ import { markAppLevelAccessControlChecked } from '#src/oidc/application-access-control.js';
+ import { shouldTreatAsCimdClient } from '#src/oidc/cimd/index.js';
++import { clearLegacyRejectedScopesFromGrant } from '#src/oidc/legacy-grant-rejection.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+@@ -121,6 +122,23 @@ const saveInteractionLastSubmissionToSession = async (
+   }
+ };
+ 
++/**
++ * A pre-launch consent may have rejected scopes the user grants now, and `Grant.rejected` would
++ * keep subtracting them from tokens. Registered clients only: a CIMD grant serves one
++ * authorization, so its rejections never outlive it. Remove with
++ * `#src/oidc/legacy-grant-rejection.js`.
++ */
++const clearLegacyRejection = (
++  grant: InstanceType<Provider['Grant']>,
++  resourceScopesToGrant: Record<string, string[]>,
++  { registeredClientId }: ClientIdentifiers
++) => {
++  // DEV: Incremental organization consent
++  if (EnvSet.values.isDevFeaturesEnabled && registeredClientId) {
++    clearLegacyRejectedScopesFromGrant(grant, resourceScopesToGrant);
++  }
++};
++
+ export const consent = async ({
+   ctx,
+   provider,
+@@ -199,6 +217,8 @@ export const consent = async ({
+     grant.rejectResourceScope(indicator, scope.join(' '));
+   }
+ 
++  clearLegacyRejection(grant, resourceScopesToGrant, { registeredClientId });
++
+   const finalGrantId = await grant.save();
+ 
+   if (!existingGrant) {
+diff --git a/packages/core/src/oidc/init.token-isolation.test.ts b/packages/core/src/oidc/init.token-isolation.test.ts
+index 3fc5bd8c06f9470464d75719bb798f111551b9a6..7e28f566ab721940ae42085b9373c59752991c96 100644
+--- a/packages/core/src/oidc/init.token-isolation.test.ts
++++ b/packages/core/src/oidc/init.token-isolation.test.ts
+@@ -37,6 +37,17 @@ const setupEmptyOrgConsent = () => {
+   return { resolve, findConsent };
+ };
+ 
++const setupRegistered = () => {
++  setDevFeaturesEnabled(true);
++  const mocks = createIsolatedTenant({ isThirdParty: true });
++  const provider = createProvider(mocks.tenant);
++  const resolve = async (
++    options: Omit<ContextOptions, 'clientId'>,
++    resourceIndicator = indicator
++  ) => resolveScope(provider, { clientId: registeredClientId, ...options }, resourceIndicator);
++  return { ...mocks, provider, resolve };
++};
++
+ describe('getResourceServerInfo token-route context isolation', () => {
+   afterEach(() => {
+     resetDevFeaturesEnabled();
+@@ -126,6 +137,8 @@ describe('getResourceServerInfo token-route context isolation', () => {
+     );
+ 
+     it('computes consent-stage per-context union without cross-multiplying (with and without organization_id)', async () => {
++      // Registered apps keep the role-trimmed consent-stage candidates only with dev features off.
++      setDevFeaturesEnabled(isCimd);
+       const { resolve, findUserScopesForResourceIndicator, getUserResourceScopes } = setup();
+ 
+       // `global:only` and `org:only` are excluded (no cross-multiplication).
+@@ -147,6 +160,7 @@ describe('getResourceServerInfo token-route context isolation', () => {
+     });
+ 
+     it('narrows org roles to consented orgs on post-consent resume and repeat org-scoped auth (registered only)', async () => {
++      setDevFeaturesEnabled(isCimd);
+       const { provider, resolve, findOrganizationIds, getUserResourceScopes } = setup();
+       findOrganizationIds.mockResolvedValue([organizationId]);
+       const mockGrantScope = (scope: string) =>
+@@ -190,6 +204,8 @@ describe('getResourceServerInfo token-route context isolation', () => {
+     });
+ 
+     it('skips org API scopes and Grant lookups on consent routes without UserScope.Organizations', async () => {
++      // Registered apps keep the role-trimmed consent-stage candidates only with dev features off.
++      setDevFeaturesEnabled(isCimd);
+       const { provider, resolve, findOrganizationIds, getUserResourceScopes } = setup();
+       findOrganizationIds.mockResolvedValue([organizationId]);
+       const grantFindSpy = jest.spyOn(provider.Grant, 'find');
+@@ -265,23 +281,107 @@ describe('getResourceServerInfo token-route context isolation', () => {
+     expect(findConsent).not.toHaveBeenCalled();
+   });
+ 
+-  describe('per-organization consented resource scopes', () => {
+-    it('narrows token-route org API scopes via findConsent', async () => {
++  describe('untrimmed consent-stage organization candidates (registered third-party app)', () => {
++    it.each([...consentAuthorizationRoutes])(
++      'offers every app-enabled personal and org API scope without live roles on %s',
++      async (route) => {
++        const {
++          provider,
++          resolve,
++          findUserScopesForResourceIndicator,
++          getUserResourceScopes,
++          findOrganizationIds,
++        } = setupRegistered();
++        const grantFindSpy = jest.spyOn(provider.Grant, 'find');
++
++        // `org:only` is personal config without a global role and `global:only` is org config
++        // without an org role; both are offered because candidates follow the app configuration.
++        const scopes = await Promise.all(
++          [undefined, organizationId].map(async (organizationIdOption) =>
++            resolve({
++              route,
++              scope: orgAuthScope,
++              organizationId: organizationIdOption,
++              hasConsentResult: true,
++              sessionGrantId: 'grant_1',
++            })
++          )
++        );
++        expect(scopes).toEqual([
++          'global:billing org:only org:doc org:doc_b global:only',
++          'global:billing org:only org:doc org:doc_b global:only',
++        ]);
++
++        expect(findUserScopesForResourceIndicator).not.toHaveBeenCalled();
++        expect(getUserResourceScopes).not.toHaveBeenCalled();
++        expect(findOrganizationIds).not.toHaveBeenCalled();
++        expect(grantFindSpy).not.toHaveBeenCalled();
++      }
++    );
++
++    it('offers only app-enabled personal scopes when UserScope.Organizations is missing, even with organization_id', async () => {
++      const {
++        resolve,
++        findUserScopesForResourceIndicator,
++        getApplicationUserConsentOrganizationResourceScopes,
++      } = setupRegistered();
++
++      expect(await resolve({ route: 'authorization', scope: 'openid profile' })).toBe(
++        'global:billing org:only'
++      );
++      expect(
++        await resolve({ route: 'authorization', scope: 'openid profile', organizationId })
++      ).toBe('global:billing org:only');
++      expect(
++        await resolve(
++          { route: 'authorization', scope: 'openid profile', organizationId },
++          ReservedResource.Organization
++        )
++      ).toBe('');
++      expect(findUserScopesForResourceIndicator).not.toHaveBeenCalled();
++      expect(getApplicationUserConsentOrganizationResourceScopes).not.toHaveBeenCalled();
++    });
++
++    it('offers app-enabled organization scopes for ReservedResource.Organization without listing all tenant scopes', async () => {
++      const { resolve, findAllOrgScopes } = setupRegistered();
++
++      expect(
++        await resolve({ route: 'resume', scope: orgAuthScope }, ReservedResource.Organization)
++      ).toBe('invite:member');
++      expect(findAllOrgScopes).not.toHaveBeenCalled();
++    });
++
++    it('keeps token routes isolated and trimmed by live organization roles', async () => {
++      const { resolve, getUserResourceScopes } = setupRegistered();
++
++      expect(await resolve({ route: 'token', organizationId, scope: orgAuthScope })).toBe(
++        'org:doc'
++      );
++      expect(getUserResourceScopes).toHaveBeenCalledWith(accountId, indicator, organizationId);
++    });
++
++    it('keeps CIMD consent-stage candidates trimmed by live organization roles', async () => {
+       setDevFeaturesEnabled(true);
+-      const { resolve, findConsent } = setupEmptyOrgConsent();
++      const { tenant, getUserResourceScopes } = createIsolatedTenant({ isThirdParty: true });
+ 
+-      expect(await resolve({ route: 'token', organizationId })).toBe('');
+-      expect(findConsent).toHaveBeenCalledWith(registeredClientId, accountId, organizationId);
++      expect(
++        await resolveScope(createProvider(tenant, true), {
++          clientId: cimdClientId,
++          route: 'authorization',
++          scope: orgAuthScope,
++        })
++      ).toBe('global:billing org:doc org:doc_b');
++      expect(getUserResourceScopes).toHaveBeenCalledWith(accountId, indicator, undefined);
+     });
++  });
+ 
+-    it('does not query per-org consent on consent-stage routes', async () => {
++  describe('per-organization consented resource scopes', () => {
++    it('narrows token-route org API scopes via findConsent', async () => {
+       setDevFeaturesEnabled(true);
+       const { resolve, findConsent } = setupEmptyOrgConsent();
+ 
+-      expect(await resolve({ route: 'authorization', organizationId, scope: orgAuthScope })).toBe(
+-        'global:billing org:doc'
+-      );
+-      expect(findConsent).not.toHaveBeenCalled();
++      expect(await resolve({ route: 'token', organizationId })).toBe('');
++      expect(findConsent).toHaveBeenCalledWith(registeredClientId, accountId, organizationId);
+     });
+ 
+     it('skips per-org consent enforcement when dev features are disabled', async () => {
+diff --git a/packages/core/src/oidc/init.ts b/packages/core/src/oidc/init.ts
+index 2bc145a0a1a9d78f05b2b411614729b92b42c5d5..04e0924c68942aec25fcae75e7d899d1b411f160 100644
+--- a/packages/core/src/oidc/init.ts
++++ b/packages/core/src/oidc/init.ts
+@@ -217,12 +217,44 @@ export default function initOidc(
+     return Boolean(grant?.getOIDCScope().split(' ').includes(UserScope.Organizations));
+   };
+ 
++  /**
++   * The API scopes a registered third-party app enables for user consent on `indicator`: its
++   * personal configuration, plus its organization configuration when the request asks for
++   * `UserScope.Organizations`. Live roles are not read; token issuance trims by them.
++   */
++  const findEnabledConsentApiScopes = async (
++    clientId: string,
++    indicator: string,
++    includeOrganizationScopes: boolean
++  ) => {
++    const {
++      getApplicationUserConsentResourceScopes,
++      getApplicationUserConsentOrganizationResourceScopes,
++    } = libraries.applications;
++    const [personalResources, organizationResources] = await Promise.all([
++      getApplicationUserConsentResourceScopes(clientId),
++      includeOrganizationScopes
++        ? getApplicationUserConsentOrganizationResourceScopes(clientId)
++        : [],
++    ]);
++    const findScopes = (resources: typeof personalResources) =>
++      resources.find(({ resource }) => resource.indicator === indicator)?.scopes ?? [];
++
++    return deduplicateByKey(
++      [...findScopes(personalResources), ...findScopes(organizationResources)],
++      'id'
++    );
++  };
++
+   /**
+    * Resolve consent/authorization-stage API scopes for third-party and CIMD clients.
+-   * Returns only personal scopes when `requestsOrganizationsScope` is false; otherwise unions
+-   * `(globalRoles ∩ personalConfig)` with `(orgRoles(targetOrganizations) ∩ orgConfig)`,
+-   * narrowing registered apps to consented organizations on post-consent resume or repeat auth
+-   * whose Grant already holds `UserScope.Organizations`.
++   *
++   * With dev features on, registered third-party apps offer every scope they enable (see
++   * {@link findEnabledConsentApiScopes}). Otherwise this returns only personal scopes when
++   * `requestsOrganizationsScope` is false, and else unions `(globalRoles ∩ personalConfig)` with
++   * `(orgRoles(targetOrganizations) ∩ orgConfig)`, narrowing registered apps to consented
++   * organizations on post-consent resume or repeat auth whose Grant already holds
++   * `UserScope.Organizations`.
+    */
+   const findConsentStageApiScopes = async ({
+     clientId,
+@@ -247,6 +279,14 @@ export default function initOidc(
+       return [];
+     }
+ 
++    // Registered third-party apps offer every API scope they enable, regardless of live roles, so a
++    // scope the user gains a role for later is already consented and an organization-only approval
++    // never stands in for a personal one.
++    // DEV: Incremental organization consent
++    if (EnvSet.values.isDevFeaturesEnabled && !treatAsCimdClient) {
++      return findEnabledConsentApiScopes(clientId, indicator, requestsOrganizationsScope);
++    }
++
+     if (!requestsOrganizationsScope) {
+       return findPersonalApiScopes(clientId, userId, indicator);
+     }
+@@ -271,6 +311,50 @@ export default function initOidc(
+ 
+     return deduplicateByKey([...personalScopes, ...organizationScopes], 'id');
+   };
++  /**
++   * Resolve consent/authorization-stage scopes of reserved resources (such as
++   * `ReservedResource.Organization`) for third-party and CIMD clients.
++   */
++  const findConsentStageReservedScopes = async ({
++    clientId,
++    userId,
++    indicator,
++    organizationId,
++    treatAsCimdClient,
++    requestsOrganizationsScope,
++  }: {
++    clientId: string;
++    userId: string | undefined;
++    indicator: string;
++    organizationId: string | undefined;
++    treatAsCimdClient: boolean;
++    requestsOrganizationsScope: boolean;
++  }): Promise<ReadonlyArray<{ name: string }>> => {
++    // Offer the org scopes the app enables, and none when the request lacks
++    // `UserScope.Organizations` (`organization_id` alone only brands the sign-in), matching what
++    // the incremental consent submission grants.
++    // DEV: Incremental organization consent
++    if (EnvSet.values.isDevFeaturesEnabled && !treatAsCimdClient) {
++      return requestsOrganizationsScope
++        ? libraries.applications.getApplicationUserConsentOrganizationScopes(clientId)
++        : [];
++    }
++
++    const scopes = await findResourceScopes({
++      queries,
++      libraries,
++      indicator,
++      findFromOrganizations: true,
++      organizationId,
++      applicationId: clientId,
++      userId,
++    });
++
++    return treatAsCimdClient
++      ? filterResourceScopesForTheCimdClient(queries, indicator, scopes)
++      : filterResourceScopesForTheThirdPartyApplication(libraries, clientId, indicator, scopes);
++  };
++
+   const getResourceServerInfoCore = async ({
+     indicator,
+     clientId,
+@@ -348,29 +432,19 @@ export default function initOidc(
+         };
+       }
+ 
+-      // Preserve `ReservedResource.Organization` resolution on consent/authorization routes.
+-      const scopes = await findResourceScopes({
+-        queries,
+-        libraries,
++      const reservedScopes = await findConsentStageReservedScopes({
++        clientId,
++        userId,
+         indicator,
+-        findFromOrganizations: true,
+         organizationId,
+-        applicationId: clientId,
+-        userId,
++        treatAsCimdClient,
++        requestsOrganizationsScope,
+       });
+-      const filteredScopes = treatAsCimdClient
+-        ? await filterResourceScopesForTheCimdClient(queries, indicator, scopes)
+-        : await filterResourceScopesForTheThirdPartyApplication(
+-            libraries,
+-            clientId,
+-            indicator,
+-            scopes
+-          );
+ 
+       return {
+         ...getSharedResourceServerData(envSet),
+         accessTokenTTL,
+-        scope: filteredScopes.map(({ name }) => name).join(' '),
++        scope: reservedScopes.map(({ name }) => name).join(' '),
+       };
+     }
+ 
+@@ -519,7 +593,7 @@ export default function initOidc(
+     interactions: {
+       // Evaluate `acr_values` and `max_age` strictly and route step-up prompts; without the policy
+       // the provider ignores `acr_values`, which OIDC treats as voluntary.
+-      policy: buildInteractionPolicy(),
++      policy: buildInteractionPolicy({ envSet, queries, libraries }),
+       url: async (ctx, { params: { client_id: appId }, prompt }) => {
+         const params = trySafe(() => extraParamsObjectGuard.parse(ctx.oidc.params ?? {})) ?? {};
+         const resolvedAppId = readOptionalQueryString(appId);
+diff --git a/packages/core/src/oidc/interaction-policy.consent.test.ts b/packages/core/src/oidc/interaction-policy.consent.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..df19a42bbf4d7305cf7388f901ba4ec9bdcb7653
+--- /dev/null
++++ b/packages/core/src/oidc/interaction-policy.consent.test.ts
+@@ -0,0 +1,336 @@
++import { ReservedResource, UserScope } from '@logto/core-kit';
++import {
++  defaultTenantId,
++  type ApplicationUserConsentOrganization,
++  type OrganizationScope,
++  type Scope,
++} from '@logto/schemas';
++import { type Nullable } from '@silverhand/essentials';
++import { type KoaContextWithOIDC } from 'oidc-provider';
++
++import { mockResource } from '#src/__mocks__/index.js';
++import { EnvSet } from '#src/env-set/index.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++import { mockEnvSet } from '#src/test-utils/env-set.js';
++import { createOidcContext } from '#src/test-utils/oidc-provider.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++
++import {
++  buildInteractionPolicy,
++  legacyRejectedScopesReason,
++  organizationConsentRequiredReason,
++} from './interaction-policy.js';
++
++const { jest } = import.meta;
++
++class MockCimdEnvSet extends EnvSet {
++  override get oidc(): EnvSet['oidc'] {
++    return { ...mockEnvSet.oidc, cimdEnabled: true };
++  }
++}
++
++const cimdEnvSet = new MockCimdEnvSet(defaultTenantId, EnvSet.values.dbUrl);
++
++const accountId = 'alice';
++const registeredClientId = 'third_party_app';
++const cimdClientId = 'https://client.example.com/client-metadata.json';
++const organizationId = 'org_a';
++const api = 'https://api.example.com';
++
++const buildScope = (id: string, name: string): Scope => ({
++  tenantId: defaultTenantId,
++  id,
++  resourceId: 'resource_1',
++  name,
++  description: null,
++  createdAt: 0,
++});
++const buildOrgScope = (id: string, name: string): OrganizationScope => ({
++  tenantId: defaultTenantId,
++  id,
++  name,
++  description: null,
++});
++
++const apiRead = buildScope('api_read', 'api:read');
++const apiWrite = buildScope('api_write', 'api:write');
++const orgRead = buildOrgScope('org_read', 'org:read');
++const orgWrite = buildOrgScope('org_write', 'org:write');
++
++const buildConsentRow = (
++  organizationScopes: Nullable<string[]>,
++  resourceScopes: Nullable<Record<string, string[]>>
++): ApplicationUserConsentOrganization => ({
++  tenantId: defaultTenantId,
++  applicationId: registeredClientId,
++  userId: accountId,
++  organizationId,
++  organizationScopes,
++  resourceScopes,
++});
++
++const setup = ({
++  isThirdParty = true,
++  isCimd = false,
++  consentRow = null,
++}: {
++  isThirdParty?: boolean;
++  isCimd?: boolean;
++  consentRow?: Nullable<ApplicationUserConsentOrganization>;
++} = {}) => {
++  const findApplicationById = jest.fn().mockResolvedValue({ isThirdParty });
++  const tenant = new MockTenant(undefined, { applications: { findApplicationById } }, undefined, {
++    applications: {
++      getApplicationUserConsentOrganizationScopes: jest.fn().mockResolvedValue([orgRead, orgWrite]),
++      getApplicationUserConsentOrganizationResourceScopes: jest
++        .fn()
++        .mockResolvedValue([
++          { resource: { ...mockResource, indicator: api }, scopes: [apiRead, apiWrite] },
++        ]),
++    },
++  });
++  const findConsent = jest
++    .spyOn(tenant.queries.applications.userConsentOrganizations, 'findConsent')
++    .mockResolvedValue(consentRow);
++  const membershipExists = jest.spyOn(tenant.queries.organizations.relations.users, 'exists');
++
++  const consentPrompt = buildInteractionPolicy({
++    envSet: isCimd ? cimdEnvSet : mockEnvSet,
++    queries: tenant.queries,
++    libraries: tenant.libraries,
++  }).get('consent');
++
++  const getCheck = (reason: string) => {
++    const check = consentPrompt?.checks.get(reason);
++
++    if (!check) {
++      throw new TypeError(`${reason} check not found`);
++    }
++
++    return check;
++  };
++
++  return {
++    consentPrompt,
++    getCheck,
++    findConsent,
++    findApplicationById,
++    membershipExists,
++    clientId: isCimd ? cimdClientId : registeredClientId,
++  };
++};
++
++type OidcContext = KoaContextWithOIDC['oidc'];
++
++const sessionStub = { accountId } as unknown as NonNullable<OidcContext['session']>;
++const buildClientStub = (clientId: string) =>
++  ({ clientId }) as unknown as NonNullable<OidcContext['client']>;
++const buildGrantStub = (resources: Record<string, string>) =>
++  ({ rejected: { resources } }) as unknown as NonNullable<OidcContext['entities']['Grant']>;
++
++type ContextOptions = {
++  clientId?: string;
++  scope?: string;
++  resource?: string | string[];
++  organizationId?: string;
++  withSession?: boolean;
++  rejectedResources?: Record<string, string>;
++  resourceServers?: Record<string, string>;
++  result?: KoaContextWithOIDC['oidc']['result'];
++};
++
++const orgRequestScope = [
++  'openid',
++  UserScope.Organizations,
++  orgRead.name,
++  orgWrite.name,
++  apiRead.name,
++  apiWrite.name,
++].join(' ');
++
++const buildContext = ({
++  clientId = registeredClientId,
++  scope = orgRequestScope,
++  resource = [api, ReservedResource.Organization],
++  organizationId: orgId,
++  withSession = true,
++  rejectedResources,
++  resourceServers = {},
++  result,
++}: ContextOptions = {}) =>
++  createOidcContext({
++    session: withSession ? sessionStub : undefined,
++    client: buildClientStub(clientId),
++    params: { scope, resource, ...(orgId ? { organization_id: orgId } : {}) },
++    requestParamScopes: new Set(scope.split(' ')),
++    entities: rejectedResources ? { Grant: buildGrantStub(rejectedResources) } : {},
++    resourceServers: Object.fromEntries(
++      Object.entries(resourceServers).map(([indicator, scopes]) => [indicator, { scope: scopes }])
++    ),
++    result,
++  });
++
++describe('buildInteractionPolicy consent checks', () => {
++  beforeEach(() => {
++    setDevFeaturesEnabled(true);
++  });
++
++  afterEach(() => {
++    resetDevFeaturesEnabled();
++  });
++
++  it('registers the incremental consent checks after the existing consent checks', () => {
++    const { consentPrompt } = setup();
++    const reasons = consentPrompt?.checks.map(({ reason }) => reason);
++
++    expect(reasons?.slice(-3)).toEqual([
++      'one_time_token_consent',
++      organizationConsentRequiredReason,
++      legacyRejectedScopesReason,
++    ]);
++    expect(
++      buildInteractionPolicy()
++        .get('consent')
++        ?.checks.map(({ reason }) => reason)
++    ).not.toContain(organizationConsentRequiredReason);
++  });
++
++  describe('organization_consent_required', () => {
++    it.each([
++      ['no consent row', null, true],
++      [
++        'a row missing an organization scope',
++        buildConsentRow([orgRead.name], { [api]: [apiRead.name, apiWrite.name] }),
++        true,
++      ],
++      [
++        'a row missing an organization API scope',
++        buildConsentRow([orgRead.name, orgWrite.name], { [api]: [apiRead.name] }),
++        true,
++      ],
++      [
++        'a row covering every requested scope',
++        buildConsentRow([orgRead.name, orgWrite.name], { [api]: [apiRead.name, apiWrite.name] }),
++        false,
++      ],
++      ['a legacy (NULL, NULL) row', buildConsentRow(null, null), false],
++    ])('returns %s → %s', async (_, consentRow, expected) => {
++      const { getCheck, findConsent, membershipExists } = setup({ consentRow });
++      const check = getCheck(organizationConsentRequiredReason);
++
++      await expect(check.check(buildContext({ organizationId }))).resolves.toBe(expected);
++      expect(check.error).toBe('consent_required');
++      expect(findConsent).toHaveBeenCalledWith(registeredClientId, accountId, organizationId);
++      // Non-members and unconnected members must look the same under `prompt=none`.
++      expect(membershipExists).not.toHaveBeenCalled();
++    });
++
++    it('ignores requested scopes the application does not enable, so they never loop', async () => {
++      const { getCheck } = setup({
++        consentRow: buildConsentRow([orgRead.name], { [api]: [apiRead.name] }),
++      });
++
++      await expect(
++        getCheck(organizationConsentRequiredReason).check(
++          buildContext({
++            organizationId,
++            scope: `openid ${UserScope.Organizations} ${orgRead.name} ${apiRead.name} api:disabled`,
++          })
++        )
++      ).resolves.toBe(false);
++    });
++
++    it('only counts organization scopes for the resources the request names', async () => {
++      const { getCheck } = setup({
++        consentRow: buildConsentRow([orgRead.name, orgWrite.name], {}),
++      });
++
++      await expect(
++        getCheck(organizationConsentRequiredReason).check(
++          buildContext({ organizationId, resource: ReservedResource.Organization })
++        )
++      ).resolves.toBe(false);
++    });
++
++    it.each<[string, ContextOptions, Parameters<typeof setup>[0]]>([
++      [
++        'organization_id without UserScope.Organizations (branding only)',
++        { organizationId, scope: `openid ${orgRead.name}` },
++        {},
++      ],
++      ['no organization_id (Picker Mode)', {}, {}],
++      ['no session', { organizationId, withSession: false }, {}],
++      ['a first-party application', { organizationId }, { isThirdParty: false }],
++      ['a CIMD client', { organizationId, clientId: cimdClientId }, { isCimd: true }],
++    ])('does not prompt for %s', async (_, contextOptions, setupOptions) => {
++      const { getCheck, findConsent } = setup(setupOptions);
++
++      await expect(
++        getCheck(organizationConsentRequiredReason).check(buildContext(contextOptions))
++      ).resolves.toBe(false);
++      expect(findConsent).not.toHaveBeenCalled();
++    });
++
++    it('does not prompt when dev features are disabled', async () => {
++      setDevFeaturesEnabled(false);
++      const { getCheck, findConsent } = setup();
++
++      await expect(
++        getCheck(organizationConsentRequiredReason).check(buildContext({ organizationId }))
++      ).resolves.toBe(false);
++      expect(findConsent).not.toHaveBeenCalled();
++    });
++  });
++
++  describe('legacy_rejected_scopes', () => {
++    const healableContext: ContextOptions = {
++      rejectedResources: { [api]: `${apiRead.name} api:disabled` },
++      resourceServers: { [api]: `${apiRead.name} ${apiWrite.name}` },
++      scope: `openid ${apiRead.name} api:disabled`,
++    };
++
++    it('prompts when the Grant rejects a requested candidate scope', async () => {
++      const { getCheck } = setup();
++      const check = getCheck(legacyRejectedScopesReason);
++
++      await expect(check.check(buildContext(healableContext))).resolves.toBe(true);
++      expect(check.error).toBe('consent_required');
++    });
++
++    it.each<[string, ContextOptions, Parameters<typeof setup>[0]]>([
++      [
++        'a rejected scope the application no longer offers',
++        { ...healableContext, rejectedResources: { [api]: 'api:disabled' } },
++        {},
++      ],
++      [
++        'a rejected scope the request does not ask for',
++        { ...healableContext, scope: `openid ${apiWrite.name}` },
++        {},
++      ],
++      ['a Grant without rejected scopes', { ...healableContext, rejectedResources: undefined }, {}],
++      [
++        'the pass right after a consent submission',
++        { ...healableContext, result: { consent: { grantId: 'grant_1' } } },
++        {},
++      ],
++      ['a first-party application', healableContext, { isThirdParty: false }],
++      ['a CIMD client', { ...healableContext, clientId: cimdClientId }, { isCimd: true }],
++    ])('does not prompt for %s', async (_, contextOptions, setupOptions) => {
++      const { getCheck } = setup(setupOptions);
++
++      await expect(
++        getCheck(legacyRejectedScopesReason).check(buildContext(contextOptions))
++      ).resolves.toBe(false);
++    });
++
++    it('does not prompt when dev features are disabled', async () => {
++      setDevFeaturesEnabled(false);
++      const { getCheck } = setup();
++
++      await expect(
++        getCheck(legacyRejectedScopesReason).check(buildContext(healableContext))
++      ).resolves.toBe(false);
++    });
++  });
++});
+diff --git a/packages/core/src/oidc/interaction-policy.ts b/packages/core/src/oidc/interaction-policy.ts
+index 1155e09fdb26f331962509bb920e56ee3e8eb02b..d30f061e4e6cfa2936d2350f0a86a6f29ffc59e8 100644
+--- a/packages/core/src/oidc/interaction-policy.ts
++++ b/packages/core/src/oidc/interaction-policy.ts
+@@ -16,6 +16,7 @@
+  * the interaction without a prompt, and a request that cannot be reached at all fails with
+  * `unmet_authentication_requirements` rather than issuing a weaker token.
+  */
++import { UserScope } from '@logto/core-kit';
+ import {
+   AuthenticationContextMode,
+   acrSatisfies,
+@@ -26,6 +27,22 @@ import {
+ import { assert, conditional } from '@silverhand/essentials';
+ import { errors, interactionPolicy, type KoaContextWithOIDC } from 'oidc-provider';
+ 
++import { EnvSet } from '#src/env-set/index.js';
++import {
++  computeOrganizationConsentScopes,
++  getEnabledOrganizationConsentConfig,
++  getRequestedResourceIndicators,
++  getValidRequestedOrganizationScopes,
++  parseRequestedScopes,
++} from '#src/routes/interaction/consent/organization-consent-scopes.js';
++import type Libraries from '#src/tenants/Libraries.js';
++import type Queries from '#src/tenants/Queries.js';
++
++import { shouldTreatAsCimdClient } from './cimd/index.js';
++import { getHealableLegacyRejectedResourceScopes } from './legacy-grant-rejection.js';
++import { isThirdPartyApplication } from './resource.js';
++import { readOptionalQueryString } from './utils.js';
++
+ const { Check, Prompt, base } = interactionPolicy;
+ 
+ /**
+@@ -247,6 +264,129 @@ const buildAcrUnmetCheck = () =>
+     }
+   );
+ 
++/** The tenant dependencies the organization consent checks read. */
++type InteractionPolicyDependencies = {
++  envSet: EnvSet;
++  queries: Queries;
++  libraries: Libraries;
++};
++
++/** The consent prompt reason when the bound organization has not approved the request. */
++export const organizationConsentRequiredReason = 'organization_consent_required';
++
++/** The consent prompt reason when the Grant rejected requested scopes before incremental consent. */
++export const legacyRejectedScopesReason = 'legacy_rejected_scopes';
++
++/**
++ * Whether the request comes from a signed-in user of a registered third-party application, the
++ * only clients with persisted organization consent.
++ */
++const isRegisteredThirdPartyConsent = async (
++  { oidc: { session, client } }: KoaContextWithOIDC,
++  { envSet, queries }: InteractionPolicyDependencies
++): Promise<boolean> =>
++  // DEV: Incremental organization consent
++  EnvSet.values.isDevFeaturesEnabled &&
++  Boolean(session?.accountId) &&
++  client !== undefined &&
++  !shouldTreatAsCimdClient(envSet, client.clientId) &&
++  isThirdPartyApplication(queries, client.clientId);
++
++/**
++ * The per-organization consent check.
++ *
++ * `oidc-provider`'s Grant has no organization dimension, so once it holds the requested scopes the
++ * native checks pass for any `organization_id`. This check asks for consent when the bound
++ * organization has no consent row for the application and user, or when the request carries
++ * valid organization-level scopes the row has not approved yet.
++ *
++ * It reads only `application_user_consent_organizations`, never the membership table, so a
++ * non-member and an unconnected member both get `consent_required` under `prompt=none`. An
++ * `organization_id` without `UserScope.Organizations` only brands the sign-in and is ignored.
++ * Consent submission persists the same valid scopes this check computes, so the resumed pass
++ * finds them approved and never loops.
++ */
++const buildOrganizationConsentCheck = (dependencies: InteractionPolicyDependencies) =>
++  new Check(
++    organizationConsentRequiredReason,
++    'the organization has not consented to the requested scopes',
++    'consent_required',
++    async (ctx) => {
++      const { session, client, params } = ctx.oidc;
++      const organizationId = readOptionalQueryString(params?.organization_id);
++      const requestedScopes = parseRequestedScopes(params?.scope);
++
++      if (
++        !organizationId ||
++        !requestedScopes.includes(UserScope.Organizations) ||
++        !session?.accountId ||
++        !client ||
++        !(await isRegisteredThirdPartyConsent(ctx, dependencies))
++      ) {
++        return Check.NO_NEED_TO_PROMPT;
++      }
++
++      const { queries, libraries } = dependencies;
++      const consentRow = await queries.applications.userConsentOrganizations.findConsent(
++        client.clientId,
++        session.accountId,
++        organizationId
++      );
++
++      if (!consentRow) {
++        return Check.REQUEST_PROMPT;
++      }
++
++      const enabledConfig = await getEnabledOrganizationConsentConfig(libraries, client.clientId);
++      const { missingResourceScopes } = computeOrganizationConsentScopes({
++        enabledConfig,
++        requestedOrgConfig: getValidRequestedOrganizationScopes({
++          enabledConfig,
++          requestedScopes,
++          requestedResourceIndicators: getRequestedResourceIndicators(params?.resource),
++        }),
++        consentRow,
++      });
++
++      return missingResourceScopes.length > 0 ? Check.REQUEST_PROMPT : Check.NO_NEED_TO_PROMPT;
++    }
++  );
++
++/**
++ * Temporary check that reopens consent for scopes a pre-launch consent wrote into `Grant.rejected`
++ * (see `legacy-grant-rejection.ts`). The provider treats rejected scopes as decided, so without
++ * this check they never prompt again.
++ *
++ * Only rejected scopes the request asks for and the resource server still offers count, so a
++ * scope the application disabled cannot loop. The pass right after a consent submission is
++ * skipped: that submission already cleared what it confirmed, and the next authorization request
++ * checks again.
++ */
++const buildLegacyRejectedScopesCheck = (dependencies: InteractionPolicyDependencies) =>
++  new Check(
++    legacyRejectedScopesReason,
++    'previously rejected scopes were requested again',
++    'consent_required',
++    async (ctx) => {
++      const { oidc } = ctx;
++
++      if (!oidc.entities.Grant?.rejected?.resources || oidc.result?.consent) {
++        return Check.NO_NEED_TO_PROMPT;
++      }
++
++      const healableScopes = getHealableLegacyRejectedResourceScopes(
++        oidc.entities.Grant,
++        oidc.requestParamScopes,
++        oidc.resourceServers ?? {}
++      );
++
++      return Object.keys(healableScopes).length > 0 &&
++        (await isRegisteredThirdPartyConsent(ctx, dependencies))
++        ? Check.REQUEST_PROMPT
++        : Check.NO_NEED_TO_PROMPT;
++    }
++  );
++
+ /**
+  * Build the interaction policy: the provider's default policy with:
+  * - the `select_account` prompt registered before `login` for single-session account selection
+@@ -259,8 +399,13 @@ const buildAcrUnmetCheck = () =>
+  * `acr_values`, so a sign-in without a session (where the `no_session` check applies and the
+  * check above stays silent) can treat the requested list as one more completion requirement. When
+  * the check requests a step-up, its own details replace this entry with the full step-up context.
++ *
++ * With `dependencies`, the consent prompt also runs the incremental organization consent checks
++ * after the provider's own, so `prompt=none` keeps reporting the native reason first.
+  */
+-export const buildInteractionPolicy = (): interactionPolicy.DefaultPolicy => {
++export const buildInteractionPolicy = (
++  dependencies?: InteractionPolicyDependencies
++): interactionPolicy.DefaultPolicy => {
+   const policy = base();
+   const loginPrompt = policy.get('login');
+   const consentPrompt = policy.get('consent');
+@@ -299,6 +444,11 @@ export const buildInteractionPolicy = (): interactionPolicy.DefaultPolicy => {
+     )
+   );
+ 
++  if (dependencies) {
++    consentPrompt.checks.add(buildOrganizationConsentCheck(dependencies));
++    consentPrompt.checks.add(buildLegacyRejectedScopesCheck(dependencies));
++  }
++
+   const { details: baseDetails } = loginPrompt;
+ 
+   // eslint-disable-next-line @silverhand/fp/no-mutation -- the provider's policy is a mutable builder
+diff --git a/packages/core/src/oidc/legacy-grant-rejection.test.ts b/packages/core/src/oidc/legacy-grant-rejection.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..efb7c7fe20cff1ace7b4084ae4139b6fa205cb02
+--- /dev/null
++++ b/packages/core/src/oidc/legacy-grant-rejection.test.ts
+@@ -0,0 +1,109 @@
++import {
++  clearLegacyRejectedScopesFromGrant,
++  getHealableLegacyRejectedResourceScopes,
++  getLegacyRejectedResourceScopesForRequest,
++  mergeResourceScopeRecords,
++} from './legacy-grant-rejection.js';
++
++const apiA = 'https://a.example.com';
++const apiB = 'https://b.example.com';
++
++const buildGrant = (resources?: Record<string, string>, openidScope?: string) => ({
++  rejected:
++    (resources ?? openidScope)
++      ? {
++          ...(openidScope ? { openid: { scope: openidScope } } : {}),
++          ...(resources ? { resources } : {}),
++        }
++      : undefined,
++});
++
++describe('getHealableLegacyRejectedResourceScopes', () => {
++  it('returns only rejected scopes that are requested and still candidates of the resource server', () => {
++    const grant = buildGrant({
++      [apiA]: 'read write disabled unrequested',
++      [apiB]: 'read',
++      'https://not-requested.example.com': 'read',
++    });
++
++    expect(
++      getHealableLegacyRejectedResourceScopes(
++        grant,
++        new Set(['read', 'write', 'disabled']),
++        // `disabled` is no longer a candidate of `apiA`; `apiB` no longer offers anything.
++        { [apiA]: { scope: 'read write unrequested' }, [apiB]: { scope: '' } }
++      )
++    ).toEqual({ [apiA]: ['read', 'write'] });
++  });
++
++  it('returns nothing when the Grant rejects nothing', () => {
++    expect(
++      getHealableLegacyRejectedResourceScopes(buildGrant(), new Set(['read']), {
++        [apiA]: { scope: 'read' },
++      })
++    ).toEqual({});
++  });
++});
++
++describe('getLegacyRejectedResourceScopesForRequest', () => {
++  it('filters rejected scopes by the requested scopes and resource indicators', () => {
++    const grant = buildGrant({ [apiA]: 'read write', [apiB]: 'read' });
++
++    expect(getLegacyRejectedResourceScopesForRequest(grant, ['read'], new Set([apiA]))).toEqual({
++      [apiA]: ['read'],
++    });
++    expect(getLegacyRejectedResourceScopesForRequest(grant, ['delete'], [apiA, apiB])).toEqual({});
++  });
++});
++
++describe('mergeResourceScopeRecords', () => {
++  it('merges and deduplicates without mutating either input', () => {
++    const first = { [apiA]: ['read'] };
++    const second = { [apiA]: ['read', 'write'], [apiB]: ['read'] };
++
++    expect(mergeResourceScopeRecords(first, second)).toEqual({
++      [apiA]: ['read', 'write'],
++      [apiB]: ['read'],
++    });
++    expect(first).toEqual({ [apiA]: ['read'] });
++    expect(second).toEqual({ [apiA]: ['read', 'write'], [apiB]: ['read'] });
++  });
++});
++
++describe('clearLegacyRejectedScopesFromGrant', () => {
++  it('removes granted scopes and keeps the rest of the rejection', () => {
++    const grant = buildGrant({ [apiA]: 'read write', [apiB]: 'read' }, 'email');
++
++    clearLegacyRejectedScopesFromGrant(grant, { [apiA]: ['read'], [apiB]: ['read'] });
++
++    expect(grant.rejected).toEqual({
++      openid: { scope: 'email' },
++      resources: { [apiA]: 'write' },
++    });
++  });
++
++  it('drops the whole rejection once every rejected scope is granted', () => {
++    const grant = buildGrant({ [apiA]: 'read write' });
++
++    clearLegacyRejectedScopesFromGrant(grant, { [apiA]: ['write', 'read'] });
++
++    expect(grant.rejected).toBeUndefined();
++  });
++
++  it('keeps an OIDC-only rejection without a resources container', () => {
++    const grant = buildGrant({ [apiA]: 'read' }, 'email');
++
++    clearLegacyRejectedScopesFromGrant(grant, { [apiA]: ['read'] });
++
++    expect(grant.rejected).toEqual({ openid: { scope: 'email' }, resources: undefined });
++  });
++
++  it('leaves a Grant without rejected resources untouched', () => {
++    const grant = buildGrant(undefined, 'email');
++    const { rejected } = grant;
++
++    clearLegacyRejectedScopesFromGrant(grant, { [apiA]: ['read'] });
++
++    expect(grant.rejected).toBe(rejected);
++  });
++});
+diff --git a/packages/core/src/oidc/legacy-grant-rejection.ts b/packages/core/src/oidc/legacy-grant-rejection.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..550933440498654a51dfdba84b1f725e8d247d91
+--- /dev/null
++++ b/packages/core/src/oidc/legacy-grant-rejection.ts
+@@ -0,0 +1,123 @@
++/**
++ * @file Temporary self-healing for legacy `Grant.rejected` under incremental organization consent.
++ *
++ * Before incremental organization consent, the third-party consent submission wrote the API
++ * resource scopes a user could not use at that moment (no role yet, or a role only in an
++ * unselected organization) into `Grant.rejected`. `oidc-provider` counts rejected scopes as
++ * already decided, so they never reopen consent and are subtracted from every token for the
++ * Grant's whole lifetime (up to 180 days).
++ *
++ * The helpers here only read and mutate the in-memory Grant and never query the database. Remove
++ * this module together with its call sites (the interaction policy, the consent GET and POST
++ * routes, and `consent()`) 180 days after incremental organization consent launches, once every
++ * Grant created before the launch has expired.
++ */
++import { deduplicate } from '@silverhand/essentials';
++import { type Provider } from 'oidc-provider';
++
++type Grant = InstanceType<Provider['Grant']>;
++
++/** Resource scope names keyed by resource indicator. */
++export type ResourceScopeRecord = Record<string, string[]>;
++
++const splitScope = (scope?: string): string[] => scope?.split(' ').filter(Boolean) ?? [];
++
++const pickRejectedResourceScopes = (
++  grant: Pick<Grant, 'rejected'>,
++  indicators: Iterable<string>,
++  isHealable: (indicator: string, scope: string) => boolean
++): ResourceScopeRecord =>
++  Object.fromEntries(
++    [...new Set(indicators)].flatMap((indicator) => {
++      const scopes = splitScope(grant.rejected?.resources?.[indicator]).filter((scope) =>
++        isHealable(indicator, scope)
++      );
++
++      return scopes.length > 0 ? [[indicator, scopes]] : [];
++    })
++  );
++
++/**
++ * The rejected scopes the provider would ask about again if they were not rejected: requested by
++ * this authorization and still candidates of the resource server. A rejected scope the
++ * application no longer enables, or the user can no longer receive, is never a candidate, so it
++ * never reopens consent in a loop.
++ */
++export const getHealableLegacyRejectedResourceScopes = (
++  grant: Pick<Grant, 'rejected'>,
++  requestedScopes: ReadonlySet<string>,
++  resourceServers: Readonly<Record<string, { scope: string }>>
++): ResourceScopeRecord => {
++  const candidates = new Map(
++    Object.entries(resourceServers).map(([indicator, { scope }]) => [
++      indicator,
++      new Set(splitScope(scope)),
++    ])
++  );
++
++  return pickRejectedResourceScopes(
++    grant,
++    candidates.keys(),
++    (indicator, scope) =>
++      requestedScopes.has(scope) && Boolean(candidates.get(indicator)?.has(scope))
++  );
++};
++
++/**
++ * The rejected scopes this authorization requests again, for the consent routes to treat as
++ * missing. The routes apply their own role and application configuration filters afterwards.
++ */
++export const getLegacyRejectedResourceScopesForRequest = (
++  grant: Pick<Grant, 'rejected'>,
++  requestedScopes: readonly string[],
++  requestedResourceIndicators: Iterable<string>
++): ResourceScopeRecord => {
++  const requested = new Set(requestedScopes);
++
++  return pickRejectedResourceScopes(grant, requestedResourceIndicators, (_, scope) =>
++    requested.has(scope)
++  );
++};
++
++/** Merge two resource scope records without mutating either. */
++export const mergeResourceScopeRecords = (
++  first: Readonly<ResourceScopeRecord>,
++  second: Readonly<ResourceScopeRecord>
++): ResourceScopeRecord =>
++  Object.fromEntries(
++    deduplicate([...Object.keys(first), ...Object.keys(second)]).map((indicator) => [
++      indicator,
++      deduplicate([...(first[indicator] ?? []), ...(second[indicator] ?? [])]),
++    ])
++  );
++
++/**
++ * Remove the scopes this consent grants from `Grant.rejected`, which would otherwise subtract them
++ * from every token. Empty containers are dropped so a fully healed Grant carries no `rejected`.
++ */
++export const clearLegacyRejectedScopesFromGrant = (
++  grant: Pick<Grant, 'rejected'>,
++  grantedResourceScopes: Readonly<ResourceScopeRecord>
++) => {
++  const { rejected } = grant;
++
++  if (!rejected?.resources) {
++    return;
++  }
++
++  const resources = Object.fromEntries(
++    Object.entries(rejected.resources).flatMap(([indicator, scope]) => {
++      const granted = new Set(grantedResourceScopes[indicator]);
++      const remaining = splitScope(scope).filter((name) => !granted.has(name));
++
++      return remaining.length > 0 ? [[indicator, remaining.join(' ')]] : [];
++    })
++  );
++  const hasResources = Object.keys(resources).length > 0;
++
++  // eslint-disable-next-line @silverhand/fp/no-mutation -- the provider's Grant is a mutable model saved right after
++  grant.rejected =
++    Boolean(rejected.openid) || hasResources
++      ? { openid: rejected.openid, resources: hasResources ? resources : undefined }
++      : undefined;
++};
+diff --git a/packages/core/src/routes/interaction/consent/index.get.test.ts b/packages/core/src/routes/interaction/consent/index.get.test.ts
+index 48af61f3f36a8513fa29cfc3813f518a3398cb41..1b147bafdddcc77a75416fcc6f09764073504b00 100644
+--- a/packages/core/src/routes/interaction/consent/index.get.test.ts
++++ b/packages/core/src/routes/interaction/consent/index.get.test.ts
+@@ -22,6 +22,7 @@ import {
+   orgC,
+   orgReadScope,
+   orgWriteScope,
++  personalScope,
+   thirdPartyApp,
+   type SetupConsentRouteOptions,
+ } from './index.test-utils.js';
+@@ -246,4 +247,61 @@ describe('GET /interaction/consent', () => {
+     expect(spies.getOrganizationsByUserId).toHaveBeenCalledWith(mockUser.id);
+     expect(spies.getOrganizationIdsAndNamesByUserId).not.toHaveBeenCalled();
+   });
++
++  it('surfaces legacy Grant.rejected scopes as missing in the personal and organization columns without leaking unavailable scopes', async () => {
++    const { requester, spies } = setupConsentRouteTest({
++      interactionParams: {
++        scope: `${ReservedScope.OpenId} ${UserScope.Organizations} ${personalScope.name} ${orgApiReadScope.name} ${orgApiWriteScope.name} unknown:scope`,
++      },
++      userOrganizations: [{ id: orgA.id, name: orgA.name }],
++      consentRows: {
++        [orgA.id]: {
++          tenantId: defaultTenantId,
++          applicationId: thirdPartyApp.id,
++          userId: mockUser.id,
++          organizationId: orgA.id,
++          organizationScopes: [],
++          resourceScopes: {
++            [apiResource.indicator]: [orgApiReadScope.name, orgApiWriteScope.name],
++          },
++        },
++      },
++      promptDetails: { missingOIDCScope: [], missingResourceScopes: {} },
++      grantRejectedResources: {
++        [apiResource.indicator]: `${personalScope.name} ${orgApiWriteScope.name} unknown:scope`,
++      },
++    });
++
++    const response = await requester.get('/interaction/consent');
++    const body = consentInfoResponseGuard.parse(response.body);
++
++    expect(response.status).toBe(200);
++    expect(spies.findGrant).toHaveBeenCalledWith('session-grant');
++    // The org-level `org_api:write` stays out of the personal column.
++    expect(summarizeScopes(body.missingResourceScopes)).toEqual([
++      { indicator: apiResource.indicator, scopes: [personalScope.name] },
++    ]);
++    expect(body.organizations?.[0]).toMatchObject({ id: orgA.id, isOrganizationConsented: true });
++    expect(summarizeScopes(body.organizations?.[0]?.missingResourceScopes)).toEqual([
++      { indicator: apiResource.indicator, scopes: [orgApiWriteScope.name] },
++    ]);
++    expect(summarizeScopes(body.organizations?.[0]?.consentedResourceScopes)).toEqual([
++      { indicator: apiResource.indicator, scopes: [orgApiReadScope.name] },
++    ]);
++  });
++
++  it.each<[string, SetupConsentRouteOptions]>([
++    ['dev features are disabled', { isDevFeaturesEnabled: false }],
++    ['the application is first-party', { app: firstPartyApp }],
++  ])('does not read the session Grant when %s', async (_, options) => {
++    const { requester, spies } = setupConsentRouteTest({
++      ...options,
++      grantRejectedResources: { [apiResource.indicator]: orgApiWriteScope.name },
++    });
++
++    const response = await requester.get('/interaction/consent');
++
++    expect(response.status).toBe(200);
++    expect(spies.findGrant).not.toHaveBeenCalled();
++  });
+ });
+diff --git a/packages/core/src/routes/interaction/consent/index.post.test.ts b/packages/core/src/routes/interaction/consent/index.post.test.ts
+index f8a59db5af1220ef31b2b90849b4bda217aa7787..80046b80a0da4777d9f494a671048698a7f13c95 100644
+--- a/packages/core/src/routes/interaction/consent/index.post.test.ts
++++ b/packages/core/src/routes/interaction/consent/index.post.test.ts
+@@ -275,4 +275,32 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+     expect(flagOff.spies.upsertConsentedScopes).not.toHaveBeenCalled();
+     expect(flagOff.spies.insertConsentOrganizations).toHaveBeenCalled();
+   });
++
++  it('grants legacy Grant.rejected scopes the user confirms again', async () => {
++    const { requester } = setupConsentRouteTest({
++      interactionParams: {
++        scope: `${ReservedScope.OpenId} ${UserScope.Organizations} ${personalScope.name} ${orgApiReadScope.name}`,
++        resource: [apiResource.indicator],
++      },
++      promptDetails: { missingOIDCScope: [], missingResourceScopes: {} },
++      grantRejectedResources: {
++        [apiResource.indicator]: `${personalScope.name} ${orgApiReadScope.name}`,
++      },
++    });
++
++    const response = await requester.post('/interaction/consent').send({
++      organizationConsent: true,
++      organizationIds: [orgA.id],
++    });
++
++    expect(response.status).toBe(200);
++    expect(consentMock).toHaveBeenCalledWith(
++      expect.objectContaining({
++        resourceScopesToGrant: {
++          [apiResource.indicator]: [personalScope.name, orgApiReadScope.name],
++        },
++        resourceScopesToReject: {},
++      })
++    );
++  });
+ });
+diff --git a/packages/core/src/routes/interaction/consent/index.test-utils.ts b/packages/core/src/routes/interaction/consent/index.test-utils.ts
+index 72de2537fbe4b65af17683707b256c3accbf8f21..35ba212671074875e9e3669f0187105258257d86 100644
+--- a/packages/core/src/routes/interaction/consent/index.test-utils.ts
++++ b/packages/core/src/routes/interaction/consent/index.test-utils.ts
+@@ -119,6 +119,8 @@ export type SetupConsentRouteOptions = {
+   userOrganizations?: Array<{ id: string; name: string }>;
+   consentRows?: Record<string, Nullable<ApplicationUserConsentOrganization>>;
+   memberOrgIds?: string[];
++  /** Seeds the interaction's session Grant with legacy `Grant.rejected` resource scopes. */
++  grantRejectedResources?: Record<string, string>;
+ };
+ 
+ const emptyQueryResult = createMockQueryResult([]);
+@@ -141,6 +143,7 @@ export const createConsentRouteTestSetup =
+     ],
+     consentRows = {},
+     memberOrgIds = userOrganizations.map(({ id }) => id),
++    grantRejectedResources,
+   }: SetupConsentRouteOptions = {}) => {
+     Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', isDevFeaturesEnabled);
+ 
+@@ -158,6 +161,7 @@ export const createConsentRouteTestSetup =
+       },
+       prompt: { name: 'consent', reasons: ['consent_required'], details: promptDetails },
+       result: undefined,
++      ...(grantRejectedResources ? { grantId: 'session-grant' } : {}),
+     };
+ 
+     const provider = createMockProvider(
+@@ -173,6 +177,17 @@ export const createConsentRouteTestSetup =
+       }
+     );
+ 
++    const findGrant = jest.spyOn(provider.Grant, 'find').mockImplementation(async (id) => {
++      if (!grantRejectedResources || id !== 'session-grant') {
++        return;
++      }
++
++      const grant = new provider.Grant({ accountId: mockUser.id, clientId });
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- seed the mock Grant's legacy rejection
++      grant.rejected = { resources: grantRejectedResources };
++      return grant;
++    });
++
+     const orgMap = new Map([orgA, orgB, orgC].map((org) => [org.id, org]));
+     const memberSet = new Set(memberOrgIds);
+     const scopesByName = new Map(
+@@ -254,6 +269,7 @@ export const createConsentRouteTestSetup =
+     jest.spyOn(userConsentOrganizations, 'getEntities').mockImplementation(async () => [1, [orgA]]);
+ 
+     const spies = {
++      findGrant,
+       getOrganizationIdsAndNamesByUserId: jest
+         .spyOn(orgUsers, 'getOrganizationIdsAndNamesByUserId')
+         .mockResolvedValue(userOrganizations),
+diff --git a/packages/core/src/routes/interaction/consent/index.ts b/packages/core/src/routes/interaction/consent/index.ts
+index 7b84733aeeeb80adf6451347f5d7bd21a13f05c8..9ef303bf198086445c05be8d09aa3a944984f43b 100644
+--- a/packages/core/src/routes/interaction/consent/index.ts
++++ b/packages/core/src/routes/interaction/consent/index.ts
+@@ -17,6 +17,7 @@ import koaAppAccessControl from '#src/middleware/koa-app-access-control.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import type { WithInteractionDetailsContext } from '#src/middleware/koa-interaction-details.js';
+ import { shouldTreatAsCimdClient } from '#src/oidc/cimd/index.js';
++import { mergeResourceScopeRecords } from '#src/oidc/legacy-grant-rejection.js';
+ import { isThirdPartyApplication } from '#src/oidc/resource.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
+ import assertThat from '#src/utils/assert-that.js';
+@@ -25,7 +26,10 @@ import { interactionPrefix } from '../const.js';
+ 
+ import { getConsentApplicationDisplayData } from './application-display.js';
+ import { submitIncrementalOrganizationConsent } from './organization-consent-submit.js';
+-import { resolveOrganizationConsentInfo } from './organization-consent.js';
++import {
++  findLegacyRejectedResourceScopes,
++  resolveOrganizationConsentInfo,
++} from './organization-consent.js';
+ import {
+   buildResourceScopesToGrant,
+   buildResourceScopesToReject,
+@@ -299,6 +303,11 @@ export default function consentRoutes<T extends IRouterParamContext>(
+       // DEV: Incremental organization consent
+       const isIncrementalOrganizationConsent =
+         EnvSet.values.isDevFeaturesEnabled && !treatAsCimdClient && isThirdParty;
++      // Show the requested scopes a pre-launch consent rejected as missing again; remove with
++      // `#src/oidc/legacy-grant-rejection.js`.
++      const legacyRejectedResourceScopes = isIncrementalOrganizationConsent
++        ? await findLegacyRejectedResourceScopes(provider, interactionDetails)
++        : {};
+ 
+       const [organizationConsentInfo, userInfo, missingResourceScopes] = await Promise.all([
+         isIncrementalOrganizationConsent
+@@ -310,6 +319,7 @@ export default function consentRoutes<T extends IRouterParamContext>(
+               requestedScope: scope,
+               requestedResource: resource,
+               boundOrganizationIdParam: boundOrganizationId,
++              legacyRejectedResourceScopes,
+             })
+           : resolveLegacyOrganizations(),
+         queries.users.findUserById(accountId),
+@@ -318,7 +328,10 @@ export default function consentRoutes<T extends IRouterParamContext>(
+         // We need to separate the organization resource scopes from the resource scopes.
+         // The "scopes" in `missingResourceScopes` do not have "id", so we have to rebuild the scopes list.
+         filterAndParseMissingResourceScopes({
+-          resourceScopes: allMissingResourceScopes,
++          resourceScopes: mergeResourceScopeRecords(
++            allMissingResourceScopes,
++            legacyRejectedResourceScopes
++          ),
+           envSet,
+           queries,
+           libraries,
+diff --git a/packages/core/src/routes/interaction/consent/organization-consent-scopes.test.ts b/packages/core/src/routes/interaction/consent/organization-consent-scopes.test.ts
+index 1be47c583da088479bce3b70a801d5a6cbd73498..22801cafb5c8ee5575375cd6619e4df5d40c5f66 100644
+--- a/packages/core/src/routes/interaction/consent/organization-consent-scopes.test.ts
++++ b/packages/core/src/routes/interaction/consent/organization-consent-scopes.test.ts
+@@ -264,6 +264,33 @@ describe('organization consent scope helpers', () => {
+         { indicator: apiTwo.indicator, scopes: ['read:billing'] },
+       ]);
+     });
++
++    it('moves legacy rejected scopes from consented to missing, even for (NULL, NULL) rows', () => {
++      const result = computeOrganizationConsentScopes({
++        enabledConfig,
++        requestedOrgConfig,
++        consentRow: {
++          tenantId: 'default',
++          applicationId: 'app-1',
++          userId: 'user-1',
++          organizationId: 'org-1',
++          organizationScopes: null,
++          resourceScopes: null,
++        },
++        // `disabled:scope` is not enabled by the app, so it must not surface anywhere.
++        legacyRejectedResourceScopes: { [apiOne.indicator]: ['write:project', 'disabled:scope'] },
++      });
++
++      expect(result.isOrganizationConsented).toBe(true);
++      expect(summarizeScopes(result.missingResourceScopes)).toEqual([
++        { indicator: apiOne.indicator, scopes: ['write:project'] },
++      ]);
++      expect(summarizeScopes(result.consentedResourceScopes)).toEqual([
++        { indicator: ReservedResource.Organization, scopes: ['read:member', 'manage:member'] },
++        { indicator: apiOne.indicator, scopes: ['read:project'] },
++        { indicator: apiTwo.indicator, scopes: ['read:billing'] },
++      ]);
++    });
+   });
+ 
+   it('merges personal missing scopes and current valid requested org scopes into Grant without empty entries', () => {
+diff --git a/packages/core/src/routes/interaction/consent/organization-consent-scopes.ts b/packages/core/src/routes/interaction/consent/organization-consent-scopes.ts
+index b9b46c6ec07e08d55482ec7761beb8481a060891..b335ffbcae3b169f12c0d264367a2c99eea87975 100644
+--- a/packages/core/src/routes/interaction/consent/organization-consent-scopes.ts
++++ b/packages/core/src/routes/interaction/consent/organization-consent-scopes.ts
+@@ -191,21 +191,28 @@ const getEffectivePersistedScopes = (
+ /**
+  * Report prior organization access consent separately from newly requested vs previously consented
+  * permissions, computed from app-enabled config and the stored consent row (no live-role queries).
++ *
++ * Requested scopes the session Grant still rejects from a pre-launch consent
++ * (`legacyRejectedResourceScopes`) count as missing even when the row approved them, since the
++ * Grant withholds them from tokens until the user confirms them again.
+  */
+ export const computeOrganizationConsentScopes = ({
+   enabledConfig,
+   requestedOrgConfig,
+   consentRow,
++  legacyRejectedResourceScopes = {},
+ }: {
+   enabledConfig: EnabledOrganizationConsentConfig;
+   requestedOrgConfig: EnabledOrganizationConsentConfig;
+   consentRow: Nullable<ApplicationUserConsentOrganization>;
++  legacyRejectedResourceScopes?: Readonly<Record<string, readonly string[]>>;
+ }): OrganizationConsentScopes => {
+   const persisted = getEffectivePersistedScopes(consentRow, enabledConfig);
+   const isPersistedScope = (indicator: string, scopeName: string) =>
+-    indicator === ReservedResource.Organization
++    !legacyRejectedResourceScopes[indicator]?.includes(scopeName) &&
++    (indicator === ReservedResource.Organization
+       ? persisted.organizationScopes.has(scopeName)
+-      : Boolean(persisted.resourceScopes[indicator]?.has(scopeName));
++      : Boolean(persisted.resourceScopes[indicator]?.has(scopeName)));
+ 
+   const missingResourceScopes = toMissingResourceScopesList(
+     filterOrganizationConsentConfig(
+diff --git a/packages/core/src/routes/interaction/consent/organization-consent-submit.ts b/packages/core/src/routes/interaction/consent/organization-consent-submit.ts
+index bfbee81e151b4b24de3b80ed6a1aac2e49908201..a0541354841527ce9d5529d1cecc7606a0e1c927 100644
+--- a/packages/core/src/routes/interaction/consent/organization-consent-submit.ts
++++ b/packages/core/src/routes/interaction/consent/organization-consent-submit.ts
+@@ -5,6 +5,7 @@ import { errors } from 'oidc-provider';
+ 
+ import { consent } from '#src/libraries/session/index.js';
+ import type { WithInteractionDetailsContext } from '#src/middleware/koa-interaction-details.js';
++import { mergeResourceScopeRecords } from '#src/oidc/legacy-grant-rejection.js';
+ import { readOptionalQueryString } from '#src/oidc/utils.js';
+ import { type ApplicationUserConsentOrganizationScopes } from '#src/queries/application-user-consent-organizations.js';
+ import type Libraries from '#src/tenants/Libraries.js';
+@@ -21,6 +22,7 @@ import {
+   parseRequestedScopes,
+   toConsentedOrganizationScopePayload,
+ } from './organization-consent-scopes.js';
++import { findLegacyRejectedResourceScopes } from './organization-consent.js';
+ import { filterAndParseMissingResourceScopes } from './utils.js';
+ 
+ const { InvalidRequest } = errors;
+@@ -166,10 +168,20 @@ export const submitIncrementalOrganizationConsent = async <T extends IRouterPara
+     },
+   } = ctx;
+ 
++  // Also grant the requested scopes a pre-launch consent rejected; `consent()` then clears them
++  // from `Grant.rejected`. Remove with `#src/oidc/legacy-grant-rejection.js`.
++  const legacyRejectedResourceScopes = await findLegacyRejectedResourceScopes(
++    provider,
++    interactionDetails
++  );
++
+   // Resolve personal scopes first: this throws when a requested resource was deleted, and a failed
+   // submission must not leave the organization consent row written.
+   const personalMissingResourceScopes = await filterAndParseMissingResourceScopes({
+-    resourceScopes: allMissingResourceScopes,
++    resourceScopes: mergeResourceScopeRecords(
++      allMissingResourceScopes,
++      legacyRejectedResourceScopes
++    ),
+     envSet,
+     queries,
+     libraries,
+diff --git a/packages/core/src/routes/interaction/consent/organization-consent.ts b/packages/core/src/routes/interaction/consent/organization-consent.ts
+index 591dc491ae8b7b6535a8d75cf9ecac365f7e8cfa..e8f1c4393a322a345fb733bb0781a461713143a3 100644
+--- a/packages/core/src/routes/interaction/consent/organization-consent.ts
++++ b/packages/core/src/routes/interaction/consent/organization-consent.ts
+@@ -1,7 +1,12 @@
+ import { UserScope } from '@logto/core-kit';
+ import { type PublicOrganization } from '@logto/schemas';
+ import { conditional } from '@silverhand/essentials';
++import { type Provider } from 'oidc-provider';
+ 
++import {
++  getLegacyRejectedResourceScopesForRequest,
++  type ResourceScopeRecord,
++} from '#src/oidc/legacy-grant-rejection.js';
+ import { readOptionalQueryString } from '#src/oidc/utils.js';
+ import type Libraries from '#src/tenants/Libraries.js';
+ import type Queries from '#src/tenants/Queries.js';
+@@ -15,6 +20,25 @@ import {
+   parseRequestedScopes,
+ } from './organization-consent-scopes.js';
+ 
++/**
++ * The requested scopes the interaction's session Grant still rejects from a pre-launch consent
++ * (see `#src/oidc/legacy-grant-rejection.js`).
++ */
++export const findLegacyRejectedResourceScopes = async (
++  provider: Provider,
++  { grantId, params: { scope, resource } }: Awaited<ReturnType<Provider['interactionDetails']>>
++): Promise<ResourceScopeRecord> => {
++  const grant = grantId ? await provider.Grant.find(grantId) : undefined;
++
++  return grant
++    ? getLegacyRejectedResourceScopesForRequest(
++        grant,
++        parseRequestedScopes(scope),
++        getRequestedResourceIndicators(resource)
++      )
++    : {};
++};
++
+ /**
+  * Resolve Bound or Picker organization consent state without live-role queries.
+  *
+@@ -33,6 +57,7 @@ export const resolveOrganizationConsentInfo = async ({
+   requestedScope,
+   requestedResource,
+   boundOrganizationIdParam,
++  legacyRejectedResourceScopes,
+ }: {
+   queries: Queries;
+   libraries: Libraries;
+@@ -41,6 +66,8 @@ export const resolveOrganizationConsentInfo = async ({
+   requestedScope: unknown;
+   requestedResource: unknown;
+   boundOrganizationIdParam: unknown;
++  /** Requested scopes the session Grant still rejects from a pre-launch consent. */
++  legacyRejectedResourceScopes?: Readonly<Record<string, readonly string[]>>;
+ }): Promise<{
+   organizationId?: string;
+   organizations: PublicOrganization[];
+@@ -85,6 +112,7 @@ export const resolveOrganizationConsentInfo = async ({
+         enabledConfig,
+         requestedOrgConfig,
+         consentRow: consentRowMap.get(id) ?? null,
++        legacyRejectedResourceScopes,
+       }),
+     })),
+   };
+diff --git a/packages/core/src/routes/interaction/consent/utils.filter-missing-resource-scopes.test.ts b/packages/core/src/routes/interaction/consent/utils.filter-missing-resource-scopes.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f37bf6a889465d184eb63a0179dda31083a4acb0
+--- /dev/null
++++ b/packages/core/src/routes/interaction/consent/utils.filter-missing-resource-scopes.test.ts
+@@ -0,0 +1,239 @@
++import { ReservedResource } from '@logto/core-kit';
++import {
++  defaultTenantId,
++  type OrganizationScope,
++  type Resource,
++  type ResourceScopeEntity,
++  type Scope,
++} from '@logto/schemas';
++
++import { mockResource } from '#src/__mocks__/index.js';
++import { EnvSet } from '#src/env-set/index.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++import { mockEnvSet } from '#src/test-utils/env-set.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++
++import { filterAndParseMissingResourceScopes } from './utils.js';
++
++const { jest } = import.meta;
++
++class MockCimdEnvSet extends EnvSet {
++  override get oidc(): EnvSet['oidc'] {
++    return { ...mockEnvSet.oidc, cimdEnabled: true };
++  }
++}
++
++describe('filterAndParseMissingResourceScopes', () => {
++  const cimdEnvSet = new MockCimdEnvSet(defaultTenantId, EnvSet.values.dbUrl);
++
++  afterEach(() => {
++    resetDevFeaturesEnabled();
++  });
++
++  const indicator = 'https://api.notes.com';
++  const apiResource: Resource = { ...mockResource, id: 'resource_1', name: 'Notes API', indicator };
++  const buildScope = (id: string, name: string): Scope => ({
++    tenantId: 'default',
++    id,
++    resourceId: apiResource.id,
++    name,
++    description: null,
++    createdAt: 0,
++  });
++  const globalOnlyScope = buildScope('scope_global', 'global:billing');
++  const orgApiScope = buildScope('scope_org_api', 'org:doc');
++  const orgScope: OrganizationScope = {
++    tenantId: 'default',
++    id: 'org_scope_1',
++    name: 'invite:member',
++    description: null,
++  };
++  const unconfiguredOrgScope: OrganizationScope = {
++    tenantId: 'default',
++    id: 'org_scope_2',
++    name: 'org:admin',
++    description: null,
++  };
++
++  const setupTenant = (orgRoleScopes: readonly ResourceScopeEntity[] = []) => {
++    const findResourceByIndicator = jest.fn(async (target: string) =>
++      target === indicator ? apiResource : null
++    );
++    const findApplicationById = jest.fn().mockResolvedValue({ isThirdParty: true });
++    const findUserScopesForResourceIndicator = jest.fn().mockResolvedValue([globalOnlyScope]);
++    const getUserResourceScopes = jest.fn().mockResolvedValue(orgRoleScopes);
++    const findAllOrgScopes = jest.fn().mockResolvedValue([2, [orgScope, unconfiguredOrgScope]]);
++    const scopesByName = new Map([
++      [globalOnlyScope.name, globalOnlyScope],
++      [orgApiScope.name, orgApiScope],
++    ]);
++
++    const tenant = new MockTenant(
++      undefined,
++      {
++        resources: { findResourceByIndicator },
++        scopes: {
++          findScopeByNameAndResourceId: jest.fn(
++            async (name: string) => scopesByName.get(name) ?? null
++          ),
++        },
++        applications: { findApplicationById },
++        cimd: {
++          resourceScopes: {
++            insert: jest.fn(),
++            findAll: jest.fn().mockResolvedValue([globalOnlyScope]),
++            delete: jest.fn(),
++          },
++          organizationResourceScopes: {
++            insert: jest.fn(),
++            findAll: jest.fn().mockResolvedValue([globalOnlyScope, orgApiScope]),
++            delete: jest.fn(),
++          },
++          organizationScopes: {
++            insert: jest.fn(),
++            findAll: jest.fn().mockResolvedValue([orgScope]),
++            delete: jest.fn(),
++          },
++        },
++      },
++      undefined,
++      {
++        users: { findUserScopesForResourceIndicator },
++        applications: {
++          getApplicationUserConsentResourceScopes: jest
++            .fn()
++            .mockResolvedValue([{ resource: apiResource, scopes: [globalOnlyScope] }]),
++          getApplicationUserConsentOrganizationResourceScopes: jest
++            .fn()
++            .mockResolvedValue([{ resource: apiResource, scopes: [globalOnlyScope, orgApiScope] }]),
++          getApplicationUserConsentOrganizationScopes: jest.fn().mockResolvedValue([orgScope]),
++        },
++      }
++    );
++
++    jest.spyOn(tenant.queries.organizations.scopes, 'findAll').mockImplementation(findAllOrgScopes);
++    jest
++      .spyOn(tenant.queries.organizations.relations.usersRoles, 'getUserResourceScopes')
++      .mockImplementation(getUserResourceScopes);
++
++    return {
++      tenant,
++      findResourceByIndicator,
++      findApplicationById,
++      findUserScopesForResourceIndicator,
++      getUserResourceScopes,
++      findAllOrgScopes,
++    };
++  };
++
++  describe.each([
++    { label: 'registered third-party app', applicationId: 'third_party_app_id', isCimd: false },
++    {
++      label: 'CIMD client',
++      applicationId: 'https://client.example.com/metadata.json',
++      isCimd: true,
++    },
++  ])('$label', ({ applicationId, isCimd }) => {
++    it('resolves per-org API scopes from org roles only and excludes global-only scopes', async () => {
++      const mocks = setupTenant([
++        {
++          id: orgApiScope.id,
++          name: orgApiScope.name,
++          resource: { id: apiResource.id, name: apiResource.name },
++        },
++      ]);
++
++      const result = await filterAndParseMissingResourceScopes({
++        resourceScopes: { [indicator]: [globalOnlyScope.name, orgApiScope.name] },
++        envSet: isCimd ? cimdEnvSet : mocks.tenant.envSet,
++        queries: mocks.tenant.queries,
++        libraries: mocks.tenant.libraries,
++        userId: 'alice',
++        applicationId,
++        organizationId: 'org_a',
++      });
++
++      expect(result.map(({ scopes }) => scopes.map(({ name }) => name))).toEqual([
++        [orgApiScope.name],
++      ]);
++      expect(mocks.getUserResourceScopes).toHaveBeenCalledWith('alice', indicator, 'org_a');
++      expect(mocks.findUserScopesForResourceIndicator).not.toHaveBeenCalled();
++      if (isCimd) {
++        expect(mocks.findApplicationById).not.toHaveBeenCalled();
++      }
++    });
++
++    it('keeps personal global-role resolution when organizationId is omitted', async () => {
++      // Registered apps resolve personal scopes by global roles only with dev features off.
++      setDevFeaturesEnabled(isCimd);
++      const mocks = setupTenant();
++
++      const result = await filterAndParseMissingResourceScopes({
++        resourceScopes: { [indicator]: [globalOnlyScope.name, orgApiScope.name] },
++        envSet: isCimd ? cimdEnvSet : mocks.tenant.envSet,
++        queries: mocks.tenant.queries,
++        libraries: mocks.tenant.libraries,
++        userId: 'alice',
++        applicationId,
++      });
++
++      expect(result.map(({ scopes }) => scopes.map(({ name }) => name))).toEqual([
++        [globalOnlyScope.name],
++      ]);
++      expect(mocks.findUserScopesForResourceIndicator).toHaveBeenCalledWith(
++        'alice',
++        indicator,
++        false,
++        undefined
++      );
++      expect(mocks.getUserResourceScopes).not.toHaveBeenCalled();
++    });
++
++    it.each([undefined, 'org_a'])(
++      'preserves ReservedResource.Organization short-circuit without querying resources (organizationId=%s)',
++      async (orgId) => {
++        const mocks = setupTenant();
++
++        const result = await filterAndParseMissingResourceScopes({
++          resourceScopes: {
++            [ReservedResource.Organization]: [orgScope.name, unconfiguredOrgScope.name],
++          },
++          envSet: isCimd ? cimdEnvSet : mocks.tenant.envSet,
++          queries: mocks.tenant.queries,
++          libraries: mocks.tenant.libraries,
++          userId: 'alice',
++          applicationId,
++          organizationId: orgId,
++        });
++
++        expect(result.map(({ scopes }) => scopes.map(({ name }) => name))).toEqual([
++          [orgScope.name],
++        ]);
++        expect(mocks.findAllOrgScopes).toHaveBeenCalled();
++        expect(mocks.getUserResourceScopes).not.toHaveBeenCalled();
++        expect(mocks.findResourceByIndicator).not.toHaveBeenCalled();
++      }
++    );
++  });
++
++  it('lists registered personal API scopes by the app personal configuration without global roles', async () => {
++    setDevFeaturesEnabled(true);
++    const mocks = setupTenant();
++    mocks.findUserScopesForResourceIndicator.mockResolvedValue([]);
++
++    const result = await filterAndParseMissingResourceScopes({
++      resourceScopes: { [indicator]: [globalOnlyScope.name, orgApiScope.name] },
++      envSet: mocks.tenant.envSet,
++      queries: mocks.tenant.queries,
++      libraries: mocks.tenant.libraries,
++      userId: 'alice',
++      applicationId: 'third_party_app_id',
++    });
++
++    // `global:billing` is the personal configuration; `org:doc` is only enabled at org level.
++    expect(result.map(({ scopes }) => scopes.map(({ name }) => name))).toEqual([
++      [globalOnlyScope.name],
++    ]);
++    expect(mocks.findUserScopesForResourceIndicator).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/core/src/routes/interaction/consent/utils.test.ts b/packages/core/src/routes/interaction/consent/utils.test.ts
+index 3e0a430df9b8caa582450ad5dfe177d5833ab491..7e3bdec9c71b3665a00ec80a7aeab006425a4ca8 100644
+--- a/packages/core/src/routes/interaction/consent/utils.test.ts
++++ b/packages/core/src/routes/interaction/consent/utils.test.ts
+@@ -1,23 +1,11 @@
+-import { ReservedResource, ReservedScope, UserScope } from '@logto/core-kit';
+-import {
+-  defaultTenantId,
+-  type OrganizationScope,
+-  type Resource,
+-  type ResourceScopeEntity,
+-  type Scope,
+-} from '@logto/schemas';
++import { ReservedScope, UserScope } from '@logto/core-kit';
+ import { errors } from 'oidc-provider';
+ 
+-import { mockResource } from '#src/__mocks__/index.js';
+-import { EnvSet } from '#src/env-set/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+-import { mockEnvSet } from '#src/test-utils/env-set.js';
+ import { createMockProvider } from '#src/test-utils/oidc-provider.js';
+-import { MockTenant } from '#src/test-utils/tenant.js';
+ 
+ import {
+   buildResourceScopesToReject,
+-  filterAndParseMissingResourceScopes,
+   findStaleOidcScopes,
+   revalidateConsentClient,
+ } from './utils.js';
+@@ -236,196 +224,3 @@ describe('revalidateConsentClient', () => {
+     ).rejects.toThrow(errors.InvalidScope);
+   });
+ });
+-
+-class MockCimdEnvSet extends EnvSet {
+-  override get oidc(): EnvSet['oidc'] {
+-    return { ...mockEnvSet.oidc, cimdEnabled: true };
+-  }
+-}
+-
+-describe('filterAndParseMissingResourceScopes', () => {
+-  const cimdEnvSet = new MockCimdEnvSet(defaultTenantId, EnvSet.values.dbUrl);
+-  const indicator = 'https://api.notes.com';
+-  const apiResource: Resource = { ...mockResource, id: 'resource_1', name: 'Notes API', indicator };
+-  const buildScope = (id: string, name: string): Scope => ({
+-    tenantId: 'default',
+-    id,
+-    resourceId: apiResource.id,
+-    name,
+-    description: null,
+-    createdAt: 0,
+-  });
+-  const globalOnlyScope = buildScope('scope_global', 'global:billing');
+-  const orgApiScope = buildScope('scope_org_api', 'org:doc');
+-  const orgScope: OrganizationScope = {
+-    tenantId: 'default',
+-    id: 'org_scope_1',
+-    name: 'invite:member',
+-    description: null,
+-  };
+-  const unconfiguredOrgScope: OrganizationScope = {
+-    tenantId: 'default',
+-    id: 'org_scope_2',
+-    name: 'org:admin',
+-    description: null,
+-  };
+-
+-  const setupTenant = (orgRoleScopes: readonly ResourceScopeEntity[] = []) => {
+-    const findResourceByIndicator = jest.fn(async (target: string) =>
+-      target === indicator ? apiResource : null
+-    );
+-    const findApplicationById = jest.fn().mockResolvedValue({ isThirdParty: true });
+-    const findUserScopesForResourceIndicator = jest.fn().mockResolvedValue([globalOnlyScope]);
+-    const getUserResourceScopes = jest.fn().mockResolvedValue(orgRoleScopes);
+-    const findAllOrgScopes = jest.fn().mockResolvedValue([2, [orgScope, unconfiguredOrgScope]]);
+-    const scopesByName = new Map([
+-      [globalOnlyScope.name, globalOnlyScope],
+-      [orgApiScope.name, orgApiScope],
+-    ]);
+-
+-    const tenant = new MockTenant(
+-      undefined,
+-      {
+-        resources: { findResourceByIndicator },
+-        scopes: {
+-          findScopeByNameAndResourceId: jest.fn(
+-            async (name: string) => scopesByName.get(name) ?? null
+-          ),
+-        },
+-        applications: { findApplicationById },
+-        cimd: {
+-          resourceScopes: {
+-            insert: jest.fn(),
+-            findAll: jest.fn().mockResolvedValue([globalOnlyScope]),
+-            delete: jest.fn(),
+-          },
+-          organizationResourceScopes: {
+-            insert: jest.fn(),
+-            findAll: jest.fn().mockResolvedValue([globalOnlyScope, orgApiScope]),
+-            delete: jest.fn(),
+-          },
+-          organizationScopes: {
+-            insert: jest.fn(),
+-            findAll: jest.fn().mockResolvedValue([orgScope]),
+-            delete: jest.fn(),
+-          },
+-        },
+-      },
+-      undefined,
+-      {
+-        users: { findUserScopesForResourceIndicator },
+-        applications: {
+-          getApplicationUserConsentResourceScopes: jest
+-            .fn()
+-            .mockResolvedValue([{ resource: apiResource, scopes: [globalOnlyScope] }]),
+-          getApplicationUserConsentOrganizationResourceScopes: jest
+-            .fn()
+-            .mockResolvedValue([{ resource: apiResource, scopes: [globalOnlyScope, orgApiScope] }]),
+-          getApplicationUserConsentOrganizationScopes: jest.fn().mockResolvedValue([orgScope]),
+-        },
+-      }
+-    );
+-
+-    jest.spyOn(tenant.queries.organizations.scopes, 'findAll').mockImplementation(findAllOrgScopes);
+-    jest
+-      .spyOn(tenant.queries.organizations.relations.usersRoles, 'getUserResourceScopes')
+-      .mockImplementation(getUserResourceScopes);
+-
+-    return {
+-      tenant,
+-      findResourceByIndicator,
+-      findApplicationById,
+-      findUserScopesForResourceIndicator,
+-      getUserResourceScopes,
+-      findAllOrgScopes,
+-    };
+-  };
+-
+-  describe.each([
+-    { label: 'registered third-party app', applicationId: 'third_party_app_id', isCimd: false },
+-    {
+-      label: 'CIMD client',
+-      applicationId: 'https://client.example.com/metadata.json',
+-      isCimd: true,
+-    },
+-  ])('$label', ({ applicationId, isCimd }) => {
+-    it('resolves per-org API scopes from org roles only and excludes global-only scopes', async () => {
+-      const mocks = setupTenant([
+-        {
+-          id: orgApiScope.id,
+-          name: orgApiScope.name,
+-          resource: { id: apiResource.id, name: apiResource.name },
+-        },
+-      ]);
+-
+-      const result = await filterAndParseMissingResourceScopes({
+-        resourceScopes: { [indicator]: [globalOnlyScope.name, orgApiScope.name] },
+-        envSet: isCimd ? cimdEnvSet : mocks.tenant.envSet,
+-        queries: mocks.tenant.queries,
+-        libraries: mocks.tenant.libraries,
+-        userId: 'alice',
+-        applicationId,
+-        organizationId: 'org_a',
+-      });
+-
+-      expect(result.map(({ scopes }) => scopes.map(({ name }) => name))).toEqual([
+-        [orgApiScope.name],
+-      ]);
+-      expect(mocks.getUserResourceScopes).toHaveBeenCalledWith('alice', indicator, 'org_a');
+-      expect(mocks.findUserScopesForResourceIndicator).not.toHaveBeenCalled();
+-      if (isCimd) {
+-        expect(mocks.findApplicationById).not.toHaveBeenCalled();
+-      }
+-    });
+-
+-    it('keeps personal global-role resolution when organizationId is omitted', async () => {
+-      const mocks = setupTenant();
+-
+-      const result = await filterAndParseMissingResourceScopes({
+-        resourceScopes: { [indicator]: [globalOnlyScope.name, orgApiScope.name] },
+-        envSet: isCimd ? cimdEnvSet : mocks.tenant.envSet,
+-        queries: mocks.tenant.queries,
+-        libraries: mocks.tenant.libraries,
+-        userId: 'alice',
+-        applicationId,
+-      });
+-
+-      expect(result.map(({ scopes }) => scopes.map(({ name }) => name))).toEqual([
+-        [globalOnlyScope.name],
+-      ]);
+-      expect(mocks.findUserScopesForResourceIndicator).toHaveBeenCalledWith(
+-        'alice',
+-        indicator,
+-        false,
+-        undefined
+-      );
+-      expect(mocks.getUserResourceScopes).not.toHaveBeenCalled();
+-    });
+-
+-    it.each([undefined, 'org_a'])(
+-      'preserves ReservedResource.Organization short-circuit without querying resources (organizationId=%s)',
+-      async (orgId) => {
+-        const mocks = setupTenant();
+-
+-        const result = await filterAndParseMissingResourceScopes({
+-          resourceScopes: {
+-            [ReservedResource.Organization]: [orgScope.name, unconfiguredOrgScope.name],
+-          },
+-          envSet: isCimd ? cimdEnvSet : mocks.tenant.envSet,
+-          queries: mocks.tenant.queries,
+-          libraries: mocks.tenant.libraries,
+-          userId: 'alice',
+-          applicationId,
+-          organizationId: orgId,
+-        });
+-
+-        expect(result.map(({ scopes }) => scopes.map(({ name }) => name))).toEqual([
+-          [orgScope.name],
+-        ]);
+-        expect(mocks.findAllOrgScopes).toHaveBeenCalled();
+-        expect(mocks.getUserResourceScopes).not.toHaveBeenCalled();
+-        expect(mocks.findResourceByIndicator).not.toHaveBeenCalled();
+-      }
+-    );
+-  });
+-});
+diff --git a/packages/core/src/routes/interaction/consent/utils.ts b/packages/core/src/routes/interaction/consent/utils.ts
+index 832ccb6b5b9e4382054bdb2aca6d463d05e74994..8b0816fe2042a04cff2941329ca17e9d4753ea6e 100644
+--- a/packages/core/src/routes/interaction/consent/utils.ts
++++ b/packages/core/src/routes/interaction/consent/utils.ts
+@@ -3,7 +3,7 @@ import { type MissingResourceScopes, type Scope, missingResourceScopesGuard } fr
+ import { deduplicate } from '@silverhand/essentials';
+ import { type Provider, errors } from 'oidc-provider';
+ 
+-import { type EnvSet } from '#src/env-set/index.js';
++import { EnvSet } from '#src/env-set/index.js';
+ import { shouldTreatAsCimdClient } from '#src/oidc/cimd/index.js';
+ import { filterResourceScopesForTheCimdClient } from '#src/oidc/cimd/resource-scopes.js';
+ import {
+@@ -263,14 +263,14 @@ export const filterAndParseMissingResourceScopes = async ({
+         async ([resourceIndicator, missingScopes]): Promise<[string, string[]]> => {
+           // Per-org API scopes come from that organization's roles only (skipping global roles);
+           // keep `ReservedResource.Organization` on `findResourceScopes` to preserve its short-circuit.
+-          const scopes =
++          const findRoleScopes = async () =>
+             organizationId && !isReservedResource(resourceIndicator)
+-              ? await queries.organizations.relations.usersRoles.getUserResourceScopes(
++              ? queries.organizations.relations.usersRoles.getUserResourceScopes(
+                   userId,
+                   resourceIndicator,
+                   organizationId
+                 )
+-              : await findResourceScopes({
++              : findResourceScopes({
+                   queries,
+                   libraries,
+                   indicator: resourceIndicator,
+@@ -286,7 +286,7 @@ export const filterAndParseMissingResourceScopes = async ({
+             const filteredScopes = await filterResourceScopesForTheCimdClient(
+               queries,
+               resourceIndicator,
+-              scopes,
++              await findRoleScopes(),
+               {
+                 includeOrganizationResourceScopes: Boolean(organizationId),
+                 includeResourceScopes: !organizationId,
+@@ -301,6 +301,28 @@ export const filterAndParseMissingResourceScopes = async ({
+ 
+           const isThirdPartyApp = await isThirdPartyApplication(queries, applicationId);
+ 
++          // Registered third-party apps list every personal API scope they enable regardless of
++          // global roles; token issuance still trims by roles.
++          // DEV: Incremental organization consent
++          if (
++            EnvSet.values.isDevFeaturesEnabled &&
++            isThirdPartyApp &&
++            !organizationId &&
++            !isReservedResource(resourceIndicator)
++          ) {
++            const enabledResources =
++              await libraries.applications.getApplicationUserConsentResourceScopes(applicationId);
++            const enabledScopeNames = new Set(
++              enabledResources
++                .find(({ resource }) => resource.indicator === resourceIndicator)
++                ?.scopes.map(({ name }) => name)
++            );
++
++            return [resourceIndicator, missingScopes.filter((name) => enabledScopeNames.has(name))];
++          }
++
++          const scopes = await findRoleScopes();
++
+           // Filter the scopes for the third-party application.
+           // Although the "missingResourceScopes" from the prompt details are already filtered,
+           // there may be duplicated scopes from either resources or organization resources.
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/device-flow.helpers.ts b/packages/integration-tests/src/tests/api/interaction/consent/device-flow.helpers.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..35ca0e9375d0c19a6ce61054c27c28b44723ec99
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/interaction/consent/device-flow.helpers.ts
+@@ -0,0 +1,172 @@
++import {
++  InteractionEvent,
++  SignInIdentifier,
++  deviceFlowXsrfCookieKey,
++  oidcRoutes,
++} from '@logto/schemas';
++import ky, { type Options } from 'ky';
++
++import { baseApi } from '#src/api/api.js';
++
++export type DeviceAuthorizationResponse = {
++  device_code: string;
++  user_code: string;
++  verification_uri: string;
++  verification_uri_complete: string;
++  expires_in: number;
++};
++
++type PasswordVerificationResponse = {
++  verificationId: string;
++};
++
++type SubmitInteractionResponse = {
++  redirectTo: string;
++};
++
++const isExpiredSetCookie = (setCookie: string) => {
++  const lowerCased = setCookie.toLowerCase();
++  return lowerCased.includes('max-age=0') || lowerCased.includes('expires=thu, 01 jan 1970');
++};
++
++const upsertCookie = (cookieJar: string[], setCookie: string) => {
++  const cookieName = setCookie.split('=')[0];
++
++  if (!cookieName) {
++    return cookieJar;
++  }
++
++  const remaining = cookieJar.filter((cookie) => !cookie.startsWith(`${cookieName}=`));
++  return isExpiredSetCookie(setCookie) ? remaining : [...remaining, setCookie];
++};
++
++const mergeCookies = (cookieJar: string[], response: Response) => {
++  return response.headers
++    .getSetCookie()
++    .reduce((cookies, setCookie) => upsertCookie(cookies, setCookie), cookieJar);
++};
++
++export const getCookieHeader = (cookieJar: string[]) => cookieJar.join('; ');
++
++const getCookieValue = (cookieJar: string[], cookieName: string) =>
++  cookieJar
++    .map((cookie) => cookie.split(';')[0] ?? '')
++    .find((cookie) => cookie.startsWith(`${cookieName}=`))
++    ?.slice(cookieName.length + 1);
++
++export const request = async (url: string, init: Options = {}, cookieJar: string[] = []) => {
++  const requestOptions = {
++    ...init,
++    headers: {
++      ...(cookieJar.length > 0 ? { cookie: getCookieHeader(cookieJar) } : {}),
++      ...init.headers,
++    },
++    redirect: 'manual',
++    throwHttpErrors: false,
++  } satisfies Options;
++
++  const response = await (url.startsWith('http://') || url.startsWith('https://')
++    ? ky(url, requestOptions)
++    : baseApi(url.replace(/^\//, ''), requestOptions));
++
++  return {
++    cookieJar: mergeCookies(cookieJar, response),
++    response,
++  };
++};
++
++const requestJson = async <T>(url: string, init: Options = {}, cookieJar: string[] = []) => {
++  const { response, cookieJar: nextCookieJar } = await request(url, init, cookieJar);
++
++  return {
++    cookieJar: nextCookieJar,
++    data: await response.json<T>(),
++    response,
++  };
++};
++
++const followRedirects = async (
++  url: string,
++  cookieJar: string[] = [],
++  attempts = 10
++): Promise<{ cookieJar: string[]; response: Response }> => {
++  if (attempts <= 0) {
++    throw new Error('Too many redirects while preparing the device flow consent test');
++  }
++
++  const { response, cookieJar: nextCookieJar } = await request(url, {}, cookieJar);
++  const location = response.headers.get('location');
++
++  if (!location || response.status < 300 || response.status >= 400) {
++    return { cookieJar: nextCookieJar, response };
++  }
++
++  return followRedirects(location, nextCookieJar, attempts - 1);
++};
++
++export const confirmDeviceCode = async (
++  deviceAuthorization: DeviceAuthorizationResponse,
++  cookieJar: string[] = []
++) => {
++  const { cookieJar: verificationCookieJar } = await followRedirects(
++    deviceAuthorization.verification_uri,
++    cookieJar
++  );
++  const deviceFlowXsrf = getCookieValue(verificationCookieJar, String(deviceFlowXsrfCookieKey));
++
++  expect(deviceFlowXsrf).toBeTruthy();
++
++  return request(
++    oidcRoutes.codeVerification,
++    {
++      body: new URLSearchParams({
++        confirm: 'yes',
++        user_code: deviceAuthorization.user_code,
++        xsrf: deviceFlowXsrf ?? '',
++      }),
++      method: 'POST',
++    },
++    verificationCookieJar
++  );
++};
++
++export const signInAndSubmitDeviceInteraction = async (
++  signInCookieJar: string[],
++  username: string,
++  password: string
++) => {
++  const { cookieJar: interactionCookieJar } = await request(
++    '/api/experience',
++    { json: { interactionEvent: InteractionEvent.SignIn }, method: 'PUT' },
++    signInCookieJar
++  );
++  const {
++    cookieJar: passwordCookieJar,
++    data: { verificationId },
++  } = await requestJson<PasswordVerificationResponse>(
++    '/api/experience/verification/password',
++    {
++      json: {
++        identifier: { type: SignInIdentifier.Username, value: username },
++        password,
++      },
++      method: 'POST',
++    },
++    interactionCookieJar
++  );
++  const { cookieJar: identifiedCookieJar } = await request(
++    '/api/experience/identification',
++    { json: { verificationId }, method: 'POST' },
++    passwordCookieJar
++  );
++  const {
++    cookieJar: submitCookieJar,
++    data: { redirectTo },
++  } = await requestJson<SubmitInteractionResponse>(
++    '/api/experience/submit',
++    { method: 'POST' },
++    identifiedCookieJar
++  );
++
++  return request(redirectTo, {}, submitCookieJar);
++};
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/device-flow.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/device-flow.test.ts
+index cb2824e2699b0fe21604d83116e27492c1b91fb3..4d620069d5612434694bfbecb068565f50fd963c 100644
+--- a/packages/integration-tests/src/tests/api/interaction/consent/device-flow.test.ts
++++ b/packages/integration-tests/src/tests/api/interaction/consent/device-flow.test.ts
+@@ -1,14 +1,6 @@
+ import { UserScope } from '@logto/core-kit';
+-import {
+-  ApplicationType,
+-  GrantType,
+-  InteractionEvent,
+-  SignInIdentifier,
+-  deviceDemoAppApplicationId,
+-  deviceFlowXsrfCookieKey,
+-  oidcRoutes,
+-} from '@logto/schemas';
+-import ky, { type Options } from 'ky';
++import { ApplicationType, GrantType, deviceDemoAppApplicationId } from '@logto/schemas';
++import ky from 'ky';
+ 
+ import {
+   enableAllAccountCenterFields,
+@@ -16,7 +8,7 @@ import {
+   updateAccountCenter,
+ } from '#src/api/account-center.js';
+ import { deleteUser } from '#src/api/admin-user.js';
+-import api, { baseApi, oidcApi } from '#src/api/api.js';
++import api, { oidcApi } from '#src/api/api.js';
+ import { assignUserConsentScopes } from '#src/api/application-user-consent-scope.js';
+ import { createApplication, deleteApplication } from '#src/api/application.js';
+ import { consent, getConsentInfo } from '#src/api/interaction.js';
+@@ -25,168 +17,13 @@ import { logtoConsoleUrl } from '#src/constants.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { generateNewUser } from '#src/helpers/user.js';
+ 
+-type DeviceAuthorizationResponse = {
+-  device_code: string;
+-  user_code: string;
+-  verification_uri: string;
+-  verification_uri_complete: string;
+-  expires_in: number;
+-};
+-
+-type PasswordVerificationResponse = {
+-  verificationId: string;
+-};
+-
+-type SubmitInteractionResponse = {
+-  redirectTo: string;
+-};
+-
+-const isExpiredSetCookie = (setCookie: string) => {
+-  const lowerCased = setCookie.toLowerCase();
+-  return lowerCased.includes('max-age=0') || lowerCased.includes('expires=thu, 01 jan 1970');
+-};
+-
+-const upsertCookie = (cookieJar: string[], setCookie: string) => {
+-  const cookieName = setCookie.split('=')[0];
+-
+-  if (!cookieName) {
+-    return cookieJar;
+-  }
+-
+-  const remaining = cookieJar.filter((cookie) => !cookie.startsWith(`${cookieName}=`));
+-  return isExpiredSetCookie(setCookie) ? remaining : [...remaining, setCookie];
+-};
+-
+-const mergeCookies = (cookieJar: string[], response: Response) => {
+-  return response.headers
+-    .getSetCookie()
+-    .reduce((cookies, setCookie) => upsertCookie(cookies, setCookie), cookieJar);
+-};
+-
+-const getCookieHeader = (cookieJar: string[]) => cookieJar.join('; ');
+-
+-const getCookieValue = (cookieJar: string[], cookieName: string) =>
+-  cookieJar
+-    .map((cookie) => cookie.split(';')[0] ?? '')
+-    .find((cookie) => cookie.startsWith(`${cookieName}=`))
+-    ?.slice(cookieName.length + 1);
+-
+-const request = async (url: string, init: Options = {}, cookieJar: string[] = []) => {
+-  const requestOptions = {
+-    ...init,
+-    headers: {
+-      ...(cookieJar.length > 0 ? { cookie: getCookieHeader(cookieJar) } : {}),
+-      ...init.headers,
+-    },
+-    redirect: 'manual',
+-    throwHttpErrors: false,
+-  } satisfies Options;
+-
+-  const response = await (url.startsWith('http://') || url.startsWith('https://')
+-    ? ky(url, requestOptions)
+-    : baseApi(url.replace(/^\//, ''), requestOptions));
+-
+-  return {
+-    cookieJar: mergeCookies(cookieJar, response),
+-    response,
+-  };
+-};
+-
+-const requestJson = async <T>(url: string, init: Options = {}, cookieJar: string[] = []) => {
+-  const { response, cookieJar: nextCookieJar } = await request(url, init, cookieJar);
+-
+-  return {
+-    cookieJar: nextCookieJar,
+-    data: await response.json<T>(),
+-    response,
+-  };
+-};
+-
+-const followRedirects = async (
+-  url: string,
+-  cookieJar: string[] = [],
+-  attempts = 10
+-): Promise<{ cookieJar: string[]; response: Response }> => {
+-  if (attempts <= 0) {
+-    throw new Error('Too many redirects while preparing the device flow consent test');
+-  }
+-
+-  const { response, cookieJar: nextCookieJar } = await request(url, {}, cookieJar);
+-  const location = response.headers.get('location');
+-
+-  if (!location || response.status < 300 || response.status >= 400) {
+-    return { cookieJar: nextCookieJar, response };
+-  }
+-
+-  return followRedirects(location, nextCookieJar, attempts - 1);
+-};
+-
+-const confirmDeviceCode = async (
+-  deviceAuthorization: DeviceAuthorizationResponse,
+-  cookieJar: string[] = []
+-) => {
+-  const { cookieJar: verificationCookieJar } = await followRedirects(
+-    deviceAuthorization.verification_uri,
+-    cookieJar
+-  );
+-  const deviceFlowXsrf = getCookieValue(verificationCookieJar, String(deviceFlowXsrfCookieKey));
+-
+-  expect(deviceFlowXsrf).toBeTruthy();
+-
+-  return request(
+-    oidcRoutes.codeVerification,
+-    {
+-      body: new URLSearchParams({
+-        confirm: 'yes',
+-        user_code: deviceAuthorization.user_code,
+-        xsrf: deviceFlowXsrf ?? '',
+-      }),
+-      method: 'POST',
+-    },
+-    verificationCookieJar
+-  );
+-};
+-
+-const signInAndSubmitDeviceInteraction = async (
+-  signInCookieJar: string[],
+-  username: string,
+-  password: string
+-) => {
+-  const { cookieJar: interactionCookieJar } = await request(
+-    '/api/experience',
+-    { json: { interactionEvent: InteractionEvent.SignIn }, method: 'PUT' },
+-    signInCookieJar
+-  );
+-  const {
+-    cookieJar: passwordCookieJar,
+-    data: { verificationId },
+-  } = await requestJson<PasswordVerificationResponse>(
+-    '/api/experience/verification/password',
+-    {
+-      json: {
+-        identifier: { type: SignInIdentifier.Username, value: username },
+-        password,
+-      },
+-      method: 'POST',
+-    },
+-    interactionCookieJar
+-  );
+-  const { cookieJar: identifiedCookieJar } = await request(
+-    '/api/experience/identification',
+-    { json: { verificationId }, method: 'POST' },
+-    passwordCookieJar
+-  );
+-  const {
+-    cookieJar: submitCookieJar,
+-    data: { redirectTo },
+-  } = await requestJson<SubmitInteractionResponse>(
+-    '/api/experience/submit',
+-    { method: 'POST' },
+-    identifiedCookieJar
+-  );
+-
+-  return request(redirectTo, {}, submitCookieJar);
+-};
++import {
++  confirmDeviceCode,
++  getCookieHeader,
++  request,
++  signInAndSubmitDeviceInteraction,
++  type DeviceAuthorizationResponse,
++} from './device-flow.helpers.js';
+ 
+ describe('consent api for device flow', () => {
+   beforeAll(async () => {
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts
+index 056579fb7738726c5af87d01583f791eea397791..9ae170a6fdb1f04c571e4d43016d6d38c0dcbc49 100644
+--- a/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts
++++ b/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts
+@@ -10,6 +10,7 @@ import { OrganizationScopeApi } from '#src/api/organization-scope.js';
+ import { createResource, deleteResource } from '#src/api/resource.js';
+ import { assignUsersToRole, createRole, deleteRole } from '#src/api/role.js';
+ import { createScope } from '#src/api/scope.js';
++import { isDevFeaturesEnabled } from '#src/constants.js';
+ import { initExperienceClient } from '#src/helpers/client.js';
+ import { OrganizationApiTest, OrganizationRoleApiTest } from '#src/helpers/organization.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+@@ -230,8 +231,15 @@ describe('consent api', () => {
+ 
+       const result = await client.send(getConsentInfo);
+ 
+-      expect(result.missingResourceScopes).toHaveLength(0);
+-      // No missing resource scopes, because the scope is only assigned to resourceScopes
++      // The user holds the scope only through an organization role. Incremental organization
++      // consent lists every app-enabled personal scope regardless of global roles; the legacy
++      // flow trims it away because the user has no global role for it.
++      expect(
++        result.missingResourceScopes
++          ?.find(({ resource: { indicator } }) => indicator === resource.indicator)
++          ?.scopes.map(({ name }) => name) ?? []
++      ).toEqual(isDevFeaturesEnabled ? [scope.name] : []);
++      // No missing organization resource scopes, because the scope is only assigned to resourceScopes
+       expect(result.organizations?.[0]?.missingResourceScopes).toHaveLength(0);
+ 
+       await deleteResource(resource.id);
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-device-flow.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-device-flow.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..48c301af2e843578c59b7daa3de4e243a57160fb
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-device-flow.test.ts
+@@ -0,0 +1,203 @@
++import { UserScope } from '@logto/core-kit';
++import { ApplicationType, defaultTenantId } from '@logto/schemas';
++import { assert, assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++
++import { deleteUser } from '#src/api/admin-user.js';
++import { oidcApi } from '#src/api/api.js';
++import { assignUserConsentScopes } from '#src/api/application-user-consent-scope.js';
++import { createApplication, deleteApplication } from '#src/api/application.js';
++import { consent, getConsentInfo } from '#src/api/interaction.js';
++import { createResource, deleteResource } from '#src/api/resource.js';
++import { createScope } from '#src/api/scope.js';
++import { OrganizationApiTest } from '#src/helpers/organization.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { generateNewUser } from '#src/helpers/user.js';
++import { devFeatureTest, randomString } from '#src/utils.js';
++
++import {
++  confirmDeviceCode,
++  getCookieHeader,
++  request,
++  signInAndSubmitDeviceInteraction,
++  type DeviceAuthorizationResponse,
++} from './device-flow.helpers.js';
++import { expectSameScopeSet, extractScopeNames } from './incremental-org-consent.helpers.js';
++
++const deviceSuccessPath = '/device/success';
++
++type ConsentPrompt = {
++  reasons: string[];
++  details: { missingResourceScopes?: Record<string, string[]> };
++};
++
++devFeatureTest.describe('incremental organization consent in Device Flow', () => {
++  // eslint-disable-next-line @silverhand/fp/no-let -- pool handle assigned in beforeAll
++  let pool: DatabasePool;
++
++  /**
++   * Native clients always get `native_client_prompt`, so a consent redirect alone proves nothing
++   * in Device Flow; read why the provider asked from the pending interaction instead.
++   */
++  const findLatestConsentPrompt = async (applicationId: string) =>
++    pool.one<ConsentPrompt>(sql`
++      select payload->'prompt'->'reasons' as reasons, payload->'prompt'->'details' as details
++      from oidc_model_instances
++      where tenant_id = ${defaultTenantId}
++        and model_name = 'Interaction'
++        and payload->'params'->>'client_id' = ${applicationId}
++      order by expires_at desc
++      limit 1
++    `);
++
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- pool handle assigned in beforeAll
++    pool = await createPool(assertEnv('DB_URL'), { interceptors: createInterceptorsPreset() });
++  });
++
++  afterAll(async () => {
++    await pool.end();
++  });
++
++  it('asks for unconsented scopes without live roles, per organization, and resumes without looping', async () => {
++    const organizationApi = new OrganizationApiTest();
++    const { userProfile, user } = await generateNewUser({ username: true, password: true });
++    const resource = await createResource();
++    const application = await createApplication(
++      `incremental-org-device-${randomString()}`,
++      ApplicationType.Native,
++      { isThirdParty: true, customClientMetadata: { isDeviceFlow: true } }
++    );
++
++    try {
++      const [readScope, writeScope] = await Promise.all([
++        createScope(resource.id, `api:read:${randomString()}`),
++        createScope(resource.id, `api:write:${randomString()}`),
++      ]);
++      await assignUserConsentScopes(application.id, {
++        userScopes: [UserScope.Organizations],
++        organizationResourceScopes: [readScope.id, writeScope.id],
++      });
++
++      const [orgA, orgB, readRole] = await Promise.all([
++        organizationApi.create({ name: `device-a:${randomString()}` }),
++        organizationApi.create({ name: `device-b:${randomString()}` }),
++        organizationApi.roleApi.create({
++          name: `read:${randomString()}`,
++          resourceScopeIds: [readScope.id],
++        }),
++      ]);
++      await Promise.all([
++        organizationApi.addUsers(orgA.id, [user.id]),
++        organizationApi.addUsers(orgB.id, [user.id]),
++      ]);
++      // The user never holds the write scope through any role.
++      await organizationApi.addUserRoles(orgA.id, user.id, [readRole.id]);
++
++      const authorizeDevice = async (scopes: string[], organizationId?: string) =>
++        oidcApi
++          .post('device/auth', {
++            body: new URLSearchParams({
++              client_id: application.id,
++              scope: ['openid', UserScope.Organizations, ...scopes].join(' '),
++              resource: resource.indicator,
++              ...(organizationId ? { organization_id: organizationId } : {}),
++            }),
++          })
++          .json<DeviceAuthorizationResponse>();
++
++      const submitConsent = async (cookieJar: string[], organizationId: string) => {
++        const { redirectTo } = await consent(getCookieHeader(cookieJar), {
++          organizationConsent: true,
++          organizationIds: [organizationId],
++        });
++        const { response, cookieJar: nextCookieJar } = await request(redirectTo, {}, cookieJar);
++
++        expect(response.status).toBe(302);
++        expect(response.headers.get('location')).toBe(deviceSuccessPath);
++        return nextCookieJar;
++      };
++
++      const expectConsentRedirect = (response: Response) => {
++        expect(response.status).toBe(303);
++        expect(response.headers.get('location')).toBe(`/consent?app_id=${application.id}`);
++      };
++
++      // First authorization: sign in and connect Org A with the read scope.
++      const { cookieJar: signInCookieJar } = await confirmDeviceCode(
++        await authorizeDevice([readScope.name])
++      );
++      const { response: firstConsentResponse, cookieJar: firstConsentCookieJar } =
++        await signInAndSubmitDeviceInteraction(
++          signInCookieJar,
++          userProfile.username,
++          userProfile.password
++        );
++      expectConsentRedirect(firstConsentResponse);
++      const sessionCookieJar = await submitConsent(firstConsentCookieJar, orgA.id);
++
++      // The write scope is a consent candidate even though no role grants it, so the session
++      // Grant holding only read sends the user back to consent.
++      const { response: writeResponse, cookieJar: writeCookieJar } = await confirmDeviceCode(
++        await authorizeDevice([readScope.name, writeScope.name]),
++        sessionCookieJar
++      );
++      expectConsentRedirect(writeResponse);
++      const writePrompt = await findLatestConsentPrompt(application.id);
++      expect(writePrompt.reasons).toContain('rs_scopes_missing');
++      expect(writePrompt.details.missingResourceScopes).toEqual({
++        [resource.indicator]: [writeScope.name],
++      });
++      const writeInfo = await getConsentInfo(getCookieHeader(writeCookieJar));
++      const writeOrgA = writeInfo.organizations?.find(({ id }) => id === orgA.id);
++      expect(extractScopeNames(writeOrgA?.missingResourceScopes, resource.indicator)).toEqual([
++        writeScope.name,
++      ]);
++      expect(extractScopeNames(writeOrgA?.consentedResourceScopes, resource.indicator)).toEqual([
++        readScope.name,
++      ]);
++      const afterWriteCookieJar = await submitConsent(writeCookieJar, orgA.id);
++
++      // The Grant now holds every requested scope, so only the per-organization check can ask
++      // for the unconnected Org B.
++      const { response: orgBResponse, cookieJar: orgBCookieJar } = await confirmDeviceCode(
++        await authorizeDevice([readScope.name, writeScope.name], orgB.id),
++        afterWriteCookieJar
++      );
++      expectConsentRedirect(orgBResponse);
++      const orgBPrompt = await findLatestConsentPrompt(application.id);
++      expect(orgBPrompt.reasons).toContain('organization_consent_required');
++      expect(orgBPrompt.reasons).not.toContain('rs_scopes_missing');
++      const orgBInfo = await getConsentInfo(getCookieHeader(orgBCookieJar));
++      expect(orgBInfo.organizationId).toBe(orgB.id);
++      const [boundOrgB] = orgBInfo.organizations ?? [];
++      assert(boundOrgB, new Error('Expected the bound organization'));
++      expect(boundOrgB.isOrganizationConsented).toBe(false);
++      expectSameScopeSet(extractScopeNames(boundOrgB.missingResourceScopes, resource.indicator), [
++        readScope.name,
++        writeScope.name,
++      ]);
++      const afterOrgBCookieJar = await submitConsent(orgBCookieJar, orgB.id);
++
++      // A fully consented organization raises no consent reason of its own, and its resume
++      // finishes without another round.
++      const { response: coveredResponse, cookieJar: coveredCookieJar } = await confirmDeviceCode(
++        await authorizeDevice([readScope.name, writeScope.name], orgA.id),
++        afterOrgBCookieJar
++      );
++      expectConsentRedirect(coveredResponse);
++      await expect(findLatestConsentPrompt(application.id)).resolves.toMatchObject({
++        reasons: ['native_client_prompt'],
++      });
++      await submitConsent(coveredCookieJar, orgA.id);
++    } finally {
++      await Promise.all([
++        deleteApplication(application.id),
++        deleteResource(resource.id),
++        organizationApi.cleanUp(),
++        deleteUser(user.id),
++      ]);
++    }
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-personal-scopes.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-personal-scopes.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..28621e63649bc2b72097053748dd92df032e8cf5
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-personal-scopes.test.ts
+@@ -0,0 +1,77 @@
++import { UserScope } from '@logto/core-kit';
++
++import { assignUserConsentScopes } from '#src/api/application-user-consent-scope.js';
++import { consent, getConsentInfo } from '#src/api/interaction.js';
++import { assignUsersToRole, createRole, deleteRole } from '#src/api/role.js';
++import { createScope } from '#src/api/scope.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { devFeatureTest, getAccessTokenPayload, randomString } from '#src/utils.js';
++
++import {
++  createIncrementalOrgConsentFixture,
++  extractScopeNames,
++} from './incremental-org-consent.helpers.js';
++
++beforeAll(async () => {
++  await enableAllPasswordSignInMethods();
++});
++
++devFeatureTest.describe('incremental organization consent personal scopes', () => {
++  it('shows app-enabled personal scopes without a global role so an organization approval never stands in for a personal one', async () => {
++    const fixture = await createIncrementalOrgConsentFixture('incremental-org-personal');
++    const { user, resource1, app, organizationApi } = fixture;
++    const sharedScope = await createScope(resource1.id, `api1:shared:${randomString()}`);
++    const globalRole = await createRole({
++      name: `global:${randomString()}`,
++      scopeIds: [sharedScope.id],
++    });
++
++    try {
++      // The app enables the scope at both levels; the user holds it only through an org role.
++      await assignUserConsentScopes(app.id, {
++        resourceScopes: [sharedScope.id],
++        organizationResourceScopes: [sharedScope.id],
++      });
++      const orgA = await organizationApi.create({ name: `personal-a:${randomString()}` });
++      const orgRole = await organizationApi.roleApi.create({
++        name: `shared:${randomString()}`,
++        resourceScopeIds: [sharedScope.id],
++      });
++      await organizationApi.addUsers(orgA.id, [user.id]);
++      await organizationApi.addUserRoles(orgA.id, user.id, [orgRole.id]);
++
++      const client = await fixture.signInToConsent({
++        resources: [resource1.indicator],
++        scopes: [UserScope.Organizations, sharedScope.name],
++      });
++      const consentInfo = await client.send(getConsentInfo);
++      expect(extractScopeNames(consentInfo.missingResourceScopes, resource1.indicator)).toEqual([
++        sharedScope.name,
++      ]);
++      expect(
++        extractScopeNames(
++          consentInfo.organizations?.find(({ id }) => id === orgA.id)?.missingResourceScopes,
++          resource1.indicator
++        )
++      ).toEqual([sharedScope.name]);
++
++      const { redirectTo } = await client.send(consent, {
++        organizationConsent: true,
++        organizationIds: [orgA.id],
++      });
++      await client.resumeAuthorization(redirectTo);
++
++      // Token issuance still trims personal tokens by global roles.
++      const personalToken = await client.getAccessToken(resource1.indicator);
++      expect(getAccessTokenPayload(personalToken).scope ?? '').toBe('');
++
++      // The personal approval shown on the consent page covers a global role granted later.
++      await assignUsersToRole([user.id], globalRole.id);
++      await client.clearAccessToken();
++      const refreshedToken = await client.getAccessToken(resource1.indicator);
++      expect(getAccessTokenPayload(refreshedToken).scope).toBe(sharedScope.name);
++    } finally {
++      await Promise.all([deleteRole(globalRole.id), fixture.cleanUp()]);
++    }
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-policy.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d525e667cc92c065a632a74cbfb6dbb2499a56fa
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-policy.test.ts
+@@ -0,0 +1,441 @@
++import { ReservedResource, UserScope } from '@logto/core-kit';
++import { type ApplicationUserConsentOrganization, defaultTenantId } from '@logto/schemas';
++import { assert, assertEnv, conditional } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++import ky from 'ky';
++
++import { getUserApplicationGrants } from '#src/api/admin-user.js';
++import { consent, getConsentInfo } from '#src/api/interaction.js';
++import { createScope } from '#src/api/scope.js';
++import { type ExperienceClient } from '#src/client/experience/index.js';
++import { logtoUrl } from '#src/constants.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { devFeatureTest, getAccessTokenPayload, randomString } from '#src/utils.js';
++
++import {
++  createIncrementalOrgConsentFixture,
++  expectSameScopeSet,
++  extractScopeNames,
++} from './incremental-org-consent.helpers.js';
++
++const redirectUri = 'http://example.com';
++
++type AuthorizeOptions = {
++  scopes: string[];
++  resources?: string[];
++  organizationId?: string;
++  prompt?: string;
++};
++
++/**
++ * Start `/oidc/auth` on the session's cookies. Unlike the SDK, which always sends
++ * `prompt=consent`, this sends `prompt` only when given, so any consent comes from the policy.
++ */
++const authorize = async (
++  session: ExperienceClient,
++  appId: string,
++  { scopes, resources = [], organizationId, prompt }: AuthorizeOptions
++) => {
++  const search = new URLSearchParams({
++    client_id: appId,
++    redirect_uri: redirectUri,
++    response_type: 'code',
++    scope: ['openid', ...scopes].join(' '),
++    state: 'state',
++    // The codes are never exchanged, so a fixed valid PKCE challenge suffices.
++    code_challenge: 'a'.repeat(43),
++    code_challenge_method: 'S256',
++    ...conditional(organizationId && { organization_id: organizationId }),
++    ...conditional(prompt && { prompt }),
++  });
++
++  for (const resource of resources) {
++    search.append('resource', resource);
++  }
++
++  const response = await ky.get(`${logtoUrl}/oidc/auth?${search.toString()}`, {
++    headers: { cookie: session.getCookieHeader('/oidc/auth') },
++    redirect: 'manual',
++    throwHttpErrors: false,
++  });
++  session.mergeRawCookies(response.headers.getSetCookie());
++
++  return response;
++};
++
++const followRedirect = async (session: ExperienceClient, redirectTo: string) => {
++  const response = await ky.get(redirectTo, {
++    headers: { cookie: session.getCookieHeader(new URL(redirectTo).pathname) },
++    redirect: 'manual',
++    throwHttpErrors: false,
++  });
++  session.mergeRawCookies(response.headers.getSetCookie());
++
++  return response;
++};
++
++const getCallback = (response: Response) => {
++  expect(response.status).toBe(303);
++  const location = response.headers.get('location') ?? '';
++  expect(location.startsWith(redirectUri)).toBe(true);
++
++  return new URL(location).searchParams;
++};
++
++const expectConsentPage = (response: Response, appId: string) => {
++  expect(response.status).toBe(303);
++  expect(response.headers.get('location')).toBe(`/consent?app_id=${appId}`);
++};
++
++const expectCode = (response: Response) => {
++  const params = getCallback(response);
++  expect(params.get('error')).toBeNull();
++  expect(params.get('code')).toEqual(expect.any(String));
++};
++
++const expectError = (response: Response, error: string) => {
++  expect(getCallback(response).get('error')).toBe(error);
++};
++
++/** Submit single-organization consent and resume once; the resumed pass must issue the code. */
++const consentAndResume = async (session: ExperienceClient, organizationId: string) => {
++  const { redirectTo } = await session.send(consent, {
++    organizationConsent: true,
++    organizationIds: [organizationId],
++  });
++
++  expectCode(await followRedirect(session, redirectTo));
++};
++
++const findGrants = async (applicationId: string, userId: string) => {
++  const { grants } = await getUserApplicationGrants(userId, 'thirdParty');
++  return grants.filter(({ payload }) => payload.clientId === applicationId);
++};
++
++const toScopeList = (scope: unknown) => (typeof scope === 'string' ? scope.split(' ') : []);
++
++beforeAll(async () => {
++  await enableAllPasswordSignInMethods();
++});
++
++devFeatureTest.describe('incremental organization consent policy', () => {
++  // eslint-disable-next-line @silverhand/fp/no-let -- pool handle assigned in beforeAll
++  let pool: DatabasePool;
++
++  const findConsentRow = async (applicationId: string, userId: string, organizationId: string) =>
++    pool.maybeOne<
++      Pick<ApplicationUserConsentOrganization, 'resourceScopes' | 'organizationScopes'>
++    >(sql`
++      select resource_scopes, organization_scopes
++      from application_user_consent_organizations
++      where tenant_id = ${defaultTenantId}
++        and application_id = ${applicationId}
++        and user_id = ${userId}
++        and organization_id = ${organizationId}
++    `);
++
++  beforeAll(async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- pool handle assigned in beforeAll
++    pool = await createPool(assertEnv('DB_URL'), { interceptors: createInterceptorsPreset() });
++  });
++
++  afterAll(async () => {
++    await pool.end();
++  });
++
++  it('stores requested scopes without a role and issues them on refresh once the role is assigned', async () => {
++    const fixture = await createIncrementalOrgConsentFixture('incremental-org-policy-roles');
++    const {
++      user,
++      resource1,
++      scope1Read,
++      scope1Write,
++      orgScopeRead,
++      orgScopeWrite,
++      app,
++      organizationApi,
++    } = fixture;
++
++    try {
++      const orgA = await organizationApi.create({ name: `roles-a:${randomString()}` });
++      const [readRole, writeRole] = await Promise.all([
++        organizationApi.roleApi.create({
++          name: `read:${randomString()}`,
++          resourceScopeIds: [scope1Read.id],
++          organizationScopeIds: [orgScopeRead.id],
++        }),
++        organizationApi.roleApi.create({
++          name: `write:${randomString()}`,
++          resourceScopeIds: [scope1Write.id],
++          organizationScopeIds: [orgScopeWrite.id],
++        }),
++      ]);
++      await organizationApi.addUsers(orgA.id, [user.id]);
++      await organizationApi.addUserRoles(orgA.id, user.id, [readRole.id]);
++
++      const client = await fixture.signInToConsent({
++        resources: [resource1.indicator],
++        scopes: [
++          UserScope.Organizations,
++          orgScopeRead.name,
++          orgScopeWrite.name,
++          scope1Read.name,
++          scope1Write.name,
++        ],
++      });
++      const { redirectTo } = await client.send(consent, {
++        organizationConsent: true,
++        organizationIds: [orgA.id],
++      });
++      await client.resumeAuthorization(redirectTo);
++
++      const row = await findConsentRow(app.id, user.id, orgA.id);
++      expectSameScopeSet(row?.organizationScopes ?? undefined, [
++        orgScopeRead.name,
++        orgScopeWrite.name,
++      ]);
++      expectSameScopeSet(row?.resourceScopes?.[resource1.indicator], [
++        scope1Read.name,
++        scope1Write.name,
++      ]);
++
++      const [grant] = await findGrants(app.id, user.id);
++      assert(grant, new Error('Expected persisted third-party Grant'));
++      expect(grant.payload.rejected).toBeUndefined();
++
++      const expectTokenScopes = async (api: string[], organization: string[]) => {
++        await client.clearAccessToken();
++        const [apiToken, organizationClaims] = await Promise.all([
++          client.getAccessToken(resource1.indicator, orgA.id),
++          client.getOrganizationTokenClaims(orgA.id),
++        ]);
++
++        expectSameScopeSet(toScopeList(getAccessTokenPayload(apiToken).scope), api);
++        expectSameScopeSet(toScopeList(organizationClaims.scope), organization);
++      };
++
++      await expectTokenScopes([scope1Read.name], [orgScopeRead.name]);
++
++      // The refresh token picks up the new role with no further consent.
++      await organizationApi.addUserRoles(orgA.id, user.id, [writeRole.id]);
++      await expectTokenScopes(
++        [scope1Read.name, scope1Write.name],
++        [orgScopeRead.name, orgScopeWrite.name]
++      );
++    } finally {
++      await fixture.cleanUp();
++    }
++  });
++
++  it('asks for consent per organization, keeps existing consent on cancel, and answers prompt=none consistently', async () => {
++    const fixture = await createIncrementalOrgConsentFixture('incremental-org-policy-bound');
++    const {
++      user,
++      resource1,
++      scope1Read,
++      scope1Write,
++      orgScopeRead,
++      orgScopeWrite,
++      app,
++      organizationApi,
++    } = fixture;
++
++    try {
++      const [orgA, orgB, unconnectedOrg, nonMemberOrg] = await Promise.all([
++        organizationApi.create({ name: `policy-a:${randomString()}` }),
++        organizationApi.create({ name: `policy-b:${randomString()}` }),
++        organizationApi.create({ name: `policy-unconnected:${randomString()}` }),
++        organizationApi.create({ name: `policy-non-member:${randomString()}` }),
++      ]);
++      await Promise.all(
++        [orgA, orgB, unconnectedOrg].map(async ({ id }) => organizationApi.addUsers(id, [user.id]))
++      );
++
++      const resources = [resource1.indicator, ReservedResource.Organization];
++      const readScopes = [UserScope.Organizations, orgScopeRead.name, scope1Read.name];
++      const readWriteScopes = [...readScopes, orgScopeWrite.name, scope1Write.name];
++
++      const session = await fixture.signInToConsent({
++        resources: [resource1.indicator],
++        scopes: readScopes,
++        organizationId: orgA.id,
++      });
++      const { redirectTo } = await session.send(consent, {
++        organizationConsent: true,
++        organizationIds: [orgA.id],
++      });
++      await session.resumeAuthorization(redirectTo);
++      const orgARow = await findConsentRow(app.id, user.id, orgA.id);
++
++      // The session Grant already holds every requested scope, so only the per-organization
++      // check can ask for Org B.
++      expectConsentPage(
++        await authorize(session, app.id, {
++          scopes: readScopes,
++          resources,
++          organizationId: orgB.id,
++        }),
++        app.id
++      );
++
++      const { redirectTo: abortRedirectTo } = await ky
++        .post(`${logtoUrl}/api/experience/abort`, {
++          headers: { cookie: session.getCookieHeader() },
++          json: { reason: 'User cancelled the consent' },
++        })
++        .json<{ redirectTo: string }>();
++      expectError(await followRedirect(session, abortRedirectTo), 'access_denied');
++      await expect(findConsentRow(app.id, user.id, orgA.id)).resolves.toEqual(orgARow);
++      await expect(findConsentRow(app.id, user.id, orgB.id)).resolves.toBeNull();
++
++      // Connecting Org B with read and write puts the write scopes into the session Grant.
++      expectConsentPage(
++        await authorize(session, app.id, {
++          scopes: readWriteScopes,
++          resources,
++          organizationId: orgB.id,
++        }),
++        app.id
++      );
++      await consentAndResume(session, orgB.id);
++
++      // Org A is connected but has not approved the write scopes the Grant already holds.
++      expectConsentPage(
++        await authorize(session, app.id, {
++          scopes: readWriteScopes,
++          resources,
++          organizationId: orgA.id,
++        }),
++        app.id
++      );
++      const orgAInfo = await session.send(getConsentInfo);
++      expect(orgAInfo.organizationId).toBe(orgA.id);
++      expect(
++        extractScopeNames(
++          orgAInfo.organizations?.[0]?.missingResourceScopes,
++          ReservedResource.Organization
++        )
++      ).toEqual([orgScopeWrite.name]);
++      expect(
++        extractScopeNames(orgAInfo.organizations?.[0]?.missingResourceScopes, resource1.indicator)
++      ).toEqual([scope1Write.name]);
++      await consentAndResume(session, orgA.id);
++
++      const silent = async (organizationId: string, scopes = readWriteScopes) =>
++        authorize(session, app.id, { scopes, resources, organizationId, prompt: 'none' });
++
++      expectCode(await silent(orgA.id));
++      expectCode(await silent(orgB.id));
++      // An unconnected member and a non-member get the same answer.
++      expectError(await silent(unconnectedOrg.id), 'consent_required');
++      expectError(await silent(nonMemberOrg.id), 'consent_required');
++      // Without the organizations scope, `organization_id` only brands the sign-in.
++      expectCode(await silent(nonMemberOrg.id, []));
++    } finally {
++      await fixture.cleanUp();
++    }
++  });
++
++  it('re-confirms on a new session with prior consent shown, and heals legacy Grant.rejected without looping on disabled scopes', async () => {
++    const fixture = await createIncrementalOrgConsentFixture('incremental-org-policy-heal');
++    const { user, resource1, scope1Read, orgScopeRead, app, organizationApi } = fixture;
++
++    try {
++      const [orgA, disabledScope] = await Promise.all([
++        organizationApi.create({ name: `heal-a:${randomString()}` }),
++        createScope(resource1.id, `api1:disabled:${randomString()}`),
++      ]);
++      await organizationApi.addUsers(orgA.id, [user.id]);
++
++      const resources = [resource1.indicator, ReservedResource.Organization];
++      const scopes = [UserScope.Organizations, orgScopeRead.name, scope1Read.name];
++
++      const firstDevice = await fixture.signInToConsent({
++        resources: [resource1.indicator],
++        scopes,
++        organizationId: orgA.id,
++      });
++      const { redirectTo } = await firstDevice.send(consent, {
++        organizationConsent: true,
++        organizationIds: [orgA.id],
++      });
++      await firstDevice.resumeAuthorization(redirectTo);
++      const firstDeviceGrants = await findGrants(app.id, user.id);
++      const firstDeviceGrantIds = new Set(firstDeviceGrants.map(({ id }) => id));
++
++      // A new session has no Grant, so it lands on consent once, showing what Org A approved.
++      const secondDevice = await fixture.signInToConsent({
++        resources: [resource1.indicator],
++        scopes,
++        organizationId: orgA.id,
++      });
++      const crossDeviceInfo = await secondDevice.send(getConsentInfo);
++      expect(crossDeviceInfo.organizations?.[0]).toMatchObject({
++        id: orgA.id,
++        isOrganizationConsented: true,
++        missingResourceScopes: [],
++      });
++      expect(
++        extractScopeNames(
++          crossDeviceInfo.organizations?.[0]?.consentedResourceScopes,
++          resource1.indicator
++        )
++      ).toEqual([scope1Read.name]);
++      await consentAndResume(secondDevice, orgA.id);
++      const grantsAfterSecondDevice = await findGrants(app.id, user.id);
++      const secondDeviceGrant = grantsAfterSecondDevice.find(
++        ({ id }) => !firstDeviceGrantIds.has(id)
++      );
++      assert(secondDeviceGrant, new Error('Expected the new session to hold its own Grant'));
++
++      // Simulate a Grant written by the pre-incremental consent, which rejected scopes the user
++      // had no role for; one of them is no longer enabled by the application.
++      await pool.query(sql`
++        update oidc_model_instances
++        set payload = payload || ${sql.jsonb({
++          rejected: {
++            resources: { [resource1.indicator]: `${scope1Read.name} ${disabledScope.name}` },
++          },
++        })}
++        where tenant_id = ${defaultTenantId}
++          and model_name = 'Grant'
++          and id = ${secondDeviceGrant.id}
++      `);
++
++      const requestedScopes = [...scopes, disabledScope.name];
++      expectConsentPage(
++        await authorize(secondDevice, app.id, {
++          scopes: requestedScopes,
++          resources,
++          organizationId: orgA.id,
++        }),
++        app.id
++      );
++      const healInfo = await secondDevice.send(getConsentInfo);
++      expect(healInfo.missingResourceScopes).toEqual([]);
++      expect(healInfo.organizations?.[0]?.isOrganizationConsented).toBe(true);
++      expect(
++        extractScopeNames(healInfo.organizations?.[0]?.missingResourceScopes, resource1.indicator)
++      ).toEqual([scope1Read.name]);
++      await consentAndResume(secondDevice, orgA.id);
++
++      const healedGrants = await findGrants(app.id, user.id);
++      const healedGrant = healedGrants.find(({ id }) => id === secondDeviceGrant.id);
++      // Only the disabled scope stays rejected; it is no longer a candidate, so it never loops.
++      expect(healedGrant?.payload.rejected).toEqual({
++        resources: { [resource1.indicator]: disabledScope.name },
++      });
++
++      expectCode(
++        await authorize(secondDevice, app.id, {
++          scopes: requestedScopes,
++          resources,
++          organizationId: orgA.id,
++          prompt: 'none',
++        })
++      );
++    } finally {
++      await fixture.cleanUp();
++    }
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/per-org-scope-isolation.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/per-org-scope-isolation.test.ts
+index 612b73e4870c1337140198a1ba37695a448d91a8..5993fb060fa09e868295fa029771119b21112cda 100644
+--- a/packages/integration-tests/src/tests/api/interaction/consent/per-org-scope-isolation.test.ts
++++ b/packages/integration-tests/src/tests/api/interaction/consent/per-org-scope-isolation.test.ts
+@@ -48,6 +48,16 @@ const getGrantScopes = (payload: Record<string, unknown>, indicator: string) =>
+   ),
+ });
+ 
++/**
++ * Submit consent for one organization the way the consent page does. With dev features on, the
++ * page uses incremental organization consent, which stores the app-enabled scopes the request
++ * asks for; the role-trimmed legacy submission would leave the untrimmed candidates ungranted.
++ */
++const organizationConsentBody = (organizationId: string) => ({
++  organizationIds: [organizationId],
++  ...(isDevFeaturesEnabled ? { organizationConsent: true } : {}),
++});
++
+ type OrgFixtureSpec = { name: string; scopeKeys: string[] };
+ 
+ const setupConsentScenario = async ({
+@@ -171,7 +181,7 @@ describe('third-party per-org consent scope isolation', () => {
+   });
+ 
+   it.each([false, true])(
+-    'completes consent without looping and keeps global-only scopes out of Grant (withOrganizationId=%s)',
++    'completes consent without looping and keeps global-only scopes out of org tokens (withOrganizationId=%s)',
+     async (withOrganizationId) => {
+       const fixture = await setupConsentScenario({
+         scopeKeys: ['global:only'],
+@@ -197,14 +207,19 @@ describe('third-party per-org consent scope isolation', () => {
+             ?.scopes.map(({ name }) => name) ?? []
+         ).toEqual(isDevFeaturesEnabled ? [fixture.scopes.get('global:only')?.name] : []);
+ 
+-        const { redirectTo } = await client.send(consent, { organizationIds: [organization.id] });
++        const { redirectTo } = await client.send(consent, organizationConsentBody(organization.id));
+         await client.resumeAuthorization(redirectTo);
+         await expect(client.isAuthenticated()).resolves.toBe(true);
+ 
+         const { grants } = await getUserApplicationGrants(fixture.user.id, 'thirdParty');
+         const grant = grants.find((item) => item.payload.clientId === fixture.app.id);
+         assert(grant, new Error('Expected persisted third-party Grant'));
+-        expect(getGrantScopes(grant.payload, fixture.resource.indicator).granted).toBeUndefined();
++        // Incremental consent grants the app-enabled org scope regardless of roles; the token
++        // below still omits it because the user holds it only through a global role.
++        expect(getGrantScopes(grant.payload, fixture.resource.indicator)).toEqual({
++          granted: isDevFeaturesEnabled ? fixture.scopes.get('global:only')?.name : undefined,
++          rejected: undefined,
++        });
+ 
+         const token = await client.getAccessToken(fixture.resource.indicator, organization.id);
+         expect(getAccessTokenPayload(token).scope ?? '').toBe('');
+@@ -214,7 +229,7 @@ describe('third-party per-org consent scope isolation', () => {
+     }
+   );
+ 
+-  it('omits global-only scopes from per-org consent list and Grant when another org holds the scope', async () => {
++  it('keeps global-only scopes out of the org token when another org holds the scope', async () => {
+     const fixture = await setupConsentScenario({
+       scopeKeys: ['shared', 'org-a'],
+       globalScopeKeys: ['shared'],
+@@ -255,14 +270,16 @@ describe('third-party per-org consent scope isolation', () => {
+         expect(orgScopes(orgB.id)).toEqual([sharedScope.name]);
+       }
+ 
+-      const { redirectTo } = await client.send(consent, { organizationIds: [orgA.id] });
++      const { redirectTo } = await client.send(consent, organizationConsentBody(orgA.id));
+       await client.resumeAuthorization(redirectTo);
+ 
+       const { grants } = await getUserApplicationGrants(fixture.user.id, 'thirdParty');
+       const grant = grants.find((item) => item.payload.clientId === fixture.app.id);
+       assert(grant, new Error('Expected persisted third-party Grant'));
+-      expect(getGrantScopes(grant.payload, fixture.resource.indicator).granted).toBe(
+-        orgAScope.name
++      expect(
++        getGrantScopes(grant.payload, fixture.resource.indicator).granted?.split(' ').slice().sort()
++      ).toEqual(
++        isDevFeaturesEnabled ? [orgAScope.name, sharedScope.name].slice().sort() : [orgAScope.name]
+       );
+ 
+       const token = await client.getAccessToken(fixture.resource.indicator, orgA.id);
+@@ -312,7 +329,7 @@ describe('third-party per-org consent scope isolation', () => {
+         expect(orgScopes(orgB.id)).toEqual([sharedScope.name]);
+       }
+ 
+-      const { redirectTo } = await client.send(consent, { organizationIds: [orgA.id] });
++      const { redirectTo } = await client.send(consent, organizationConsentBody(orgA.id));
+       await client.resumeAuthorization(redirectTo);
+       await expect(client.isAuthenticated()).resolves.toBe(true);
+ 
+@@ -320,7 +337,7 @@ describe('third-party per-org consent scope isolation', () => {
+       const grant = grants.find((item) => item.payload.clientId === fixture.app.id);
+       assert(grant, new Error('Expected persisted third-party Grant'));
+       expect(getGrantScopes(grant.payload, fixture.resource.indicator)).toEqual({
+-        granted: undefined,
++        granted: isDevFeaturesEnabled ? sharedScope.name : undefined,
+         rejected: undefined,
+       });
+ 
+@@ -428,9 +445,10 @@ describe('third-party per-org consent scope isolation', () => {
+           ?.scopes.map(({ name }) => name)
+       ).toEqual([orgOnlyScope.name]);
+ 
+-      const { redirectTo: upgradeRedirectTo } = await upgradeClient.send(consent, {
+-        organizationIds: [orgA.id],
+-      });
++      const { redirectTo: upgradeRedirectTo } = await upgradeClient.send(
++        consent,
++        organizationConsentBody(orgA.id)
++      );
+       await upgradeClient.resumeAuthorization(upgradeRedirectTo);
+       await expect(upgradeClient.isAuthenticated()).resolves.toBe(true);
+     } finally {

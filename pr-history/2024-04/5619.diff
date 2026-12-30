@@ -1,0 +1,274 @@
+diff --git a/.changeset/dull-frogs-perform.md b/.changeset/dull-frogs-perform.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d470f00a6409ce46c6cb1ace01376cb44d252ed0
+--- /dev/null
++++ b/.changeset/dull-frogs-perform.md
+@@ -0,0 +1,5 @@
++---
++"@logto/core": minor
++---
++
++add support for Redis Cluster and extra TLS options for Redis connections
+diff --git a/packages/core/src/caches/index.test.ts b/packages/core/src/caches/index.test.ts
+index c855f6a6b9034b007a02c314c408ff34adee6213..720c246df6bb025d93bc96a24a15efe322934838 100644
+--- a/packages/core/src/caches/index.test.ts
++++ b/packages/core/src/caches/index.test.ts
+@@ -18,19 +18,21 @@ mockEsm('redis', () => ({
+     disconnect: mockFunction,
+     on: mockFunction,
+   }),
++  createCluster: () => ({
++    set: mockFunction,
++    get: mockFunction,
++    del: mockFunction,
++    sendCommand: async () => 'PONG',
++    connect: mockFunction,
++    disconnect: mockFunction,
++    on: mockFunction,
++  }),
+ }));
+ 
+-const { RedisCache } = await import('./index.js');
+-
+-const stubRedisUrl = (url?: string) =>
+-  Sinon.stub(EnvSet, 'values').value({
+-    ...EnvSet.values,
+-    redisUrl: url,
+-  });
++const { RedisCache, RedisClusterCache, redisCacheFactory } = await import('./index.js');
+ 
+ describe('RedisCache', () => {
+   it('should successfully construct with no REDIS_URL', async () => {
+-    stubRedisUrl();
+     const cache = new RedisCache();
+ 
+     expect(cache.client).toBeUndefined();
+@@ -47,9 +49,40 @@ describe('RedisCache', () => {
+   it('should successfully construct with a Redis client', async () => {
+     for (const url of ['1', 'redis://url']) {
+       jest.clearAllMocks();
+-      stubRedisUrl(url);
+-      const cache = new RedisCache();
++      const stub = Sinon.stub(EnvSet, 'values').value({
++        ...EnvSet.values,
++        redisUrl: url,
++      });
++
++      const cache = redisCacheFactory();
++      expect(cache instanceof RedisCache).toBeTruthy();
++      expect(cache.client).toBeTruthy();
++
++      // eslint-disable-next-line no-await-in-loop
++      await Promise.all([
++        cache.set('foo', 'bar'),
++        cache.get('foo'),
++        cache.delete('foo'),
++        cache.connect(),
++        cache.disconnect(),
++      ]);
++
++      // Do sanity check only
++      expect(mockFunction).toBeCalledTimes(6);
++      stub.restore();
++    }
++  });
++
++  it('should successfully construct with a Redis Cluster client', async () => {
++    for (const url of ['redis://url?cluster=1', 'redis:?host=h1&host=h2&host=h3&cluster=true']) {
++      jest.clearAllMocks();
++      const stub = Sinon.stub(EnvSet, 'values').value({
++        ...EnvSet.values,
++        redisUrl: url,
++      });
+ 
++      const cache = redisCacheFactory();
++      expect(cache instanceof RedisClusterCache).toBeTruthy();
+       expect(cache.client).toBeTruthy();
+ 
+       // eslint-disable-next-line no-await-in-loop
+@@ -63,6 +96,7 @@ describe('RedisCache', () => {
+ 
+       // Do sanity check only
+       expect(mockFunction).toBeCalledTimes(6);
++      stub.restore();
+     }
+   });
+ });
+diff --git a/packages/core/src/caches/index.ts b/packages/core/src/caches/index.ts
+index 4b861201718231037efd71dc4d38d20e4944cf88..9e9e6bc5ec63c292c00ce738c1290c339f0c4994 100644
+--- a/packages/core/src/caches/index.ts
++++ b/packages/core/src/caches/index.ts
+@@ -1,27 +1,16 @@
++import fs from 'node:fs';
++
+ import { appInsights } from '@logto/app-insights/node';
+-import { type Optional, conditional, yes } from '@silverhand/essentials';
+-import { createClient, type RedisClientType } from 'redis';
++import { type Optional, conditional, yes, trySafe } from '@silverhand/essentials';
++import { createClient, createCluster, type RedisClientType, type RedisClusterType } from 'redis';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import { consoleLog } from '#src/utils/console.js';
+ 
+ import { type CacheStore } from './types.js';
+ 
+-export class RedisCache implements CacheStore {
+-  readonly client?: RedisClientType;
+-
+-  constructor() {
+-    const { redisUrl } = EnvSet.values;
+-
+-    if (redisUrl) {
+-      this.client = createClient({
+-        url: conditional(!yes(redisUrl) && redisUrl),
+-      });
+-      this.client.on('error', (error) => {
+-        void appInsights.trackException(error);
+-      });
+-    }
+-  }
++abstract class RedisCacheBase implements CacheStore {
++  readonly client?: RedisClientType | RedisClusterType;
+ 
+   async set(key: string, value: string, expire: number = 30 * 60) {
+     await this.client?.set(key, value, {
+@@ -40,7 +29,7 @@ export class RedisCache implements CacheStore {
+   async connect() {
+     if (this.client) {
+       await this.client.connect();
+-      const pong = await this.client.ping();
++      const pong = await this.ping();
+ 
+       if (pong === 'PONG') {
+         consoleLog.info('[CACHE] Connected to Redis');
+@@ -56,6 +45,107 @@ export class RedisCache implements CacheStore {
+       consoleLog.info('[CACHE] Disconnected from Redis');
+     }
+   }
++
++  protected getSocketOptions(url: URL) {
++    const certFile = url.searchParams.get('cert');
++    const keyFile = url.searchParams.get('key');
++    const caFile = url.searchParams.get('certroot');
++
++    return {
++      rejectUnauthorized: yes(url.searchParams.get('reject_unauthorized')),
++      tls: url.protocol === 'rediss',
++      cert: certFile ? fs.readFileSync(certFile).toString() : undefined,
++      key: keyFile ? fs.readFileSync(keyFile).toString() : undefined,
++      ca: caFile ? fs.readFileSync(caFile).toString() : undefined,
++      reconnectStrategy: (retries: number, cause: Error) => {
++        if ('code' in cause && cause.code === 'SELF_SIGNED_CERT_IN_CHAIN') {
++          // This will throw only if reject unauthorized is true (default).
++          // Doesn't make sense to retry.
++          return false;
++        }
++
++        return Math.min(retries * 50, 500);
++      },
++    };
++  }
++
++  protected abstract ping(): Promise<string | undefined>;
++}
++
++export class RedisCache extends RedisCacheBase {
++  readonly client?: RedisClientType;
++
++  constructor(redisUrl?: string | undefined) {
++    super();
++
++    if (redisUrl) {
++      this.client = createClient({
++        url: conditional(!yes(redisUrl) && redisUrl),
++        socket: trySafe(() => this.getSocketOptions(new URL(redisUrl))),
++      });
++
++      this.client.on('error', (error) => {
++        void appInsights.trackException(error);
++      });
++    }
++  }
++
++  protected async ping(): Promise<string | undefined> {
++    return this.client?.ping();
++  }
+ }
+ 
+-export const redisCache = new RedisCache();
++export class RedisClusterCache extends RedisCacheBase {
++  readonly client?: RedisClusterType;
++
++  constructor(connectionUrl: URL) {
++    super();
++
++    /* eslint-disable @silverhand/fp/no-mutating-methods */
++    const hosts = [];
++    if (connectionUrl.host) {
++      hosts.push(connectionUrl.host);
++    }
++    hosts.push(...connectionUrl.searchParams.getAll('host'));
++    /* eslint-enable @silverhand/fp/no-mutating-methods */
++
++    const rootNodes = hosts.map((host) => {
++      return {
++        url: 'redis://' + host,
++      };
++    });
++
++    this.client = createCluster({
++      rootNodes,
++      useReplicas: true,
++      defaults: {
++        socket: this.getSocketOptions(connectionUrl),
++        username: connectionUrl.username,
++        password: connectionUrl.password,
++      },
++    });
++
++    this.client.on('error', (error) => {
++      void appInsights.trackException(error);
++    });
++  }
++
++  protected async ping(): Promise<string | undefined> {
++    return this.client?.sendCommand(undefined, true, ['PING']);
++  }
++}
++
++export const redisCacheFactory = (): RedisCacheBase => {
++  const { redisUrl } = EnvSet.values;
++
++  if (redisUrl) {
++    const url = trySafe(() => new URL(redisUrl));
++    if (url && yes(url.searchParams.get('cluster'))) {
++      return new RedisClusterCache(url);
++    }
++  }
++
++  return new RedisCache(redisUrl);
++};
++
++export const redisCache = redisCacheFactory();
+diff --git a/packages/core/src/tenants/Tenant.ts b/packages/core/src/tenants/Tenant.ts
+index e911a5a51109cbf2e42b72d8617d800f88b1667d..08c414a575b0f71e0db4a58c790abaa777fe72d8 100644
+--- a/packages/core/src/tenants/Tenant.ts
++++ b/packages/core/src/tenants/Tenant.ts
+@@ -7,7 +7,7 @@ import koaLogger from 'koa-logger';
+ import mount from 'koa-mount';
+ import type Provider from 'oidc-provider';
+ 
+-import { type RedisCache } from '#src/caches/index.js';
++import { type CacheStore } from '#src/caches/types.js';
+ import { WellKnownCache } from '#src/caches/well-known.js';
+ import { AdminApps, EnvSet, UserApps } from '#src/env-set/index.js';
+ import { createCloudConnectionLibrary } from '#src/libraries/cloud-connection.js';
+@@ -35,7 +35,7 @@ import type TenantContext from './TenantContext.js';
+ import { getTenantDatabaseDsn } from './utils.js';
+ 
+ export default class Tenant implements TenantContext {
+-  static async create(id: string, redisCache: RedisCache, customDomain?: string): Promise<Tenant> {
++  static async create(id: string, redisCache: CacheStore, customDomain?: string): Promise<Tenant> {
+     // Treat the default database URL as the management URL
+     const envSet = new EnvSet(id, await getTenantDatabaseDsn(id));
+     // Custom endpoint is used for building OIDC issuer URL when the request is a custom domain

@@ -1,0 +1,415 @@
+diff --git a/packages/core/src/queries/organization/application-relations.ts b/packages/core/src/queries/organization/application-relations.ts
+index 804d09f45687f88befb97da97b16565161eb61d7..fa39201cfc6d1d65716f3a820292e7618adbd75b 100644
+--- a/packages/core/src/queries/organization/application-relations.ts
++++ b/packages/core/src/queries/organization/application-relations.ts
+@@ -26,6 +26,31 @@ export class ApplicationRelationQueries extends TwoRelationsQueries<
+     super(pool, OrganizationApplicationRelations.table, Organizations, Applications);
+   }
+ 
++  /**
++   * Given a candidate set of application IDs, return the subset that already have a
++   * row in `organization_application_relations` for the organization. Bounded by
++   * `applicationIds.length`. `tenant_id` is auto-injected by the tenant-scoped pool;
++   * the `(tenant_id, organization_id, application_id)` PK serves this lookup.
++   */
++  async getExistingApplicationIds(
++    organizationId: string,
++    applicationIds: string[]
++  ): Promise<string[]> {
++    if (applicationIds.length === 0) {
++      return [];
++    }
++
++    const { fields } = convertToIdentifiers(OrganizationApplicationRelations, true);
++    const rows = await this.pool.any<{ applicationId: string }>(sql`
++      select ${fields.applicationId}
++      from ${this.table}
++      where ${fields.organizationId} = ${organizationId}
++        and ${fields.applicationId} = any(${sql.array(applicationIds, 'varchar')})
++    `);
++
++    return rows.map((row) => row.applicationId);
++  }
++
+   async getOrganizationsByApplicationId(
+     applicationId: string,
+     options?: GetEntitiesOptions
+diff --git a/packages/core/src/routes/organization/application/index.ts b/packages/core/src/routes/organization/application/index.ts
+index cc44d46f436e67ed652c4b473e4ae7d9407dcffe..787dc96c97f490eabf1c060fc36980f3e2054909 100644
+--- a/packages/core/src/routes/organization/application/index.ts
++++ b/packages/core/src/routes/organization/application/index.ts
+@@ -6,6 +6,8 @@ import {
+ } from '@logto/schemas';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
++import { buildManagementApiContext, truncateMembershipDelta } from '#src/libraries/hook/utils.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+ import { applicationSearchKeys } from '#src/queries/application.js';
+@@ -15,17 +17,133 @@ import { parseSearchOptions } from '#src/utils/search.js';
+ 
+ import applicationRoleRelationRoutes from './role-relations.js';
+ 
++/**
++ * Org-application membership endpoints. When `isDevFeaturesEnabled` is off we fall
++ * back to the generic `addRelationRoutes` mount, which only emits `{ organizationId }`
++ * on the membership webhook. When it is on, we own POST/PUT/DELETE so we can include
++ * the `addedApplicationIds` / `removedApplicationIds` delta in the payload.
++ *
++ * The dev-features branch and the legacy fallback should be collapsed once the
++ * delta payload graduates to GA (LOG-13467).
++ */
++const mountMembershipRoutes = (
++  router: SchemaRouter<OrganizationKeys, CreateOrganization, Organization>,
++  organizations: OrganizationQueries
++) => {
++  if (!EnvSet.values.isDevFeaturesEnabled) {
++    router.addRelationRoutes(organizations.relations.apps, undefined, {
++      disabled: { get: true },
++      hookEvent: 'Organization.Membership.Updated',
++    });
++    return;
++  }
++
++  router.post(
++    '/:id/applications',
++    koaGuard({
++      params: z.object({ id: z.string().min(1) }),
++      body: z.object({ applicationIds: z.string().min(1).array().nonempty() }),
++      status: [201, 422],
++    }),
++    async (ctx, next) => {
++      const {
++        params: { id },
++        body: { applicationIds: rawApplicationIds },
++      } = ctx.guard;
++
++      // Dedup body and filter against current members so the webhook delta only
++      // reflects truly-new additions. The base `insert()` uses ON CONFLICT DO NOTHING,
++      // so the filter is purely for delta correctness — not for row-level safety.
++      const applicationIds = [...new Set(rawApplicationIds)];
++      const existingApplicationIds = new Set(
++        await organizations.relations.apps.getExistingApplicationIds(id, applicationIds)
++      );
++      const newApplicationIds = applicationIds.filter(
++        (applicationId) => !existingApplicationIds.has(applicationId)
++      );
++
++      await organizations.relations.apps.insert(
++        ...applicationIds.map((applicationId) => ({ organizationId: id, applicationId }))
++      );
++
++      ctx.status = 201;
++
++      ctx.appendDataHookContext('Organization.Membership.Updated', {
++        ...buildManagementApiContext(ctx),
++        organizationId: id,
++        ...truncateMembershipDelta({ addedApplicationIds: newApplicationIds }),
++      });
++
++      return next();
++    }
++  );
++
++  router.put(
++    '/:id/applications',
++    koaGuard({
++      params: z.object({ id: z.string().min(1) }),
++      body: z.object({ applicationIds: z.string().min(1).array() }),
++      status: [204, 422],
++    }),
++    async (ctx, next) => {
++      const {
++        params: { id },
++        body: { applicationIds: rawApplicationIds },
++      } = ctx.guard;
++
++      const applicationIds = [...new Set(rawApplicationIds)];
++
++      const { added, removed } = await organizations.relations.apps.replaceWithDelta(
++        id,
++        applicationIds
++      );
++
++      ctx.status = 204;
++
++      ctx.appendDataHookContext('Organization.Membership.Updated', {
++        ...buildManagementApiContext(ctx),
++        organizationId: id,
++        ...truncateMembershipDelta({
++          addedApplicationIds: added,
++          removedApplicationIds: removed,
++        }),
++      });
++
++      return next();
++    }
++  );
++
++  router.delete(
++    '/:id/applications/:applicationId',
++    koaGuard({
++      params: z.object({ id: z.string().min(1), applicationId: z.string().min(1) }),
++      status: [204, 422],
++    }),
++    async (ctx, next) => {
++      const {
++        params: { id, applicationId },
++      } = ctx.guard;
++
++      await organizations.relations.apps.delete({ organizationId: id, applicationId });
++
++      ctx.status = 204;
++
++      ctx.appendDataHookContext('Organization.Membership.Updated', {
++        ...buildManagementApiContext(ctx),
++        organizationId: id,
++        ...truncateMembershipDelta({ removedApplicationIds: [applicationId] }),
++      });
++
++      return next();
++    }
++  );
++};
++
+ /** Mounts the application-related routes on the organization router. */
+ export default function applicationRoutes(
+   router: SchemaRouter<OrganizationKeys, CreateOrganization, Organization>,
+   organizations: OrganizationQueries
+ ) {
+-  // MARK: Organization - application relation routes
+-  router.addRelationRoutes(organizations.relations.apps, undefined, {
+-    disabled: { get: true },
+-    hookEvent: 'Organization.Membership.Updated',
+-  });
+-
+   router.get(
+     '/:id/applications',
+     koaPagination(),
+@@ -52,6 +170,8 @@ export default function applicationRoutes(
+     }
+   );
+ 
++  mountMembershipRoutes(router, organizations);
++
+   router.post(
+     '/:id/applications/roles',
+     koaGuard({
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+index 16ae580492db6becd24e33933060d9d27031fe74..12db7f605f7f9eee7e0ba797700f63a24f857ee4 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+@@ -7,7 +7,7 @@ import {
+   managementApiHooksRegistration,
+   type Role,
+ } from '@logto/schemas';
+-import { assert } from '@silverhand/essentials';
++import { assert, noop } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
+ import { authedAdminApi } from '#src/api/api.js';
+@@ -221,6 +221,7 @@ describe('organization data hook events', () => {
+   let organizationId: string;
+   let userId: string;
+   let applicationId: string;
++  let applicationIdB: string;
+   /* eslint-enable @silverhand/fp/no-let */
+ 
+   const organizationApi = new OrganizationApiTest();
+@@ -234,11 +235,13 @@ describe('organization data hook events', () => {
+ 
+     const user = await userApi.create({ name: generateName() });
+     const application = await createApplication(generateName(), ApplicationType.MachineToMachine);
++    const applicationB = await createApplication(generateName(), ApplicationType.MachineToMachine);
+ 
+     /* eslint-disable @silverhand/fp/no-mutation */
+     organizationId = organization.id;
+     userId = user.id;
+     applicationId = application.id;
++    applicationIdB = applicationB.id;
+     /* eslint-enable @silverhand/fp/no-mutation */
+ 
+     const organizationCreateHook = await getWebhookResult('POST /organizations');
+@@ -246,24 +249,23 @@ describe('organization data hook events', () => {
+   });
+ 
+   afterAll(async () => {
+-    // eslint-disable-next-line @typescript-eslint/no-empty-function
+-    await Promise.all([userApi.cleanUp(), deleteApplication(applicationId).catch(() => {})]);
++    await Promise.all([
++      userApi.cleanUp(),
++      deleteApplication(applicationId).catch(noop),
++      deleteApplication(applicationIdB).catch(noop),
++    ]);
+   });
+ 
+   it.each(organizationDataHookTestCases)(
+     'test case %#: %p',
+     async ({ route, event, method, endpoint, payload, hookPayload, setup }) => {
+-      // TODO: Remove this check
+-      if (route.includes('applications') && !isDevFeaturesEnabled) {
+-        return;
+-      }
+-
+       if (setup) {
+         const setupContext: SetupContext = {
+           organizationApi,
+           organizationId,
+           userId,
+           applicationId,
++          applicationIdB,
+         };
+         await setup(setupContext);
+       }
+@@ -272,11 +274,13 @@ describe('organization data hook events', () => {
+         endpoint
+           .replace('{organizationId}', organizationId)
+           .replace('{userId}', userId)
++          .replace('{applicationIdB}', applicationIdB)
+           .replace('{applicationId}', applicationId),
+         {
+           json: JSON.parse(
+             JSON.stringify(payload)
+               .replace('{userId}', userId)
++              .replace('{applicationIdB}', applicationIdB)
+               .replace('{applicationId}', applicationId)
+           ),
+         }
+@@ -290,6 +294,7 @@ describe('organization data hook events', () => {
+                 userId,
+                 organizationId,
+                 applicationId,
++                applicationIdB,
+                 isDevFeaturesEnabled,
+               } satisfies HookPayloadArgs)
+             : hookPayload;
+diff --git a/packages/integration-tests/src/tests/api/hook/test-cases.ts b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+index 8e8d5dbc5da1d4e36a99ec7bf70151c38e53062e..2eee6faa0dfe180937dc182e001ae042ecb74d7c 100644
+--- a/packages/integration-tests/src/tests/api/hook/test-cases.ts
++++ b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- flat fixture file; splitting by domain would fragment related cases across imports for no readability benefit */
+ import { trySafe } from '@silverhand/essentials';
+ 
+ import { type OrganizationApiTest } from '#src/helpers/organization.js';
+@@ -6,6 +7,8 @@ import { generateName } from '#src/utils.js';
+ type PlaceholderIds = {
+   userId?: string;
+   applicationId?: string;
++  /** Second application fixture; used by cases that exercise a two-sided PUT delta. */
++  applicationIdB?: string;
+   organizationId?: string;
+   organizationRoleId?: string;
+ };
+@@ -19,6 +22,7 @@ type SetupContext = {
+   organizationId?: string;
+   userId?: string;
+   applicationId?: string;
++  applicationIdB?: string;
+   organizationRoleId?: string;
+ };
+ 
+@@ -188,6 +192,37 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'post',
+     endpoint: `organizations/{organizationId}/applications`,
+     payload: { applicationIds: ['{applicationId}'] },
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.delete(organizationId, applicationId));
++    },
++    hookPayload: ({ applicationId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        addedApplicationIds: [applicationId],
++      }),
++    }),
++  },
++  {
++    // Re-POST of an already-member exercises the `getExistingApplicationIds` filter:
++    // the request body is a known-member, so `newApplicationIds` is empty and the
++    // helper omits `addedApplicationIds` from the payload. The setup uses `replace`
++    // (PUT route) rather than `add` (POST route) so the precondition does not
++    // overwrite the shared `POST /organizations/:id/applications` entry in the
++    // webhook-results map between the previous POST case and this one.
++    route: 'POST /organizations/:id/applications',
++    event: 'Organization.Membership.Updated',
++    method: 'post',
++    endpoint: `organizations/{organizationId}/applications`,
++    payload: { applicationIds: ['{applicationId}'] },
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.replace(organizationId, [applicationId]));
++    },
+     hookPayload: { organizationId: expect.any(String) },
+   },
+   {
+@@ -196,15 +231,58 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'put',
+     endpoint: `organizations/{organizationId}/applications`,
+     payload: { applicationIds: ['{applicationId}'] },
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
++    },
++    // No-op delta: helper omits both empty arrays, payload matches legacy shape.
+     hookPayload: { organizationId: expect.any(String) },
+   },
++  {
++    // Replace A with B exercises the `replaceWithDelta` plumbing end-to-end:
++    // both `added` and `removed` are non-empty, so both delta fields must be
++    // present in the payload (under the dev gate).
++    route: 'PUT /organizations/:id/applications',
++    event: 'Organization.Membership.Updated',
++    method: 'put',
++    endpoint: `organizations/{organizationId}/applications`,
++    payload: { applicationIds: ['{applicationIdB}'] },
++    setup: async ({ organizationApi, organizationId, applicationId, applicationIdB }) => {
++      if (!organizationApi || !organizationId || !applicationId || !applicationIdB) {
++        return;
++      }
++      // Ensure A is the sole pre-existing member; B is absent.
++      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
++      await trySafe(organizationApi.applications.delete(organizationId, applicationIdB));
++    },
++    hookPayload: ({ applicationId, applicationIdB, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        addedApplicationIds: [applicationIdB],
++        removedApplicationIds: [applicationId],
++      }),
++    }),
++  },
+   {
+     route: 'DELETE /organizations/:id/applications/:applicationId',
+     event: 'Organization.Membership.Updated',
+     method: 'delete',
+     endpoint: `organizations/{organizationId}/applications/{applicationId}`,
+     payload: {},
+-    hookPayload: { organizationId: expect.any(String) },
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
++    },
++    hookPayload: ({ applicationId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        removedApplicationIds: [applicationId],
++      }),
++    }),
+   },
+   {
+     route: 'DELETE /organizations/:id',
+@@ -269,3 +347,4 @@ export const organizationRoleDataHookTestCases: TestCase[] = [
+     payload: {},
+   },
+ ];
++/* eslint-enable max-lines */

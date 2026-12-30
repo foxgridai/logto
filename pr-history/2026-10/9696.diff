@@ -1,0 +1,913 @@
+diff --git a/packages/console/src/contexts/SubscriptionDataProvider/index.tsx b/packages/console/src/contexts/SubscriptionDataProvider/index.tsx
+index 9edd4e9e8ea8164dc935a9bc7a7fc17ec393ba25..01f345d143c92c57e83cfcc4f7db0d301f837b0a 100644
+--- a/packages/console/src/contexts/SubscriptionDataProvider/index.tsx
++++ b/packages/console/src/contexts/SubscriptionDataProvider/index.tsx
+@@ -1,3 +1,4 @@
++import { ossDefaultQuota } from '@logto/schemas';
+ import { noop } from '@silverhand/essentials';
+ import { createContext, type ReactNode } from 'react';
+ 
+@@ -20,6 +21,7 @@ export const SubscriptionDataContext = createContext<FullContext>({
+   currentSubscription: defaultSubscription,
+   onCurrentSubscriptionUpdated: noop,
+   mutateLicense: noop,
++  licenseQuota: ossDefaultQuota,
+   /* ==== For new pricing model ==== */
+   logtoSkus: [],
+   currentSku: defaultLogtoSku,
+diff --git a/packages/console/src/contexts/SubscriptionDataProvider/license.test.ts b/packages/console/src/contexts/SubscriptionDataProvider/license.test.ts
+index 299d7507302fd6c6b52ae00193ede789de49915f..9f55c6a0a3265bfdf1ab2274d026a461720fabc4 100644
+--- a/packages/console/src/contexts/SubscriptionDataProvider/license.test.ts
++++ b/packages/console/src/contexts/SubscriptionDataProvider/license.test.ts
+@@ -2,6 +2,7 @@ import { LicenseEnv, ReservedPlanId, ossDefaultQuota } from '@logto/schemas';
+ 
+ import { defaultSubscriptionQuota, defaultTenantResponse } from '@/consts/tenants';
+ import { type License } from '@/types/license';
++import { getEffectiveLicenseQuota } from '@/utils/license';
+ 
+ import { buildSelfHostedSubscription, buildSelfHostedSubscriptionQuota } from './license';
+ 
+@@ -45,16 +46,68 @@ describe('buildSelfHostedSubscription', () => {
+ 
+ describe('buildSelfHostedSubscriptionQuota', () => {
+   it('applies the OSS default SAML cap without a license', () => {
+-    expect(buildSelfHostedSubscriptionQuota()).toStrictEqual({
++    expect(buildSelfHostedSubscriptionQuota(getEffectiveLicenseQuota())).toStrictEqual({
+       ...defaultSubscriptionQuota,
+       samlApplicationsLimit: ossDefaultQuota.samlApplicationsLimit,
+     });
+   });
+ 
+   it('carries the SAML cap over from the license and nothing else', () => {
+-    expect(buildSelfHostedSubscriptionQuota(license)).toStrictEqual({
++    expect(
++      buildSelfHostedSubscriptionQuota(getEffectiveLicenseQuota(license, Date.parse('2026-01-30')))
++    ).toStrictEqual({
+       ...defaultSubscriptionQuota,
+       samlApplicationsLimit: null,
+     });
+   });
++
++  it('restores the OSS SAML cap at grace expiry, even if the key has not expired', () => {
++    expect(
++      buildSelfHostedSubscriptionQuota(
++        getEffectiveLicenseQuota(license, Date.parse(license.graceEndsAt))
++      )
++    ).toStrictEqual({ ...defaultSubscriptionQuota, samlApplicationsLimit: 3 });
++  });
++});
++
++describe('getEffectiveLicenseQuota', () => {
++  const fullLicense: License = {
++    ...license,
++    quota: {
++      hideLogtoBranding: true,
++      bringYourUi: true,
++      idpInitiatedSso: true,
++      consoleCollaboration: true,
++      mandatoryMfa: true,
++      hostedEmail: false,
++      samlApplicationsLimit: null,
++    },
++  };
++  const graceEndsAt = Date.parse(fullLicense.graceEndsAt);
++
++  it('keeps the licensed quota immediately before grace ends', () => {
++    expect(getEffectiveLicenseQuota(fullLicense, graceEndsAt - 1)).toEqual(fullLicense.quota);
++  });
++
++  it.each([0, 1])('falls back to OSS defaults %i ms after grace ends', (offset) => {
++    expect(getEffectiveLicenseQuota(fullLicense, graceEndsAt + offset)).toEqual({
++      hideLogtoBranding: false,
++      bringYourUi: false,
++      idpInitiatedSso: false,
++      consoleCollaboration: false,
++      mandatoryMfa: false,
++      hostedEmail: false,
++      samlApplicationsLimit: 3,
++    });
++    expect(fullLicense.quota.bringYourUi).toBe(true);
++  });
++
++  it('honors an expired key and a refused refresh while still inside grace', () => {
++    expect(
++      getEffectiveLicenseQuota(
++        { ...fullLicense, expiresAt: '2026-01-15T00:00:00.000Z', refusalReason: 'revoked' },
++        graceEndsAt - 1
++      )
++    ).toEqual(fullLicense.quota);
++  });
+ });
+diff --git a/packages/console/src/contexts/SubscriptionDataProvider/license.ts b/packages/console/src/contexts/SubscriptionDataProvider/license.ts
+index a24797d2cfe09d30f2f36e6a79941dc0593d0152..f9495f51f49d320ddf0ebbcb3982cacc3b2e062c 100644
+--- a/packages/console/src/contexts/SubscriptionDataProvider/license.ts
++++ b/packages/console/src/contexts/SubscriptionDataProvider/license.ts
+@@ -1,4 +1,4 @@
+-import { ossDefaultQuota } from '@logto/schemas';
++import { type LicenseQuota } from '@logto/schemas';
+ 
+ import { type Subscription, type SubscriptionQuota } from '@/cloud/types/router';
+ import { defaultSubscriptionQuota, defaultTenantResponse } from '@/consts/tenants';
+@@ -9,7 +9,7 @@ import { type License } from '@/types/license';
+  *
+  * Only the plan and the period come from the key. `isEnterprisePlan` stays `false` on purpose: in
+  * Console it switches on the Cloud add-on billing notices, which mean nothing for a license, and the
+- * license-unlocked features read the license's own `quota` instead. Without a license the answer is
++ * license-unlocked features read the effective `licenseQuota` instead. Without a license the answer is
+  * the fixed `dev` plan Console has always assumed outside Cloud, so every existing check keeps
+  * passing.
+  */
+@@ -31,15 +31,15 @@ export const buildSelfHostedSubscription = (license?: License): Subscription =>
+ };
+ 
+ /**
+- * Derive the Cloud-shaped quota of a self-hosted deployment from its installed license.
++ * Derive the Cloud-shaped quota of a self-hosted deployment from its effective license quota.
+  *
+  * A license grants a small, fixed set of self-hosted entitlements (`LicenseQuota`) rather than a
+  * Cloud SKU quota, and the two vocabularies are disjoint apart from `samlApplicationsLimit`, which
+  * keeps the same meaning on both sides. That one key is carried over so the SAML limit notices can
+  * read it where Cloud does; every other key keeps its current default outside Cloud, and the
+- * feature flags are read from the context's `license.quota` instead of being translated.
++ * feature flags are read from the context's `licenseQuota` instead of being translated.
+  */
+-export const buildSelfHostedSubscriptionQuota = (license?: License): SubscriptionQuota => ({
++export const buildSelfHostedSubscriptionQuota = (quota: LicenseQuota): SubscriptionQuota => ({
+   ...defaultSubscriptionQuota,
+-  samlApplicationsLimit: (license?.quota ?? ossDefaultQuota).samlApplicationsLimit,
++  samlApplicationsLimit: quota.samlApplicationsLimit,
+ });
+diff --git a/packages/console/src/contexts/SubscriptionDataProvider/types.ts b/packages/console/src/contexts/SubscriptionDataProvider/types.ts
+index 9cbcc10c6f5fb679be1598bf39a8ebae7cb5071e..0b1b33887dc7c295403f912f49b7218faa724b39 100644
+--- a/packages/console/src/contexts/SubscriptionDataProvider/types.ts
++++ b/packages/console/src/contexts/SubscriptionDataProvider/types.ts
+@@ -1,3 +1,5 @@
++import { type LicenseQuota } from '@logto/schemas';
++
+ import {
+   type LogtoSkuResponse,
+   type Subscription,
+@@ -16,6 +18,8 @@ type BaseContext = {
+    * when running on Cloud, where the subscription is the entitlement source.
+    */
+   license?: License;
++  /** Entitlements after applying grace expiry, falling back to the OSS defaults. */
++  licenseQuota: LicenseQuota;
+   /** Re-read the installed license, e.g. after installing or replacing one. */
+   mutateLicense: () => void;
+ };
+diff --git a/packages/console/src/contexts/SubscriptionDataProvider/use-subscription-data.ts b/packages/console/src/contexts/SubscriptionDataProvider/use-subscription-data.ts
+index aa4c1c08c3385cd9258942f191376959ce647caa..05127f4c63c26f1916f7686a24a52dda2fecbcdc 100644
+--- a/packages/console/src/contexts/SubscriptionDataProvider/use-subscription-data.ts
++++ b/packages/console/src/contexts/SubscriptionDataProvider/use-subscription-data.ts
+@@ -47,7 +47,12 @@ const useSubscriptionData: () => SubscriptionContext & { isLoading: boolean } =
+     mutate: mutateSubscription,
+   } = useSubscription(currentTenantId);
+ 
+-  const { license, isLoading: isLicenseLoading, mutate: mutateLicense } = useLicense();
++  const {
++    license,
++    licenseQuota,
++    isLoading: isLicenseLoading,
++    mutate: mutateLicense,
++  } = useLicense();
+ 
+   const {
+     data: subscriptionUsageData,
+@@ -88,8 +93,8 @@ const useSubscriptionData: () => SubscriptionContext & { isLoading: boolean } =
+     () =>
+       isCloud
+         ? normalizeSubscriptionQuota(subscriptionUsageData?.quota)
+-        : buildSelfHostedSubscriptionQuota(license),
+-    [license, subscriptionUsageData?.quota]
++        : buildSelfHostedSubscriptionQuota(licenseQuota),
++    [licenseQuota, subscriptionUsageData?.quota]
+   );
+ 
+   const currentSubscriptionBasicQuota = useMemo(
+@@ -133,6 +138,7 @@ const useSubscriptionData: () => SubscriptionContext & { isLoading: boolean } =
+       currentSubscriptionResourceScopeUsage: subscriptionUsageData?.resources ?? {},
+       currentSubscriptionRoleScopeUsage: subscriptionUsageData?.roles ?? {},
+       license,
++      licenseQuota,
+       mutateLicense,
+     }),
+     [
+@@ -146,6 +152,7 @@ const useSubscriptionData: () => SubscriptionContext & { isLoading: boolean } =
+       isSubscriptionLoading,
+       isSubscriptionUsageDataLoading,
+       license,
++      licenseQuota,
+       logtoSkus,
+       mutateLicense,
+       mutateSubscription,
+diff --git a/packages/console/src/hooks/use-console-routes/routes/tenant-settings.test.tsx b/packages/console/src/hooks/use-console-routes/routes/tenant-settings.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..24e4a20e9c60576d2fa7577975494d9d0e6abd36
+--- /dev/null
++++ b/packages/console/src/hooks/use-console-routes/routes/tenant-settings.test.tsx
+@@ -0,0 +1,68 @@
++import { render, screen } from '@testing-library/react';
++import { Suspense, type lazy } from 'react';
++import { MemoryRouter, Outlet, useRoutes } from 'react-router-dom';
++
++import useCurrentTenantScopes from '@/hooks/use-current-tenant-scopes';
++
++import { useTenantSettings } from './tenant-settings';
++
++jest.mock('@/consts/env', () => ({ isCloud: false, isDevFeaturesEnabled: true }));
++jest.mock('@/components/Region', () => ({ defaultRegionName: 'US' }));
++jest.mock('@/contexts/SubscriptionDataProvider', () => ({}));
++jest.mock('@/contexts/TenantsProvider', () => ({}));
++jest.mock('@/hooks/use-current-tenant-scopes', () => jest.fn());
++jest.mock('react-safe-lazy', () => ({
++  safeLazy: jest.requireActual<{ lazy: typeof lazy }>('react').lazy,
++}));
++jest.mock('@/pages/NotFound', () => () => <div>Not found</div>);
++jest.mock('@/pages/OssTenantSettings', () => () => <Outlet />);
++jest.mock('@/pages/OssTenantSettings/Members', () => () => <Outlet />);
++jest.mock('@/pages/TenantSettings/TenantMembers/Invitations', () => () => <div>Invitations</div>);
++
++function TenantSettingsRoutes() {
++  return useRoutes([useTenantSettings()]);
++}
++
++const mockAccess = (canInviteMember: boolean, canRemoveMember: boolean) => {
++  jest.mocked(useCurrentTenantScopes).mockReturnValue({
++    isLoading: false,
++    scopes: undefined,
++    mutate: jest.fn(),
++    access: {
++      canInviteMember,
++      canRemoveMember,
++      canUpdateMemberRole: canRemoveMember,
++      canManageTenant: canRemoveMember,
++    },
++  });
++};
++
++function InvitationsPage() {
++  return (
++    <MemoryRouter initialEntries={['/tenant-settings/members/invitations']}>
++      <Suspense fallback={null}>
++        <TenantSettingsRoutes />
++      </Suspense>
++    </MemoryRouter>
++  );
++}
++
++describe('self-hosted tenant settings routes', () => {
++  it('keeps invitations accessible when the collaboration entitlement lapses', async () => {
++    mockAccess(true, true);
++    const { rerender } = render(<InvitationsPage />);
++    expect(await screen.findByText('Invitations')).not.toBeNull();
++
++    mockAccess(false, true);
++    rerender(<InvitationsPage />);
++    expect(await screen.findByText('Invitations')).not.toBeNull();
++    expect(screen.queryByText('Not found')).toBeNull();
++  });
++
++  it('denies invitation management without the member removal permission', async () => {
++    mockAccess(false, false);
++    render(<InvitationsPage />);
++    expect(await screen.findByText('Not found')).not.toBeNull();
++    expect(screen.queryByText('Invitations')).toBeNull();
++  });
++});
+diff --git a/packages/console/src/hooks/use-console-routes/routes/tenant-settings.tsx b/packages/console/src/hooks/use-console-routes/routes/tenant-settings.tsx
+index dda8249469a05b22d01a4f6b831668612716cda9..65b338be35ae69c5c3c5878d0528eadd3293d93e 100644
+--- a/packages/console/src/hooks/use-console-routes/routes/tenant-settings.tsx
++++ b/packages/console/src/hooks/use-console-routes/routes/tenant-settings.tsx
+@@ -89,7 +89,7 @@ const useCloudTenantSettings = () => {
+ 
+ const useOssTenantSettings = (): RouteObject => {
+   const {
+-    access: { canInviteMember },
++    access: { canRemoveMember },
+   } = useCurrentTenantScopes();
+ 
+   return useMemo(() => {
+@@ -127,13 +127,12 @@ const useOssTenantSettings = (): RouteObject => {
+             {
+               path: `${TenantSettingsTabs.Members}/*`,
+               element: <OssTenantMembers />,
+-              // Only rendered when the license grants Console collaboration; the upsell has no
+-              // child routes.
++              // Existing invitations remain manageable after the collaboration entitlement lapses.
+               children: [
+                 { path: '*', element: <NotFound /> },
+                 { index: true, element: <Members /> },
+                 ...condArray(
+-                  canInviteMember && [{ path: 'invitations', element: <Invitations /> }]
++                  canRemoveMember && [{ path: 'invitations', element: <Invitations /> }]
+                 ),
+               ],
+             },
+@@ -149,7 +148,7 @@ const useOssTenantSettings = (): RouteObject => {
+         ),
+       ],
+     };
+-  }, [canInviteMember]);
++  }, [canRemoveMember]);
+ };
+ 
+ export const useTenantSettings = isCloud ? useCloudTenantSettings : useOssTenantSettings;
+diff --git a/packages/console/src/hooks/use-current-tenant-scopes.test.tsx b/packages/console/src/hooks/use-current-tenant-scopes.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..4737c8d944de5cd436b450bb234fda20fe666584
+--- /dev/null
++++ b/packages/console/src/hooks/use-current-tenant-scopes.test.tsx
+@@ -0,0 +1,77 @@
++import { TenantScope, ossDefaultQuota } from '@logto/schemas';
++import { renderHook } from '@testing-library/react';
++import { useContext, useMemo, type ReactNode } from 'react';
++import useSWR from 'swr';
++
++import { SubscriptionDataContext } from '@/contexts/SubscriptionDataProvider';
++import { mockEnv, resetMockEnv, type EnvTestUtils } from '@/test-utils/env';
++
++import useCurrentTenantScopes from './use-current-tenant-scopes';
++
++jest.mock('@/consts/env', () => jest.requireActual<EnvTestUtils>('@/test-utils/env').mockEnvModule);
++jest.mock('@/components/Region', () => ({ defaultRegionName: 'US' }));
++jest.mock('@/cloud/hooks/use-cloud-api', () => ({ useAuthedCloudApi: jest.fn() }));
++jest.mock('./use-api', () => ({ useStaticApi: jest.fn() }));
++jest.mock('./use-current-user', () => jest.fn().mockReturnValue({ user: { id: 'admin' } }));
++jest.mock('swr', () => jest.fn());
++
++const renderWithEntitlement = (consoleCollaboration: boolean) => {
++  function Wrapper({ children }: { readonly children: ReactNode }) {
++    const defaults = useContext(SubscriptionDataContext);
++    const value = useMemo(
++      () => ({ ...defaults, licenseQuota: { ...ossDefaultQuota, consoleCollaboration } }),
++      [defaults]
++    );
++
++    return (
++      <SubscriptionDataContext.Provider value={value}>{children}</SubscriptionDataContext.Provider>
++    );
++  }
++
++  return renderHook(useCurrentTenantScopes, { wrapper: Wrapper }).result.current.access;
++};
++
++describe('useCurrentTenantScopes', () => {
++  beforeEach(() => {
++    resetMockEnv();
++    jest.mocked(useSWR).mockReturnValue({
++      data: [TenantScope.InviteMember, TenantScope.RemoveMember, TenantScope.UpdateMemberRole],
++      error: undefined,
++      isLoading: false,
++      isValidating: false,
++      mutate: jest.fn(),
++    });
++  });
++
++  it('blocks invitations without collaboration but preserves existing member management', () => {
++    expect(renderWithEntitlement(false)).toMatchObject({
++      canInviteMember: false,
++      canRemoveMember: true,
++      canUpdateMemberRole: true,
++    });
++  });
++
++  it('allows invitations with both the scope and entitlement', () => {
++    expect(renderWithEntitlement(true).canInviteMember).toBe(true);
++  });
++
++  it('does not grant permissions to a collaborator based on the license alone', () => {
++    jest.mocked(useSWR).mockReturnValue({
++      data: [],
++      error: undefined,
++      isLoading: false,
++      isValidating: false,
++      mutate: jest.fn(),
++    });
++    expect(renderWithEntitlement(true)).toMatchObject({
++      canInviteMember: false,
++      canRemoveMember: false,
++      canUpdateMemberRole: false,
++    });
++  });
++
++  it('keeps Cloud scope checks independent of the self-hosted license', () => {
++    mockEnv({ isCloud: true });
++    expect(renderWithEntitlement(false).canInviteMember).toBe(true);
++  });
++});
+diff --git a/packages/console/src/hooks/use-current-tenant-scopes.ts b/packages/console/src/hooks/use-current-tenant-scopes.ts
+index 942dc662e9f6ced3cd5e712340999820a28581de..ca8636ad8b04cd59b0e5847b479faafedf0f1847 100644
+--- a/packages/console/src/hooks/use-current-tenant-scopes.ts
++++ b/packages/console/src/hooks/use-current-tenant-scopes.ts
+@@ -5,6 +5,7 @@ import useSWR from 'swr';
+ import { useAuthedCloudApi } from '@/cloud/hooks/use-cloud-api';
+ import { adminTenantEndpoint, meApi } from '@/consts';
+ import { isCloud, isDevFeaturesEnabled } from '@/consts/env';
++import { SubscriptionDataContext } from '@/contexts/SubscriptionDataProvider';
+ import { TenantsContext } from '@/contexts/TenantsProvider';
+ 
+ import { type RequestError, useStaticApi } from './use-api';
+@@ -19,6 +20,7 @@ const shouldFetchOssTenantScopes = !isCloud && isDevFeaturesEnabled;
+ 
+ const useCurrentTenantScopes = () => {
+   const { currentTenantId } = useContext(TenantsContext);
++  const { licenseQuota } = useContext(SubscriptionDataContext);
+   const cloudApi = useAuthedCloudApi();
+   const meApiClient = useStaticApi({
+     prefixUrl: adminTenantEndpoint,
+@@ -51,12 +53,14 @@ const useCurrentTenantScopes = () => {
+ 
+   const access = useMemo(
+     () => ({
+-      canInviteMember: Boolean(scopes?.includes(TenantScope.InviteMember)),
++      canInviteMember:
++        Boolean(scopes?.includes(TenantScope.InviteMember)) &&
++        (isCloud || licenseQuota.consoleCollaboration),
+       canRemoveMember: Boolean(scopes?.includes(TenantScope.RemoveMember)),
+       canUpdateMemberRole: Boolean(scopes?.includes(TenantScope.UpdateMemberRole)),
+       canManageTenant: Boolean(scopes?.includes(TenantScope.ManageTenant)),
+     }),
+-    [scopes]
++    [licenseQuota.consoleCollaboration, scopes]
+   );
+ 
+   return useMemo(
+diff --git a/packages/console/src/hooks/use-license.test.tsx b/packages/console/src/hooks/use-license.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..65ab23f9ba5237b5ea947687707bffbe8d4b13df
+--- /dev/null
++++ b/packages/console/src/hooks/use-license.test.tsx
+@@ -0,0 +1,89 @@
++import { LicenseEnv, ReservedPlanId, ossDefaultQuota } from '@logto/schemas';
++import { type Nullable } from '@silverhand/essentials';
++import { act, renderHook } from '@testing-library/react';
++import useSWR from 'swr';
++
++import { type License } from '@/types/license';
++
++import useLicense from './use-license';
++
++jest.mock('@/consts/env', () => ({ isCloud: false, isDevFeaturesEnabled: true }));
++jest.mock('@/utils/request', () => ({ shouldRetryOnError: jest.fn() }));
++jest.mock('./use-api', () => ({ __esModule: true, default: jest.fn() }));
++jest.mock('swr', () => jest.fn());
++
++const license: License = {
++  plan: ReservedPlanId.SelfHostedPro,
++  env: LicenseEnv.Production,
++  quota: { ...ossDefaultQuota, consoleCollaboration: true, samlApplicationsLimit: null },
++  expiresAt: '2027-01-01T00:00:00.000Z',
++  installedAt: '2026-01-01T00:00:00.000Z',
++  lastRefreshedAt: '2026-01-01T00:00:00.000Z',
++  graceEndsAt: '2026-01-31T00:00:00.000Z',
++};
++
++const mockLicense = (data: Nullable<License>) => {
++  jest.mocked(useSWR).mockReturnValue({
++    data,
++    error: undefined,
++    isLoading: false,
++    isValidating: false,
++    mutate: jest.fn(),
++  });
++};
++
++describe('useLicense', () => {
++  beforeEach(() => {
++    jest.useFakeTimers();
++    jest.setSystemTime(Date.parse(license.graceEndsAt) - 1000);
++    mockLicense(license);
++  });
++
++  afterEach(() => {
++    jest.useRealTimers();
++  });
++
++  it('expires entitlements without a reload and preserves the installed license', () => {
++    const { result } = renderHook(useLicense);
++    expect(result.current.licenseQuota.consoleCollaboration).toBe(true);
++
++    act(() => {
++      jest.advanceTimersByTime(1000);
++    });
++
++    expect(result.current.licenseQuota).toEqual(ossDefaultQuota);
++    expect(result.current.license).toBe(license);
++  });
++
++  it('restores entitlements when a refreshed license arrives', () => {
++    jest.setSystemTime(Date.parse(license.graceEndsAt));
++    const { result, rerender } = renderHook(useLicense);
++    expect(result.current.licenseQuota).toEqual(ossDefaultQuota);
++
++    mockLicense({ ...license, graceEndsAt: '2026-03-02T00:00:00.000Z' });
++    rerender();
++    expect(result.current.licenseQuota.consoleCollaboration).toBe(true);
++  });
++
++  it('handles a full grace period longer than the browser timeout limit', () => {
++    jest.setSystemTime(Date.parse(license.lastRefreshedAt));
++    const { result } = renderHook(useLicense);
++
++    act(() => {
++      jest.advanceTimersByTime(2_147_483_647);
++    });
++    expect(result.current.licenseQuota.consoleCollaboration).toBe(true);
++
++    act(() => {
++      jest.advanceTimersByTime(Date.parse(license.graceEndsAt) - Date.now());
++    });
++    expect(result.current.licenseQuota).toEqual(ossDefaultQuota);
++  });
++
++  it('uses OSS defaults without a license', () => {
++    mockLicense(null);
++    const { result } = renderHook(useLicense);
++    expect(result.current.licenseQuota).toEqual(ossDefaultQuota);
++    expect(result.current.license).toBeUndefined();
++  });
++});
+diff --git a/packages/console/src/hooks/use-license.ts b/packages/console/src/hooks/use-license.ts
+index 9fe5d8dfaa42a73eaff4f35b4b453b92305902e2..8ace39debfc2fc4b492cd14cfbf24abebc9a5546 100644
+--- a/packages/console/src/hooks/use-license.ts
++++ b/packages/console/src/hooks/use-license.ts
+@@ -1,10 +1,11 @@
+ import { type Nullable } from '@silverhand/essentials';
+ import { HTTPError } from 'ky';
+-import { useCallback } from 'react';
++import { useCallback, useEffect, useState } from 'react';
+ import useSWR from 'swr';
+ 
+ import { isCloud, isDevFeaturesEnabled } from '@/consts/env';
+ import { type License } from '@/types/license';
++import { getEffectiveLicenseQuota } from '@/utils/license';
+ import { shouldRetryOnError } from '@/utils/request';
+ 
+ import useApi, { RequestError } from './use-api';
+@@ -54,8 +55,31 @@ const useLicense = () => {
+     { shouldRetryOnError: shouldRetryOnError({ ignore: [401, 403] }) }
+   );
+ 
++  const [now, setNow] = useState(Date.now);
++
++  useEffect(() => {
++    const remaining = data ? Date.parse(data.graceEndsAt) - Date.now() : 0;
++
++    if (remaining <= 0) {
++      return;
++    }
++
++    // A grace period can exceed the browser's signed 32-bit timeout limit. Re-arm if needed.
++    const timer = window.setTimeout(
++      () => {
++        setNow(Date.now());
++      },
++      Math.min(remaining, 2_147_483_647)
++    );
++
++    return () => {
++      window.clearTimeout(timer);
++    };
++  }, [data, now]);
++
+   return {
+     license: data ?? undefined,
++    licenseQuota: getEffectiveLicenseQuota(data ?? undefined),
+     // A retry after a failure is not the first load and must not send Console back to its loading
+     // screen.
+     isLoading: isLoading && !error,
+diff --git a/packages/console/src/pages/EnterpriseSsoDetails/IdpInitiatedAuth/index.tsx b/packages/console/src/pages/EnterpriseSsoDetails/IdpInitiatedAuth/index.tsx
+index c7c9316564a15a68b862eb9cb60d7398294bd78d..dc51611fd592e7dbf39842e50598523dfd5a5c84 100644
+--- a/packages/console/src/pages/EnterpriseSsoDetails/IdpInitiatedAuth/index.tsx
++++ b/packages/console/src/pages/EnterpriseSsoDetails/IdpInitiatedAuth/index.tsx
+@@ -19,10 +19,10 @@ type Props = {
+ };
+ 
+ function IdpInitiatedAuth({ ssoConnector }: Props) {
+-  const { license } = useContext(SubscriptionDataContext);
++  const { licenseQuota } = useContext(SubscriptionDataContext);
+   const shouldShowOssUpsell = shouldShowIdpInitiatedAuthUpsell({
+     isCloud,
+-    isIdpInitiatedSsoLicensed: license?.quota.idpInitiatedSso ?? false,
++    isIdpInitiatedSsoLicensed: licenseQuota.idpInitiatedSso,
+   });
+ 
+   const { data: applications, error: applicationError } = useSWR<Application[], RequestError>(
+diff --git a/packages/console/src/pages/OssTenantSettings/Members/index.tsx b/packages/console/src/pages/OssTenantSettings/Members/index.tsx
+index 450b579b1a21d091cfa17f34ccf0d6e9c9e187a4..74f204e11a0974e7866c8ce71c4e3895e505cbdd 100644
+--- a/packages/console/src/pages/OssTenantSettings/Members/index.tsx
++++ b/packages/console/src/pages/OssTenantSettings/Members/index.tsx
+@@ -1,7 +1,4 @@
+-import { useContext } from 'react';
+-
+ import { isDevFeaturesEnabled } from '@/consts/env';
+-import { SubscriptionDataContext } from '@/contexts/SubscriptionDataProvider';
+ import TenantMembers from '@/pages/TenantSettings/TenantMembers';
+ 
+ import { shouldShowOssTenantMembersPage } from '../utils';
+@@ -9,17 +6,14 @@ import { shouldShowOssTenantMembersPage } from '../utils';
+ import MembersUpsell from './MembersUpsell';
+ 
+ /**
+- * The members and invitations of a self-hosted deployment, the same pages Cloud tenants use, when
+- * the license grants Console collaboration; the self-hosted plans upsell otherwise.
++ * Keep existing members and invitations manageable after a license lapses. Only adding members
++ * requires the Console collaboration entitlement.
+  */
+ function Members() {
+-  const { license } = useContext(SubscriptionDataContext);
+-
+   if (
+     !shouldShowOssTenantMembersPage({
+       isCloud: false,
+       isDevFeaturesEnabled,
+-      isConsoleCollaborationEntitled: Boolean(license?.quota.consoleCollaboration),
+     })
+   ) {
+     return <MembersUpsell />;
+diff --git a/packages/console/src/pages/OssTenantSettings/Settings/index.tsx b/packages/console/src/pages/OssTenantSettings/Settings/index.tsx
+index b07c3b49d1afac4e9936c027c93b4c614b3e9f62..b1297bfbe53dc3d353bb5a1a7e070ceab00bdcb0 100644
+--- a/packages/console/src/pages/OssTenantSettings/Settings/index.tsx
++++ b/packages/console/src/pages/OssTenantSettings/Settings/index.tsx
+@@ -15,7 +15,7 @@ import styles from './index.module.scss';
+ /** Tenant settings of a self-hosted deployment. Its tab link shows when the license carries them. */
+ function Settings() {
+   const { t } = useTranslation(undefined, { keyPrefix: 'admin_console' });
+-  const { license } = useContext(SubscriptionDataContext);
++  const { licenseQuota } = useContext(SubscriptionDataContext);
+   const { show } = useConfirmModal();
+   const { data, updateMfaRequirement, getMembersWithoutMfa } = useOssTenantMfa();
+   const [isUpdating, setIsUpdating] = useState(false);
+@@ -23,7 +23,7 @@ function Settings() {
+   const isMfaRequired = data?.isMfaRequired ?? false;
+   // Turning the requirement off stays possible without the entitlement, e.g. after the license
+   // lapses, so it can never be stuck on.
+-  const canEnable = Boolean(license?.quota.mandatoryMfa);
++  const canEnable = licenseQuota.mandatoryMfa;
+   const isDisabled = !data?.isAdmin || isUpdating || (!isMfaRequired && !canEnable);
+ 
+   /**
+diff --git a/packages/console/src/pages/OssTenantSettings/use-should-show-settings-tab.ts b/packages/console/src/pages/OssTenantSettings/use-should-show-settings-tab.ts
+index f3afaf5fedb4a627cbf19fbbf12bd506a4eab3d8..8ba96e55c08521ded645eb82fb5b405b907ed323 100644
+--- a/packages/console/src/pages/OssTenantSettings/use-should-show-settings-tab.ts
++++ b/packages/console/src/pages/OssTenantSettings/use-should-show-settings-tab.ts
+@@ -8,13 +8,13 @@ import { shouldShowOssTenantSettingsTab } from './utils';
+ 
+ /** Whether the Settings tab is part of the OSS tenant settings. See the util it wraps. */
+ const useShouldShowOssTenantSettingsTab = () => {
+-  const { license } = useContext(SubscriptionDataContext);
++  const { licenseQuota } = useContext(SubscriptionDataContext);
+   const { data } = useOssTenantMfa();
+ 
+   return shouldShowOssTenantSettingsTab({
+     isCloud: false,
+     isDevFeaturesEnabled,
+-    isMandatoryMfaEntitled: Boolean(license?.quota.mandatoryMfa),
++    isMandatoryMfaEntitled: licenseQuota.mandatoryMfa,
+     isMfaRequired: Boolean(data?.isMfaRequired),
+   });
+ };
+diff --git a/packages/console/src/pages/OssTenantSettings/utils.test.ts b/packages/console/src/pages/OssTenantSettings/utils.test.ts
+index 583c026d640a59fda55253f4b027d130cad6da67..6ce858cdd94f6ceaa5618bbf7b1c99b3004de7ce 100644
+--- a/packages/console/src/pages/OssTenantSettings/utils.test.ts
++++ b/packages/console/src/pages/OssTenantSettings/utils.test.ts
+@@ -76,19 +76,12 @@ describe('shouldShowOssTenantMembersPage', () => {
+   const options = {
+     isCloud: false,
+     isDevFeaturesEnabled: true,
+-    isConsoleCollaborationEntitled: true,
+   };
+ 
+-  it('shows the members when the license grants Console collaboration', () => {
++  it('keeps existing members manageable independently of the license entitlement', () => {
+     expect(shouldShowOssTenantMembersPage(options)).toBe(true);
+   });
+ 
+-  it('keeps the upsell without the entitlement', () => {
+-    expect(
+-      shouldShowOssTenantMembersPage({ ...options, isConsoleCollaborationEntitled: false })
+-    ).toBe(false);
+-  });
+-
+   it('keeps the upsell on cloud and while the self-hosted plans are unreleased', () => {
+     expect(shouldShowOssTenantMembersPage({ ...options, isCloud: true })).toBe(false);
+     expect(shouldShowOssTenantMembersPage({ ...options, isDevFeaturesEnabled: false })).toBe(false);
+diff --git a/packages/console/src/pages/OssTenantSettings/utils.ts b/packages/console/src/pages/OssTenantSettings/utils.ts
+index cd106e63ea0c14cd70b7aa97dcd9d837aa5c7154..2cf33f5d4c3221558d2d0ea4bfde0977d9b44e15 100644
+--- a/packages/console/src/pages/OssTenantSettings/utils.ts
++++ b/packages/console/src/pages/OssTenantSettings/utils.ts
+@@ -53,21 +53,13 @@ export const shouldShowOssTenantSettingsTab = ({
+ }: OssTenantSettingsAvailabilityOptions) =>
+   !isCloud && isDevFeaturesEnabled && (isMandatoryMfaEntitled || isMfaRequired);
+ 
+-type OssTenantMembersPageOptions = OssTenantLicenseAvailabilityOptions & {
+-  /** Whether the installed license grants Console collaboration. */
+-  readonly isConsoleCollaborationEntitled: boolean;
+-};
+-
+ /**
+- * Whether the Members tab shows the members and invitations, rather than the self-hosted plans
+- * upsell. It follows the license entitlement: without it there is a single Console user, and
+- * nothing to manage.
++ * Existing members and invitations remain manageable without a license entitlement. Only the
++ * actions that add collaborators require one.
+  */
+ export const shouldShowOssTenantMembersPage = ({
+   isCloud,
+   // Self-hosted plans: Console members and invitations ship with the unlaunched self-hosted Pro
+   // and Enterprise plans. Removed together with the other self-hosted plans guards at launch.
+   isDevFeaturesEnabled,
+-  isConsoleCollaborationEntitled,
+-}: OssTenantMembersPageOptions) =>
+-  !isCloud && isDevFeaturesEnabled && isConsoleCollaborationEntitled;
++}: OssTenantLicenseAvailabilityOptions) => !isCloud && isDevFeaturesEnabled;
+diff --git a/packages/console/src/pages/SignInExperience/PageContent/Branding/CustomUiForm/index.tsx b/packages/console/src/pages/SignInExperience/PageContent/Branding/CustomUiForm/index.tsx
+index 7144abc8398b4f0cc962f9aac0ec2f8edb353a4d..69bcdac607cdb4c6700cc76a2d3935ccf0d544f3 100644
+--- a/packages/console/src/pages/SignInExperience/PageContent/Branding/CustomUiForm/index.tsx
++++ b/packages/console/src/pages/SignInExperience/PageContent/Branding/CustomUiForm/index.tsx
+@@ -85,13 +85,13 @@ function CustomUiForm() {
+   const { t } = useTranslation(undefined, { keyPrefix: 'admin_console' });
+   const { getDocumentationUrl } = useDocumentationUrl();
+   const { control } = useFormContext<SignInExperienceForm>();
+-  const { currentSubscriptionQuota, license } = useContext(SubscriptionDataContext);
++  const { currentSubscriptionQuota, licenseQuota } = useContext(SubscriptionDataContext);
+   const isBringYourUiEnabled = currentSubscriptionQuota.bringYourUiEnabled;
+   const { isCustomUiCspEnabled } = useBrandingEntitlements();
+   // A self-hosted license that grants Bring your UI unlocks the upload, onto the storage the
+   // deployment has configured, and the Custom UI CSP. The license is only read while self-hosted
+   // plans are a dev feature.
+-  const isLicensedBringYourUi = !isCloud && Boolean(license?.quota.bringYourUi);
++  const isLicensedBringYourUi = !isCloud && licenseQuota.bringYourUi;
+   const shouldShowUploader = isCloud || isLicensedBringYourUi;
+   const shouldShowOssBringYourUi = !shouldShowUploader;
+   const shouldShowCustomUiCspForm = isCloud || isCustomUiCspEnabled;
+diff --git a/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.test.tsx b/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.test.tsx
+index 00c5a3db1e8bfe2875f44d47b8a9eff9df76d6fa..c326dd2dd57e6cfe3118b25eca58f2e721eba696 100644
+--- a/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.test.tsx
++++ b/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.test.tsx
+@@ -29,6 +29,7 @@ const renderWithContext = (context: Partial<FullContext>) => {
+ };
+ 
+ const withLicense = (quota: Partial<LicenseQuota>): Partial<FullContext> => ({
++  licenseQuota: { ...ossDefaultQuota, ...quota },
+   license: {
+     plan: ReservedPlanId.SelfHostedPro,
+     env: LicenseEnv.Production,
+@@ -52,6 +53,19 @@ describe('useBrandingEntitlements', () => {
+       });
+     });
+ 
++    it('uses effective entitlements even when the installed key still grants the features', () => {
++      expect(
++        renderWithContext({
++          ...withLicense({ hideLogtoBranding: true, bringYourUi: true }),
++          licenseQuota: ossDefaultQuota,
++        })
++      ).toStrictEqual({
++        isHideLogtoBrandingAvailable: false,
++        isHideLogtoBrandingEnabled: false,
++        isCustomUiCspEnabled: false,
++      });
++    });
++
+     it('unlocks both features with a license that grants them', () => {
+       expect(
+         renderWithContext(withLicense({ hideLogtoBranding: true, bringYourUi: true }))
+diff --git a/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.ts b/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.ts
+index 396047031d6ca3418256a069acdee3599bc058eb..079a1fa86836735d064967e113f6d964f71d1984 100644
+--- a/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.ts
++++ b/packages/console/src/pages/SignInExperience/hooks/use-branding-entitlements.ts
+@@ -13,7 +13,7 @@ import { SubscriptionDataContext } from '@/contexts/SubscriptionDataProvider';
+  * license, neither is available, as in plain OSS.
+  */
+ const useBrandingEntitlements = () => {
+-  const { currentSubscriptionQuota, license } = useContext(SubscriptionDataContext);
++  const { currentSubscriptionQuota, licenseQuota } = useContext(SubscriptionDataContext);
+ 
+   if (isCloud) {
+     const { bringYourUiEnabled } = currentSubscriptionQuota;
+@@ -28,12 +28,12 @@ const useBrandingEntitlements = () => {
+     };
+   }
+ 
+-  const isHideLogtoBrandingEnabled = license?.quota.hideLogtoBranding ?? false;
++  const isHideLogtoBrandingEnabled = licenseQuota.hideLogtoBranding;
+ 
+   return {
+     isHideLogtoBrandingAvailable: isHideLogtoBrandingEnabled,
+     isHideLogtoBrandingEnabled,
+-    isCustomUiCspEnabled: license?.quota.bringYourUi ?? false,
++    isCustomUiCspEnabled: licenseQuota.bringYourUi,
+   };
+ };
+ 
+diff --git a/packages/console/src/pages/TenantSettings/TenantMembers/index.tsx b/packages/console/src/pages/TenantSettings/TenantMembers/index.tsx
+index a6efdcb5c63f73df79427b01cf7f1515d7feeb75..06533c963309881b359617bd7a190a37358fae0a 100644
+--- a/packages/console/src/pages/TenantSettings/TenantMembers/index.tsx
++++ b/packages/console/src/pages/TenantSettings/TenantMembers/index.tsx
+@@ -1,5 +1,5 @@
+ import classNames from 'classnames';
+-import { startTransition, useState } from 'react';
++import { startTransition, useContext, useState } from 'react';
+ import { Outlet } from 'react-router-dom';
+ import useSWRMutation from 'swr/mutation';
+ 
+@@ -7,10 +7,15 @@ import InvitationIcon from '@/assets/icons/invitation.svg?react';
+ import MembersIcon from '@/assets/icons/members.svg?react';
+ import PlusIcon from '@/assets/icons/plus.svg?react';
+ import { TenantSettingsTabs } from '@/consts';
++import { isCloud } from '@/consts/env';
++import { SubscriptionDataContext } from '@/contexts/SubscriptionDataProvider';
+ import Button from '@/ds-components/Button';
++import DynamicT from '@/ds-components/DynamicT';
++import InlineNotification from '@/ds-components/InlineNotification';
+ import Spacer from '@/ds-components/Spacer';
+ import useCurrentTenantScopes from '@/hooks/use-current-tenant-scopes';
+ import useTenantPathname from '@/hooks/use-tenant-pathname';
++import { buildSelfHostedPlansUrl, ossUpsellEntries } from '@/utils/oss-upsell';
+ 
+ import InviteMemberModal from './InviteMemberModal';
+ import styles from './index.module.scss';
+@@ -18,9 +23,10 @@ import useTenantMembersApi from './use-tenant-members-api';
+ 
+ function TenantMembers() {
+   const { navigate, match } = useTenantPathname();
++  const { licenseQuota } = useContext(SubscriptionDataContext);
+   const [showInviteModal, setShowInviteModal] = useState(false);
+   const {
+-    access: { canInviteMember },
++    access: { canInviteMember, canRemoveMember },
+   } = useCurrentTenantScopes();
+ 
+   const isInvitationTab = match(`/tenant-settings/${TenantSettingsTabs.Members}/invitations`);
+@@ -30,7 +36,15 @@ function TenantMembers() {
+ 
+   return (
+     <div className={styles.container}>
+-      {canInviteMember && (
++      {!isCloud && !licenseQuota.consoleCollaboration && (
++        <InlineNotification
++          action="tenants.members.self_hosted_card_action"
++          href={buildSelfHostedPlansUrl(ossUpsellEntries.tenantSettingsMembersOssUpsell)}
++        >
++          <DynamicT forKey="tenants.members.self_hosted_card_description" />
++        </InlineNotification>
++      )}
++      {(canInviteMember || (!isCloud && canRemoveMember)) && (
+         <div className={styles.tabButtons}>
+           <Button
+             className={classNames(styles.button, !isInvitationTab && styles.active)}
+@@ -49,15 +63,17 @@ function TenantMembers() {
+             }}
+           />
+           <Spacer />
+-          <Button
+-            type="primary"
+-            size="large"
+-            icon={<PlusIcon />}
+-            title="tenant_members.invite_members"
+-            onClick={() => {
+-              setShowInviteModal(true);
+-            }}
+-          />
++          {canInviteMember && (
++            <Button
++              type="primary"
++              size="large"
++              icon={<PlusIcon />}
++              title="tenant_members.invite_members"
++              onClick={() => {
++                setShowInviteModal(true);
++              }}
++            />
++          )}
+         </div>
+       )}
+       <Outlet />
+diff --git a/packages/console/src/types/license.ts b/packages/console/src/types/license.ts
+index 017bb1fb54b7ce857d5e2d523ee4e1bd7f2c2af8..c12f207065e26a4aa98b100c54b0b199eeed87f0 100644
+--- a/packages/console/src/types/license.ts
++++ b/packages/console/src/types/license.ts
+@@ -10,7 +10,7 @@ export type License = {
+   plan: SelfHostedPlanId;
+   /** The environment the installed key was issued for, as the customer declared it. */
+   env: LicenseEnv;
+-  /** The effective entitlements: the self-hosted defaults with the key's overrides applied. */
++  /** The key's quota with OSS defaults filled in; grace expiry has not been applied. */
+   quota: LicenseQuota;
+   /** When the installed key expires, in ISO 8601 format. */
+   expiresAt: string;
+diff --git a/packages/console/src/utils/license.ts b/packages/console/src/utils/license.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..afd95861b9aec973b2bb8d00d0070fa46e340bd0
+--- /dev/null
++++ b/packages/console/src/utils/license.ts
+@@ -0,0 +1,7 @@
++import { ossDefaultQuota } from '@logto/schemas';
++
++import { type License } from '@/types/license';
++
++/** Key expiry and refresh refusals do not remove entitlements until the offline grace ends. */
++export const getEffectiveLicenseQuota = (license?: License, now = Date.now()) =>
++  license && Date.parse(license.graceEndsAt) > now ? license.quota : ossDefaultQuota;

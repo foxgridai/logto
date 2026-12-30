@@ -1,0 +1,985 @@
+diff --git a/.changeset/db-auto-alteration.md b/.changeset/db-auto-alteration.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7b797f1860e85909d9c69905dfc8e34e71b7dec
+--- /dev/null
++++ b/.changeset/db-auto-alteration.md
+@@ -0,0 +1,11 @@
++---
++"@logto/cli": minor
++"@logto/core": minor
++"@logto/shared": minor
++---
++
++support automatic database alteration on startup via `DB_AUTO_ALTERATION`
++
++Self-hosted deployments can set `DB_AUTO_ALTERATION` to a truthy value (such as `true` or `1`, or `latest`) to apply released database alterations automatically before Logto starts, or `next` to include unreleased alterations (for example, on the `edge` image). Concurrent deployments are serialized with a PostgreSQL transaction-scoped advisory lock, and the setting is ignored in Logto Cloud.
++
++Because automatic alterations run inside the container startup window, large databases or deployments with tight startup probes (such as the Helm chart's default `startupProbe`) should continue using the CLI or the Helm migrate Job so long-running migrations are not killed and retried mid-flight. In addition, startup initialization failures now exit with status code `1`, which may cause `restart: on-failure` policies to restart on misconfiguration.
+diff --git a/docker-compose.yml b/docker-compose.yml
+index b34eca6b583d54e5c7fe9721746e616fa3f01209..cbb35d97257dbeb87b517bbd130037555debd322 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -12,6 +12,9 @@ services:
+     environment:
+       - TRUST_PROXY_HEADER=1
+       - DB_URL=postgres://postgres:p0stgr3s@postgres:5432/logto
++      # Optional automatic database alteration on startup. Set to a truthy value (`true`/`1`) or
++      # `latest` to deploy released alterations, or `next` to include unreleased alterations (e.g. `edge`).
++      - DB_AUTO_ALTERATION
+       # Optional default grace period, in seconds, for OIDC private key rotation when the API
+       # request omits `rotationGracePeriod`.
+       - PRIVATE_KEY_ROTATION_GRACE_PERIOD
+diff --git a/packages/cli/src/commands/database/alteration/index.test.ts b/packages/cli/src/commands/database/alteration/index.test.ts
+index 47dbcf02a5e4e69bd6b0e763154d11cf52b263c2..4080143cc8801cef1fc128eb126114a96249addc 100644
+--- a/packages/cli/src/commands/database/alteration/index.test.ts
++++ b/packages/cli/src/commands/database/alteration/index.test.ts
+@@ -1,46 +1,71 @@
+-import { createMockPool } from '@silverhand/slonik';
+-import Sinon from 'sinon';
+-import { vi, expect, afterAll, describe, it } from 'vitest';
++import fs from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
+ 
+-import { chooseAlterationsByVersion } from './version.js';
++import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
++import Sinon from 'sinon';
++import { vi, expect, afterAll, beforeEach, describe, it } from 'vitest';
+ 
++const mockQuery = vi.fn(async (_sql: string, _values: readonly unknown[]) =>
++  createMockQueryResult([])
++);
+ const pool = createMockPool({
+-  query: vi.fn(),
++  query: mockQuery,
+ });
+ 
+-const files = Object.freeze([
++const defaultFiles = Object.freeze([
+   { filename: '1.0.0-1663923770-a.js', path: '/alterations-js/1.0.0-1663923770-a.js' },
+   { filename: '1.0.0-1663923771-b.js', path: '/alterations-js/1.0.0-1663923771-b.js' },
+   { filename: '1.0.0-1663923772-c.js', path: '/alterations-js/1.0.0-1663923772-c.js' },
+ ]);
+ 
++const getAlterationFiles = vi.fn(async () => [...defaultFiles]);
++
+ vi.mock('./utils.js', async (importOriginal) => ({
+   // eslint-disable-next-line @typescript-eslint/ban-types
+   ...(await importOriginal<object>()),
+-  getAlterationFiles: async () => files,
++  getAlterationFiles,
+ }));
+ 
+ const getCurrentDatabaseAlterationTimestamp = vi.fn();
++const updateDatabaseTimestamp = vi.fn();
++const isTty = vi.fn(() => false);
++const prompt = vi.fn();
+ 
+ vi.doMock('../../../queries/system.js', async (importOriginal) => ({
+   // eslint-disable-next-line @typescript-eslint/ban-types
+   ...(await importOriginal<object>()),
+   getCurrentDatabaseAlterationTimestamp,
++  updateDatabaseTimestamp,
++}));
++
++vi.doMock('../../../utils.js', async (importOriginal) => ({
++  // eslint-disable-next-line @typescript-eslint/ban-types
++  ...(await importOriginal<object>()),
++  isTty,
+ }));
+ 
+-const { getAvailableAlterations } = await import('./index.js');
++vi.doMock('inquirer', () => ({
++  default: { prompt },
++}));
++
++const { chooseAlterationsByVersion } = await import('./version.js');
++const { deployAlterations, getAvailableAlterations } = await import('./index.js');
+ 
+ describe('getAvailableAlterations()', () => {
+   it('returns all files if database timestamp is 0', async () => {
+     getCurrentDatabaseAlterationTimestamp.mockResolvedValue(0);
+ 
+-    await expect(getAvailableAlterations(pool)).resolves.toEqual(files);
++    await expect(getAvailableAlterations(pool)).resolves.toEqual(defaultFiles);
+   });
+ 
+   it('returns files whose timestamp is greater then database timestamp', async () => {
+     getCurrentDatabaseAlterationTimestamp.mockResolvedValue(1_663_923_770);
+ 
+-    await expect(getAvailableAlterations(pool)).resolves.toEqual([files[1], files[2]]);
++    await expect(getAvailableAlterations(pool)).resolves.toEqual([
++      defaultFiles[1],
++      defaultFiles[2],
++    ]);
+   });
+ });
+ 
+@@ -90,3 +115,133 @@ describe('chooseAlterationsByVersion()', () => {
+     ]);
+   });
+ });
++
++describe('deployAlterations()', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    isTty.mockReturnValue(false);
++    getAlterationFiles.mockResolvedValue([...defaultFiles]);
++    getCurrentDatabaseAlterationTimestamp.mockResolvedValue(1_663_923_772);
++  });
++
++  it('acquires the transaction-scoped PostgreSQL advisory lock with retries disabled', async () => {
++    const transactionSpy = vi.spyOn(pool, 'transaction');
++
++    try {
++      await expect(deployAlterations(pool, 'latest')).resolves.toBe(0);
++
++      expect(transactionSpy).toHaveBeenCalledWith(expect.any(Function), 0);
++      const lockCall = mockQuery.mock.calls.find(([querySql]) =>
++        querySql.includes('pg_advisory_xact_lock(hashtextextended(')
++      );
++      expect(lockCall?.[1]).toEqual(['logto:database-alteration']);
++    } finally {
++      transactionSpy.mockRestore();
++    }
++  });
++
++  it('returns early without locking during interactive TTY runs when no alterations are pending', async () => {
++    isTty.mockReturnValue(true);
++
++    await expect(deployAlterations(pool)).resolves.toBe(0);
++    expect(prompt).not.toHaveBeenCalled();
++    expect(mockQuery).not.toHaveBeenCalled();
++  });
++
++  it('resolves interactive TTY target before taking the lock and then deploys under the lock', async () => {
++    const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'logto-alt-tty-'));
++
++    try {
++      const scriptPath = path.join(temporaryDirectory, '1.0.0-1663923775-tty.mjs');
++      await fs.writeFile(
++        scriptPath,
++        'export default { up: async () => {}, down: async () => {} };\n'
++      );
++      getAlterationFiles.mockResolvedValue([
++        { filename: '1.0.0-1663923775-tty.js', path: scriptPath },
++      ]);
++      isTty.mockReturnValue(true);
++      prompt.mockImplementationOnce(async () => {
++        // Prompt must run before the advisory lock transaction is opened.
++        expect(mockQuery).not.toHaveBeenCalled();
++
++        return { version: { version: '1.0.0' } };
++      });
++
++      await expect(deployAlterations(pool)).resolves.toBe(1);
++      expect(prompt).toHaveBeenCalledTimes(1);
++      expect(
++        mockQuery.mock.calls.some(([querySql]) =>
++          querySql.includes('pg_advisory_xact_lock(hashtextextended(')
++        )
++      ).toBe(true);
++      expect(updateDatabaseTimestamp).toHaveBeenCalledWith(expect.anything(), 1_663_923_775);
++    } finally {
++      await fs.rm(temporaryDirectory, { recursive: true, force: true });
++    }
++  });
++
++  it('deploys pending alterations in order and updates database timestamp', async () => {
++    const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'logto-alt-test-'));
++
++    try {
++      const scriptPath = path.join(temporaryDirectory, '1.0.0-1663923775-ok.mjs');
++      await fs.writeFile(
++        scriptPath,
++        'export default { up: async () => {}, down: async () => {} };\n'
++      );
++      getAlterationFiles.mockResolvedValueOnce([
++        { filename: '1.0.0-1663923775-ok.js', path: scriptPath },
++      ]);
++
++      await expect(deployAlterations(pool, 'latest')).resolves.toBe(1);
++      expect(updateDatabaseTimestamp).toHaveBeenCalledWith(expect.anything(), 1_663_923_775);
++      expect(
++        mockQuery.mock.calls.some(([querySql]) =>
++          querySql.includes('pg_advisory_xact_lock(hashtextextended(')
++        )
++      ).toBe(true);
++    } finally {
++      await fs.rm(temporaryDirectory, { recursive: true, force: true });
++    }
++  });
++
++  it('surfaces non-transactional warning and rolls back lock transaction when alteration fails', async () => {
++    const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'logto-alt-fail-'));
++
++    try {
++      const scriptPath = path.join(temporaryDirectory, '1.0.0-1663923776-fail.mjs');
++      await fs.writeFile(
++        scriptPath,
++        'export default { beforeUp: async () => {}, up: async () => { throw new Error("boom"); }, down: async () => {} };\n'
++      );
++      getAlterationFiles.mockResolvedValueOnce([
++        { filename: '1.0.0-1663923776-fail.js', path: scriptPath },
++      ]);
++
++      await expect(deployAlterations(pool, 'latest')).rejects.toThrow(
++        'Non-transactional steps (`beforeUp`/`beforeDown`) may have been applied'
++      );
++      expect(updateDatabaseTimestamp).not.toHaveBeenCalled();
++      expect(
++        mockQuery.mock.calls.some(([querySql]) =>
++          querySql.includes('pg_advisory_xact_lock(hashtextextended(')
++        )
++      ).toBe(true);
++    } finally {
++      await fs.rm(temporaryDirectory, { recursive: true, force: true });
++    }
++  });
++
++  it('propagates errors occurring inside the lock transaction', async () => {
++    getCurrentDatabaseAlterationTimestamp.mockRejectedValueOnce(new Error('db failure'));
++
++    await expect(deployAlterations(pool, 'latest')).rejects.toThrow('db failure');
++
++    expect(
++      mockQuery.mock.calls.some(([querySql]) =>
++        querySql.includes('pg_advisory_xact_lock(hashtextextended(')
++      )
++    ).toBe(true);
++  });
++});
+diff --git a/packages/cli/src/commands/database/alteration/index.ts b/packages/cli/src/commands/database/alteration/index.ts
+index 1e1fda71d03d3d851afc21ce3b8d5c07b3596652..48033bc0b674ce0a514556066c30a994d58e2e8d 100644
+--- a/packages/cli/src/commands/database/alteration/index.ts
++++ b/packages/cli/src/commands/database/alteration/index.ts
+@@ -2,7 +2,7 @@ import { pathToFileURL } from 'node:url';
+ 
+ import type { AlterationScript } from '@logto/schemas/lib/types/alteration.js';
+ import { conditionalString } from '@silverhand/essentials';
+-import type { CommonQueryMethods, DatabasePool } from '@silverhand/slonik';
++import { sql, type CommonQueryMethods, type DatabasePool } from '@silverhand/slonik';
+ import chalk from 'chalk';
+ import type { CommandModule } from 'yargs';
+ 
+@@ -11,7 +11,7 @@ import {
+   getCurrentDatabaseAlterationTimestamp,
+   updateDatabaseTimestamp,
+ } from '../../../queries/system.js';
+-import { consoleLog } from '../../../utils.js';
++import { consoleLog, isTty } from '../../../utils.js';
+ 
+ import type { AlterationFile } from './type.js';
+ import {
+@@ -19,7 +19,11 @@ import {
+   getTimestampFromFilename,
+   chooseRevertAlterationsByTimestamp,
+ } from './utils.js';
+-import { chooseAlterationsByVersion, chooseRevertAlterationsByVersion } from './version.js';
++import {
++  chooseAlterationsByVersion,
++  chooseAlterationTargetVersion,
++  chooseRevertAlterationsByVersion,
++} from './version.js';
+ 
+ const importAlterationScript = async (filePath: string): Promise<AlterationScript> => {
+   // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+@@ -55,6 +59,22 @@ export const getAvailableAlterations = async (
+   );
+ };
+ 
++const alterationLockKey = 'logto:database-alteration';
++
++/**
++ * Serializes concurrent alteration deployments with a PostgreSQL transaction-scoped advisory lock.
++ * Passing `0` disables Slonik's transaction retries so a transient `40xxx` error cannot re-run the
++ * entire deployment callback.
++ */
++const withAlterationLock = async <T>(pool: DatabasePool, callback: () => Promise<T>): Promise<T> =>
++  pool.transaction(async (lockTransaction) => {
++    await lockTransaction.query(
++      sql`select pg_advisory_xact_lock(hashtextextended(${alterationLockKey}, 0))`
++    );
++
++    return callback();
++  }, 0);
++
+ /**
+  * IMPORTANT: Logto Cloud has a parallel implementation of this logic in `CoreAlterationClient`
+  * (logto-cloud repo: `packages/azure-functions/src/utils/core-alteration-client.ts`).
+@@ -99,29 +119,60 @@ const deployAlteration = async (
+   } catch (error: unknown) {
+     consoleLog.error(error);
+ 
+-    await pool.end();
+     const hasNonTransactionalSteps =
+       // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
+       (action === 'up' && beforeUp) || (action === 'down' && beforeDown);
+ 
+-    if (hasNonTransactionalSteps) {
+-      consoleLog.fatal(
+-        `Error occurred while running alteration ${chalk.blue(filename)}.\n\n` +
+-          '  Non-transactional steps (`beforeUp`/`beforeDown`) may have been applied before the failure.\n' +
+-          '  Inspect the database state, fix the issue, then rerun the alteration to reconcile state and timestamp.'
+-      );
+-    } else {
+-      consoleLog.fatal(
+-        `Error occurred while running alteration ${chalk.blue(filename)}.\n\n` +
+-          "  This alteration didn't change anything since it was in a transaction.\n" +
+-          '  Fix the error and deploy again.'
+-      );
+-    }
++    const message = hasNonTransactionalSteps
++      ? `Error occurred while running alteration ${chalk.blue(filename)}.\n\n` +
++        '  Non-transactional steps (`beforeUp`/`beforeDown`) may have been applied before the failure.\n' +
++        '  Inspect the database state, fix the issue, then rerun the alteration to reconcile state and timestamp.'
++      : `Error occurred while running alteration ${chalk.blue(filename)}.\n\n` +
++        "  This alteration didn't change anything since it was in a transaction.\n" +
++        '  Fix the error and deploy again.';
++
++    throw new Error(message, { cause: error });
+   }
+ 
+   consoleLog.info(`Run alteration ${filename} \`${action}()\` function succeeded`);
+ };
+ 
++export const deployAlterations = async (pool: DatabasePool, target?: string) => {
++  // Resolve interactive TTY target selection before taking the lock so waiting for user input
++  // never holds a database lock or an open transaction.
++  const resolvedTarget =
++    !target && isTty()
++      ? await chooseAlterationTargetVersion(await getAvailableAlterations(pool))
++      : target;
++
++  if (!target && isTty() && !resolvedTarget) {
++    consoleLog.info('Found 0 alteration to deploy');
++
++    return 0;
++  }
++
++  return withAlterationLock(pool, async () => {
++    const alterations = await chooseAlterationsByVersion(
++      await getAvailableAlterations(pool),
++      resolvedTarget
++    );
++
++    consoleLog.info(
++      `Found ${alterations.length} alteration${conditionalString(
++        alterations.length > 1 && 's'
++      )} to deploy`
++    );
++
++    // The await inside the loop is intended, alterations should run in order
++    for (const alteration of alterations) {
++      // eslint-disable-next-line no-await-in-loop
++      await deployAlteration(pool, alteration);
++    }
++
++    return alterations.length;
++  });
++};
++
+ const revertAlterations = async (alterations: AlterationFile[], pool: DatabasePool) => {
+   consoleLog.info(
+     `Found ${alterations.length} alteration${conditionalString(
+@@ -137,6 +188,19 @@ const revertAlterations = async (alterations: AlterationFile[], pool: DatabasePo
+   }
+ };
+ 
++const runWithPool = async (callback: (pool: DatabasePool) => Promise<void>) => {
++  const pool = await createPoolFromConfig();
++
++  try {
++    await callback(pool);
++  } catch (error: unknown) {
++    await pool.end();
++    consoleLog.fatal(error instanceof Error ? error.message : error);
++  }
++
++  await pool.end();
++};
++
+ const alteration: CommandModule<unknown, { action: string; target?: string }> = {
+   command: ['alteration <action> [target]', 'alt', 'alter'],
+   describe: 'Perform database alteration',
+@@ -164,46 +228,29 @@ const alteration: CommandModule<unknown, { action: string; target?: string }> =
+         break;
+       }
+       case 'deploy': {
+-        const pool = await createPoolFromConfig();
+-        const alterations = await chooseAlterationsByVersion(
+-          await getAvailableAlterations(pool),
+-          target
+-        );
+-
+-        consoleLog.info(
+-          `Found ${alterations.length} alteration${conditionalString(
+-            alterations.length > 1 && 's'
+-          )} to deploy`
+-        );
+-
+-        // The await inside the loop is intended, alterations should run in order
+-        for (const alteration of alterations) {
+-          // eslint-disable-next-line no-await-in-loop
+-          await deployAlteration(pool, alteration);
+-        }
+-
+-        await pool.end();
+-
++        await runWithPool(async (pool) => {
++          await deployAlterations(pool, target);
++        });
+         break;
+       }
+       case 'rollback':
+       case 'r': {
+-        const pool = await createPoolFromConfig();
+-        const alterations = await chooseRevertAlterationsByVersion(
+-          await getAvailableAlterations(pool, 'lte'),
+-          target ?? ''
+-        );
+-
+-        await revertAlterations(alterations, pool);
+-        await pool.end();
++        await runWithPool(async (pool) => {
++          const alterations = await chooseRevertAlterationsByVersion(
++            await getAvailableAlterations(pool, 'lte'),
++            target ?? ''
++          );
++
++          await revertAlterations(alterations, pool);
++        });
+         break;
+       }
+       case 'rollback-to-timestamp': {
+-        const pool = await createPoolFromConfig();
+-        const alterations = await chooseRevertAlterationsByTimestamp(target ?? '');
++        await runWithPool(async (pool) => {
++          const alterations = await chooseRevertAlterationsByTimestamp(target ?? '');
+ 
+-        await revertAlterations(alterations, pool);
+-        await pool.end();
++          await revertAlterations(alterations, pool);
++        });
+         break;
+       }
+       default: {
+diff --git a/packages/cli/src/commands/database/alteration/version.ts b/packages/cli/src/commands/database/alteration/version.ts
+index ca3d8000fc99e60d8016b17280dc627baee2f6a1..cca9cb7cfcb962a695d3cc642f0f29741b740a33 100644
+--- a/packages/cli/src/commands/database/alteration/version.ts
++++ b/packages/cli/src/commands/database/alteration/version.ts
+@@ -28,6 +28,36 @@ const getAlterationVersions = (alterations: readonly AlterationFile[]) =>
+ const latestTag = 'latest';
+ const nextTag = 'next';
+ 
++const promptForTargetVersion = async (versions: readonly SemVer[]) => {
++  const { version } = await inquirer.prompt<{ version: SemVer }>({
++    type: 'list',
++    message: 'Choose the alteration target version',
++    name: 'version',
++    choices: versions.map((semVersion) => ({
++      name: semVersion.version,
++      value: semVersion,
++    })),
++  });
++
++  return version;
++};
++
++/**
++ * Interactively prompts for the target alteration version so callers can resolve the target
++ * before acquiring a database lock. Returns `undefined` when no versioned alterations are pending.
++ */
++export const chooseAlterationTargetVersion = async (alterations: readonly AlterationFile[]) => {
++  const versions = getAlterationVersions(alterations);
++
++  if (versions.length === 0) {
++    return;
++  }
++
++  const version = await promptForTargetVersion(versions);
++
++  return version.version;
++};
++
+ export const chooseAlterationsByVersion = async (
+   alterations: readonly AlterationFile[],
+   initialVersion?: string
+@@ -63,28 +93,17 @@ export const chooseAlterationsByVersion = async (
+       return firstVersion;
+     }
+ 
++    if (initialSemVersion) {
++      return initialSemVersion;
++    }
++
+     if (!isTty()) {
+       assert(initialSemVersion, new Error('Missing target version'));
+ 
+       return initialSemVersion;
+     }
+ 
+-    const { version } = await inquirer.prompt<{ version: SemVer }>(
+-      {
+-        type: 'list',
+-        message: 'Choose the alteration target version',
+-        name: 'version',
+-        choices: versions.map((semVersion) => ({
+-          name: semVersion.version,
+-          value: semVersion,
+-        })),
+-      },
+-      {
+-        version: initialSemVersion,
+-      }
+-    );
+-
+-    return version;
++    return promptForTargetVersion(versions);
+   };
+ 
+   const targetVersion = await getTargetVersion();
+diff --git a/packages/cli/src/queries/system.test.ts b/packages/cli/src/queries/system.test.ts
+index 15058d322fd6961ddab47122769f58bad3e7afd4..42c1fd0dd0f06a50f219612dbf1a6c0d561f5060 100644
+--- a/packages/cli/src/queries/system.test.ts
++++ b/packages/cli/src/queries/system.test.ts
+@@ -7,7 +7,11 @@ import { convertToIdentifiers } from '../sql.js';
+ import type { QueryType } from '../test-utils.js';
+ import { expectSqlAssert } from '../test-utils.js';
+ 
+-import { updateDatabaseTimestamp, getCurrentDatabaseAlterationTimestamp } from './system.js';
++import {
++  doesAlterationStateTableExist,
++  updateDatabaseTimestamp,
++  getCurrentDatabaseAlterationTimestamp,
++} from './system.js';
+ 
+ const mockQuery: MockedFunction<QueryType> = vi.fn();
+ 
+@@ -117,3 +121,27 @@ describe('updateDatabaseTimestamp()', () => {
+     await updateDatabaseTimestamp(pool, timestamp);
+   });
+ });
++
++describe('doesAlterationStateTableExist()', () => {
++  it('returns true when systems table exists', async () => {
++    mockQuery.mockImplementationOnce(systemsTableExists);
++
++    await expect(doesAlterationStateTableExist(pool)).resolves.toBe(true);
++  });
++
++  it('falls back to legacy _logto_configs table when systems table is missing', async () => {
++    mockQuery
++      .mockImplementationOnce(async () => createMockQueryResult([{ regclass: null }]))
++      .mockImplementationOnce(async () => createMockQueryResult([{ regclass: '_logto_configs' }]));
++
++    await expect(doesAlterationStateTableExist(pool)).resolves.toBe(true);
++  });
++
++  it('returns false when neither systems nor _logto_configs exists', async () => {
++    mockQuery
++      .mockImplementationOnce(async () => createMockQueryResult([{ regclass: null }]))
++      .mockImplementationOnce(async () => createMockQueryResult([{ regclass: null }]));
++
++    await expect(doesAlterationStateTableExist(pool)).resolves.toBe(false);
++  });
++});
+diff --git a/packages/cli/src/queries/system.ts b/packages/cli/src/queries/system.ts
+index e6d274bcc24145d5cd40f8944241831b19b26717..2ca88d74c6fdfce3de0a16acd636c7260e3506df 100644
+--- a/packages/cli/src/queries/system.ts
++++ b/packages/cli/src/queries/system.ts
+@@ -23,6 +23,9 @@ export const doesSystemsTableExist = async (pool: CommonQueryMethods) =>
+ 
+ const legacyLogtoConfigsTable = '_logto_configs';
+ 
++export const doesAlterationStateTableExist = async (pool: CommonQueryMethods) =>
++  (await doesSystemsTableExist(pool)) || doesTableExist(pool, legacyLogtoConfigsTable);
++
+ const getAlterationStateTable = async (pool: CommonQueryMethods) =>
+   (await doesSystemsTableExist(pool))
+     ? sql.identifier([Systems.table])
+diff --git a/packages/core/jest.setup.js b/packages/core/jest.setup.js
+index d2d51fa01a741680045af6176fcdcb73d5cbcef2..2767be7d17146a358806569227714a9da9321f43 100644
+--- a/packages/core/jest.setup.js
++++ b/packages/core/jest.setup.js
+@@ -29,9 +29,14 @@ if (!expect.getState().testPath.endsWith('/libraries/logto-config.test.js')) {
+   }));
+ }
+ 
+-mockEsm('#src/env-set/preconditions.js', () => ({
+-  checkPreconditions: () => true,
+-}));
++// The env-set preconditions unit test exercises the real module; other suites keep startup
++// preconditions inert through this lightweight mock.
++if (!expect.getState().testPath.endsWith('/env-set/preconditions.test.js')) {
++  mockEsm('#src/env-set/preconditions.js', () => ({
++    checkPreconditions: () => true,
++    runAutoAlterationIfNeeded: jest.fn(),
++  }));
++}
+ 
+ // The env-set oidc unit test exercises the real module; other suites keep OIDC values inert
+ // through this lightweight mock.
+diff --git a/packages/core/src/env-set/preconditions.test.ts b/packages/core/src/env-set/preconditions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1308c6326083325e82760573a20fd7138f427c9d
+--- /dev/null
++++ b/packages/core/src/env-set/preconditions.test.ts
+@@ -0,0 +1,122 @@
++import { GlobalValues } from '@logto/shared';
++import { createMockUtils } from '@logto/shared/esm';
++
++const { jest } = import.meta;
++const { mockEsm } = createMockUtils(jest);
++
++const mockEnd = jest.fn();
++const mockPool = { end: mockEnd };
++const mockCreatePoolByEnv = jest.fn(async () => mockPool);
++const mockDeployAlterations = jest.fn();
++const mockGetAvailableAlterations = jest.fn();
++const mockDoesAlterationStateTableExist = jest.fn();
++
++mockEsm('./create-pool.js', () => ({
++  default: mockCreatePoolByEnv,
++}));
++
++mockEsm('@logto/cli/lib/commands/database/alteration/index.js', () => ({
++  deployAlterations: mockDeployAlterations,
++  getAvailableAlterations: mockGetAvailableAlterations,
++}));
++
++mockEsm('@logto/cli/lib/queries/system.js', () => ({
++  doesAlterationStateTableExist: mockDoesAlterationStateTableExist,
++}));
++
++const { EnvSet } = await import('./index.js');
++const { runAutoAlterationIfNeeded } = await import('./preconditions.js');
++
++const originalValues = EnvSet.values;
++
++const setEnvValues = (
++  overrides: Partial<
++    Pick<
++      GlobalValues,
++      | 'dbAutoAlteration'
++      | 'databasePoolSize'
++      | 'databaseConnectionTimeout'
++      | 'databaseStatementTimeout'
++    >
++  >
++) => {
++  // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Object.create returns any
++  const clone: GlobalValues = Object.create(
++    GlobalValues.prototype,
++    Object.getOwnPropertyDescriptors({ ...originalValues, ...overrides })
++  );
++  // eslint-disable-next-line @silverhand/fp/no-mutation -- override static env values in unit tests
++  EnvSet.values = clone;
++};
++
++describe('runAutoAlterationIfNeeded()', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    mockDoesAlterationStateTableExist.mockResolvedValue(true);
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- restore static env values between tests
++    EnvSet.values = originalValues;
++  });
++
++  afterAll(() => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- restore static env values after suite
++    EnvSet.values = originalValues;
++  });
++
++  it('does nothing when DB_AUTO_ALTERATION is disabled', async () => {
++    setEnvValues({ dbAutoAlteration: undefined });
++
++    await runAutoAlterationIfNeeded();
++
++    expect(mockCreatePoolByEnv).not.toHaveBeenCalled();
++    expect(mockDeployAlterations).not.toHaveBeenCalled();
++  });
++
++  it('creates a dedicated pool, deploys alterations, and closes the pool', async () => {
++    setEnvValues({
++      dbAutoAlteration: 'next',
++      databasePoolSize: 1,
++      databaseConnectionTimeout: 5000,
++      databaseStatementTimeout: undefined,
++    });
++
++    await runAutoAlterationIfNeeded();
++
++    expect(mockCreatePoolByEnv).toHaveBeenCalledWith(
++      EnvSet.dbUrl,
++      EnvSet.values.isUnitTest,
++      2,
++      5000,
++      'DISABLE_TIMEOUT'
++    );
++    expect(mockDoesAlterationStateTableExist).toHaveBeenCalledWith(mockPool);
++    expect(mockDeployAlterations).toHaveBeenCalledWith(mockPool, 'next');
++    expect(mockEnd).toHaveBeenCalledTimes(1);
++  });
++
++  it('rejects and closes the pool when the database is not initialized', async () => {
++    setEnvValues({ dbAutoAlteration: 'latest' });
++    mockDoesAlterationStateTableExist.mockResolvedValueOnce(false);
++
++    await expect(runAutoAlterationIfNeeded()).rejects.toThrow('Database is not initialized');
++    expect(mockDeployAlterations).not.toHaveBeenCalled();
++    expect(mockEnd).toHaveBeenCalledTimes(1);
++  });
++
++  it('closes the pool and ignores DATABASE_STATEMENT_TIMEOUT even when deployment throws', async () => {
++    setEnvValues({
++      dbAutoAlteration: 'latest',
++      databaseStatementTimeout: 30_000,
++    });
++    mockDeployAlterations.mockRejectedValueOnce(new Error('alteration failed'));
++
++    await expect(runAutoAlterationIfNeeded()).rejects.toThrow('alteration failed');
++    expect(mockCreatePoolByEnv).toHaveBeenCalledWith(
++      EnvSet.dbUrl,
++      EnvSet.values.isUnitTest,
++      Math.max(EnvSet.values.databasePoolSize, 2),
++      EnvSet.values.databaseConnectionTimeout,
++      'DISABLE_TIMEOUT'
++    );
++    expect(mockEnd).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/packages/core/src/env-set/preconditions.ts b/packages/core/src/env-set/preconditions.ts
+index 6b9a79e8f40347a84479343c991dd05d2a1a9cdf..35c829c0cfac019d6902ffcead3d6cea8280bb69 100644
+--- a/packages/core/src/env-set/preconditions.ts
++++ b/packages/core/src/env-set/preconditions.ts
+@@ -1,14 +1,56 @@
+-import { getAvailableAlterations } from '@logto/cli/lib/commands/database/alteration/index.js';
++import {
++  deployAlterations,
++  getAvailableAlterations,
++} from '@logto/cli/lib/commands/database/alteration/index.js';
++import { doesAlterationStateTableExist } from '@logto/cli/lib/queries/system.js';
+ import { ServiceLogs, Systems } from '@logto/schemas';
+ import { ConsoleLog, isKeyInObject } from '@logto/shared';
+ import { conditionalString } from '@silverhand/essentials';
+ import { sql, type CommonQueryMethods, type DatabasePool } from '@silverhand/slonik';
+ import chalk from 'chalk';
+ 
++import createPoolByEnv from './create-pool.js';
+ import { EnvSet } from './index.js';
+ 
+ const consoleLog = new ConsoleLog(chalk.magenta('pre'));
+ 
++export const runAutoAlterationIfNeeded = async () => {
++  const target = EnvSet.values.dbAutoAlteration;
++
++  if (!target) {
++    return;
++  }
++
++  consoleLog.info(
++    `\`DB_AUTO_ALTERATION\` is enabled (target: ${chalk.green(
++      target
++    )}), checking for pending database alterations...`
++  );
++
++  // Use a dedicated pool with at least 2 connections (one holds the session advisory lock,
++  // another executes alteration queries/transactions) and statement timeout disabled so neither
++  // advisory lock waits nor long-running migrations are aborted by online API statement timeouts.
++  const pool = await createPoolByEnv(
++    EnvSet.dbUrl,
++    EnvSet.values.isUnitTest,
++    Math.max(EnvSet.values.databasePoolSize, 2),
++    EnvSet.values.databaseConnectionTimeout,
++    'DISABLE_TIMEOUT'
++  );
++
++  try {
++    if (!(await doesAlterationStateTableExist(pool))) {
++      throw new Error(
++        'Database is not initialized. Run `npm run cli db seed` before enabling `DB_AUTO_ALTERATION`.'
++      );
++    }
++
++    await deployAlterations(pool, target);
++  } finally {
++    await pool.end();
++  }
++};
++
+ export const checkPreconditions = async (pool: DatabasePool) => {
+   checkDeprecations();
+   await Promise.all([checkAlterationState(pool), checkRowLevelSecurity(pool)]);
+diff --git a/packages/core/src/main.ts b/packages/core/src/main.ts
+index 8a7f31a9794c78a77a219b41fedd4024b99d6aab..4d861f4a720d53a940ea08fd5a8cad8b15a09b79 100644
+--- a/packages/core/src/main.ts
++++ b/packages/core/src/main.ts
+@@ -8,7 +8,7 @@ import Koa from 'koa';
+ import initApp, { closeHttp2Sessions } from './app/init.js';
+ import { redisCache } from './caches/index.js';
+ import { EnvSet } from './env-set/index.js';
+-import { checkPreconditions } from './env-set/preconditions.js';
++import { checkPreconditions, runAutoAlterationIfNeeded } from './env-set/preconditions.js';
+ import initI18n from './i18n/init.js';
+ import { jobQueue } from './job-queue/index.js';
+ import SystemContext from './tenants/SystemContext.js';
+@@ -39,6 +39,8 @@ const startCore = async () => {
+     });
+     const sharedAdminPool = await EnvSet.sharedPool;
+ 
++    await runAutoAlterationIfNeeded();
++
+     await Promise.all([
+       initI18n(),
+       redisCache.connect(),
+@@ -71,8 +73,15 @@ const startCore = async () => {
+     consoleLog.error('Error while initializing app:');
+     consoleLog.error(error);
+ 
+-    void Promise.all([
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- signal non-zero exit code on startup failure
++    process.exitCode = 1;
++
++    await Promise.all([
+       trySafe(tenantPool.endAll()),
++      trySafe(async () => {
++        const sharedPool = await EnvSet.sharedPool;
++        await sharedPool.end();
++      }),
+       trySafe(redisCache.disconnect()),
+       shutdownPostHog(),
+     ]);
+diff --git a/packages/shared/src/node/env/GlobalValues.test.ts b/packages/shared/src/node/env/GlobalValues.test.ts
+index 3d2d1a1ccc752fc46c57b6436d70a5d2b096d35d..cdbb82afce9515170fecdf926bcbd5bdcf3d46f9 100644
+--- a/packages/shared/src/node/env/GlobalValues.test.ts
++++ b/packages/shared/src/node/env/GlobalValues.test.ts
+@@ -1,6 +1,10 @@
+ import { afterEach, describe, expect, it, vi } from 'vitest';
+ 
+-import GlobalValues, { parseNonNegativeIntegerEnv, parseTimeoutEnv } from './GlobalValues.js';
++import GlobalValues, {
++  parseDatabaseAutoAlterationEnv,
++  parseNonNegativeIntegerEnv,
++  parseTimeoutEnv,
++} from './GlobalValues.js';
+ 
+ const createGlobalValues = () => {
+   vi.stubEnv('DB_URL', 'postgres://postgres:password@localhost:5432/logto');
+@@ -153,3 +157,60 @@ describe('parseNonNegativeIntegerEnv', () => {
+     expect(parseNonNegativeIntegerEnv(' 14400 ')).toBe(14_400);
+   });
+ });
++
++describe('parseDatabaseAutoAlterationEnv', () => {
++  it('treats missing, blank, falsy, or unrecognized values as disabled', () => {
++    expect(parseDatabaseAutoAlterationEnv()).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('   ')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('0')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('false')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('FALSE')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('no')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('off')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('flase')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('v1.47.0')).toBeUndefined();
++    expect(parseDatabaseAutoAlterationEnv('invalid-version')).toBeUndefined();
++  });
++
++  it('defaults truthy values to latest', () => {
++    expect(parseDatabaseAutoAlterationEnv('1')).toBe('latest');
++    expect(parseDatabaseAutoAlterationEnv('true')).toBe('latest');
++    expect(parseDatabaseAutoAlterationEnv(' TRUE ')).toBe('latest');
++    expect(parseDatabaseAutoAlterationEnv('yes')).toBe('latest');
++  });
++
++  it('normalizes latest and next targets', () => {
++    expect(parseDatabaseAutoAlterationEnv('latest')).toBe('latest');
++    expect(parseDatabaseAutoAlterationEnv('LATEST')).toBe('latest');
++    expect(parseDatabaseAutoAlterationEnv('next')).toBe('next');
++    expect(parseDatabaseAutoAlterationEnv(' NEXT ')).toBe('next');
++  });
++});
++
++describe('dbAutoAlteration', () => {
++  afterEach(() => {
++    vi.unstubAllEnvs();
++  });
++
++  it('is disabled by default', () => {
++    unsetEnvironmentVariable('IS_CLOUD');
++    unsetEnvironmentVariable('DB_AUTO_ALTERATION');
++
++    expect(createGlobalValues().dbAutoAlteration).toBeUndefined();
++  });
++
++  it('parses target in self-hosted deployments', () => {
++    unsetEnvironmentVariable('IS_CLOUD');
++    vi.stubEnv('DB_AUTO_ALTERATION', 'next');
++
++    expect(createGlobalValues().dbAutoAlteration).toBe('next');
++  });
++
++  it('is always disabled in Cloud', () => {
++    vi.stubEnv('IS_CLOUD', 'true');
++    vi.stubEnv('DB_AUTO_ALTERATION', 'true');
++
++    expect(createGlobalValues().dbAutoAlteration).toBeUndefined();
++  });
++});
+diff --git a/packages/shared/src/node/env/GlobalValues.ts b/packages/shared/src/node/env/GlobalValues.ts
+index d5d782cd127cc96df649a9f45a8d8ce111dfa9d9..868111415e8c4b7f6a14f2f41853808d0f768112 100644
+--- a/packages/shared/src/node/env/GlobalValues.ts
++++ b/packages/shared/src/node/env/GlobalValues.ts
+@@ -64,6 +64,37 @@ export const parseNonNegativeIntegerEnv = (value?: string, fallback = 0): number
+   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+ };
+ 
++export type DatabaseAutoAlterationTarget = 'latest' | 'next';
++
++/**
++ * Parses `DB_AUTO_ALTERATION` into an alteration target for startup auto-alteration.
++ *
++ * - Truthy values recognized by `yes()` (`1`, `true`, `y`, `yes`, ...) or `'latest'` map to `'latest'`.
++ * - `'next'` (case-insensitive) includes unreleased alterations (for example, the `edge` image).
++ * - Any other value (unset, blank, `'false'`, `'0'`, etc.) is treated as falsy (`undefined`).
++ */
++export const parseDatabaseAutoAlterationEnv = (
++  value?: string
++): Optional<DatabaseAutoAlterationTarget> => {
++  const normalized = value?.trim();
++
++  if (!normalized) {
++    return;
++  }
++
++  if (yes(normalized)) {
++    return 'latest';
++  }
++
++  const lower = normalized.toLowerCase();
++
++  if (lower === 'latest' || lower === 'next') {
++    return lower;
++  }
++
++  return undefined;
++};
++
+ const addSsrfAllowedAddress = (list: BlockList, entry: string) => {
+   const segments = entry.split('/');
+ 
+@@ -196,6 +227,14 @@ export default class GlobalValues {
+   /** If the env explicitly indicates it's in the cloud environment. */
+   public readonly isCloud = yes(getEnv('IS_CLOUD'));
+ 
++  /**
++   * Target for automatic database alteration on startup (`'latest'` or `'next'`).
++   * Truthy values such as `true` or `1` map to `'latest'`. Ignored in Cloud.
++   */
++  public readonly dbAutoAlteration = this.isCloud
++    ? undefined
++    : parseDatabaseAutoAlterationEnv(getEnv('DB_AUTO_ALTERATION'));
++
+   /**
+    * Whether a self-hosted deployment stops sending its usage counts with the license refresh. The
+    * refresh itself still runs, and usage is still evaluated locally.

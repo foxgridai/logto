@@ -1,0 +1,795 @@
+diff --git a/.changeset/logs-time-window.md b/.changeset/logs-time-window.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd4b0a4ca9cc4579684ba4e6dc64a09e49cb5621
+--- /dev/null
++++ b/.changeset/logs-time-window.md
+@@ -0,0 +1,9 @@
++---
++"@logto/core": minor
++---
++
++add `start_time` and `end_time` query parameters to `GET /api/logs` and `GET /api/hooks/{id}/recent-logs` for filtering logs by a time window.
++
++Both are exclusive bounds in unix milliseconds (`createdAt > start_time AND createdAt < end_time`). Either value is optional; when both are present, the endpoint returns `400` if `start_time >= end_time`. Either value being non-numeric also returns `400`.
++
++On `GET /api/hooks/{id}/recent-logs`, supplying either `start_time` or `end_time` replaces the endpoint's default 24-hour lower bound so callers can query an arbitrary historical window. Default behavior (no time params supplied) is unchanged: the endpoint still returns logs from the last 24 hours.
+diff --git a/packages/core/src/queries/log.ts b/packages/core/src/queries/log.ts
+index c808e7c5e11e16b24cf0084425094462fe92afcd..291bc6503093e773a382adbcc16f79332d4cf0a1 100644
+--- a/packages/core/src/queries/log.ts
++++ b/packages/core/src/queries/log.ts
+@@ -21,7 +21,10 @@ type AllowedKeyPrefix = AuditLogPrefix | WebhookLogPrefix;
+ type LogCondition = {
+   logKey?: string;
+   payload?: { applicationId?: string; userId?: string; hookId?: string };
+-  startTimeExclusive?: number;
++  /** Exclusive lower bound on `createdAt`, in unix milliseconds. */
++  startTime?: number;
++  /** Exclusive upper bound on `createdAt`, in unix milliseconds. */
++  endTime?: number;
+   includeKeyPrefix?: AllowedKeyPrefix[];
+ };
+ 
+@@ -39,7 +42,7 @@ type CountLogsResult = {
+ };
+ 
+ const buildLogConditionSql = (logCondition: LogCondition) =>
+-  conditionalSql(logCondition, ({ logKey, payload, startTimeExclusive, includeKeyPrefix = [] }) => {
++  conditionalSql(logCondition, ({ logKey, payload, startTime, endTime, includeKeyPrefix = [] }) => {
+     const keyPrefixFilter = conditional(
+       includeKeyPrefix.length > 0 &&
+         includeKeyPrefix.map((prefix) => sql`${fields.key} like ${`${prefix}%`}`)
+@@ -56,11 +59,15 @@ const buildLogConditionSql = (logCondition: LogCondition) =>
+           )
+       ),
+       conditionalSql(logKey, (logKey) => sql`${fields.key}=${logKey}`),
+-      conditionalSql(
+-        startTimeExclusive,
+-        (startTimeExclusive) =>
+-          sql`${fields.createdAt} > to_timestamp(${startTimeExclusive}::double precision / 1000)`
+-      ),
++      // Use `!== undefined` (not `conditionalSql`) so a legitimate `start_time=0`
++      // or `end_time=0` window still applies — `conditionalSql` treats `0` as
++      // falsy and would silently drop the filter.
++      startTime === undefined
++        ? sql``
++        : sql`${fields.createdAt} > to_timestamp(${startTime}::double precision / 1000)`,
++      endTime === undefined
++        ? sql``
++        : sql`${fields.createdAt} < to_timestamp(${endTime}::double precision / 1000)`,
+     ].filter(({ sql }) => sql);
+ 
+     return subConditions.length > 0 ? sql`where ${sql.join(subConditions, sql` and `)}` : sql``;
+diff --git a/packages/core/src/routes/hook.test.ts b/packages/core/src/routes/hook.test.ts
+index 76488ec1fc09d99544aabd163f4e09b260685f9b..0824d2a0815a239a64c53d8491ec79d6272754a1 100644
+--- a/packages/core/src/routes/hook.test.ts
++++ b/packages/core/src/routes/hook.test.ts
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- hook route tests cover hooks CRUD + recent-logs + executions; splitting fragments the shared mock setup. */
+ import {
+   InteractionHookEvent,
+   LogResult,
+@@ -142,7 +143,7 @@ describe('hook routes', () => {
+     const page = 1;
+     const pageSize = 5;
+ 
+-    const startTimeExclusive = subDays(new Date(100_000), 1).getTime();
++    const startTime = subDays(new Date(100_000), 1).getTime();
+ 
+     await hookRequest.get(
+       `/hooks/${hookId}/recent-logs?logKey=${logKey}&page=${page}&page_size=${pageSize}`
+@@ -151,7 +152,7 @@ describe('hook routes', () => {
+       {
+         payload: { hookId },
+         logKey,
+-        startTimeExclusive,
++        startTime,
+         includeKeyPrefix: [hook.Type.TriggerHook],
+       },
+       { capped: false }
+@@ -159,7 +160,7 @@ describe('hook routes', () => {
+     expect(findLogs).toHaveBeenCalledWith(5, 0, {
+       payload: { hookId },
+       logKey,
+-      startTimeExclusive,
++      startTime,
+       includeKeyPrefix: [hook.Type.TriggerHook],
+     });
+ 
+@@ -191,6 +192,81 @@ describe('hook routes', () => {
+     });
+   });
+ 
++  describe('GET /hooks/:id/recent-logs start_time / end_time params', () => {
++    const now = 100_000_000;
++    const internalFloor = subDays(new Date(now), 1).getTime();
++
++    beforeEach(() => {
++      jest.useFakeTimers().setSystemTime(now);
++    });
++
++    afterEach(() => {
++      jest.useRealTimers();
++    });
++
++    it('uses the 24h default when no time params are supplied', async () => {
++      await hookRequest.get(`/hooks/foo/recent-logs`);
++      expect(countLogs).toHaveBeenCalledWith(
++        expect.objectContaining({
++          startTime: internalFloor,
++          endTime: undefined,
++        }),
++        expect.any(Object)
++      );
++    });
++
++    it('skips the 24h default and honors start_time as-is', async () => {
++      // 48 hours ago — older than the default 24h, but the user's value wins
++      // because they supplied an explicit window.
++      const userStart = now - 48 * 60 * 60 * 1000;
++      await hookRequest.get(`/hooks/foo/recent-logs?start_time=${userStart}`);
++      expect(countLogs).toHaveBeenCalledWith(
++        expect.objectContaining({
++          startTime: userStart,
++          endTime: undefined,
++        }),
++        expect.any(Object)
++      );
++    });
++
++    it('skips the 24h default when only end_time is supplied', async () => {
++      const userEnd = now - 60_000;
++      await hookRequest.get(`/hooks/foo/recent-logs?end_time=${userEnd}`);
++      expect(countLogs).toHaveBeenCalledWith(
++        expect.objectContaining({
++          startTime: undefined,
++          endTime: userEnd,
++        }),
++        expect.any(Object)
++      );
++    });
++
++    it('honors both start_time and end_time when supplied', async () => {
++      const userStart = now - 60 * 60 * 1000;
++      const userEnd = now - 60_000;
++      await hookRequest.get(`/hooks/foo/recent-logs?start_time=${userStart}&end_time=${userEnd}`);
++      expect(countLogs).toHaveBeenCalledWith(
++        expect.objectContaining({
++          startTime: userStart,
++          endTime: userEnd,
++        }),
++        expect.any(Object)
++      );
++    });
++
++    it('returns 400 when start_time >= end_time', async () => {
++      const response = await hookRequest.get(
++        `/hooks/foo/recent-logs?start_time=2000&end_time=1000`
++      );
++      expect(response.status).toEqual(400);
++    });
++
++    it('returns 400 when start_time is not a finite number', async () => {
++      const response = await hookRequest.get(`/hooks/foo/recent-logs?start_time=oops`);
++      expect(response.status).toEqual(400);
++    });
++  });
++
+   it('POST /hooks', async () => {
+     const name = 'fooName';
+     const events: HookEvents = [InteractionHookEvent.PostRegister];
+@@ -412,3 +488,4 @@ describe('hook routes', () => {
+     );
+   });
+ });
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/routes/hook.ts b/packages/core/src/routes/hook.ts
+index 17e2ca8b4bf62a9e0a09cd77c35fb5708433a410..dd2b36797643531c8c6ddd3e43ccf5c7f8d16df7 100644
+--- a/packages/core/src/routes/hook.ts
++++ b/packages/core/src/routes/hook.ts
+@@ -21,6 +21,7 @@ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+ import { koaReportSubscriptionUpdates, koaQuotaGuard } from '#src/middleware/koa-quota-guard.js';
+ import assertThat from '#src/utils/assert-that.js';
++import { parseTimestampParam, validateTimeWindow } from '#src/utils/time-window.js';
+ 
+ import { captureEvent } from '../utils/posthog.js';
+ 
+@@ -124,27 +125,39 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+       query: z.object({
+         logKey: z.string().optional(),
+         enableCap: z.string().optional(),
++        start_time: z.string().optional(),
++        end_time: z.string().optional(),
+       }),
+       response: Logs.guard.omit({ tenantId: true }).array(),
+-      status: 200,
++      status: [200, 400],
+     }),
+     async (ctx, next) => {
+       const { limit, offset } = ctx.pagination;
+ 
+       const {
+         params: { id },
+-        query: { logKey, enableCap },
++        query: { logKey, enableCap, start_time, end_time },
+       } = ctx.guard;
+ 
++      const userStart = parseTimestampParam(start_time, 'start_time');
++      const userEnd = parseTimestampParam(end_time, 'end_time');
++      validateTimeWindow(userStart, userEnd);
++
+       const includeKeyPrefix: WebhookLogPrefix[] = [hook.Type.TriggerHook];
+-      const startTimeExclusive = subDays(new Date(), 1).getTime();
++      // Backward compat: when neither time param is supplied, fall back to the
++      // historical 24h lower bound. When the caller supplies either bound,
++      // honor their window as-is and skip the default.
++      const hasExplicitWindow = userStart !== undefined || userEnd !== undefined;
++      const startTime = hasExplicitWindow ? userStart : subDays(new Date(), 1).getTime();
++      const endTime = userEnd;
+ 
+       const [{ count, isCapped }, logs] = await Promise.all([
+         countLogs(
+           {
+             logKey,
+             payload: { hookId: id },
+-            startTimeExclusive,
++            startTime,
++            endTime,
+             includeKeyPrefix,
+           },
+           { capped: yes(enableCap) }
+@@ -152,7 +165,8 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+         findLogs(limit, offset, {
+           logKey,
+           payload: { hookId: id },
+-          startTimeExclusive,
++          startTime,
++          endTime,
+           includeKeyPrefix,
+         }),
+       ]);
+diff --git a/packages/core/src/routes/hooks.openapi.json b/packages/core/src/routes/hooks.openapi.json
+index 6ab79dd1da312f33f904b295349f4e4f35b6cdbe..416a208d16970bdacec58fe3046f3fb77d8a9682 100644
+--- a/packages/core/src/routes/hooks.openapi.json
++++ b/packages/core/src/routes/hooks.openapi.json
+@@ -135,6 +135,16 @@
+             "in": "query",
+             "description": "The log key to filter logs."
+           },
++          {
++            "name": "start_time",
++            "in": "query",
++            "description": "Exclusive lower bound on `createdAt`, in unix milliseconds. Supplying either `start_time` or `end_time` replaces the endpoint's default 24-hour lower bound, so callers can query an arbitrary historical window. Returns `400` if `start_time >= end_time` when both are present."
++          },
++          {
++            "name": "end_time",
++            "in": "query",
++            "description": "Exclusive upper bound on `createdAt`, in unix milliseconds. Supplying either `start_time` or `end_time` replaces the endpoint's default 24-hour lower bound."
++          },
+           {
+             "name": "enableCap",
+             "in": "query",
+@@ -142,6 +152,9 @@
+           }
+         ],
+         "responses": {
++          "400": {
++            "description": "Returned when `start_time` or `end_time` is not a finite number, or when `start_time >= end_time`."
++          },
+           "200": {
+             "description": "A list of recent logs for the hook.",
+             "headers": {
+diff --git a/packages/core/src/routes/log.openapi.json b/packages/core/src/routes/log.openapi.json
+index 38dee054337a10a0c94973e64729f8c4768d871f..4ecf32738cffe788d3d11c2cc20d86da3ad9e751 100644
+--- a/packages/core/src/routes/log.openapi.json
++++ b/packages/core/src/routes/log.openapi.json
+@@ -26,6 +26,16 @@
+             "in": "query",
+             "description": "Filter logs by log key."
+           },
++          {
++            "name": "start_time",
++            "in": "query",
++            "description": "Exclusive lower bound on `createdAt`, in unix milliseconds. When set, returns only logs where `createdAt > start_time`. Recommended for clients paginating across very large log ranges to keep query latency consistent."
++          },
++          {
++            "name": "end_time",
++            "in": "query",
++            "description": "Exclusive upper bound on `createdAt`, in unix milliseconds. When set, returns only logs where `createdAt < end_time`. Returns `400` if `start_time >= end_time` when both are present."
++          },
+           {
+             "name": "enableCap",
+             "in": "query",
+@@ -33,6 +43,9 @@
+           }
+         ],
+         "responses": {
++          "400": {
++            "description": "Returned when `start_time` or `end_time` is not a finite number, or when `start_time >= end_time`."
++          },
+           "200": {
+             "description": "An array of logs that match the given query.",
+             "headers": {
+diff --git a/packages/core/src/routes/log.test.ts b/packages/core/src/routes/log.test.ts
+index deeae975ea7febaacf9ddb25156fd41ff868b23a..e6febe34b67b3bb8cefb3b786e58601659bad68b 100644
+--- a/packages/core/src/routes/log.test.ts
++++ b/packages/core/src/routes/log.test.ts
+@@ -101,6 +101,63 @@ describe('logRoutes', () => {
+         expect(countLogs).toHaveBeenCalledWith(expect.any(Object), { capped: false });
+       });
+     });
++
++    describe('start_time / end_time query params', () => {
++      it('passes startTime to countLogs and findLogs when start_time is set', async () => {
++        await logRequest.get(`/logs?start_time=1000`);
++        expect(countLogs).toHaveBeenCalledWith(
++          expect.objectContaining({ startTime: 1000, endTime: undefined }),
++          expect.any(Object)
++        );
++        expect(findLogs).toHaveBeenCalledWith(
++          expect.any(Number),
++          expect.any(Number),
++          expect.objectContaining({ startTime: 1000, endTime: undefined })
++        );
++      });
++
++      it('passes endTime to countLogs and findLogs when end_time is set', async () => {
++        await logRequest.get(`/logs?end_time=2000`);
++        expect(countLogs).toHaveBeenCalledWith(
++          expect.objectContaining({ startTime: undefined, endTime: 2000 }),
++          expect.any(Object)
++        );
++        expect(findLogs).toHaveBeenCalledWith(
++          expect.any(Number),
++          expect.any(Number),
++          expect.objectContaining({ startTime: undefined, endTime: 2000 })
++        );
++      });
++
++      it('passes both bounds when start_time and end_time are set', async () => {
++        await logRequest.get(`/logs?start_time=1000&end_time=2000`);
++        expect(countLogs).toHaveBeenCalledWith(
++          expect.objectContaining({ startTime: 1000, endTime: 2000 }),
++          expect.any(Object)
++        );
++      });
++
++      it('returns 400 when start_time >= end_time', async () => {
++        const response = await logRequest.get(`/logs?start_time=2000&end_time=1000`);
++        expect(response.status).toEqual(400);
++        expect(countLogs).not.toHaveBeenCalled();
++      });
++
++      it('returns 400 when start_time equals end_time', async () => {
++        const response = await logRequest.get(`/logs?start_time=1000&end_time=1000`);
++        expect(response.status).toEqual(400);
++      });
++
++      it('returns 400 when start_time is not a finite number', async () => {
++        const response = await logRequest.get(`/logs?start_time=abc`);
++        expect(response.status).toEqual(400);
++      });
++
++      it('returns 400 when end_time is not a finite number', async () => {
++        const response = await logRequest.get(`/logs?end_time=NaN`);
++        expect(response.status).toEqual(400);
++      });
++    });
+   });
+ 
+   describe('GET /logs/:id', () => {
+diff --git a/packages/core/src/routes/log.ts b/packages/core/src/routes/log.ts
+index b4d68d2daafcb41e5be1697b32b8b3a13d02efae..d72e7980cd975cb67e4ebf8ce99d70529f4b2a47 100644
+--- a/packages/core/src/routes/log.ts
++++ b/packages/core/src/routes/log.ts
+@@ -12,6 +12,7 @@ import { object, string } from 'zod';
+ 
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
++import { parseTimestampParam, validateTimeWindow } from '#src/utils/time-window.js';
+ 
+ import type { ManagementApiRouter, RouterInitArgs } from './types.js';
+ 
+@@ -29,16 +30,22 @@ export default function logRoutes<T extends ManagementApiRouter>(
+         applicationId: string().optional(),
+         logKey: string().optional(),
+         enableCap: string().optional(),
++        start_time: string().optional(),
++        end_time: string().optional(),
+       }),
+       response: Logs.guard.array(),
+-      status: 200,
++      status: [200, 400],
+     }),
+     async (ctx, next) => {
+       const { limit, offset } = ctx.pagination;
+       const {
+-        query: { userId, applicationId, logKey, enableCap },
++        query: { userId, applicationId, logKey, enableCap, start_time, end_time },
+       } = ctx.guard;
+ 
++      const startTime = parseTimestampParam(start_time, 'start_time');
++      const endTime = parseTimestampParam(end_time, 'end_time');
++      validateTimeWindow(startTime, endTime);
++
+       const includeKeyPrefix: AuditLogPrefix[] = [
+         token.Type.ExchangeTokenBy,
+         token.Type.RevokeToken,
+@@ -55,6 +62,8 @@ export default function logRoutes<T extends ManagementApiRouter>(
+           {
+             logKey,
+             payload: { applicationId, userId },
++            startTime,
++            endTime,
+             includeKeyPrefix,
+           },
+           { capped: yes(enableCap) }
+@@ -62,6 +71,8 @@ export default function logRoutes<T extends ManagementApiRouter>(
+         findLogs(limit, offset, {
+           logKey,
+           payload: { userId, applicationId },
++          startTime,
++          endTime,
+           includeKeyPrefix,
+         }),
+       ]);
+diff --git a/packages/core/src/utils/time-window.ts b/packages/core/src/utils/time-window.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f47280867c1708c84d51f5e523e0d39e1ad7bb27
+--- /dev/null
++++ b/packages/core/src/utils/time-window.ts
+@@ -0,0 +1,29 @@
++import RequestError from '#src/errors/RequestError/index.js';
++
++/**
++ * Parse a unix-ms string query param into a finite number, or throw 400 with
++ * `guard.invalid_input`. Returns `undefined` when the input is absent.
++ */
++export const parseTimestampParam = (
++  raw: string | undefined,
++  paramName: string
++): number | undefined => {
++  if (raw === undefined) {
++    return undefined;
++  }
++  const value = Number(raw);
++  if (!Number.isFinite(value)) {
++    throw new RequestError({ code: 'guard.invalid_input', type: paramName });
++  }
++  return value;
++};
++
++/**
++ * Validate a parsed time window: when both bounds are present, `start` must be
++ * strictly less than `end`. Throws 400 with `log.invalid_time_window` otherwise.
++ */
++export const validateTimeWindow = (start: number | undefined, end: number | undefined): void => {
++  if (start !== undefined && end !== undefined && start >= end) {
++    throw new RequestError({ code: 'log.invalid_time_window', status: 400 });
++  }
++};
+diff --git a/packages/integration-tests/src/tests/api/audit-logs/time-window.test.ts b/packages/integration-tests/src/tests/api/audit-logs/time-window.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6308288d8a90401903a5e4816dc6763645b407ee
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/audit-logs/time-window.test.ts
+@@ -0,0 +1,132 @@
++import { InteractionEvent, SignInIdentifier, interaction } from '@logto/schemas';
++import { assert } from '@silverhand/essentials';
++import { HTTPError } from 'ky';
++
++import { deleteUser } from '#src/api/admin-user.js';
++import { getAuditLogs, getAuditLogsResponse } from '#src/api/logs.js';
++import { initExperienceClient } from '#src/helpers/client.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { generateNewUserProfile } from '#src/helpers/user.js';
++import { parseInteractionCookie } from '#src/utils.js';
++
++// Integration coverage for the `start_time` / `end_time` query params on
++// `GET /api/logs`. Validation paths (400 responses) are covered exhaustively;
++// behavioral filtering is verified against an interaction-triggered log
++// captured at "now", since integration tests don't have direct DB access to
++// seed logs with arbitrary `createdAt` timestamps.
++describe('GET /logs start_time / end_time params', () => {
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods({
++      identifiers: [SignInIdentifier.Username],
++      password: true,
++      verify: false,
++    });
++  });
++
++  describe('validation', () => {
++    it('returns 400 when start_time >= end_time', async () => {
++      const response = await getAuditLogsResponse(
++        new URLSearchParams({ start_time: '2000', end_time: '1000' })
++      ).catch((error: unknown) => error);
++      expect(response instanceof HTTPError && response.response.status).toBe(400);
++    });
++
++    it('returns 400 when start_time equals end_time', async () => {
++      const response = await getAuditLogsResponse(
++        new URLSearchParams({ start_time: '1000', end_time: '1000' })
++      ).catch((error: unknown) => error);
++      expect(response instanceof HTTPError && response.response.status).toBe(400);
++    });
++
++    it('returns 400 when start_time is not a finite number', async () => {
++      const response = await getAuditLogsResponse(new URLSearchParams({ start_time: 'abc' })).catch(
++        (error: unknown) => error
++      );
++      expect(response instanceof HTTPError && response.response.status).toBe(400);
++    });
++
++    it('returns 400 when end_time is not a finite number', async () => {
++      const response = await getAuditLogsResponse(new URLSearchParams({ end_time: 'NaN' })).catch(
++        (error: unknown) => error
++      );
++      expect(response instanceof HTTPError && response.response.status).toBe(400);
++    });
++  });
++
++  describe('default behavior (no params)', () => {
++    it('returns logs as before when neither param is supplied', async () => {
++      const response = await getAuditLogsResponse(new URLSearchParams({ page_size: '5' }));
++      expect(response.status).toBe(200);
++      expect(response.headers.get('total-number')).not.toBeNull();
++    });
++  });
++
++  describe('time-window filtering', () => {
++    it('includes a log created within the window and excludes it from a non-overlapping window', async () => {
++      // Capture the moment we kick off an interaction.
++      const beforeStart = Date.now();
++      const client = await initExperienceClient({ interactionEvent: InteractionEvent.Register });
++      const interactionCookie = client.parsedCookies.get('_interaction');
++      assert(interactionCookie, new Error('No interaction found in cookie'));
++      const interactionId = parseInteractionCookie(interactionCookie)['demo-app'];
++      const afterStart = Date.now();
++
++      // Sanity: the interaction.create log must be in [beforeStart-1s, afterStart+1s].
++      const matchingWindow = await getAuditLogs(
++        new URLSearchParams({
++          logKey: `${interaction.prefix}.${interaction.Action.Create}`,
++          start_time: String(beforeStart - 1000),
++          end_time: String(afterStart + 1000),
++        })
++      );
++      expect(
++        matchingWindow.some((log) => log.payload.interactionId === interactionId)
++      ).toBeTruthy();
++
++      // A window that ends before the interaction started must exclude the log.
++      const nonOverlappingWindow = await getAuditLogs(
++        new URLSearchParams({
++          logKey: `${interaction.prefix}.${interaction.Action.Create}`,
++          end_time: String(beforeStart),
++        })
++      );
++      expect(
++        nonOverlappingWindow.some((log) => log.payload.interactionId === interactionId)
++      ).toBeFalsy();
++
++      // Same for a window that starts after the interaction ended.
++      const futureWindow = await getAuditLogs(
++        new URLSearchParams({
++          logKey: `${interaction.prefix}.${interaction.Action.Create}`,
++          start_time: String(afterStart + 60_000),
++        })
++      );
++      expect(futureWindow.some((log) => log.payload.interactionId === interactionId)).toBeFalsy();
++
++      // Process the interaction so the test user can be cleaned up.
++      const { username, password } = generateNewUserProfile({ username: true, password: true });
++      await client.updateProfile({ type: SignInIdentifier.Username, value: username });
++      await client.updateProfile({ type: 'password', value: password });
++      await client.identifyUser();
++      const response = await client.submitInteraction();
++      await client.processSession(response.redirectTo);
++      const { sub: userId } = await client.getIdTokenClaims();
++      await client.signOut();
++      await deleteUser(userId);
++    });
++
++    it('composes with other filters (AND semantics)', async () => {
++      // Sanity check: combining start_time with logKey returns a non-error
++      // response. Empirical row count varies with test ordering, so we only
++      // assert the request shape is accepted and well-formed.
++      const response = await getAuditLogsResponse(
++        new URLSearchParams({
++          start_time: String(Date.now() - 60_000),
++          end_time: String(Date.now() + 60_000),
++          logKey: `${interaction.prefix}.${interaction.Action.Create}`,
++        })
++      );
++      expect(response.status).toBe(200);
++    });
++  });
++});
+diff --git a/packages/phrases/src/locales/ar/errors/log.ts b/packages/phrases/src/locales/ar/errors/log.ts
+index bed382b31f17a8ac1065f5516b7aa80fb6e1c3e6..c7896f565f401d51e49a6547004adbdd5e3cf4d2 100644
+--- a/packages/phrases/src/locales/ar/errors/log.ts
++++ b/packages/phrases/src/locales/ar/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'نوع السجل غير صالح.',
++  invalid_time_window: 'يجب أن يكون `end_time` بعد `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/de/errors/log.ts b/packages/phrases/src/locales/de/errors/log.ts
+index c37dc0fa31be6e03da2d405e88bc4f773495908c..65004856c89dd6c2b71e76900341fff1a200a9ca 100644
+--- a/packages/phrases/src/locales/de/errors/log.ts
++++ b/packages/phrases/src/locales/de/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'Der Log Typ ist ungültig.',
++  invalid_time_window: '`end_time` muss nach `start_time` liegen.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/en/errors/log.ts b/packages/phrases/src/locales/en/errors/log.ts
+index 44059f1fa5ccaa8e99b3a8ec4cf51edce92c91dd..587c3b7b03a09da38ece19d46b23ad20ad848d46 100644
+--- a/packages/phrases/src/locales/en/errors/log.ts
++++ b/packages/phrases/src/locales/en/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'The log type is invalid.',
++  invalid_time_window: '`end_time` must be after `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/es/errors/log.ts b/packages/phrases/src/locales/es/errors/log.ts
+index e5501e106ea165c6b126921c9425205e917a906c..682f5d690fb6665469d008d94f2af4441f93e04f 100644
+--- a/packages/phrases/src/locales/es/errors/log.ts
++++ b/packages/phrases/src/locales/es/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'El tipo de registro es inválido.',
++  invalid_time_window: '`end_time` debe ser posterior a `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/fr/errors/log.ts b/packages/phrases/src/locales/fr/errors/log.ts
+index 1c7bb8ca8aa800182a47701f6b257f5f361ef9af..132f6b0f008fba3d829047010fccd2bb25627d2b 100644
+--- a/packages/phrases/src/locales/fr/errors/log.ts
++++ b/packages/phrases/src/locales/fr/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'Type de journalisation invalide.',
++  invalid_time_window: '`end_time` doit être postérieur à `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/it/errors/log.ts b/packages/phrases/src/locales/it/errors/log.ts
+index bc534a61da3a5e121d25e4afd20ee63c1910715b..ead889dd3787f7ebaa05f6bb98620e7fee35d57e 100644
+--- a/packages/phrases/src/locales/it/errors/log.ts
++++ b/packages/phrases/src/locales/it/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'Il tipo di registro non è valido.',
++  invalid_time_window: '`end_time` deve essere successivo a `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/ja/errors/log.ts b/packages/phrases/src/locales/ja/errors/log.ts
+index f73efea1fbcbeba920725eed9f6fc4b9200edb79..aebb83f5398e71e0f6625f154a76bff2560a4bff 100644
+--- a/packages/phrases/src/locales/ja/errors/log.ts
++++ b/packages/phrases/src/locales/ja/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'ログタイプが無効です。',
++  invalid_time_window: '`end_time` は `start_time` より後である必要があります。',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/ko/errors/log.ts b/packages/phrases/src/locales/ko/errors/log.ts
+index 61171c5c8ca2547b889c5453e2a5df6dd30dafd7..e6b4d2891df2e9057df827ba9a8d21d9abb548ee 100644
+--- a/packages/phrases/src/locales/ko/errors/log.ts
++++ b/packages/phrases/src/locales/ko/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: '로그 종류가 유효하지 않아요.',
++  invalid_time_window: '`end_time`은 `start_time` 이후여야 해요.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/pl-pl/errors/log.ts b/packages/phrases/src/locales/pl-pl/errors/log.ts
+index 4eb4a8fdedf25494fc12126de4aab4d9749048ee..3dcee07399508286fd056ce162b1b4334dae1dfa 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/log.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'Typ dziennika jest nieprawidłowy.',
++  invalid_time_window: '`end_time` musi być późniejsze niż `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/pt-br/errors/log.ts b/packages/phrases/src/locales/pt-br/errors/log.ts
+index 97e25ea086160befc95b1132d0ab07116acd3c7f..f72d6e1cf0fa1fb63145a4e09ce5cb6632ff6030 100644
+--- a/packages/phrases/src/locales/pt-br/errors/log.ts
++++ b/packages/phrases/src/locales/pt-br/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'O tipo de registro é inválido.',
++  invalid_time_window: '`end_time` deve ser posterior a `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/pt-pt/errors/log.ts b/packages/phrases/src/locales/pt-pt/errors/log.ts
+index 97e25ea086160befc95b1132d0ab07116acd3c7f..f72d6e1cf0fa1fb63145a4e09ce5cb6632ff6030 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/log.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'O tipo de registro é inválido.',
++  invalid_time_window: '`end_time` deve ser posterior a `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/ru/errors/log.ts b/packages/phrases/src/locales/ru/errors/log.ts
+index 4a7fef508fb3adf0ebadc3cf24a6dad1b175d1cf..800b169d852d5dd502acfc9b8ab48f43d8d8a24b 100644
+--- a/packages/phrases/src/locales/ru/errors/log.ts
++++ b/packages/phrases/src/locales/ru/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'Тип журнала недействительный.',
++  invalid_time_window: '`end_time` должно быть позже, чем `start_time`.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/th/errors/log.ts b/packages/phrases/src/locales/th/errors/log.ts
+index 9ecd0e505bda9ba229ca9837064743760a040e98..1451d81bec02b16e31581d059323a4b9e5eb18a7 100644
+--- a/packages/phrases/src/locales/th/errors/log.ts
++++ b/packages/phrases/src/locales/th/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'ประเภทบันทึกไม่ถูกต้อง',
++  invalid_time_window: '`end_time` ต้องอยู่หลัง `start_time`',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/tr-tr/errors/log.ts b/packages/phrases/src/locales/tr-tr/errors/log.ts
+index 94969d3306ec02ae315e1783eb2208b2fd27f37f..9d460cf74c3c6f7891d028b02b52b00649d495d5 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/log.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: 'Geçersiz günlük türü.',
++  invalid_time_window: "`end_time`, `start_time`'dan sonra olmalıdır.",
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/zh-cn/errors/log.ts b/packages/phrases/src/locales/zh-cn/errors/log.ts
+index b7e96505c1621038cde20bcc3a5737f4af64c645..32794fbb58144b864927b19b4d19e0db11273fb3 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/log.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: '日志类型无效。',
++  invalid_time_window: '`end_time` 必须晚于 `start_time`。',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/zh-hk/errors/log.ts b/packages/phrases/src/locales/zh-hk/errors/log.ts
+index 4262594ed855491c45077159ba05ddede3dff45d..c4cea06915eaf0954100a418fc521624a5b6b486 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/log.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: '日誌類型無效。',
++  invalid_time_window: '`end_time` 必須晚於 `start_time`。',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/zh-tw/errors/log.ts b/packages/phrases/src/locales/zh-tw/errors/log.ts
+index 4262594ed855491c45077159ba05ddede3dff45d..c4cea06915eaf0954100a418fc521624a5b6b486 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/log.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/log.ts
+@@ -1,5 +1,6 @@
+ const log = {
+   invalid_type: '日誌類型無效。',
++  invalid_time_window: '`end_time` 必須晚於 `start_time`。',
+ };
+ 
+ export default Object.freeze(log);

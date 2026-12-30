@@ -1,0 +1,748 @@
+diff --git a/packages/account/src/apis/sessions.test.ts b/packages/account/src/apis/sessions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ccbea2698d873cd2b6f4989251618de1609513d
+--- /dev/null
++++ b/packages/account/src/apis/sessions.test.ts
+@@ -0,0 +1,45 @@
++/** @jest-environment node */
++import ky, { HTTPError, type Options } from 'ky';
++
++import { revokeApplicationAccess, revokeGrant } from './sessions';
++
++const mockFetch = jest.fn();
++
++jest.mock('@ac/constants/env', () => ({ isDevFeaturesEnabled: true }));
++
++// Use Ky's real response handling and retries with an absolute URL for Node's fetch API.
++jest.mock('./base-ky', () => ({
++  createAuthenticatedKy: () => ({
++    delete: async (path: string, options?: Options) =>
++      ky.delete(new URL(path, 'https://example.com'), { ...options, fetch: mockFetch }),
++  }),
++}));
++
++describe('Third-party app revocation', () => {
++  beforeEach(() => {
++    mockFetch.mockReset();
++  });
++
++  it.each([revokeApplicationAccess, revokeGrant])(
++    'treats session cleanup failure as success without repeating %p',
++    async (revoke) => {
++      mockFetch.mockImplementation(async () =>
++        Response.json({ code: 'oidc.failed_to_cleanup_session_authorization' }, { status: 500 })
++      );
++      await revoke('token', 'id');
++      expect(mockFetch).toHaveBeenCalledTimes(1);
++    }
++  );
++
++  it('preserves the server error if a grant could not be revoked', async () => {
++    const failure = { code: 'oidc.failed_to_revoke_grant', message: 'Grant still active.' };
++    mockFetch.mockImplementation(async () => Response.json(failure, { status: 500 }));
++    const error: unknown = await revokeApplicationAccess('token', 'id').catch(
++      (error: unknown) => error
++    );
++    expect(error).toBeInstanceOf(HTTPError);
++    if (error instanceof HTTPError) {
++      await expect(error.response.json()).resolves.toEqual(failure);
++    }
++  });
++});
+diff --git a/packages/account/src/apis/sessions.ts b/packages/account/src/apis/sessions.ts
+index cf36e1a9bfb05227ce886467e627e162d7051402..1fe7fbf9411a2afa88f8c4bdafae5b756ef72012 100644
+--- a/packages/account/src/apis/sessions.ts
++++ b/packages/account/src/apis/sessions.ts
+@@ -2,6 +2,10 @@ import type {
+   GetAccountUserSessionsResponse,
+   GetUserApplicationGrantsResponse,
+ } from '@logto/schemas';
++import { isObject, trySafe } from '@silverhand/essentials';
++import type { Hooks } from 'ky';
++
++import { isDevFeaturesEnabled } from '@ac/constants/env';
+ 
+ import { createAuthenticatedKy } from './base-ky';
+ 
+@@ -25,8 +29,32 @@ export const getGrants = async (accessToken: string): Promise<GetUserApplication
+     .json<GetUserApplicationGrantsResponse>();
+ };
+ 
++// Access is already revoked when only session cleanup fails. Handle each response before
++// Ky retries a grant DELETE or the page picks the first error across devices.
++const revocationHooks: Hooks = {
++  afterResponse: [
++    async (_request, _options, response) => {
++      // DEV: Incremental organization consent
++      if (!isDevFeaturesEnabled || response.status !== 500) {
++        return;
++      }
++
++      const body: unknown = await trySafe(async () => response.json());
++      if (
++        isObject(body) &&
++        'code' in body &&
++        body.code === 'oidc.failed_to_cleanup_session_authorization'
++      ) {
++        return new Response(null, { status: 204 });
++      }
++    },
++  ],
++};
++
+ export const revokeGrant = async (accessToken: string, grantId: string): Promise<void> => {
+-  await createAuthenticatedKy(accessToken).delete(`/api/my-account/grants/${grantId}`);
++  await createAuthenticatedKy(accessToken).delete(`/api/my-account/grants/${grantId}`, {
++    hooks: revocationHooks,
++  });
+ };
+ 
+ export const revokeOrganizationAccess = async (
+@@ -47,7 +75,7 @@ export const revokeApplicationAccess = async (
+ ): Promise<void> => {
+   await createAuthenticatedKy(accessToken).delete(
+     `/api/my-account/applications/${encodeURIComponent(applicationId)}`,
+-    // A 500 can mean partial revocation. Show the error and let the user decide whether to retry.
+-    { retry: 0 }
++    // A 500 can mean partial revocation. Do not repeat the DELETE automatically.
++    { retry: 0, hooks: revocationHooks }
+   );
+ };
+diff --git a/packages/account/src/pages/Sessions/GrantRow.tsx b/packages/account/src/pages/Sessions/GrantRow.tsx
+index d319225f4378025e44dcf4164349592b840ed2b3..e401e33e59a4c18699a6ce67bdac2c7faa4fe11b 100644
+--- a/packages/account/src/pages/Sessions/GrantRow.tsx
++++ b/packages/account/src/pages/Sessions/GrantRow.tsx
+@@ -73,17 +73,8 @@ const GrantRow = ({ app, isEditable, isRemoving, onRevoke }: Props) => {
+         organization: target.organization.name,
+       });
+     }
+-    if (grantIds.length === 0) {
+-      return t('revoke_organizations_description', {
+-        app: name,
+-        organizations: new Intl.ListFormat(i18n.language).format(
+-          organizations.map(({ name }) => name)
+-        ),
+-      });
+-    }
+-    return t(organizations.length > 0 ? 'revoke_all_description' : 'revoke_personal_description', {
+-      app: name,
+-    });
++
++    return t('revoke_all_description', { app: name });
+   };
+ 
+   const authorizationTime = (
+diff --git a/packages/account/src/pages/Sessions/index.consents.test.tsx b/packages/account/src/pages/Sessions/index.consents.test.tsx
+index ecbf9a952fc12d3c3b9a6d59e6ae42679c892d9f..0a1d1e9588ea257095efed60945732c5ead46fce 100644
+--- a/packages/account/src/pages/Sessions/index.consents.test.tsx
++++ b/packages/account/src/pages/Sessions/index.consents.test.tsx
+@@ -60,19 +60,12 @@ const respondWith = (data: unknown, sessions: unknown[] = []) => {
+ };
+ 
+ const renderSessions = (session = AccountCenterControlValue.Edit) => {
+-  const view = renderWithPageContext(
+-    <Sessions />,
+-    {},
+-    {
+-      pageContext: {
+-        setToast,
+-        accountCenterSettings: {
+-          ...mockAccountCenterSettings,
+-          fields: { ...mockAccountCenterSettings.fields, session },
+-        },
+-      },
+-    }
+-  );
++  const accountCenterSettings = {
++    ...mockAccountCenterSettings,
++    fields: { ...mockAccountCenterSettings.fields, session },
++  };
++  const pageContext = { setToast, accountCenterSettings };
++  const view = renderWithPageContext(<Sessions />, {}, { pageContext });
+   ReactModal.setAppElement(view.container);
+   return view;
+ };
+@@ -104,6 +97,7 @@ const application = {
+   path: '/api/my-account/applications/task%2Fboard%3F',
+   action: { type: 'revoke-application-access', applicationId: taskBoard.id },
+ };
++const noRetry: unknown = expect.objectContaining({ retry: 0 });
+ 
+ const apiError = (status: number, code: string, message: string) =>
+   new HTTPError(
+@@ -121,7 +115,7 @@ const apiError = (status: number, code: string, message: string) =>
+     {} as NormalizedOptions
+   );
+ const challenge = apiError(401, 'verification_record.permission_denied', 'Verify again.');
+-const cleanupError = apiError(500, 'oidc.failed_to_revoke_grant', 'Failed to revoke grant.');
++const revokeError = apiError(500, 'oidc.failed_to_revoke_grant', 'Failed to revoke grant.');
+ const completeStepUp = async (unmount: () => void) => {
+   await waitFor(() => {
+     expect(mockSignIn).toHaveBeenCalledTimes(1);
+@@ -145,7 +139,7 @@ describe('Sessions third-party access', () => {
+     respondWith({ grants, applicationConsents });
+   });
+ 
+-  it('keeps the earliest active grant after removing the last organization, but drops a consent-only row', async () => {
++  it('keeps the earliest active grant and drops an app only when no access remains', async () => {
+     renderSessions();
+     await screen.findByText('TaskBoard');
+     expect(mockGet).toHaveBeenCalledWith('/api/my-account/grants', {
+@@ -163,13 +157,15 @@ describe('Sessions third-party access', () => {
+       expect(screen.getAllByText('Marketing')).toHaveLength(1);
+     });
+     expect(time.isConnected).toBe(true);
++    expect(mockGet).toHaveBeenCalledTimes(2);
++
++    respondWith({ grants, applicationConsents: [] });
+     revoke('Revoke Wiki’s access to Marketing', organization.confirmText);
+     await waitFor(() => {
+       expect(screen.queryByText('Wiki')).toBeNull();
+     });
+     expect(screen.queryByText('Organizations:')).toBeNull();
+     expect(screen.getByText('TaskBoard')).not.toBeNull();
+-    expect(mockGet).toHaveBeenCalledTimes(2);
+   });
+ 
+   it.each([
+@@ -185,8 +181,7 @@ describe('Sessions third-party access', () => {
+         expect(screen.queryByText(app.name)).toBeNull();
+       });
+       expect(screen.getByText(remaining.name)).not.toBeNull();
+-      expect(mockDelete).toHaveBeenCalledTimes(1);
+-      expect(mockDelete).toHaveBeenCalledWith(path, { retry: 0 });
++      expect(mockDelete.mock.calls).toEqual([[path, noRetry]]);
+       expect(mockGet).toHaveBeenCalledTimes(2);
+     }
+   );
+@@ -209,9 +204,7 @@ describe('Sessions third-party access', () => {
+     expect(screen.getByRole('dialog').textContent).toContain('Engineering (london) on all devices');
+     confirm('Cancel');
+     click('Show less');
+-    click('Revoke all access · Wiki');
+-    expect(screen.getByRole('dialog').textContent).toContain('Marketing, and Engineering (london)');
+-    confirm('Cancel');
++    expect(screen.queryByText('Engineering (london)')).toBeNull();
+     expect(mockGetIdTokenClaims).toHaveBeenCalledTimes(1);
+     expect(mockDelete).not.toHaveBeenCalled();
+   });
+@@ -224,11 +217,10 @@ describe('Sessions third-party access', () => {
+     expect(screen.getByText(/Client ID:/)).not.toBeNull();
+     expect(screen.queryByText('Organizations:')).toBeNull();
+     click('Revoke all access · Calendar');
+-    expect(screen.getByRole('dialog').textContent).not.toContain('organization');
++    expect(screen.getByText(/all access you’ve granted to Calendar/)).not.toBeNull();
+     confirm(application.confirmText);
+-    await waitFor(() => {
+-      expect(mockDelete).toHaveBeenCalledWith('/api/my-account/grants/desktop');
+-    });
++    await screen.findByText('No authorized third-party applications.');
++    expect(mockDelete).toHaveBeenCalledWith('/api/my-account/grants/desktop', expect.anything());
+   });
+ 
+   it('locks all revocations while checking identity', async () => {
+@@ -259,7 +251,7 @@ describe('Sessions third-party access', () => {
+     expect(mockDelete).not.toHaveBeenCalled();
+   });
+ 
+-  it('refreshes grants when signing out the last device before revoking the last organization', async () => {
++  it('keeps user consent without devices or organizations until all access is revoked', async () => {
+     const consent = { application: taskBoard, organizations: [engineering] };
+     respondWith({ grants: [phoneGrant], applicationConsents: [consent] }, [
+       { payload: { uid: 'phone' } },
+@@ -271,9 +263,19 @@ describe('Sessions third-party access', () => {
+     expect(button(application.label).hasAttribute('disabled')).toBe(true);
+     await screen.findByText('No active device authorizations');
+     expect(screen.queryByText('Sign out')).toBeNull();
++
++    respondWith({ grants: [], applicationConsents: [{ ...consent, organizations: [] }] });
+     revoke(organization.label, organization.confirmText);
++    await waitFor(() => {
++      expect(screen.queryByText('Organizations:')).toBeNull();
++    });
++    expect(screen.getByText('No active device authorizations')).not.toBeNull();
++
++    click(application.label);
++    expect(screen.getByText(/all access you’ve granted to TaskBoard/)).not.toBeNull();
++    confirm(application.confirmText);
+     await screen.findByText('No authorized third-party applications.');
+-    expect(screen.queryByText('TaskBoard')).toBeNull();
++    expect(mockDelete).toHaveBeenLastCalledWith(application.path, noRetry);
+   });
+ 
+   it('refreshes stale organizations and reports the server message on a 404', async () => {
+@@ -292,12 +294,12 @@ describe('Sessions third-party access', () => {
+   });
+ 
+   describe.each(['direct', 'after step-up'])('failed TaskBoard revocation: %s', (scenario) => {
+-    it.each(['one grant', 'organizations', 'only session cleanup'])(
++    it.each(['one grant', 'organizations', 'no access'])(
+       'shows the refreshed list with %s left',
+       async (remaining) => {
+         const { unmount } = renderSessions();
+         await screen.findByText(/^Authorized .*2023/);
+-        mockDelete.mockRejectedValueOnce(cleanupError);
++        mockDelete.mockRejectedValueOnce(revokeError);
+         if (scenario === 'after step-up') {
+           mockGetIdTokenClaims.mockResolvedValueOnce({});
+         }
+@@ -317,8 +319,8 @@ describe('Sessions third-party access', () => {
+         });
+         expect(setToast).toHaveBeenCalledWith('Failed to revoke grant.');
+         expect(mockGet).toHaveBeenCalledTimes(4);
+-        expect(mockDelete.mock.calls).toEqual([[application.path, { retry: 0 }]]);
+-        const hasAccess = remaining !== 'only session cleanup';
++        expect(mockDelete.mock.calls).toEqual([[application.path, noRetry]]);
++        const hasAccess = remaining !== 'no access';
+         if (hasAccess) {
+           expect(screen.queryByText('Engineering') !== null).toBe(remaining === 'organizations');
+           expect(screen.queryByText(/^Authorized .*2027/) !== null).toBe(remaining === 'one grant');
+@@ -331,7 +333,7 @@ describe('Sessions third-party access', () => {
+           expect(screen.queryByText('TaskBoard')).toBeNull();
+         });
+         expect(mockDelete).toHaveBeenCalledTimes(hasAccess ? 2 : 1);
+-        expect(mockDelete).toHaveBeenLastCalledWith(application.path, { retry: 0 });
++        expect(mockDelete).toHaveBeenLastCalledWith(application.path, noRetry);
+         expect(button('Revoke Wiki’s access to Marketing')).not.toBeNull();
+       }
+     );
+@@ -377,7 +379,7 @@ describe('Sessions third-party access', () => {
+         respondWith({ grants: [], applicationConsents: [applicationConsents[1]] });
+         const resumed = renderSessions();
+         await screen.findByText('Wiki');
+-        expect(mockDelete).toHaveBeenCalledWith(path, { retry: 0 });
++        expect(mockDelete).toHaveBeenCalledWith(path, noRetry);
+         expect(mockGet).toHaveBeenCalledTimes(4);
+         resumed.unmount();
+         renderSessions();
+@@ -397,7 +399,7 @@ describe('Sessions third-party access', () => {
+         const readOnly = scenario === 'read-only';
+         const disabled = scenario === 'disabled';
+         mockDevFeaturesEnabled.mockReturnValue(!disabled);
+-        mockDelete.mockRejectedValueOnce(scenario === 'server error' ? cleanupError : challenge);
++        mockDelete.mockRejectedValueOnce(scenario === 'server error' ? revokeError : challenge);
+         renderSessions(
+           readOnly ? AccountCenterControlValue.ReadOnly : AccountCenterControlValue.Edit
+         );
+diff --git a/packages/account/src/pages/Sessions/index.tsx b/packages/account/src/pages/Sessions/index.tsx
+index 96794ee2e5f35e7892c541cbaef8cb6b685e71f7..ed14583ed6a611ea5baa95fc3f3bae30423f41c1 100644
+--- a/packages/account/src/pages/Sessions/index.tsx
++++ b/packages/account/src/pages/Sessions/index.tsx
+@@ -136,18 +136,25 @@ const Sessions = () => {
+         }
+       }
+ 
++      // Only the server knows whether user consent remains after the last organization is removed.
++      const mayHaveOnlyUserConsent =
++        action.type === 'revoke-organization-access' &&
++        grantRows.some(
++          (row) =>
++            row.applicationId === action.applicationId &&
++            row.organizations.length === 1 &&
++            row.grantIds.length === 0
++        );
+       // Signing out a device also revokes its grants. A failed DELETE may have changed access.
+-      const status = error instanceof HTTPError ? error.response.status : undefined;
+-      const possiblyIncomplete = Boolean(error) && (status === undefined || status >= 500);
+       const refresh =
+         showConsents &&
+         action.type !== 'revoke-grant' &&
+-        (action.type === 'revoke-session' || possiblyIncomplete || status === 404);
++        (action.type === 'revoke-session' || Boolean(error) || mayHaveOnlyUserConsent);
+       if (isResumed || refresh) {
+         await fetchData(true);
+       }
+     },
+-    [fetchData, showConsents]
++    [fetchData, grantRows, showConsents]
+   );
+ 
+   const handleRevoke = useCallback(
+diff --git a/packages/account/src/pages/Sessions/utils.ts b/packages/account/src/pages/Sessions/utils.ts
+index 712ddba64614ae63b92925cca366942e24ca3add..09ea78bf32f49d3466265e1f4eea466bbc5e79c2 100644
+--- a/packages/account/src/pages/Sessions/utils.ts
++++ b/packages/account/src/pages/Sessions/utils.ts
+@@ -56,13 +56,13 @@ export const removeRevokedAccess = (rows: GrantedAppRow[], action: RevokeAccessA
+     return rows.filter((row) => row.applicationId !== action.applicationId);
+   }
+ 
+-  return rows.flatMap((row) => {
++  return rows.map((row) => {
+     if (row.applicationId !== action.applicationId) {
+       return row;
+     }
+ 
+     const organizations = row.organizations.filter(({ id }) => id !== action.organizationId);
+-    return organizations.length > 0 || row.grantIds.length > 0 ? { ...row, organizations } : [];
++    return { ...row, organizations };
+   });
+ };
+ 
+diff --git a/packages/phrases-experience/src/locales/ar/account-center.ts b/packages/phrases-experience/src/locales/ar/account-center.ts
+index 18bccfcb2d871b8f3ec40015fad71de1e31578e7..dfaebf0676587e2b63be2c9af2ec76bc3eb91bc0 100644
+--- a/packages/phrases-experience/src/locales/ar/account-center.ts
++++ b/packages/phrases-experience/src/locales/ar/account-center.ts
+@@ -292,11 +292,7 @@ const account_center = {
+     revoke_all: 'إلغاء كل صلاحيات الوصول',
+     revoke_all_title: 'إلغاء كل صلاحيات الوصول؟',
+     revoke_all_description:
+-      'سيُلغى وصول {{app}} إلى حسابك على جميع الأجهزة وستُحذف كل موافقات الوصول إلى المؤسسات لهذا التطبيق. ستظل مسجلاً للدخول. لاستعادة الوصول، ستحتاج إلى تفويض التطبيق من جديد.',
+-    revoke_personal_description:
+-      'سيُلغى وصول {{app}} إلى حسابك على جميع الأجهزة. ستظل مسجلاً للدخول. لاستعادة الوصول، ستحتاج إلى تفويض التطبيق من جديد.',
+-    revoke_organizations_description:
+-      'ستُحذف كل الموافقات التي منحتها لتطبيق {{app}} للوصول إلى المؤسسات التالية: {{organizations}}. لاستعادة الوصول، ستحتاج إلى تفويض التطبيق من جديد.',
++      'سيتم إلغاء جميع صلاحيات الوصول التي منحتها لتطبيق {{app}}. لاستعادة الوصول، ستحتاج إلى تفويض التطبيق من جديد.',
+     token_warning: 'قد تظل رموز الوصول الصادرة سابقًا صالحة حتى انتهاء صلاحيتها.',
+     dynamic_app: 'تطبيق ديناميكي',
+     client_id: 'معرف العميل: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/cs/account-center.ts b/packages/phrases-experience/src/locales/cs/account-center.ts
+index 77c2f321d1239145856ad94967a1c8b5a9ca1578..809dbdcd50362b925a1e11fda95395ef5780c8bf 100644
+--- a/packages/phrases-experience/src/locales/cs/account-center.ts
++++ b/packages/phrases-experience/src/locales/cs/account-center.ts
+@@ -300,11 +300,7 @@ const account_center = {
+     revoke_all: 'Zrušit veškerý přístup',
+     revoke_all_title: 'Zrušit veškerý přístup?',
+     revoke_all_description:
+-      'Aplikace {{app}} ztratí přístup k vašemu účtu na všech zařízeních a budou odstraněny všechny souhlasy s přístupem této aplikace k organizacím. Zůstanete přihlášeni. Pro obnovení přístupu musíte aplikaci znovu autorizovat.',
+-    revoke_personal_description:
+-      'Aplikace {{app}} ztratí přístup k vašemu účtu na všech zařízeních. Zůstanete přihlášeni. Pro obnovení přístupu musíte aplikaci znovu autorizovat.',
+-    revoke_organizations_description:
+-      'Budou odstraněny všechny vaše souhlasy s přístupem aplikace {{app}} k organizacím: {{organizations}}. Pro obnovení přístupu musíte aplikaci znovu autorizovat.',
++      'Tím zrušíte veškerá přístupová oprávnění, která jste aplikaci {{app}} udělili. Pro obnovení přístupu musíte aplikaci znovu autorizovat.',
+     token_warning: 'Dříve vydané přístupové tokeny mohou zůstat platné až do vypršení platnosti.',
+     dynamic_app: 'Dynamická aplikace',
+     client_id: 'ID klienta: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/de/account-center.ts b/packages/phrases-experience/src/locales/de/account-center.ts
+index bdc183bfc8995df2ede94a0ac5f7424d572a32fb..37bbc9bf350d4d2ab03fd314be0fd0b1c3d18798 100644
+--- a/packages/phrases-experience/src/locales/de/account-center.ts
++++ b/packages/phrases-experience/src/locales/de/account-center.ts
+@@ -313,11 +313,7 @@ const account_center = {
+     revoke_all: 'Alle Zugriffe widerrufen',
+     revoke_all_title: 'Alle Zugriffe widerrufen?',
+     revoke_all_description:
+-      '{{app}} verliert auf allen Geräten den Zugriff auf dein Konto. Alle Organisationsfreigaben für diese App werden gelöscht. Du bleibst angemeldet. Um den Zugriff wiederherzustellen, musst du die App erneut autorisieren.',
+-    revoke_personal_description:
+-      '{{app}} verliert auf allen Geräten den Zugriff auf dein Konto. Du bleibst angemeldet. Um den Zugriff wiederherzustellen, musst du die App erneut autorisieren.',
+-    revoke_organizations_description:
+-      'Alle Organisationsfreigaben für {{app}} werden gelöscht: {{organizations}}. Um den Zugriff wiederherzustellen, musst du die App erneut autorisieren.',
++      'Damit widerrufst du alle Zugriffsrechte, die du {{app}} gewährt hast. Um den Zugriff wiederherzustellen, musst du die App erneut autorisieren.',
+     token_warning: 'Bereits ausgestellte Zugriffstoken können bis zum Ablauf gültig bleiben.',
+     dynamic_app: 'Dynamische App',
+     client_id: 'Client-ID: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/en/account-center.ts b/packages/phrases-experience/src/locales/en/account-center.ts
+index 9e647132709e4335695ec815a43af627f72552fc..f70155f24f364fed624111d6163481c6efe71499 100644
+--- a/packages/phrases-experience/src/locales/en/account-center.ts
++++ b/packages/phrases-experience/src/locales/en/account-center.ts
+@@ -302,11 +302,7 @@ const account_center = {
+     revoke_all: 'Revoke all access',
+     revoke_all_title: 'Revoke all access?',
+     revoke_all_description:
+-      'This revokes {{app}}’s access to your account on all devices and clears all your organization consents for this app. You’ll stay signed in. You’ll need to authorize the app again to restore access.',
+-    revoke_personal_description:
+-      'This revokes {{app}}’s access to your account on all devices. You’ll stay signed in. You’ll need to authorize the app again to restore access.',
+-    revoke_organizations_description:
+-      'This clears all your organization consents for {{app}}: {{organizations}}. You’ll need to authorize the app again to restore access.',
++      'This revokes all access you’ve granted to {{app}}. You’ll need to authorize the app again to restore access.',
+     token_warning: 'Previously issued access tokens may remain valid until they expire.',
+     dynamic_app: 'Dynamic app',
+     client_id: 'Client ID: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/es-mx/account-center.ts b/packages/phrases-experience/src/locales/es-mx/account-center.ts
+index b509a6bc142d276aed0c81916b253001b571d854..35bd0be917d651fffeb0dab24d59338337d178d0 100644
+--- a/packages/phrases-experience/src/locales/es-mx/account-center.ts
++++ b/packages/phrases-experience/src/locales/es-mx/account-center.ts
+@@ -306,11 +306,7 @@ const account_center = {
+     revoke_all: 'Revocar todo el acceso',
+     revoke_all_title: '¿Revocar todo el acceso?',
+     revoke_all_description:
+-      'Se revocará el acceso de {{app}} a tu cuenta en todos los dispositivos y se eliminarán todas las autorizaciones de organizaciones para esta aplicación. Tu sesión seguirá abierta. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
+-    revoke_personal_description:
+-      'Se revocará el acceso de {{app}} a tu cuenta en todos los dispositivos. Tu sesión seguirá abierta. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
+-    revoke_organizations_description:
+-      'Se eliminarán todas las autorizaciones de organizaciones que concediste a {{app}}: {{organizations}}. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
++      'Se revocarán todos los permisos de acceso que concediste a {{app}}. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
+     token_warning:
+       'Los tokens de acceso ya emitidos pueden seguir siendo válidos hasta que caduquen.',
+     dynamic_app: 'Aplicación dinámica',
+diff --git a/packages/phrases-experience/src/locales/es/account-center.ts b/packages/phrases-experience/src/locales/es/account-center.ts
+index 207304b18d38fd49d8773a14b6e9daf2448bff82..16b3c0310429dec48822984dd242dfa9438f61cc 100644
+--- a/packages/phrases-experience/src/locales/es/account-center.ts
++++ b/packages/phrases-experience/src/locales/es/account-center.ts
+@@ -306,11 +306,7 @@ const account_center = {
+     revoke_all: 'Revocar todo el acceso',
+     revoke_all_title: '¿Revocar todo el acceso?',
+     revoke_all_description:
+-      'Se revocará el acceso de {{app}} a tu cuenta en todos los dispositivos y se eliminarán todas las autorizaciones de organizaciones para esta aplicación. Tu sesión seguirá abierta. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
+-    revoke_personal_description:
+-      'Se revocará el acceso de {{app}} a tu cuenta en todos los dispositivos. Tu sesión seguirá abierta. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
+-    revoke_organizations_description:
+-      'Se eliminarán todas las autorizaciones de organizaciones que concediste a {{app}}: {{organizations}}. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
++      'Se revocarán todos los permisos de acceso que concediste a {{app}}. Para recuperar el acceso, tendrás que volver a autorizar la aplicación.',
+     token_warning:
+       'Los tokens de acceso ya emitidos pueden seguir siendo válidos hasta que caduquen.',
+     dynamic_app: 'Aplicación dinámica',
+diff --git a/packages/phrases-experience/src/locales/fa-ir/account-center.ts b/packages/phrases-experience/src/locales/fa-ir/account-center.ts
+index 1e2a65eb9c58a79c091e22896e105343fdac3bc4..4b41365c36530565e7b125838ae410c74f3f7ddb 100644
+--- a/packages/phrases-experience/src/locales/fa-ir/account-center.ts
++++ b/packages/phrases-experience/src/locales/fa-ir/account-center.ts
+@@ -299,11 +299,7 @@ const account_center = {
+     revoke_all: 'لغو همهٔ دسترسی‌ها',
+     revoke_all_title: 'همهٔ دسترسی‌ها لغو شوند؟',
+     revoke_all_description:
+-      'دسترسی {{app}} به حساب شما در همهٔ دستگاه‌ها لغو می‌شود و همهٔ مجوزهای سازمانی این برنامه حذف می‌شوند. از حسابتان خارج نمی‌شوید. برای بازیابی دسترسی باید دوباره به برنامه مجوز بدهید.',
+-    revoke_personal_description:
+-      'دسترسی {{app}} به حساب شما در همهٔ دستگاه‌ها لغو می‌شود. از حسابتان خارج نمی‌شوید. برای بازیابی دسترسی باید دوباره به برنامه مجوز بدهید.',
+-    revoke_organizations_description:
+-      'همهٔ مجوزهایی که برای دسترسی به سازمان‌ها به {{app}} داده‌اید حذف می‌شوند: {{organizations}}. برای بازیابی دسترسی باید دوباره به برنامه مجوز بدهید.',
++      'همهٔ دسترسی‌هایی که به {{app}} داده‌اید لغو می‌شوند. برای بازیابی دسترسی باید دوباره به برنامه مجوز بدهید.',
+     token_warning: 'توکن‌های دسترسی صادرشده ممکن است تا زمان انقضا معتبر بمانند.',
+     dynamic_app: 'برنامه پویا',
+     client_id: 'شناسه کلاینت: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/fr/account-center.ts b/packages/phrases-experience/src/locales/fr/account-center.ts
+index 1e35ba16a9be181f4aefefc55038dc56ead28de3..fd007019636643b9becc073f106cf12c02179b0e 100644
+--- a/packages/phrases-experience/src/locales/fr/account-center.ts
++++ b/packages/phrases-experience/src/locales/fr/account-center.ts
+@@ -309,11 +309,7 @@ const account_center = {
+     revoke_all: 'Révoquer tous les accès',
+     revoke_all_title: 'Révoquer tous les accès ?',
+     revoke_all_description:
+-      '{{app}} perdra l’accès à votre compte sur tous les appareils et toutes les autorisations d’organisation de cette application seront supprimées. Votre session restera ouverte. Pour rétablir l’accès, vous devrez à nouveau autoriser l’application.',
+-    revoke_personal_description:
+-      '{{app}} perdra l’accès à votre compte sur tous les appareils. Votre session restera ouverte. Pour rétablir l’accès, vous devrez à nouveau autoriser l’application.',
+-    revoke_organizations_description:
+-      'Toutes les autorisations d’accès aux organisations accordées à {{app}} seront supprimées : {{organizations}}. Pour rétablir l’accès, vous devrez à nouveau autoriser l’application.',
++      'Vous allez révoquer tous les droits d’accès que vous avez accordés à {{app}}. Pour rétablir l’accès, vous devrez à nouveau autoriser l’application.',
+     token_warning: 'Les jetons d’accès déjà émis peuvent rester valides jusqu’à leur expiration.',
+     dynamic_app: 'Application dynamique',
+     client_id: 'ID client : {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/it/account-center.ts b/packages/phrases-experience/src/locales/it/account-center.ts
+index e822a54a75528b3ccaa0297b8c31069500e02b88..ff8e259b88d0ad55933f200a8de3d4355ad14598 100644
+--- a/packages/phrases-experience/src/locales/it/account-center.ts
++++ b/packages/phrases-experience/src/locales/it/account-center.ts
+@@ -305,11 +305,7 @@ const account_center = {
+     revoke_all: 'Revoca tutti gli accessi',
+     revoke_all_title: 'Revocare tutti gli accessi?',
+     revoke_all_description:
+-      '{{app}} perderà l’accesso al tuo account su tutti i dispositivi e tutti i consensi per le organizzazioni verranno rimossi per questa app. La tua sessione resterà attiva. Per ripristinare l’accesso dovrai autorizzare di nuovo l’app.',
+-    revoke_personal_description:
+-      '{{app}} perderà l’accesso al tuo account su tutti i dispositivi. La tua sessione resterà attiva. Per ripristinare l’accesso dovrai autorizzare di nuovo l’app.',
+-    revoke_organizations_description:
+-      'Verranno rimossi tutti i consensi che hai concesso a {{app}} per accedere alle organizzazioni: {{organizations}}. Per ripristinare l’accesso dovrai autorizzare di nuovo l’app.',
++      'Verranno revocate tutte le autorizzazioni di accesso che hai concesso a {{app}}. Per ripristinare l’accesso dovrai autorizzare di nuovo l’app.',
+     token_warning: 'I token di accesso già emessi potrebbero restare validi fino alla scadenza.',
+     dynamic_app: 'App dinamica',
+     client_id: 'ID client: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/ja/account-center.ts b/packages/phrases-experience/src/locales/ja/account-center.ts
+index 5d1bc4f481154123a75cb3daf4bbba43e7ca94a4..5dff3d72c4dfde0f40ce329e30bf1dd68e8df7df 100644
+--- a/packages/phrases-experience/src/locales/ja/account-center.ts
++++ b/packages/phrases-experience/src/locales/ja/account-center.ts
+@@ -297,11 +297,7 @@ const account_center = {
+     revoke_all: 'すべてのアクセスを取り消す',
+     revoke_all_title: 'すべてのアクセスを取り消しますか？',
+     revoke_all_description:
+-      'すべてのデバイスで {{app}} のアカウントへのアクセスを取り消します。このアプリに許可したすべての組織へのアクセスも取り消します。サインインしたままになります。アクセスを復元するには、アプリを再度認可する必要があります。',
+-    revoke_personal_description:
+-      'すべてのデバイスで {{app}} のアカウントへのアクセスを取り消します。サインインしたままになります。アクセスを復元するには、アプリを再度認可する必要があります。',
+-    revoke_organizations_description:
+-      '{{app}} に許可した次のすべての組織へのアクセスを取り消します：{{organizations}}。アクセスを復元するには、アプリを再度認可する必要があります。',
++      '{{app}} に付与したすべてのアクセス権を取り消します。アクセスを復元するには、アプリを再度認可する必要があります。',
+     token_warning: '発行済みのアクセストークンは、有効期限まで使用できる場合があります。',
+     dynamic_app: 'ダイナミックアプリ',
+     client_id: 'クライアント ID: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/ko/account-center.ts b/packages/phrases-experience/src/locales/ko/account-center.ts
+index c581ad9452bb3de80aa9bc2710da12aa701f8242..1374e50a6e10702003d32977d96f993927d6f291 100644
+--- a/packages/phrases-experience/src/locales/ko/account-center.ts
++++ b/packages/phrases-experience/src/locales/ko/account-center.ts
+@@ -292,11 +292,7 @@ const account_center = {
+     revoke_all: '모든 접근 권한 취소',
+     revoke_all_title: '모든 접근 권한을 취소할까요?',
+     revoke_all_description:
+-      '모든 기기에서 내 계정에 대한 {{app}}의 접근 권한을 취소합니다. 이 앱에 부여한 모든 조직 접근 권한도 삭제합니다. 로그인 상태는 유지됩니다. 접근 권한을 복원하려면 앱을 다시 승인해야 합니다.',
+-    revoke_personal_description:
+-      '모든 기기에서 내 계정에 대한 {{app}}의 접근 권한을 취소합니다. 로그인 상태는 유지됩니다. 접근 권한을 복원하려면 앱을 다시 승인해야 합니다.',
+-    revoke_organizations_description:
+-      '{{app}}에 부여한 모든 조직 접근 권한을 삭제합니다: {{organizations}}. 접근 권한을 복원하려면 앱을 다시 승인해야 합니다.',
++      '{{app}}에 부여한 모든 접근 권한을 취소합니다. 접근 권한을 복원하려면 앱을 다시 승인해야 합니다.',
+     token_warning: '이미 발급된 액세스 토큰은 만료될 때까지 유효할 수 있습니다.',
+     dynamic_app: '다이나믹 앱',
+     client_id: '클라이언트 ID: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/pl-pl/account-center.ts b/packages/phrases-experience/src/locales/pl-pl/account-center.ts
+index 722fd8a5009fee5e78cf10a3b356f1e814e26bb6..58b70b238280c7f8d99a7448c730d7df7d41bbf2 100644
+--- a/packages/phrases-experience/src/locales/pl-pl/account-center.ts
++++ b/packages/phrases-experience/src/locales/pl-pl/account-center.ts
+@@ -302,11 +302,7 @@ const account_center = {
+     revoke_all: 'Cofnij cały dostęp',
+     revoke_all_title: 'Cofnąć cały dostęp?',
+     revoke_all_description:
+-      'Aplikacja {{app}} straci dostęp do Twojego konta na wszystkich urządzeniach oraz wszystkie zgody na dostęp do organizacji. Twoja sesja pozostanie aktywna. Aby przywrócić dostęp, musisz ponownie autoryzować aplikację.',
+-    revoke_personal_description:
+-      'Aplikacja {{app}} straci dostęp do Twojego konta na wszystkich urządzeniach. Twoja sesja pozostanie aktywna. Aby przywrócić dostęp, musisz ponownie autoryzować aplikację.',
+-    revoke_organizations_description:
+-      'Usuniesz wszystkie zgody na dostęp aplikacji {{app}} do organizacji: {{organizations}}. Aby przywrócić dostęp, musisz ponownie autoryzować aplikację.',
++      'Cofniesz wszystkie uprawnienia przyznane aplikacji {{app}}. Aby przywrócić dostęp, musisz ponownie autoryzować aplikację.',
+     token_warning: 'Wydane tokeny dostępu mogą pozostać ważne do czasu wygaśnięcia.',
+     dynamic_app: 'Aplikacja dynamiczna',
+     client_id: 'ID klienta: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/pt-br/account-center.ts b/packages/phrases-experience/src/locales/pt-br/account-center.ts
+index b214897b311bf0bac67111d2e66c24ebdde3c5ce..7ca98859e4c7cedf66e13c29afbb4f1c1624c6ec 100644
+--- a/packages/phrases-experience/src/locales/pt-br/account-center.ts
++++ b/packages/phrases-experience/src/locales/pt-br/account-center.ts
+@@ -304,11 +304,7 @@ const account_center = {
+     revoke_all: 'Revogar todo o acesso',
+     revoke_all_title: 'Revogar todo o acesso?',
+     revoke_all_description:
+-      'O acesso de {{app}} à sua conta será revogado em todos os dispositivos e todos os consentimentos de organizações para este aplicativo serão removidos. Sua sessão continuará ativa. Para restaurar o acesso, você precisará autorizar o aplicativo novamente.',
+-    revoke_personal_description:
+-      'O acesso de {{app}} à sua conta será revogado em todos os dispositivos. Sua sessão continuará ativa. Para restaurar o acesso, você precisará autorizar o aplicativo novamente.',
+-    revoke_organizations_description:
+-      'Todos os consentimentos que você concedeu a {{app}} para acessar organizações serão removidos: {{organizations}}. Para restaurar o acesso, você precisará autorizar o aplicativo novamente.',
++      'Todas as permissões de acesso que você concedeu a {{app}} serão revogadas. Para restaurar o acesso, você precisará autorizar o aplicativo novamente.',
+     token_warning: 'Os tokens de acesso já emitidos podem continuar válidos até expirarem.',
+     dynamic_app: 'Aplicativo dinâmico',
+     client_id: 'ID do cliente: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/pt-pt/account-center.ts b/packages/phrases-experience/src/locales/pt-pt/account-center.ts
+index b1f282d8d4b301a841d74df58c9b750f4abf7ad3..f5ffc837f2d4b0167492c43aa9f4e622ed453472 100644
+--- a/packages/phrases-experience/src/locales/pt-pt/account-center.ts
++++ b/packages/phrases-experience/src/locales/pt-pt/account-center.ts
+@@ -303,11 +303,7 @@ const account_center = {
+     revoke_all: 'Revogar todo o acesso',
+     revoke_all_title: 'Revogar todo o acesso?',
+     revoke_all_description:
+-      'O acesso de {{app}} à sua conta será revogado em todos os dispositivos e serão removidos todos os consentimentos de organizações para esta aplicação. A sua sessão continuará ativa. Para restaurar o acesso, terá de autorizar novamente a aplicação.',
+-    revoke_personal_description:
+-      'O acesso de {{app}} à sua conta será revogado em todos os dispositivos. A sua sessão continuará ativa. Para restaurar o acesso, terá de autorizar novamente a aplicação.',
+-    revoke_organizations_description:
+-      'Serão removidos todos os consentimentos que concedeu a {{app}} para aceder a organizações: {{organizations}}. Para restaurar o acesso, terá de autorizar novamente a aplicação.',
++      'Serão revogadas todas as permissões de acesso que concedeu a {{app}}. Para restaurar o acesso, terá de autorizar novamente a aplicação.',
+     token_warning: 'Os tokens de acesso já emitidos podem manter-se válidos até expirarem.',
+     dynamic_app: 'Aplicação dinâmica',
+     client_id: 'ID de cliente: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/ru/account-center.ts b/packages/phrases-experience/src/locales/ru/account-center.ts
+index a3589497b2c6a93e728cdb390b13bcd35ba28ab7..cc109e2870fcd16df6334e2369059929d5e56e76 100644
+--- a/packages/phrases-experience/src/locales/ru/account-center.ts
++++ b/packages/phrases-experience/src/locales/ru/account-center.ts
+@@ -299,11 +299,7 @@ const account_center = {
+     revoke_all: 'Отозвать весь доступ',
+     revoke_all_title: 'Отозвать весь доступ?',
+     revoke_all_description:
+-      'Приложение {{app}} потеряет доступ к вашему аккаунту на всех устройствах и все разрешения на доступ к организациям. Вы останетесь в системе. Чтобы восстановить доступ, потребуется повторно авторизовать приложение.',
+-    revoke_personal_description:
+-      'Приложение {{app}} потеряет доступ к вашему аккаунту на всех устройствах. Вы останетесь в системе. Чтобы восстановить доступ, потребуется повторно авторизовать приложение.',
+-    revoke_organizations_description:
+-      'Будут удалены все выданные вами разрешения на доступ приложения {{app}} к организациям: {{organizations}}. Чтобы восстановить доступ, потребуется повторно авторизовать приложение.',
++      'Вы отзовёте все права доступа, которые предоставили приложению {{app}}. Чтобы восстановить доступ, потребуется повторно авторизовать приложение.',
+     token_warning:
+       'Ранее выданные токены доступа могут оставаться действительными до истечения срока действия.',
+     dynamic_app: 'Динамическое приложение',
+diff --git a/packages/phrases-experience/src/locales/th/account-center.ts b/packages/phrases-experience/src/locales/th/account-center.ts
+index c620cfc78c3351e327e372a25b7e62819483b47e..e724af33eedac166e19b7c66660cf566ae33e27f 100644
+--- a/packages/phrases-experience/src/locales/th/account-center.ts
++++ b/packages/phrases-experience/src/locales/th/account-center.ts
+@@ -290,11 +290,7 @@ const account_center = {
+     revoke_all: 'เพิกถอนการเข้าถึงทั้งหมด',
+     revoke_all_title: 'เพิกถอนการเข้าถึงทั้งหมดหรือไม่',
+     revoke_all_description:
+-      'ระบบจะเพิกถอนสิทธิ์ของ {{app}} ในการเข้าถึงบัญชีของคุณบนอุปกรณ์ทุกเครื่องและลบความยินยอมในการเข้าถึงองค์กรทั้งหมดของแอปนี้ คุณจะยังคงอยู่ในระบบ คุณต้องอนุญาตแอปอีกครั้งเพื่อคืนสิทธิ์การเข้าถึง',
+-    revoke_personal_description:
+-      'ระบบจะเพิกถอนสิทธิ์ของ {{app}} ในการเข้าถึงบัญชีของคุณบนอุปกรณ์ทุกเครื่อง คุณจะยังคงอยู่ในระบบ คุณต้องอนุญาตแอปอีกครั้งเพื่อคืนสิทธิ์การเข้าถึง',
+-    revoke_organizations_description:
+-      'ระบบจะลบความยินยอมทั้งหมดที่คุณให้ {{app}} เข้าถึงองค์กรต่อไปนี้: {{organizations}} คุณต้องอนุญาตแอปอีกครั้งเพื่อคืนสิทธิ์การเข้าถึง',
++      'ระบบจะเพิกถอนสิทธิ์การเข้าถึงทั้งหมดที่คุณมอบให้ {{app}} คุณต้องอนุญาตแอปอีกครั้งเพื่อคืนสิทธิ์การเข้าถึง',
+     token_warning: 'โทเค็นการเข้าถึงที่ออกไปแล้วอาจยังใช้ได้จนกว่าจะหมดอายุ',
+     dynamic_app: 'แอปแบบไดนามิก',
+     client_id: 'Client ID: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/tr-tr/account-center.ts b/packages/phrases-experience/src/locales/tr-tr/account-center.ts
+index d7f8a5e1629c6d2a732af6b7a0e1488feda77638..ed1326a3024a0ea07c7936baffab7cb6074aa68d 100644
+--- a/packages/phrases-experience/src/locales/tr-tr/account-center.ts
++++ b/packages/phrases-experience/src/locales/tr-tr/account-center.ts
+@@ -302,11 +302,7 @@ const account_center = {
+     revoke_all: 'Tüm erişimi iptal et',
+     revoke_all_title: 'Tüm erişim iptal edilsin mi?',
+     revoke_all_description:
+-      '{{app}} uygulamasının hesabınıza erişimi tüm cihazlarda iptal edilir ve bu uygulamanın tüm kuruluş izinleri kaldırılır. Oturumunuz açık kalır. Erişimi geri yüklemek için uygulamaya yeniden izin vermeniz gerekir.',
+-    revoke_personal_description:
+-      '{{app}} uygulamasının hesabınıza erişimi tüm cihazlarda iptal edilir. Oturumunuz açık kalır. Erişimi geri yüklemek için uygulamaya yeniden izin vermeniz gerekir.',
+-    revoke_organizations_description:
+-      '{{app}} için verdiğiniz tüm kuruluş erişim izinleri kaldırılır: {{organizations}}. Erişimi geri yüklemek için uygulamaya yeniden izin vermeniz gerekir.',
++      '{{app}} uygulamasına verdiğiniz tüm erişim izinleri iptal edilir. Erişimi geri yüklemek için uygulamaya yeniden izin vermeniz gerekir.',
+     token_warning: 'Daha önce verilen erişim belirteçleri süreleri dolana kadar geçerli kalabilir.',
+     dynamic_app: 'Dinamik uygulama',
+     client_id: 'Müşteri kimliği: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/uk-ua/account-center.ts b/packages/phrases-experience/src/locales/uk-ua/account-center.ts
+index aaa80f21a53b8975fcfeab0839af532dbdeaf23d..20b1c691b836f9c6f7602dff584897841c00be26 100644
+--- a/packages/phrases-experience/src/locales/uk-ua/account-center.ts
++++ b/packages/phrases-experience/src/locales/uk-ua/account-center.ts
+@@ -301,11 +301,7 @@ const account_center = {
+     revoke_all: 'Відкликати весь доступ',
+     revoke_all_title: 'Відкликати весь доступ?',
+     revoke_all_description:
+-      'Застосунок {{app}} втратить доступ до вашого облікового запису на всіх пристроях і всі дозволи на доступ до організацій. Ваш сеанс залишиться активним. Щоб відновити доступ, потрібно повторно авторизувати застосунок.',
+-    revoke_personal_description:
+-      'Застосунок {{app}} втратить доступ до вашого облікового запису на всіх пристроях. Ваш сеанс залишиться активним. Щоб відновити доступ, потрібно повторно авторизувати застосунок.',
+-    revoke_organizations_description:
+-      'Буде видалено всі надані вами дозволи на доступ застосунку {{app}} до організацій: {{organizations}}. Щоб відновити доступ, потрібно повторно авторизувати застосунок.',
++      'Ви відкличете всі права доступу, які надали застосунку {{app}}. Щоб відновити доступ, потрібно повторно авторизувати застосунок.',
+     token_warning:
+       'Раніше видані токени доступу можуть залишатися дійсними до закінчення терміну дії.',
+     dynamic_app: 'Динамічний додаток',
+diff --git a/packages/phrases-experience/src/locales/zh-cn/account-center.ts b/packages/phrases-experience/src/locales/zh-cn/account-center.ts
+index 252993f0246f7a3ac757015c17318b28bf041cfb..89a070a13ce33fef7a0db674b1b2cfc4187d7f14 100644
+--- a/packages/phrases-experience/src/locales/zh-cn/account-center.ts
++++ b/packages/phrases-experience/src/locales/zh-cn/account-center.ts
+@@ -279,12 +279,7 @@ const account_center = {
+       '将撤销 {{app}} 在所有设备上访问 {{organization}} 的权限。你的组织成员身份、个人授权和其他组织的授权不变。',
+     revoke_all: '撤销全部授权',
+     revoke_all_title: '撤销全部授权？',
+-    revoke_all_description:
+-      '将撤销 {{app}} 在所有设备上访问你账户的权限，并清除该应用的全部组织授权。你将保持登录状态。如需恢复访问，你需要重新授权。',
+-    revoke_personal_description:
+-      '将撤销 {{app}} 在所有设备上访问你账户的权限。你将保持登录状态。如需恢复访问，你需要重新授权。',
+-    revoke_organizations_description:
+-      '将清除你授予 {{app}} 的全部组织访问权限：{{organizations}}。如需恢复访问，你需要重新授权。',
++    revoke_all_description: '将撤销你授予 {{app}} 的全部访问权限。如需恢复访问，你需要重新授权。',
+     token_warning: '此前已签发的访问令牌可能在过期前仍然有效。',
+     dynamic_app: '动态应用',
+     client_id: '客户端 ID: {{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/zh-hk/account-center.ts b/packages/phrases-experience/src/locales/zh-hk/account-center.ts
+index 635aab73f437d831f45ace64867c84cb296bd313..376bb68d9e6dd653186723006ee17d16b770a8db 100644
+--- a/packages/phrases-experience/src/locales/zh-hk/account-center.ts
++++ b/packages/phrases-experience/src/locales/zh-hk/account-center.ts
+@@ -280,11 +280,7 @@ const account_center = {
+     revoke_all: '撤銷全部授權',
+     revoke_all_title: '撤銷全部授權？',
+     revoke_all_description:
+-      '將撤銷 {{app}} 在所有裝置上存取你帳戶的權限，並清除這個應用程式的所有組織授權。你將保持登入狀態。如需恢復存取權限，你必須重新授權。',
+-    revoke_personal_description:
+-      '將撤銷 {{app}} 在所有裝置上存取你帳戶的權限。你將保持登入狀態。如需恢復存取權限，你必須重新授權。',
+-    revoke_organizations_description:
+-      '將清除你授予 {{app}} 的所有組織存取權限：{{organizations}}。如需恢復存取權限，你必須重新授權。',
++      '將撤銷你授予 {{app}} 的所有存取權限。如需恢復存取權限，你必須重新授權。',
+     token_warning: '先前核發的存取權杖在到期前可能仍然有效。',
+     dynamic_app: '動態應用',
+     client_id: '客戶端 ID：{{clientId}}',
+diff --git a/packages/phrases-experience/src/locales/zh-tw/account-center.ts b/packages/phrases-experience/src/locales/zh-tw/account-center.ts
+index 6b347dc8ca6474d92d96e80d01664d9255c8118a..28807bd2971e7aa2cda5daf4ee32d80e2cccb1ac 100644
+--- a/packages/phrases-experience/src/locales/zh-tw/account-center.ts
++++ b/packages/phrases-experience/src/locales/zh-tw/account-center.ts
+@@ -1,4 +1,3 @@
+-/* eslint-disable max-lines -- Locale catalog mirrors the complete Account Center phrase schema. */
+ const account_center = {
+   home: {
+     title: '找不到頁面',
+@@ -284,11 +283,7 @@ const account_center = {
+     revoke_all: '撤銷全部授權',
+     revoke_all_title: '撤銷全部授權？',
+     revoke_all_description:
+-      '將撤銷 {{app}} 在所有裝置上存取你帳戶的權限，並清除這個應用程式的所有組織授權。你將保持登入狀態。如需恢復存取權限，你必須重新授權。',
+-    revoke_personal_description:
+-      '將撤銷 {{app}} 在所有裝置上存取你帳戶的權限。你將保持登入狀態。如需恢復存取權限，你必須重新授權。',
+-    revoke_organizations_description:
+-      '將清除你授予 {{app}} 的所有組織存取權限：{{organizations}}。如需恢復存取權限，你必須重新授權。',
++      '將撤銷你授予 {{app}} 的所有存取權限。如需恢復存取權限，你必須重新授權。',
+     token_warning: '先前核發的存取權杖在到期前可能仍然有效。',
+     dynamic_app: '動態應用',
+     client_id: '客戶端 ID：{{clientId}}',
+@@ -301,4 +296,3 @@ const account_center = {
+ };
+ 
+ export default Object.freeze(account_center);
+-/* eslint-enable max-lines */

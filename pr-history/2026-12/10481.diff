@@ -1,0 +1,270 @@
+diff --git a/.changeset/independent-token-requests.md b/.changeset/independent-token-requests.md
+new file mode 100644
+index 000000000000..bc7e93c7255c
+--- /dev/null
++++ b/.changeset/independent-token-requests.md
+@@ -0,0 +1,7 @@
++---
++"@logto/api": minor
++---
++
++allow disabling token request deduplication in `createManagementApi`
++
++Set `deduplicateTokenRequests: false` when callers need to cancel token requests independently. Concurrent cache misses then start separate token requests. The client still reuses valid cached tokens.
+diff --git a/packages/api/README.md b/packages/api/README.md
+index 97e2d4f20f99..23135b2d4f85 100644
+--- a/packages/api/README.md
++++ b/packages/api/README.md
+@@ -89,6 +89,35 @@ with `tokenRequestTimeout`, and the first one to abort cancels the token request
+ `signal` is similarly composed with `requestTimeout` for the Management API request. Timeouts and
+ custom cancellation reject the API call instead of returning a response object.
+ 
++#### Concurrent token requests
++
++By default, concurrent calls share one token request when the cache is empty or the token is
++about to expire. If your runtime ties network I/O to the incoming request, cancelling that
++request can interrupt the token fetch for every caller waiting on it.
++
++Set `deduplicateTokenRequests` to `false` to let each caller fetch a token independently on a
++cache miss.
++
++```ts
++const { apiClient } = createManagementApi({
++  tenantId: 'your-tenant-id',
++  clientId: 'your-client-id',
++  clientSecret: 'your-client-secret',
++  deduplicateTokenRequests: false,
++});
++```
++
++The SDK calls `getTokenRequestSignal` once per fetch if provided. The first successful fetch
++fills the cache, and subsequent calls reuse the token until it needs refreshing.
++
++#### Cloudflare Workers
++
++If you share a client across Worker invocations, set `deduplicateTokenRequests: false` so each
++invocation can fetch its own token on a cache miss.
++
++The SDK uses `redirect: "error"` for token requests regardless of the deduplication setting.
++For compatibility dates before `2026-12-22`, enable the [`fetch_redirect_error` flag](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#reject-redirects-in-fetch).
++
+ #### Token refresh
+ 
+ After a Management API request returns `401`, the next request fetches a new token. If the replacement
+diff --git a/packages/api/src/client-credentials.resilience.test.ts b/packages/api/src/client-credentials.resilience.test.ts
+index d63e4f69cecd..53bd8e51ba70 100644
+--- a/packages/api/src/client-credentials.resilience.test.ts
++++ b/packages/api/src/client-credentials.resilience.test.ts
+@@ -43,6 +43,66 @@ describe('ClientCredentials token lifecycle', () => {
+       expect(vi.getTimerCount()).toBe(0);
+     });
+ 
++    it.each([
++      { scenario: 'on a cold cache', refresh: false, expectedFetches: 2 },
++      { scenario: 'within the expiry leeway', refresh: true, expectedFetches: 3 },
++    ])(
++      'should cache the first successful independent fetch $scenario',
++      async ({ refresh, expectedFetches }) => {
++        const credentials = new ClientCredentials({
++          ...defaultOptions,
++          deduplicateTokenRequests: false,
++        });
++
++        if (refresh) {
++          mockFetch.mockResolvedValueOnce(
++            Response.json({ access_token: 'old-token', expires_in: 120 })
++          );
++          await expect(credentials.getAccessToken()).resolves.toHaveProperty('value', 'old-token');
++          vi.advanceTimersByTime(60_000);
++        }
++
++        // eslint-disable-next-line no-use-extend-native/no-use-extend-native -- Promise.withResolvers is standard since ES2024 and lets the test control response order.
++        const slowResponse = Promise.withResolvers<Response>();
++        mockFetch
++          .mockReturnValueOnce(slowResponse.promise)
++          .mockResolvedValueOnce(Response.json({ access_token: 'fast-token', expires_in: 3600 }));
++
++        const slow = credentials.getAccessToken();
++        const fast = credentials.getAccessToken();
++        expect(mockFetch).toHaveBeenCalledTimes(expectedFetches);
++        await expect(fast).resolves.toHaveProperty('value', 'fast-token');
++
++        slowResponse.resolve(Response.json({ access_token: 'slow-token', expires_in: 3600 }));
++        await expect(slow).resolves.toHaveProperty('value', 'slow-token');
++        await expect(credentials.getAccessToken()).resolves.toHaveProperty('value', 'fast-token');
++        expect(mockFetch).toHaveBeenCalledTimes(expectedFetches);
++        expect(vi.getTimerCount()).toBe(0);
++      }
++    );
++
++    it('should not cache an independent refresh started before invalidation', async () => {
++      mockFetch
++        .mockResolvedValueOnce(Response.json({ access_token: 'old-token', expires_in: 120 }))
++        .mockResolvedValueOnce(Response.json({ access_token: 'late-token', expires_in: 3600 }))
++        .mockResolvedValueOnce(Response.json({ access_token: 'fresh-token', expires_in: 3600 }));
++      const credentials = new ClientCredentials({
++        ...defaultOptions,
++        deduplicateTokenRequests: false,
++      });
++
++      await credentials.getAccessToken();
++      vi.advanceTimersByTime(60_000); // Enter the expiry leeway.
++      const refresh = credentials.getAccessToken();
++      credentials.invalidateAccessToken('old-token');
++
++      await expect(refresh).resolves.toHaveProperty('value', 'late-token');
++      await expect(credentials.getAccessToken()).resolves.toHaveProperty('value', 'fresh-token');
++      credentials.invalidateAccessToken('fresh-token');
++      await expect(credentials.getAccessToken()).resolves.toHaveProperty('value', 'fresh-token');
++      expect(mockFetch).toHaveBeenCalledTimes(3);
++    });
++
+     it('should not create a timeout timer when the timeout is disabled', async () => {
+       mockFetch.mockResolvedValueOnce({
+         ok: true,
+diff --git a/packages/api/src/client-credentials.ts b/packages/api/src/client-credentials.ts
+index c81d4b4b869f..cef15e6f9a79 100644
+--- a/packages/api/src/client-credentials.ts
++++ b/packages/api/src/client-credentials.ts
+@@ -38,6 +38,12 @@ export type ClientCredentialsOptions = {
+    * @default 60
+    */
+   accessTokenExpiryLeeway?: Seconds;
++  /**
++   * Share an in-flight token request across concurrent cache misses. Set to `false` when
++   * callers need to cancel token requests independently. Valid cached tokens are still reused.
++   * @default true
++   */
++  deduplicateTokenRequests?: boolean;
+   /**
+    * The maximum time in seconds allowed for fetching an access token.
+    * Non-positive and infinite values disable the timeout. `NaN` uses the default value.
+@@ -82,6 +88,8 @@ export class ClientCredentials {
+ 
+   private accessTokenPromise?: Promise<AccessToken>;
+ 
++  private tokenCacheVersion = Symbol('tokenCacheVersion');
++
+   private awaitingValidationAfterRefresh = false;
+ 
+   private readonly expectedScopes?: readonly string[];
+@@ -107,7 +115,7 @@ export class ClientCredentials {
+ 
+   /**
+    * Retrieves the access token, refreshing it if necessary.
+-   * Concurrent calls share the same token request.
++   * Concurrent calls share the same token request by default.
+    * @returns The access token and its metadata.
+    */
+   async getAccessToken(): Promise<AccessToken> {
+@@ -126,6 +134,19 @@ export class ClientCredentials {
+       this.awaitingValidationAfterRefresh = false;
+     }
+ 
++    if (this.options.deduplicateTokenRequests === false) {
++      const version = this.tokenCacheVersion;
++      const token = await this.fetchAccessToken();
++
++      // Only the first successful fetch may fill the cache, and only if it wasn't invalidated.
++      if (version === this.tokenCacheVersion) {
++        this.accessToken = token;
++        this.tokenCacheVersion = Symbol('tokenCacheVersion');
++      }
++
++      return token;
++    }
++
+     if (this.accessTokenPromise) {
+       return this.accessTokenPromise;
+     }
+@@ -146,6 +167,7 @@ export class ClientCredentials {
+   invalidateAccessToken(token: string): void {
+     if (this.accessToken?.value === token && !this.awaitingValidationAfterRefresh) {
+       this.accessToken = undefined;
++      this.tokenCacheVersion = Symbol('tokenCacheVersion');
+       this.awaitingValidationAfterRefresh = true;
+     }
+   }
+diff --git a/packages/api/src/management.integration.test.ts b/packages/api/src/management.integration.test.ts
+index 04a641deec76..7c7f2481ac92 100644
+--- a/packages/api/src/management.integration.test.ts
++++ b/packages/api/src/management.integration.test.ts
+@@ -19,6 +19,45 @@ describe('Management API token recovery', () => {
+     vi.unstubAllGlobals();
+   });
+ 
++  it('should isolate token cancellation and reuse the successful token with deduplication disabled', async () => {
++    const controller = new AbortController();
++    const getTokenRequestSignal = vi
++      .fn<() => AbortSignal>()
++      .mockReturnValueOnce(new AbortController().signal)
++      .mockReturnValueOnce(controller.signal);
++    const mockFetch = vi
++      .fn<typeof fetch>()
++      .mockResolvedValueOnce(
++        jsonResponse({ access_token: 'token', expires_in: 3600, scope: 'all' })
++      )
++      .mockResolvedValueOnce(
++        jsonResponse({ access_token: 'cancelled-token', expires_in: 3600, scope: 'all' })
++      )
++      .mockResolvedValueOnce(jsonResponse([]))
++      .mockResolvedValueOnce(jsonResponse([]));
++    vi.stubGlobal('fetch', mockFetch);
++    const { apiClient } = createManagementApi({
++      tenantId: 'test-tenant',
++      clientId: 'test-client-id',
++      clientSecret: 'test-client-secret',
++      deduplicateTokenRequests: false,
++      getTokenRequestSignal,
++    });
++
++    const first = apiClient.get('/api/users' as never);
++    const second = apiClient.get('/api/users' as never);
++    expect(mockFetch).toHaveBeenCalledTimes(2);
++    const abortError = new DOMException('Request cancelled', 'AbortError');
++    controller.abort(abortError);
++
++    await expect(second).rejects.toMatchObject({ cause: abortError });
++    await expect(first).resolves.toHaveProperty('response.status', 200);
++    const cached = await apiClient.get('/api/users' as never);
++    expect(cached.response.status).toBe(200);
++    expect(getTokenRequestSignal).toHaveBeenCalledTimes(2);
++    expect(mockFetch).toHaveBeenCalledTimes(4);
++  });
++
+   it('should use a fresh token on the request after a 401', async () => {
+     const mockFetch = vi
+       .fn<typeof fetch>()
+diff --git a/packages/api/src/management.ts b/packages/api/src/management.ts
+index 0aed8d3e3783..64a4dcf34e74 100644
+--- a/packages/api/src/management.ts
++++ b/packages/api/src/management.ts
+@@ -47,6 +47,12 @@ export type CreateManagementApiOptions = {
+    * Use `readonlyManagementApiScopes` for read-only access to the whole tenant.
+    */
+   scopes?: readonly string[];
++  /**
++   * Share an in-flight token request across concurrent cache misses. Set to `false` when
++   * callers need to cancel token requests independently. Valid cached tokens are still reused.
++   * @default true
++   */
++  deduplicateTokenRequests?: boolean;
+   /**
+    * The maximum time in seconds allowed for fetching an access token.
+    * Non-positive and infinite values disable the timeout. `NaN` uses the default value.
+@@ -336,6 +342,7 @@ export function createManagementApi(
+     clientId,
+     clientSecret,
+     scopes,
++    deduplicateTokenRequests,
+     tokenRequestTimeout,
+     getTokenRequestSignal,
+     requestTimeout,
+@@ -350,6 +357,7 @@ export function createManagementApi(
+       scope: explicitScopes ? explicitScopes.join(' ') : allScope,
+     },
+     ...(explicitScopes && { expectedScopes: explicitScopes }),
++    deduplicateTokenRequests,
+     tokenRequestTimeout,
+     getTokenRequestSignal,
+   });

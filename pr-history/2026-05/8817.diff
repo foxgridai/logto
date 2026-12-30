@@ -1,0 +1,193 @@
+diff --git a/.gitignore b/.gitignore
+index 271ab0dee931ee7e049fe0001a50c09ba7f35dfb..8697757d97a0abb3d59ecd437a1c6009dd7e35e3 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -38,6 +38,7 @@ dump.rdb
+ 
+ # Claude local files
+ .claude/
++docs/superpowers/
+ 
+ # connectors
+ /packages/core/connectors
+diff --git a/packages/core/src/queries/organization/user-relations.ts b/packages/core/src/queries/organization/user-relations.ts
+index 75bfe7d4aef55753f1a6eb9c02dcb92dd570a6c3..fc30ab8778daf37d8ac7c5a81418d80bbeef6a7b 100644
+--- a/packages/core/src/queries/organization/user-relations.ts
++++ b/packages/core/src/queries/organization/user-relations.ts
+@@ -25,6 +25,29 @@ export class UserRelationQueries extends TwoRelationsQueries<typeof Organization
+     super(pool, OrganizationUserRelations.table, Organizations, Users);
+   }
+ 
++  /**
++   * Given a candidate set of user IDs, return the subset that already have a
++   * row in `organization_user_relations` for the organization.
++   *
++   * Bounded by `userIds.length` (always the request body). Uses the
++   * `(organization_id, user_id)` primary-key index.
++   */
++  async getExistingUserIds(organizationId: string, userIds: string[]): Promise<string[]> {
++    if (userIds.length === 0) {
++      return [];
++    }
++
++    const { fields } = convertToIdentifiers(OrganizationUserRelations, true);
++    const rows = await this.pool.any<{ userId: string }>(sql`
++      select ${fields.userId}
++      from ${this.table}
++      where ${fields.organizationId} = ${organizationId}
++        and ${fields.userId} = any(${sql.array(userIds, 'varchar')})
++    `);
++
++    return rows.map((row) => row.userId);
++  }
++
+   async isMember(organizationId: string, email: string): Promise<boolean> {
+     const users = convertToIdentifiers(Users, true);
+     const relations = convertToIdentifiers(OrganizationUserRelations, true);
+diff --git a/packages/core/src/routes/organization/user/index.ts b/packages/core/src/routes/organization/user/index.ts
+index 058ec5af2985bc49d9dcc543fd7a7f190b7d9aa0..601a2fe5884758988ed74c05d3c3a9178a2cfc7b 100644
+--- a/packages/core/src/routes/organization/user/index.ts
++++ b/packages/core/src/routes/organization/user/index.ts
+@@ -60,20 +60,33 @@ export default function userRoutes(
+     async (ctx, next) => {
+       const {
+         params: { id },
+-        body: { userIds },
++        body: { userIds: rawUserIds },
+       } = ctx.guard;
+ 
+-      // Check quota limit before adding users
+-      await quota.guardTenantUsageByKey('usersPerOrganizationLimit', {
+-        entityId: id,
+-        consumeUsageCount: userIds.length,
+-      });
++      // Dedup the request body and filter against current members so the quota check
++      // consumes against the truly-new additions. Without this, duplicates in the body
++      // or re-adds of existing members would over-count (`insert` uses ON CONFLICT
++      // DO NOTHING, so they do not produce extra rows).
++      const userIds = [...new Set(rawUserIds)];
++      const existingUserIds = new Set(
++        await organizations.relations.users.getExistingUserIds(id, userIds)
++      );
++      const newUserIds = userIds.filter((userId) => !existingUserIds.has(userId));
++
++      if (newUserIds.length > 0) {
++        await quota.guardTenantUsageByKey('usersPerOrganizationLimit', {
++          entityId: id,
++          consumeUsageCount: newUserIds.length,
++        });
++      }
+ 
+       await organizations.relations.users.insert(
+         ...userIds.map((userId) => ({ organizationId: id, userId }))
+       );
+ 
+-      ctx.body = { userIds };
++      // Echo the raw request body in the response to preserve master's response shape.
++      // The dedup/filter above is purely an internal correctness fix for the quota math.
++      ctx.body = { userIds: rawUserIds };
+       ctx.status = 201;
+ 
+       // Trigger hook event
+@@ -96,11 +109,16 @@ export default function userRoutes(
+     async (ctx, next) => {
+       const {
+         params: { id },
+-        body: { userIds },
++        body: { userIds: rawUserIds },
+       } = ctx.guard;
+ 
+-      // For replace operation, calculate the delta (new count - current count)
+-      // Only check quota if we're adding more users than currently exist
++      // Dedup the request body before computing the quota delta and before passing to
++      // `replace()`. Duplicates would otherwise inflate the delta and cause
++      // `replace()` to attempt a primary-key collision on the same (org, user) pair.
++      const userIds = [...new Set(rawUserIds)];
++
++      // For replace operation, calculate the delta (new count - current count).
++      // Only check quota if we're adding more users than currently exist.
+       const [currentCount] = await organizations.relations.users.getEntities(Users, {
+         organizationId: id,
+       });
+diff --git a/packages/integration-tests/src/tests/api/organization/organization-user.test.ts b/packages/integration-tests/src/tests/api/organization/organization-user.test.ts
+index 096ded4ca4657678a1b81d794c2476f68a413e15..8c645f4fbb006350ff8d0a9d8779e94a2271a013 100644
+--- a/packages/integration-tests/src/tests/api/organization/organization-user.test.ts
++++ b/packages/integration-tests/src/tests/api/organization/organization-user.test.ts
+@@ -133,5 +133,77 @@ describe('organization user APIs', () => {
+       assert(response instanceof HTTPError);
+       expect(response.response.status).toBe(404);
+     });
++
++    it('should dedup duplicate user IDs in the POST body and only insert one membership', async () => {
++      const organization = await organizationApi.create({ name: 'test' });
++      const user = await userApi.create({ username: generateTestName() });
++
++      // Three copies of the same user ID in the request body should produce a single
++      // membership row, not three quota-consuming inserts. The response echoes the raw
++      // request body unchanged (the dedup is internal-only).
++      const result = await organizationApi.addUsers(organization.id, [user.id, user.id, user.id]);
++      expect(result.userIds).toEqual([user.id, user.id, user.id]);
++
++      const [users, totalCount] = await organizationApi.getUsers(organization.id);
++      expect(totalCount).toBe(1);
++      expect(users.map(({ id }) => id)).toEqual([user.id]);
++    });
++
++    it('should not consume quota for existing members when POST mixes duplicates and new IDs', async () => {
++      const organization = await organizationApi.create({ name: 'test' });
++      const existingUser = await userApi.create({ username: generateTestName() });
++      const newUser = await userApi.create({ username: generateTestName() });
++
++      await organizationApi.addUsers(organization.id, [existingUser.id]);
++
++      // Realistic mis-behaving-client shape: duplicates of the existing member alongside
++      // a genuinely new ID. Only `newUser` should be charged against quota; the rest
++      // collapse to a no-op insert via ON CONFLICT DO NOTHING.
++      const result = await organizationApi.addUsers(organization.id, [
++        existingUser.id,
++        existingUser.id,
++        newUser.id,
++        newUser.id,
++      ]);
++      expect(result.userIds).toEqual([existingUser.id, existingUser.id, newUser.id, newUser.id]);
++
++      const [users, totalCount] = await organizationApi.getUsers(organization.id);
++      expect(totalCount).toBe(2);
++      expect(
++        users
++          .map(({ id }) => id)
++          .slice()
++          .sort()
++      ).toEqual([existingUser.id, newUser.id].slice().sort());
++    });
++
++    it('should accept POST of an already-member user without error', async () => {
++      const organization = await organizationApi.create({ name: 'test' });
++      const user = await userApi.create({ username: generateTestName() });
++
++      // First add succeeds.
++      await organizationApi.addUsers(organization.id, [user.id]);
++      // Re-adding the same user must not throw 403 or surface a quota error: no new
++      // row would be inserted (ON CONFLICT DO NOTHING) so no quota should be consumed.
++      const result = await organizationApi.addUsers(organization.id, [user.id]);
++      expect(result.userIds).toEqual([user.id]);
++
++      const [, totalCount] = await organizationApi.getUsers(organization.id);
++      expect(totalCount).toBe(1);
++    });
++
++    it('should dedup duplicate user IDs in the PUT body without a primary-key collision', async () => {
++      const organization = await organizationApi.create({ name: 'test' });
++      const user = await userApi.create({ username: generateTestName() });
++
++      // PUT with duplicate IDs would otherwise hit a primary-key collision inside
++      // `replace()` and inflate the quota delta. After dedup, replace sees a single
++      // user and the org has exactly one member.
++      await organizationApi.replaceUsers(organization.id, [user.id, user.id, user.id]);
++
++      const [users, totalCount] = await organizationApi.getUsers(organization.id);
++      expect(totalCount).toBe(1);
++      expect(users.map(({ id }) => id)).toEqual([user.id]);
++    });
+   });
+ });

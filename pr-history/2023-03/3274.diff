@@ -1,0 +1,1035 @@
+diff --git a/.changeset-staged/lucky-shrimps-collect.md b/.changeset-staged/lucky-shrimps-collect.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..401626a182d2b4b53abe70acd21ac7d012cf3f60
+--- /dev/null
++++ b/.changeset-staged/lucky-shrimps-collect.md
+@@ -0,0 +1,15 @@
++---
++"@logto/cli": major
++"@logto/cloud": patch
++"@logto/console": patch
++"@logto/core": patch
++"@logto/schemas": patch
++"@logto/shared": patch
++---
++
++**Seed data for cloud**
++
++- cli!: remove `oidc` option for `database seed` command as it's unused
++- cli: add hidden `--cloud` option for `database seed` command to init cloud data
++- cli, cloud: appending Redirect URIs to Admin Console will deduplicate values before update
++- move `UrlSet` and `GlobalValues` to `@logto/shared`
+diff --git a/.scripts/compare-database.js b/.scripts/compare-database.js
+index 63b44ae9896f4c7d249952442781200b6e115395..17962c5c1398bdef13497d1c1cf30426e22845ef 100644
+--- a/.scripts/compare-database.js
++++ b/.scripts/compare-database.js
+@@ -114,6 +114,19 @@ const manifests = [
+ 
+ assert.deepStrictEqual(...manifests);
+ 
++const autoCompare = (a, b) => {
++  if (typeof a !== typeof b) {
++    return (typeof a).localeCompare(typeof b);
++  }
++
++  return String(a).localeCompare(String(b));
++};
++
++const buildSortByKeys = (keys) => (a, b) => {
++  const found = keys.find((key) => a[key] !== b[key]);
++  return found ? autoCompare(a[found], b[found]) : 0;
++};
++
+ const queryDatabaseData = async (database) => {
+   const pool = new pg.Pool({ database, user: 'postgres', password: 'postgres' });
+   const result = await Promise.all(manifests[0].tables
+@@ -122,16 +135,11 @@ const queryDatabaseData = async (database) => {
+ 
+       // check config rows except the value column
+       if (['logto_configs', '_logto_configs', 'systems'].includes(table_name)) {
+-        return [table_name, omitArray(rows, 'value').sort((a, b) => {
+-          if (a.tenant_id === b.tenant_id) {
+-            return a.key.localeCompare(b.key);
+-          }
+-
+-          return a.tenant_id.localeCompare(b.tenant_id);
+-        })];
++        const data = omitArray(rows, 'value');
++        return [table_name, data.sort(buildSortByKeys(Object.keys(data[0] ?? {})))];
+       }
+ 
+-      return [table_name, omitArray(
++      const data = omitArray(
+         rows,
+         'id',
+         'resource_id',
+@@ -142,7 +150,9 @@ const queryDatabaseData = async (database) => {
+         'secret',
+         'db_user',
+         'db_user_password'
+-      )];
++      );
++
++      return [table_name, data.sort(buildSortByKeys(Object.keys(data[0] ?? {})))];
+     })
+   );
+ 
+diff --git a/packages/cli/src/commands/database/seed/cloud.ts b/packages/cli/src/commands/database/seed/cloud.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..514b537fb2574a6d2d46479b234a09360a05844f
+--- /dev/null
++++ b/packages/cli/src/commands/database/seed/cloud.ts
+@@ -0,0 +1,39 @@
++import { adminConsoleApplicationId, adminTenantId, defaultTenantId } from '@logto/schemas';
++import { appendPath, GlobalValues } from '@logto/shared';
++import type { CommonQueryMethods } from 'slonik';
++import { sql } from 'slonik';
++
++import { log } from '../../../utils.js';
++
++/**
++ * Append Redirect URIs for the default tenant callback in cloud Admin Console.
++ * It reads the same env variables as core to construct the cloud `UrlSet`.
++ *
++ * E.g., by default, it will appends `http://localhost:3003/default/callback` to the Redirect URIs.
++ *
++ * For why it is necessary, see the redirect lifecycle of cloud Admin Console.
++ */
++export const appendAdminConsoleRedirectUris = async (pool: CommonQueryMethods) => {
++  const redirectUris = new GlobalValues().cloudUrlSet
++    .deduplicated()
++    .map((endpoint) => appendPath(endpoint, defaultTenantId, 'callback'));
++
++  const metadataKey = sql.identifier(['oidc_client_metadata']);
++
++  // Copied from packages/cloud/src/queries/tenants.ts
++  // Can be merged into the original once we remove slonik
++  await pool.query(sql`
++    update applications
++    set ${metadataKey} = jsonb_set(
++      ${metadataKey},
++      '{redirectUris}',
++      (select jsonb_agg(distinct value) from jsonb_array_elements(
++        ${metadataKey}->'redirectUris' || ${sql.jsonb(redirectUris.map(String))}
++      ))
++    )
++    where id = ${adminConsoleApplicationId}
++    and tenant_id = ${adminTenantId}
++  `);
++
++  log.succeed('Appended initial Redirect URIs to Admin Console:', redirectUris.map(String));
++};
+diff --git a/packages/cli/src/commands/database/seed/index.ts b/packages/cli/src/commands/database/seed/index.ts
+index 589a0bb72c728b61ea58e54dd0c5e47eb1731260..7b255565474489777a00a2b7af46a53d86da6d81 100644
+--- a/packages/cli/src/commands/database/seed/index.ts
++++ b/packages/cli/src/commands/database/seed/index.ts
+@@ -7,38 +7,33 @@ import { doesConfigsTableExist } from '../../../queries/logto-config.js';
+ import { log, oraPromise } from '../../../utils.js';
+ import { getLatestAlterationTimestamp } from '../alteration/index.js';
+ import { getAlterationDirectory } from '../alteration/utils.js';
+-import { createTables, seedTables } from './tables.js';
++import { createTables, seedCloud, seedTables } from './tables.js';
+ 
+-const seedChoices = Object.freeze(['all', 'oidc'] as const);
+-
+-type SeedChoice = (typeof seedChoices)[number];
+-
+-export const seedByPool = async (pool: DatabasePool, type: SeedChoice) => {
++export const seedByPool = async (pool: DatabasePool, cloud = false) => {
+   await pool.transaction(async (connection) => {
+-    if (type !== 'oidc') {
+-      // Check alteration scripts available in order to insert correct timestamp
+-      const latestTimestamp = await getLatestAlterationTimestamp();
++    // Check alteration scripts available in order to insert correct timestamp
++    const latestTimestamp = await getLatestAlterationTimestamp();
++
++    if (latestTimestamp < 1) {
++      throw new Error(
++        `No alteration script found when seeding the database.\n` +
++          `Please check \`${getAlterationDirectory()}\` to see if there are alteration scripts available.\n`
++      );
++    }
+ 
+-      if (latestTimestamp < 1) {
+-        throw new Error(
+-          `No alteration script found when seeding the database.\n` +
+-            `Please check \`${getAlterationDirectory()}\` to see if there are alteration scripts available.\n`
+-        );
+-      }
++    await oraPromise(createTables(connection), {
++      text: 'Create tables',
++      prefixText: chalk.blue('[info]'),
++    });
++    await seedTables(connection, latestTimestamp);
+ 
+-      await oraPromise(createTables(connection), {
+-        text: 'Create tables',
+-        prefixText: chalk.blue('[info]'),
+-      });
+-      await oraPromise(seedTables(connection, latestTimestamp), {
+-        text: 'Seed data',
+-        prefixText: chalk.blue('[info]'),
+-      });
++    if (cloud) {
++      await seedCloud(connection);
+     }
+   });
+ };
+ 
+-const seed: CommandModule<Record<string, unknown>, { type: string; swe?: boolean }> = {
++const seed: CommandModule<Record<string, unknown>, { swe?: boolean; cloud?: boolean }> = {
+   command: 'seed [type]',
+   describe: 'Create database then seed tables and data',
+   builder: (yargs) =>
+@@ -48,13 +43,12 @@ const seed: CommandModule<Record<string, unknown>, { type: string; swe?: boolean
+         alias: 'skip-when-exists',
+         type: 'boolean',
+       })
+-      .positional('type', {
+-        describe: 'Optional seed type',
+-        type: 'string',
+-        choices: seedChoices,
+-        default: 'all',
++      .option('cloud', {
++        describe: 'Seed additional cloud data',
++        type: 'boolean',
++        hidden: true,
+       }),
+-  handler: async ({ type, swe }) => {
++  handler: async ({ swe, cloud }) => {
+     const pool = await createPoolAndDatabaseIfNeeded();
+ 
+     if (swe && (await doesConfigsTableExist(pool))) {
+@@ -65,10 +59,7 @@ const seed: CommandModule<Record<string, unknown>, { type: string; swe?: boolean
+     }
+ 
+     try {
+-      // Cannot avoid `as` since the official type definition of `yargs` doesn't work.
+-      // The value of `type` can be ensured, so it's safe to use `as` here.
+-      // eslint-disable-next-line no-restricted-syntax
+-      await seedByPool(pool, type as SeedChoice);
++      await seedByPool(pool, cloud);
+     } catch (error: unknown) {
+       console.error(error);
+       console.log();
+diff --git a/packages/cli/src/commands/database/seed/tables.ts b/packages/cli/src/commands/database/seed/tables.ts
+index be2778e7313e4e290199d54543ebfc7497b04bbd..e8526d0c3e33baa54c8671a495c0fd744b30aad9 100644
+--- a/packages/cli/src/commands/database/seed/tables.ts
++++ b/packages/cli/src/commands/database/seed/tables.ts
+@@ -11,6 +11,7 @@ import {
+   createDefaultSignInExperience,
+   createAdminTenantSignInExperience,
+   createDefaultAdminConsoleApplication,
++  createCloudApi,
+ } from '@logto/schemas';
+ import { Hooks, Tenants } from '@logto/schemas/models';
+ import type { DatabaseTransactionConnection } from 'slonik';
+@@ -20,7 +21,8 @@ import { raw } from 'slonik-sql-tag-raw';
+ import { insertInto } from '../../../database.js';
+ import { getDatabaseName } from '../../../queries/database.js';
+ import { updateDatabaseTimestamp } from '../../../queries/system.js';
+-import { getPathInModule } from '../../../utils.js';
++import { getPathInModule, log } from '../../../utils.js';
++import { appendAdminConsoleRedirectUris } from './cloud.js';
+ import { seedOidcConfigs } from './oidc-config.js';
+ import { createTenant, seedAdminData } from './tenant.js';
+ 
+@@ -121,15 +123,24 @@ export const seedTables = async (
+   await createTenant(connection, adminTenantId);
+   await seedOidcConfigs(connection, adminTenantId);
+   await seedAdminData(connection, createAdminDataInAdminTenant(defaultTenantId));
++  await seedAdminData(connection, createAdminDataInAdminTenant(adminTenantId));
+   await seedAdminData(connection, createMeApiInAdminTenant());
++  await seedAdminData(connection, createCloudApi());
+ 
+   await Promise.all([
+     connection.query(insertInto(createDefaultAdminConsoleConfig(defaultTenantId), 'logto_configs')),
+     connection.query(
+       insertInto(createDefaultSignInExperience(defaultTenantId), 'sign_in_experiences')
+     ),
++    connection.query(insertInto(createDefaultAdminConsoleConfig(adminTenantId), 'logto_configs')),
+     connection.query(insertInto(createAdminTenantSignInExperience(), 'sign_in_experiences')),
+     connection.query(insertInto(createDefaultAdminConsoleApplication(), 'applications')),
+     updateDatabaseTimestamp(connection, latestTimestamp),
+   ]);
++
++  log.succeed('Seed data');
++};
++
++export const seedCloud = async (connection: DatabaseTransactionConnection) => {
++  await appendAdminConsoleRedirectUris(connection);
+ };
+diff --git a/packages/cli/src/commands/database/seed/tenant.ts b/packages/cli/src/commands/database/seed/tenant.ts
+index b5a3254255cd155d729ac944277d103549272e1b..be7f40f33675ac5ea758763a125a2b2229573d13 100644
+--- a/packages/cli/src/commands/database/seed/tenant.ts
++++ b/packages/cli/src/commands/database/seed/tenant.ts
+@@ -1,6 +1,6 @@
+ import { generateStandardId } from '@logto/core-kit';
++import type { TenantModel, AdminData, UpdateAdminData } from '@logto/schemas';
+ import { CreateRolesScope } from '@logto/schemas';
+-import type { TenantModel, AdminData } from '@logto/schemas';
+ import { createTenantMetadata } from '@logto/shared';
+ import { assert } from '@silverhand/essentials';
+ import type { CommonQueryMethods } from 'slonik';
+@@ -23,7 +23,10 @@ export const createTenant = async (pool: CommonQueryMethods, tenantId: string) =
+   `);
+ };
+ 
+-export const seedAdminData = async (pool: CommonQueryMethods, data: AdminData) => {
++export const seedAdminData = async (
++  pool: CommonQueryMethods,
++  data: AdminData | UpdateAdminData
++) => {
+   const { resource, scope, role } = data;
+ 
+   assert(
+@@ -31,14 +34,32 @@ export const seedAdminData = async (pool: CommonQueryMethods, data: AdminData) =
+     new Error('All data should have the same tenant ID')
+   );
+ 
++  const processRole = async () => {
++    if ('id' in role) {
++      await pool.query(insertInto(role, 'roles'));
++
++      return role.id;
++    }
++
++    // Query by role name for existing roles
++    const { id } = await pool.one<{ id: string }>(sql`
++      select id from roles
++      where name=${role.name}
++      and tenant_id=${String(role.tenantId)}
++    `);
++
++    return id;
++  };
++
+   await pool.query(insertInto(resource, 'resources'));
+   await pool.query(insertInto(scope, 'scopes'));
+-  await pool.query(insertInto(role, 'roles'));
++
++  const roleId = await processRole();
+   await pool.query(
+     insertInto(
+       {
+         id: generateStandardId(),
+-        roleId: role.id,
++        roleId,
+         scopeId: scope.id,
+         tenantId: resource.tenantId,
+       } satisfies CreateRolesScope,
+diff --git a/packages/cli/src/commands/install/utils.ts b/packages/cli/src/commands/install/utils.ts
+index c6b7fdbb7b46b98dda2012594ef1fef8c3f0b0d6..75a7ce9e1bfda42e3e92e5bccbfee0bc6506c4c4 100644
+--- a/packages/cli/src/commands/install/utils.ts
++++ b/packages/cli/src/commands/install/utils.ts
+@@ -136,7 +136,7 @@ export const decompress = async (toPath: string, tarPath: string) => {
+ export const seedDatabase = async (instancePath: string) => {
+   try {
+     const pool = await createPoolAndDatabaseIfNeeded();
+-    await seedByPool(pool, 'all');
++    await seedByPool(pool);
+     await pool.end();
+   } catch (error: unknown) {
+     console.error(error);
+diff --git a/packages/cloud/nodemon.json b/packages/cloud/nodemon.json
+index 4a7654bd3cb6b114f820adba39588a30999660ad..0a6979406ca1128dcf67bfd474986f6753c66b5f 100644
+--- a/packages/cloud/nodemon.json
++++ b/packages/cloud/nodemon.json
+@@ -6,9 +6,10 @@
+   ],
+   "watch": [
+     "./src/",
++    "../core/src/",
+     "./node_modules/",
+     "../../.env"
+   ],
+   "ext": "json,js,jsx,ts,tsx",
+-  "delay": 500
++  "delay": 1000
+ }
+diff --git a/packages/cloud/package.json b/packages/cloud/package.json
+index 3191ef7c45203134fafb6f4fc7edcf85921a3ba1..87f16cb0ac68f42a9dae156576266cd72a27826c 100644
+--- a/packages/cloud/package.json
++++ b/packages/cloud/package.json
+@@ -29,6 +29,7 @@
+     "chalk": "^5.0.0",
+     "decamelize": "^6.0.0",
+     "dotenv": "^16.0.0",
++    "fetch-retry": "^5.0.4",
+     "find-up": "^6.3.0",
+     "http-proxy": "^1.18.1",
+     "jose": "^4.11.0",
+diff --git a/packages/cloud/src/middleware/with-auth.ts b/packages/cloud/src/middleware/with-auth.ts
+index ac2c9630212b4eaf995da0d000168b84f2b754b0..b61f29682de01b483bb84ae7c8edc849f2dcc930 100644
+--- a/packages/cloud/src/middleware/with-auth.ts
++++ b/packages/cloud/src/middleware/with-auth.ts
+@@ -5,6 +5,7 @@ import path from 'node:path/posix';
+ import { tryThat } from '@logto/shared';
+ import type { NextFunction, RequestContext } from '@withtyped/server';
+ import { RequestError } from '@withtyped/server';
++import fetchRetry from 'fetch-retry';
+ import { createRemoteJWKSet, jwtVerify } from 'jose';
+ import { z } from 'zod';
+ 
+@@ -46,9 +47,13 @@ export default function withAuth<InputContext extends RequestContext>({
+   audience,
+   scopes: expectScopes = [],
+ }: WithAuthConfig) {
++  const fetch = fetchRetry(global.fetch);
+   const getJwkSet = (async () => {
+     const fetched = await fetch(
+-      new URL(path.join(endpoint.pathname, 'oidc/.well-known/openid-configuration'), endpoint)
++      new Request(
++        new URL(path.join(endpoint.pathname, 'oidc/.well-known/openid-configuration'), endpoint)
++      ),
++      { retries: 5, retryDelay: (attempt) => 2 ** attempt * 1000 }
+     );
+     const { jwks_uri: jwksUri, issuer } = z
+       .object({ jwks_uri: z.string(), issuer: z.string() })
+@@ -76,7 +81,8 @@ export default function withAuth<InputContext extends RequestContext>({
+         audience,
+       }),
+       (error) => {
+-        throw error;
++        console.error(error);
++        throw new RequestError('JWT verification failed.', 401);
+       }
+     );
+ 
+diff --git a/packages/cloud/src/queries/tenants.ts b/packages/cloud/src/queries/tenants.ts
+index 75d79262e0d88c878d1cb32c780eeee7dd04789f..912ff493447ddc41ce95cd33c7b846779e02dc9e 100644
+--- a/packages/cloud/src/queries/tenants.ts
++++ b/packages/cloud/src/queries/tenants.ts
+@@ -81,7 +81,9 @@ export const createTenantsQueries = (client: Queryable<PostgreSql>) => {
+       set ${metadataKey} = jsonb_set(
+         ${metadataKey},
+         '{redirectUris}',
+-        ${metadataKey}->'redirectUris' || ${jsonb(urls.map(String))}
++        (select jsonb_agg(distinct value) from jsonb_array_elements(
++          ${metadataKey}->'redirectUris' || ${jsonb(urls.map(String))}
++        ))
+       )
+       where id = ${adminConsoleApplicationId}
+       and tenant_id = ${adminTenantId}
+diff --git a/packages/core/src/env-set/index.ts b/packages/core/src/env-set/index.ts
+index 6fb17ce8e4ed3c52ddee905dd29c9cb15d64f6ad..fb65c0bdb94c8e961bcbbc733d10f27a1be1b951 100644
+--- a/packages/core/src/env-set/index.ts
++++ b/packages/core/src/env-set/index.ts
+@@ -1,3 +1,4 @@
++import { GlobalValues, appendPath } from '@logto/shared';
+ import type { Optional } from '@silverhand/essentials';
+ import type { PostgreSql } from '@withtyped/postgres';
+ import type { QueryClient } from '@withtyped/server';
+@@ -5,9 +6,7 @@ import type { DatabasePool } from 'slonik';
+ 
+ import { createLogtoConfigLibrary } from '#src/libraries/logto-config.js';
+ import { createLogtoConfigQueries } from '#src/queries/logto-config.js';
+-import { appendPath } from '#src/utils/url.js';
+ 
+-import GlobalValues from './GlobalValues.js';
+ import createPool from './create-pool.js';
+ import createQueryClient from './create-query-client.js';
+ import loadOidcValues from './oidc.js';
+diff --git a/packages/core/src/env-set/throw-errors.ts b/packages/core/src/env-set/throw-errors.ts
+index a3ab6ef0928ae44d8af771f50c2f053780f91091..1e4ae9f5cf94554e0328a84576fdf2ed01e82eb5 100644
+--- a/packages/core/src/env-set/throw-errors.ts
++++ b/packages/core/src/env-set/throw-errors.ts
+@@ -1,28 +1,5 @@
+-import chalk from 'chalk';
+-
+ export const throwNotLoadedError = () => {
+   throw new Error(
+     'The env set is not loaded. Make sure to call `await envSet.load()` before using it.'
+   );
+ };
+-
+-export const throwErrorWithDsnMessage = (error: unknown) => {
+-  const key = 'DB_URL';
+-
+-  if (error instanceof Error && error.message === `env variable ${key} not found`) {
+-    console.error(
+-      `${chalk.red('[error]')} No Postgres DSN (${chalk.green(key)}) found in env variables.\n\n` +
+-        `  Either provide it in your env, or add it to the ${chalk.blue(
+-          '.env'
+-        )} file in the Logto project root.\n\n` +
+-        `  If you want to set up a new Logto database, run ${chalk.green(
+-          'npm run cli db seed'
+-        )} before setting env ${chalk.green(key)}.\n\n` +
+-        `  Visit ${chalk.blue(
+-          'https://docs.logto.io/docs/references/core/configuration'
+-        )} for more info about setting up env.\n`
+-    );
+-  }
+-
+-  throw error;
+-};
+diff --git a/packages/core/src/env-set/utils.ts b/packages/core/src/env-set/utils.ts
+index 0b1531a80350e5f5fc169828c0065af57d3e2427..773d1149db5caf8db6dcdc4ab378397bc2e21c5b 100644
+--- a/packages/core/src/env-set/utils.ts
++++ b/packages/core/src/env-set/utils.ts
+@@ -1,11 +1,10 @@
+ import path from 'path';
+ 
+ import { adminTenantId } from '@logto/schemas';
++import type { GlobalValues } from '@logto/shared';
+ import type { Optional } from '@silverhand/essentials';
+ import { deduplicate, trySafe } from '@silverhand/essentials';
+ 
+-import type GlobalValues from './GlobalValues.js';
+-
+ export const getTenantEndpoint = (
+   id: string,
+   { urlSet, adminUrlSet, isDomainBasedMultiTenancy, isPathBasedMultiTenancy }: GlobalValues
+diff --git a/packages/core/src/middleware/koa-auth/utils.ts b/packages/core/src/middleware/koa-auth/utils.ts
+index 5ab78b94bc502cef2773bbee2c93316e97a10852..edde94359e718cdf8b0a2002cc0dd85868ed663b 100644
+--- a/packages/core/src/middleware/koa-auth/utils.ts
++++ b/packages/core/src/middleware/koa-auth/utils.ts
+@@ -7,13 +7,12 @@ import {
+   LogtoOidcConfigKey,
+   LogtoConfigs,
+ } from '@logto/schemas';
+-import { convertToIdentifiers } from '@logto/shared';
++import { convertToIdentifiers, appendPath } from '@logto/shared';
+ import type { JWK } from 'jose';
+ import { sql } from 'slonik';
+ 
+ import { EnvSet, getTenantEndpoint } from '#src/env-set/index.js';
+ import { exportJWK } from '#src/utils/jwks.js';
+-import { appendPath } from '#src/utils/url.js';
+ 
+ const { table, fields } = convertToIdentifiers(LogtoConfigs);
+ 
+@@ -27,13 +26,9 @@ export const getAdminTenantTokenValidationSet = async (): Promise<{
+   keys: JWK[];
+   issuer: string[];
+ }> => {
+-  const { isDomainBasedMultiTenancy, isPathBasedMultiTenancy, adminUrlSet } = EnvSet.values;
++  const { isMultiTenancy, adminUrlSet } = EnvSet.values;
+ 
+-  if (
+-    !isDomainBasedMultiTenancy &&
+-    !isPathBasedMultiTenancy &&
+-    adminUrlSet.deduplicated().length === 0
+-  ) {
++  if (!isMultiTenancy && adminUrlSet.deduplicated().length === 0) {
+     return { keys: [], issuer: [] };
+   }
+ 
+@@ -52,9 +47,7 @@ export const getAdminTenantTokenValidationSet = async (): Promise<{
+     keys: await Promise.all(publicKeys.map(async (key) => exportJWK(key))),
+     issuer: [
+       appendPath(
+-        isDomainBasedMultiTenancy || isPathBasedMultiTenancy
+-          ? getTenantEndpoint(adminTenantId, EnvSet.values)
+-          : adminUrlSet.endpoint,
++        isMultiTenancy ? getTenantEndpoint(adminTenantId, EnvSet.values) : adminUrlSet.endpoint,
+         '/oidc'
+       ).toString(),
+     ],
+diff --git a/packages/core/src/middleware/koa-cors.test.ts b/packages/core/src/middleware/koa-cors.test.ts
+index 7b415e6e472a6c072c8ff6a5f3efba6b664f74d7..abdc4b233fe56b757407582ebaccfd5ef060179f 100644
+--- a/packages/core/src/middleware/koa-cors.test.ts
++++ b/packages/core/src/middleware/koa-cors.test.ts
+@@ -1,8 +1,7 @@
++import { GlobalValues, UrlSet } from '@logto/shared';
+ import { createMockUtils } from '@logto/shared/esm';
+ import type { RequestMethod } from 'node-mocks-http';
+ 
+-import GlobalValues from '#src/env-set/GlobalValues.js';
+-import UrlSet from '#src/env-set/UrlSet.js';
+ import createMockContext from '#src/test-utils/jest-koa-mocks/create-mock-context.js';
+ 
+ const { jest } = import.meta;
+diff --git a/packages/core/src/middleware/koa-cors.ts b/packages/core/src/middleware/koa-cors.ts
+index a2ebd50e9496c8130408888a496e9f44afff9179..f67968fdc4778669fdc128d6449d9f04c2410d5d 100644
+--- a/packages/core/src/middleware/koa-cors.ts
++++ b/packages/core/src/middleware/koa-cors.ts
+@@ -1,7 +1,7 @@
+ import cors from '@koa/cors';
++import type { UrlSet } from '@logto/shared';
+ import type { MiddlewareType } from 'koa';
+ 
+-import type UrlSet from '#src/env-set/UrlSet.js';
+ import { EnvSet } from '#src/env-set/index.js';
+ 
+ export default function koaCors<StateT, ContextT, ResponseBodyT>(
+diff --git a/packages/core/src/middleware/koa-spa-session-guard.ts b/packages/core/src/middleware/koa-spa-session-guard.ts
+index 6fc066f557e168cff0ed71a7c17c5f94a28cfee4..69e872e2c7a690192ff9d8a7fc8995e4fffd5318 100644
+--- a/packages/core/src/middleware/koa-spa-session-guard.ts
++++ b/packages/core/src/middleware/koa-spa-session-guard.ts
+@@ -1,9 +1,9 @@
++import { appendPath } from '@logto/shared';
+ import type { MiddlewareType } from 'koa';
+ import type { IRouterParamContext } from 'koa-router';
+ import type Provider from 'oidc-provider';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+-import { appendPath } from '#src/utils/url.js';
+ 
+ // Need To Align With UI
+ export const sessionNotFoundPath = '/unknown-session';
+diff --git a/packages/core/src/oidc/adapter.ts b/packages/core/src/oidc/adapter.ts
+index c388a2780b90e67d7931a47ee1da3709f8a31eb4..537560306123d62e4f31d7abaccbc5f40f317db8 100644
+--- a/packages/core/src/oidc/adapter.ts
++++ b/packages/core/src/oidc/adapter.ts
+@@ -1,6 +1,6 @@
+ import type { CreateApplication } from '@logto/schemas';
+ import { ApplicationType, adminConsoleApplicationId, demoAppApplicationId } from '@logto/schemas';
+-import { tryThat } from '@logto/shared';
++import { tryThat, appendPath } from '@logto/shared';
+ import { addSeconds } from 'date-fns';
+ import type { AdapterFactory, AllClientMetadata } from 'oidc-provider';
+ import { errors } from 'oidc-provider';
+@@ -9,7 +9,6 @@ import snakecaseKeys from 'snakecase-keys';
+ import { EnvSet } from '#src/env-set/index.js';
+ import { getTenantUrls } from '#src/env-set/utils.js';
+ import type Queries from '#src/tenants/Queries.js';
+-import { appendPath } from '#src/utils/url.js';
+ 
+ import { getConstantClientMetadata } from './utils.js';
+ 
+diff --git a/packages/core/src/tenants/Tenant.ts b/packages/core/src/tenants/Tenant.ts
+index ea7a44407097aee02e8d685fed6883470e7c1243..39b0c7f6d454718b8574390185ff9484574248c0 100644
+--- a/packages/core/src/tenants/Tenant.ts
++++ b/packages/core/src/tenants/Tenant.ts
+@@ -87,7 +87,7 @@ export default class Tenant implements TenantContext {
+     // Mount APIs
+     app.use(mount('/api', initApis(tenantContext)));
+ 
+-    const { isDomainBasedMultiTenancy, isPathBasedMultiTenancy } = EnvSet.values;
++    const { isMultiTenancy } = EnvSet.values;
+ 
+     // Mount admin tenant APIs and app
+     if (id === adminTenantId) {
+@@ -95,8 +95,8 @@ export default class Tenant implements TenantContext {
+       app.use(mount('/me', initMeApis(tenantContext)));
+ 
+       // Mount Admin Console when needed
+-      // Skip in domain-based multi-tenancy since Logto Cloud serves Admin Console in this case
+-      if (!isDomainBasedMultiTenancy && !isPathBasedMultiTenancy) {
++      // Skip in multi-tenancy mode since Logto Cloud serves Admin Console in this case
++      if (!isMultiTenancy) {
+         app.use(koaConsoleRedirectProxy(queries));
+         app.use(
+           mount(
+@@ -111,7 +111,7 @@ export default class Tenant implements TenantContext {
+     // while distinguishing "demo app from admin tenant" and "demo app from user tenant";
+     // on the cloud, we need to configure admin tenant sign-in experience, so a preview is needed for
+     // testing without signing out of the admin console.
+-    if (id !== adminTenantId || isDomainBasedMultiTenancy || isPathBasedMultiTenancy) {
++    if (id !== adminTenantId || isMultiTenancy) {
+       // Mount demo app
+       app.use(
+         mount(
+diff --git a/packages/core/src/utils/tenant.test.ts b/packages/core/src/utils/tenant.test.ts
+index b7e13382b6d748aa8fefa4e6220990bad8e6cb74..2eb3689804f4e953099a462ae757e6b00b4909a3 100644
+--- a/packages/core/src/utils/tenant.test.ts
++++ b/packages/core/src/utils/tenant.test.ts
+@@ -1,8 +1,7 @@
+ import { adminTenantId, defaultTenantId } from '@logto/schemas';
++import { GlobalValues } from '@logto/shared';
+ import { createMockUtils } from '@logto/shared/esm';
+ 
+-import GlobalValues from '#src/env-set/GlobalValues.js';
+-
+ const { jest } = import.meta;
+ 
+ const { mockEsmWithActual } = createMockUtils(jest);
+diff --git a/packages/core/src/utils/tenant.ts b/packages/core/src/utils/tenant.ts
+index 34c7d4bf6472d7d868c05f9e2c35f8addf83786f..10dfd98b9ffbf8e0ca52ef1bd8ae5fe9f6e63d64 100644
+--- a/packages/core/src/utils/tenant.ts
++++ b/packages/core/src/utils/tenant.ts
+@@ -1,7 +1,7 @@
+ import { adminTenantId, defaultTenantId } from '@logto/schemas';
++import type { UrlSet } from '@logto/shared';
+ import { conditionalString } from '@silverhand/essentials';
+ 
+-import type UrlSet from '#src/env-set/UrlSet.js';
+ import { EnvSet, getTenantEndpoint } from '#src/env-set/index.js';
+ 
+ const normalizePathname = (pathname: string) =>
+@@ -43,7 +43,7 @@ const matchPathBasedTenantId = (urlSet: UrlSet, url: URL) => {
+ 
+ export const getTenantId = (url: URL) => {
+   const {
+-    isDomainBasedMultiTenancy,
++    isMultiTenancy,
+     isPathBasedMultiTenancy,
+     isProduction,
+     isIntegrationTest,
+@@ -62,7 +62,7 @@ export const getTenantId = (url: URL) => {
+     return developmentTenantId;
+   }
+ 
+-  if (!isDomainBasedMultiTenancy && !isPathBasedMultiTenancy) {
++  if (!isMultiTenancy) {
+     return defaultTenantId;
+   }
+ 
+diff --git a/packages/schemas/alterations/next-1677765137-seed-for-admin-tenant.ts b/packages/schemas/alterations/next-1677765137-seed-for-admin-tenant.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2dce23bfd858b6eb3224bb1945bce85df037db4
+--- /dev/null
++++ b/packages/schemas/alterations/next-1677765137-seed-for-admin-tenant.ts
+@@ -0,0 +1,127 @@
++import { generateStandardId } from '@logto/core-kit';
++import type { CommonQueryMethods } from 'slonik';
++import { sql } from 'slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++const adminTenantId = 'admin';
++
++const addApiData = async (pool: CommonQueryMethods) => {
++  const adminApi = {
++    resourceId: generateStandardId(),
++    scopeId: generateStandardId(),
++  };
++  const cloudApi = {
++    resourceId: generateStandardId(),
++    scopeId: generateStandardId(),
++  };
++  const adminRole = {
++    id: generateStandardId(),
++    name: 'admin:admin',
++    description: 'Admin role for Logto.',
++  };
++
++  await pool.query(sql`
++    insert into resources (tenant_id, id, indicator, name)
++      values (
++        ${adminTenantId},
++        ${adminApi.resourceId},
++        'https://admin.logto.app/api',
++        'Logto Management API for tenant admin'
++      ), (
++        ${adminTenantId},
++        ${cloudApi.resourceId},
++        'https://cloud.logto.io/api',
++        'Logto Cloud API'
++      );
++  `);
++  await pool.query(sql`
++    insert into scopes (tenant_id, id, name, description, resource_id)
++      values (
++        ${adminTenantId},
++        ${adminApi.scopeId},
++        'all',
++        'Default scope for Management API, allows all permissions.',
++        ${adminApi.resourceId}
++      ), (
++        ${adminTenantId},
++        ${cloudApi.scopeId},
++        'create:tenant',
++        'Allow creating new tenants.',
++        ${cloudApi.resourceId}
++      );
++  `);
++  await pool.query(sql`
++    insert into roles (tenant_id, id, name, description)
++      values (
++        ${adminTenantId},
++        ${adminRole.id},
++        ${adminRole.name},
++        ${adminRole.description}
++      );
++  `);
++
++  const { id: userRoleId } = await pool.one<{ id: string }>(sql`
++    select id from roles
++    where tenant_id = ${adminTenantId}
++    and name = 'user'
++  `);
++
++  await pool.query(sql`
++    insert into roles_scopes (tenant_id, id, role_id, scope_id)
++      values (
++        ${adminTenantId},
++        ${generateStandardId()},
++        ${userRoleId},
++        ${cloudApi.scopeId}
++      ), (
++        ${adminTenantId},
++        ${generateStandardId()},
++        ${adminRole.id},
++        ${adminApi.scopeId}
++      );
++  `);
++};
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    await addApiData(pool);
++    await pool.query(sql`
++      insert into logto_configs (tenant_id, key, value)
++      values (
++        ${adminTenantId},
++        'adminConsole',
++        ${sql.jsonb({
++          language: 'en',
++          appearanceMode: 'system',
++          livePreviewChecked: false,
++          applicationCreated: false,
++          signInExperienceCustomized: false,
++          passwordlessConfigured: false,
++          selfHostingChecked: false,
++          communityChecked: false,
++          m2mApplicationCreated: false,
++        })}
++      );
++    `);
++  },
++  down: async (pool) => {
++    await pool.query(sql`
++      delete from resources
++        where tenant_id = ${adminTenantId}
++        and indicator in ('https://admin.logto.app/api', 'https://cloud.logto.io/api');
++    `);
++    await pool.query(sql`
++      delete from roles
++        where tenant_id = ${adminTenantId}
++        and name = 'admin:admin';
++    `);
++    await pool.query(sql`
++      delete from logto_configs
++        where tenant_id = ${adminTenantId}
++        and key = 'adminConsole';
++    `);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/src/consts/system.ts b/packages/schemas/src/consts/system.ts
+index 1584eadb754ecb5715cea1151b2f5517430038bc..153dddf849bc706ebd090e55855895caa2366f4a 100644
+--- a/packages/schemas/src/consts/system.ts
++++ b/packages/schemas/src/consts/system.ts
+@@ -1,10 +1,3 @@
+-/** The API Resource Indicator for Logto Cloud. It's only useful when domain-based multi-tenancy is enabled. */
+-export const cloudApiIndicator = 'https://cloud.logto.io/api';
+-
+-export enum CloudScope {
+-  CreateTenant = 'create:tenant',
+-}
+-
+ /**
+  * In OSS:
+  *
+diff --git a/packages/schemas/src/seeds/cloud-api.ts b/packages/schemas/src/seeds/cloud-api.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..829fa21b8692401cbb908556785a902e7bb1a0c0
+--- /dev/null
++++ b/packages/schemas/src/seeds/cloud-api.ts
+@@ -0,0 +1,36 @@
++import { generateStandardId } from '@logto/core-kit';
++
++import { UserRole } from '../types/index.js';
++import type { UpdateAdminData } from './management-api.js';
++import { adminTenantId } from './tenant.js';
++
++/** The API Resource Indicator for Logto Cloud. It's only useful when domain-based multi-tenancy is enabled. */
++export const cloudApiIndicator = 'https://cloud.logto.io/api';
++
++export enum CloudScope {
++  CreateTenant = 'create:tenant',
++}
++
++export const createCloudApi = (): Readonly<UpdateAdminData> => {
++  const resourceId = generateStandardId();
++
++  return Object.freeze({
++    resource: {
++      tenantId: adminTenantId,
++      id: resourceId,
++      indicator: cloudApiIndicator,
++      name: `Logto Cloud API`,
++    },
++    scope: {
++      tenantId: adminTenantId,
++      id: generateStandardId(),
++      name: CloudScope.CreateTenant,
++      description: 'Allow creating new tenants.',
++      resourceId,
++    },
++    role: {
++      tenantId: adminTenantId,
++      name: UserRole.User,
++    },
++  });
++};
+diff --git a/packages/schemas/src/seeds/index.ts b/packages/schemas/src/seeds/index.ts
+index 4e88b5a3f59f8f8e60b4005d2d9cf52e2cfc96a8..0e5d396c8880d33b71bb32c827e03b6b62541bc8 100644
+--- a/packages/schemas/src/seeds/index.ts
++++ b/packages/schemas/src/seeds/index.ts
+@@ -1,4 +1,5 @@
+ export * from './application.js';
++export * from './cloud-api.js';
+ export * from './management-api.js';
+ export * from './logto-config.js';
+ export * from './sign-in-experience.js';
+diff --git a/packages/schemas/src/seeds/management-api.ts b/packages/schemas/src/seeds/management-api.ts
+index 13e18f08ea6be8fffea1566a9bf571a59fcc4e7b..11d511cd9dc88206fd76bd8d18f50e90c04b43c7 100644
+--- a/packages/schemas/src/seeds/management-api.ts
++++ b/packages/schemas/src/seeds/management-api.ts
+@@ -10,6 +10,11 @@ export type AdminData = {
+   role: CreateRole;
+ };
+ 
++export type UpdateAdminData = Omit<AdminData, 'role'> & {
++  /** Attach to an existing role instead of creating one. */
++  role: Pick<CreateRole, 'tenantId' | 'name'>;
++};
++
+ // Consider remove the dependency of IDs
+ const defaultResourceId = 'management-api';
+ const defaultScopeAllId = 'management-api-all';
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index 53982d019b77b63f0499c0b71b24f389f4116015..4fc52964127b92ddce269fa3176c83e9954e0233 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -57,6 +57,7 @@
+     "@logto/core-kit": "workspace:*",
+     "@logto/schemas": "workspace:*",
+     "@silverhand/essentials": "2.2.0",
++    "chalk": "^5.0.0",
+     "find-up": "^6.3.0",
+     "nanoid": "^4.0.0",
+     "slonik": "^30.0.0"
+diff --git a/packages/core/src/env-set/GlobalValues.ts b/packages/shared/src/env/GlobalValues.ts
+similarity index 95%
+rename from packages/core/src/env-set/GlobalValues.ts
+rename to packages/shared/src/env/GlobalValues.ts
+index 4d4d63c1759d1ddddda6649b008941391eddce2e..d6781c85d405a407c3308a0be114dc8d21927af6 100644
+--- a/packages/core/src/env-set/GlobalValues.ts
++++ b/packages/shared/src/env/GlobalValues.ts
+@@ -1,6 +1,6 @@
+-import { tryThat } from '@logto/shared';
+ import { assertEnv, getEnv, getEnvAsStringArray, yes } from '@silverhand/essentials';
+ 
++import { tryThat } from '../utils/index.js';
+ import UrlSet from './UrlSet.js';
+ import { throwErrorWithDsnMessage } from './throw-errors.js';
+ 
+@@ -80,6 +80,11 @@ export default class GlobalValues {
+   public readonly isPathBasedMultiTenancy =
+     !this.isDomainBasedMultiTenancy && yes(getEnv('PATH_BASED_MULTI_TENANCY'));
+ 
++  /** Alias for `isDomainBasedMultiTenancy || isPathBasedMultiTenancy`. */
++  public get isMultiTenancy(): boolean {
++    return this.isDomainBasedMultiTenancy || this.isPathBasedMultiTenancy;
++  }
++
+   // eslint-disable-next-line unicorn/consistent-function-scoping
+   public readonly databaseUrl = tryThat(() => assertEnv('DB_URL'), throwErrorWithDsnMessage);
+   public readonly developmentTenantId = getEnv('DEVELOPMENT_TENANT_ID');
+diff --git a/packages/core/src/env-set/UrlSet.test.ts b/packages/shared/src/env/UrlSet.test.ts
+similarity index 100%
+rename from packages/core/src/env-set/UrlSet.test.ts
+rename to packages/shared/src/env/UrlSet.test.ts
+diff --git a/packages/core/src/env-set/UrlSet.ts b/packages/shared/src/env/UrlSet.ts
+similarity index 100%
+rename from packages/core/src/env-set/UrlSet.ts
+rename to packages/shared/src/env/UrlSet.ts
+diff --git a/packages/shared/src/env/throw-errors.ts b/packages/shared/src/env/throw-errors.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3ab6ef0928ae44d8af771f50c2f053780f91091
+--- /dev/null
++++ b/packages/shared/src/env/throw-errors.ts
+@@ -0,0 +1,28 @@
++import chalk from 'chalk';
++
++export const throwNotLoadedError = () => {
++  throw new Error(
++    'The env set is not loaded. Make sure to call `await envSet.load()` before using it.'
++  );
++};
++
++export const throwErrorWithDsnMessage = (error: unknown) => {
++  const key = 'DB_URL';
++
++  if (error instanceof Error && error.message === `env variable ${key} not found`) {
++    console.error(
++      `${chalk.red('[error]')} No Postgres DSN (${chalk.green(key)}) found in env variables.\n\n` +
++        `  Either provide it in your env, or add it to the ${chalk.blue(
++          '.env'
++        )} file in the Logto project root.\n\n` +
++        `  If you want to set up a new Logto database, run ${chalk.green(
++          'npm run cli db seed'
++        )} before setting env ${chalk.green(key)}.\n\n` +
++        `  Visit ${chalk.blue(
++          'https://docs.logto.io/docs/references/core/configuration'
++        )} for more info about setting up env.\n`
++    );
++  }
++
++  throw error;
++};
+diff --git a/packages/shared/src/index.ts b/packages/shared/src/index.ts
+index b5bb6b635b7d506a6833ca12449b666e856f0076..5379f0d66b6b47245a851322dfc8adb5d266ad10 100644
+--- a/packages/shared/src/index.ts
++++ b/packages/shared/src/index.ts
+@@ -1,3 +1,5 @@
+ export * from './database/index.js';
+ export * from './utils/index.js';
+ export * from './models/index.js';
++export { default as UrlSet } from './env/UrlSet.js';
++export { default as GlobalValues } from './env/GlobalValues.js';
+diff --git a/packages/shared/src/utils/index.ts b/packages/shared/src/utils/index.ts
+index 8d0e61395a58a2aaa9d400701f3389bd6b360acc..a380f6f66a4044add514cbac1a54422468b26958 100644
+--- a/packages/shared/src/utils/index.ts
++++ b/packages/shared/src/utils/index.ts
+@@ -1,3 +1,4 @@
+ export * from './function.js';
+ export * from './object.js';
+ export { default as findPackage } from './find-package.js';
++export * from './url.js';
+diff --git a/packages/core/src/utils/url.ts b/packages/shared/src/utils/url.ts
+similarity index 100%
+rename from packages/core/src/utils/url.ts
+rename to packages/shared/src/utils/url.ts
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 35b7d9f136da1a6ad812e1ee786d65f353c06557..dc93b51c9b842db9034402e3a0ad9e2d964eb554 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -122,6 +122,7 @@ importers:
+       decamelize: ^6.0.0
+       dotenv: ^16.0.0
+       eslint: ^8.21.0
++      fetch-retry: ^5.0.4
+       find-up: ^6.3.0
+       http-proxy: ^1.18.1
+       jose: ^4.11.0
+@@ -142,6 +143,7 @@ importers:
+       chalk: 5.1.2
+       decamelize: 6.0.0
+       dotenv: 16.0.0
++      fetch-retry: 5.0.4
+       find-up: 6.3.0
+       http-proxy: 1.18.1
+       jose: 4.11.1
+@@ -702,6 +704,7 @@ importers:
+       '@silverhand/ts-config': 2.0.3
+       '@types/jest': ^29.1.2
+       '@types/node': ^18.11.18
++      chalk: ^5.0.0
+       eslint: ^8.34.0
+       find-up: ^6.3.0
+       jest: ^29.1.2
+@@ -714,6 +717,7 @@ importers:
+       '@logto/core-kit': link:../toolkit/core-kit
+       '@logto/schemas': link:../schemas
+       '@silverhand/essentials': 2.2.0
++      chalk: 5.1.2
+       find-up: 6.3.0
+       nanoid: 4.0.0
+       slonik: 30.1.2
+@@ -7125,6 +7129,10 @@ packages:
+       web-streams-polyfill: 3.2.1
+     dev: true
+ 
++  /fetch-retry/5.0.4:
++    resolution: {integrity: sha512-LXcdgpdcVedccGg0AZqg+S8lX/FCdwXD92WNZ5k5qsb0irRhSFsBOpcJt7oevyqT2/C2nEE0zSFNdBEpj3YOSw==}
++    dev: false
++
+   /figures/5.0.0:
+     resolution: {integrity: sha512-ej8ksPF4x6e5wvK9yevct0UCXh8TTFlWGVLlgjZuoBH1HwjIfKE/IdL5mq89sFA7zELi1VhKpmtDnrs7zWyeyg==}
+     engines: {node: '>=14'}

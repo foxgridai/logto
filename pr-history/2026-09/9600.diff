@@ -1,0 +1,737 @@
+diff --git a/packages/core/src/license/LicenseReader.test.ts b/packages/core/src/license/LicenseReader.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0731ce96dfac94e01c68ef25d6e11e4d4bfd7dba
+--- /dev/null
++++ b/packages/core/src/license/LicenseReader.test.ts
+@@ -0,0 +1,170 @@
++import { LicenseKey, ossDefaultQuota } from '@logto/schemas';
++import { createMockUtils, pickDefault } from '@logto/shared/esm';
++import { noop } from '@silverhand/essentials';
++import { createMockPool } from '@silverhand/slonik';
++import { type CryptoKey, type JWK, importJWK } from 'jose';
++
++import { EnvSet } from '#src/env-set/index.js';
++import {
++  buildLicensePayload,
++  createLicenseKeyPair,
++  signLicenseKey,
++} from '#src/test-utils/license.js';
++
++import { licenseConsoleLog } from './console.js';
++
++const { jest } = import.meta;
++const { mockEsm } = createMockUtils(jest);
++
++const pool = createMockPool({ query: jest.fn() });
++
++// `maybeOne` resolves to `null` when the row is absent.
++const findSystemByKey = jest.fn(async (_key: string): Promise<unknown> => null);
++mockEsm('#src/queries/system.js', () => ({
++  createSystemsQuery: () => ({ findSystemByKey }),
++}));
++
++const error = jest.spyOn(licenseConsoleLog, 'error').mockImplementation(noop);
++
++const keyPair = await createLicenseKeyPair();
++
++/** The public key the mocked build trusts, so a test can sign licenses this instance accepts. */
++const trustedKey = await importJWK(JSON.parse(keyPair.publicKey) as JWK, 'EdDSA');
++const getLicensePublicKey: () => Promise<CryptoKey | Uint8Array> = async () => trustedKey;
++mockEsm('./public-key.js', () => ({ getLicensePublicKey }));
++
++const LicenseReader = await pickDefault(import('./LicenseReader.js'));
++
++const installedAt = '2026-09-14T00:00:00.000Z';
++
++/** Put a license key into the `systems` table, as `PUT /api/systems/license` does. */
++const install = (jwt: string) => {
++  findSystemByKey.mockImplementation(async (key) =>
++    key === LicenseKey.License ? { value: { jwt, installedAt } } : null
++  );
++};
++
++describe('LicenseReader', () => {
++  const reader = new LicenseReader();
++  const { isDevFeaturesEnabled } = EnvSet.values;
++
++  afterEach(() => {
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', isDevFeaturesEnabled);
++    jest.clearAllMocks();
++    findSystemByKey.mockReset();
++    findSystemByKey.mockResolvedValue(null);
++    reader.invalidate();
++  });
++
++  it('should share one reader across the process', () => {
++    expect(LicenseReader.shared).toBeInstanceOf(LicenseReader);
++  });
++
++  it('should read no license when none is installed', async () => {
++    await expect(reader.read(pool)).resolves.toBeUndefined();
++  });
++
++  it('should read an installed license and fill the self-hosted defaults in', async () => {
++    const payload = buildLicensePayload({
++      quota: { hideLogtoBranding: true, samlApplicationsLimit: null },
++    });
++    install(await signLicenseKey(payload, keyPair.privateKey));
++
++    await expect(reader.read(pool)).resolves.toEqual({
++      payload,
++      installedAt,
++      quota: {
++        ...ossDefaultQuota,
++        hideLogtoBranding: true,
++        samlApplicationsLimit: null,
++      },
++    });
++  });
++
++  it('should ignore a stored value that is not an installed license', async () => {
++    findSystemByKey.mockResolvedValue({ value: { jwt: 42 } });
++
++    await expect(reader.read(pool)).resolves.toBeUndefined();
++    expect(error).toHaveBeenCalledTimes(1);
++  });
++
++  it('should ignore a license key that does not verify, rather than fail the request', async () => {
++    install('not-a-license-key');
++
++    await expect(reader.read(pool)).resolves.toBeUndefined();
++    expect(error).toHaveBeenCalledTimes(1);
++  });
++
++  it('should read the database once until it is invalidated', async () => {
++    install(await signLicenseKey(buildLicensePayload(), keyPair.privateKey));
++
++    await Promise.all([reader.read(pool), reader.read(pool)]);
++    await reader.read(pool);
++    expect(findSystemByKey).toHaveBeenCalledTimes(1);
++
++    reader.invalidate();
++    await reader.read(pool);
++    expect(findSystemByKey).toHaveBeenCalledTimes(2);
++  });
++
++  it('should not cache a failed database read', async () => {
++    findSystemByKey.mockRejectedValueOnce(new Error('Connection terminated'));
++
++    await expect(reader.read(pool)).rejects.toThrow('Connection terminated');
++    await expect(reader.read(pool)).resolves.toBeUndefined();
++    expect(findSystemByKey).toHaveBeenCalledTimes(2);
++  });
++
++  it('should grant nothing while the self-hosted plans feature is not launched', async () => {
++    install(await signLicenseKey(buildLicensePayload(), keyPair.privateKey));
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++
++    await expect(reader.read(pool)).resolves.toBeUndefined();
++    expect(findSystemByKey).not.toHaveBeenCalled();
++  });
++});
++
++describe('LicenseReader cache expiry', () => {
++  const reader = new LicenseReader();
++  const startedAt = Date.now();
++
++  /**
++   * The cache only reads the clock, so moving `Date.now` is enough — and it leaves the timers
++   * alone, which the asynchronous signing and verification below run on.
++   */
++  const now = jest.spyOn(Date, 'now');
++
++  beforeEach(() => {
++    now.mockReturnValue(startedAt);
++  });
++
++  afterEach(() => {
++    jest.clearAllMocks();
++    findSystemByKey.mockReset();
++    findSystemByKey.mockResolvedValue(null);
++    reader.invalidate();
++  });
++
++  // `mockReset()` would leave `Date.now` answering `undefined`; hand the real clock back instead.
++  afterAll(() => {
++    now.mockRestore();
++  });
++
++  it('should expire the cache, so an instance that handled no write still sees a change', async () => {
++    install(await signLicenseKey(buildLicensePayload(), keyPair.privateKey));
++
++    await expect(reader.read(pool)).resolves.toBeDefined();
++    expect(findSystemByKey).toHaveBeenCalledTimes(1);
++
++    now.mockReturnValue(startedAt + 30_000);
++    await expect(reader.read(pool)).resolves.toBeDefined();
++    expect(findSystemByKey).toHaveBeenCalledTimes(1);
++
++    // Another instance removed the license; `invalidate()` there never reached this process.
++    now.mockReturnValue(startedAt + 60_001);
++    findSystemByKey.mockResolvedValue(null);
++
++    await expect(reader.read(pool)).resolves.toBeUndefined();
++    expect(findSystemByKey).toHaveBeenCalledTimes(2);
++  });
++});
+diff --git a/packages/core/src/license/LicenseReader.ts b/packages/core/src/license/LicenseReader.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b6ff8520c7c2f0b3827e71624fb0a6b86adf27a
+--- /dev/null
++++ b/packages/core/src/license/LicenseReader.ts
+@@ -0,0 +1,149 @@
++import {
++  LicenseKey,
++  type LicensePayload,
++  type LicenseQuota,
++  installedLicenseGuard,
++  resolveLicenseQuota,
++} from '@logto/schemas';
++import { TtlCache } from '@logto/shared';
++import { type Optional } from '@silverhand/essentials';
++import { type CommonQueryMethods } from '@silverhand/slonik';
++
++import { EnvSet } from '#src/env-set/index.js';
++import { createSystemsQuery } from '#src/queries/system.js';
++
++import { licenseConsoleLog } from './console.js';
++import { LicenseVerificationError, verifyLicenseKey } from './verify.js';
++
++/** The license installed on this deployment, once its signature has been verified. */
++export type VerifiedLicense = {
++  /** The verified claims of the installed key. */
++  payload: LicensePayload;
++  /** When the key was installed, as an ISO 8601 timestamp. */
++  installedAt: string;
++  /**
++   * What the license entitles this deployment to, with the self-hosted defaults filled in for
++   * everything the key does not override.
++   */
++  quota: LicenseQuota;
++};
++
++/**
++ * How long a process may answer from its cached license before going back to the database.
++ *
++ * `invalidate()` only reaches the process that handled the write, so on a deployment running
++ * several instances every other one has to notice a change by itself. The same 60 seconds the
++ * well-known cache uses: entitlements change rarely, one `systems` row read per process per minute
++ * costs nothing, and it bounds how long an instance can serve a license that was replaced or
++ * removed elsewhere.
++ */
++const licenseCacheTtl = 60_000;
++
++/** The reader caches one license, so the key only has to be stable. */
++const cacheKey = 'license';
++
++/**
++ * Reads the license installed on this deployment and verifies it offline.
++ *
++ * A license is installed into the global `systems` table, so — like `SystemContext` — there is one
++ * reader per process rather than one per tenant, and `LicenseReader.shared` is how everything
++ * reaches it.
++ *
++ * The read is lazy and cached: a license can be installed at any time through
++ * `PUT /api/systems/license`, which calls `invalidate()` so the next read picks the new key up.
++ * That only reaches one process, so the cache also expires on its own — see {@link licenseCacheTtl}.
++ *
++ * Entitlements are consulted on the request path, so nothing here ever fails a request: a key that
++ * no longer verifies drops the deployment back to the self-hosted defaults and is reported, and
++ * only the database read itself can throw.
++ */
++export default class LicenseReader {
++  static shared = new LicenseReader();
++
++  /**
++   * The in-flight or resolved read, so concurrent requests share one database round trip and one
++   * signature verification. Empty means the next read starts a new one.
++   */
++  readonly #cache = new TtlCache<string, Promise<Optional<VerifiedLicense>>>(licenseCacheTtl);
++
++  /**
++   * The verified license installed on this deployment, or `undefined` when there is none, it does
++   * not verify against the trusted public key, or its claims are not a license payload. Every one
++   * of those means the same thing to a caller: the self-hosted defaults apply.
++   *
++   * @param pool Any pool for the Logto database. The `systems` table is global, so whichever pool
++   * reads first answers every caller until the cache is invalidated or expires.
++   */
++  async read(pool: CommonQueryMethods): Promise<Optional<VerifiedLicense>> {
++    /**
++     * Self-hosted plans: an installed license grants nothing until the feature launches, so a
++     * production build behaves exactly like today's OSS whatever sits in the `systems` table.
++     * Removed together with the other self-hosted plans guards at launch.
++     */
++    if (!EnvSet.values.isDevFeaturesEnabled) {
++      return;
++    }
++
++    const cached = this.#cache.get(cacheKey);
++
++    if (cached) {
++      return cached;
++    }
++
++    const reading = this.#read(pool);
++    this.#cache.set(cacheKey, reading);
++
++    try {
++      return await reading;
++    } catch (error: unknown) {
++      // A database failure is transient; caching the rejection would keep answering with it.
++      if (this.#cache.get(cacheKey) === reading) {
++        this.#cache.delete(cacheKey);
++      }
++
++      throw error;
++    }
++  }
++
++  /** Drop the cached license so the next read goes back to the database. */
++  invalidate() {
++    this.#cache.clear();
++  }
++
++  async #read(pool: CommonQueryMethods): Promise<Optional<VerifiedLicense>> {
++    const { findSystemByKey } = createSystemsQuery(pool);
++    const record = await findSystemByKey(LicenseKey.License);
++
++    if (!record) {
++      return;
++    }
++
++    const installed = installedLicenseGuard.safeParse(record.value);
++
++    if (!installed.success) {
++      licenseConsoleLog.error(
++        'The installed license is malformed and was ignored. Install the license key again.'
++      );
++
++      return;
++    }
++
++    try {
++      const payload = await verifyLicenseKey(installed.data.jwt);
++
++      return {
++        payload,
++        installedAt: installed.data.installedAt,
++        quota: resolveLicenseQuota(payload.quota),
++      };
++    } catch (error: unknown) {
++      if (!(error instanceof LicenseVerificationError)) {
++        throw error;
++      }
++
++      licenseConsoleLog.error(
++        `The installed license key could not be verified (${error.code}) and was ignored. The self-hosted defaults apply.`
++      );
++    }
++  }
++}
+diff --git a/packages/core/src/license/console.ts b/packages/core/src/license/console.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..99912670ab6b9f7e858438056d9feaa54f2b872f
+--- /dev/null
++++ b/packages/core/src/license/console.ts
+@@ -0,0 +1,11 @@
++import { ConsoleLog } from '@logto/shared';
++import chalk from 'chalk';
++
++/**
++ * The console log for everything license-related.
++ *
++ * A license problem is an operator problem — a key that no longer verifies silently drops the
++ * instance back to the self-hosted defaults — so it is reported under its own prefix rather than
++ * the generic `dev` one, and it is printed in production too.
++ */
++export const licenseConsoleLog: ConsoleLog = new ConsoleLog(chalk.magenta('license'));
+diff --git a/packages/core/src/license/public-key.test.ts b/packages/core/src/license/public-key.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..301782f8ce1550ba6191c9c1307ebb214f26bf79
+--- /dev/null
++++ b/packages/core/src/license/public-key.test.ts
+@@ -0,0 +1,7 @@
++import { getLicensePublicKey } from './public-key.js';
++
++describe('getLicensePublicKey()', () => {
++  it('should trust no key while the release has none built in', async () => {
++    await expect(getLicensePublicKey()).resolves.toBeUndefined();
++  });
++});
+diff --git a/packages/core/src/license/public-key.ts b/packages/core/src/license/public-key.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..150171776d249018377630cdbacda4c6521e408f
+--- /dev/null
++++ b/packages/core/src/license/public-key.ts
+@@ -0,0 +1,71 @@
++import { type Optional, trySafe } from '@silverhand/essentials';
++import { type CryptoKey, importJWK } from 'jose';
++import { z } from 'zod';
++
++/**
++ * The Ed25519 public key every self-hosted license key is verified against, as a serialized JWK.
++ *
++ * Its private half never leaves the Logto Cloud license service, which is what lets an instance
++ * verify a license fully offline while never being able to mint one. The pair is generated with
++ * that service, so this constant has no value until it exists; while it has none, no license
++ * verifies, which is the right answer for a release where none has been issued.
++ */
++const bakedInPublicKey: Optional<string> = undefined;
++
++/**
++ * An Ed25519 public key in JWK form, i.e. what `jose` exports an `EdDSA` public key to.
++ *
++ * Only these three fields are read. A serialized private key keeps its `x` and loses its `d` here,
++ * so it is imported as the public key it contains rather than becoming a signing key held by the
++ * instance.
++ */
++const ed25519PublicKeyGuard = z.object({
++  kty: z.literal('OKP'),
++  crv: z.literal('Ed25519'),
++  x: z.string(),
++});
++
++/**
++ * The imported key, memoized because importing is asynchronous and sits on the request path.
++ *
++ * Keyed by the JWK it was imported from, which is the identity of the key being memoized.
++ */
++const importedKeys = new Map<string, Promise<CryptoKey | Uint8Array>>();
++
++/**
++ * @throws {TypeError} When `jwk` is not a serialized Ed25519 public JWK.
++ */
++const importPublicKey = async (jwk: string): Promise<CryptoKey | Uint8Array> => {
++  const cached = importedKeys.get(jwk);
++
++  if (cached) {
++    return cached;
++  }
++
++  const result = ed25519PublicKeyGuard.safeParse(trySafe<unknown>(() => JSON.parse(jwk)));
++
++  if (!result.success) {
++    throw new TypeError('Invalid license public key: expected a serialized Ed25519 public JWK.', {
++      cause: result.error,
++    });
++  }
++
++  const imported = importJWK(result.data, 'EdDSA');
++  importedKeys.set(jwk, imported);
++
++  return imported;
++};
++
++/**
++ * The public key to verify license keys against, or `undefined` when this build trusts no key at
++ * all — in which case no license can be installed or read.
++ *
++ * @throws {TypeError} When the built-in key is not a serialized Ed25519 public JWK.
++ */
++export const getLicensePublicKey = async (): Promise<Optional<CryptoKey | Uint8Array>> => {
++  // The built-in key is empty until a license service can sign with its other half. The check is
++  // what turns that into "this build trusts no key", so it stays until the key lands.
++  //
++  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- `bakedInPublicKey` is a placeholder that is always empty in this release, which is exactly why nothing verifies.
++  return bakedInPublicKey ? importPublicKey(bakedInPublicKey) : undefined;
++};
+diff --git a/packages/core/src/license/verify.test.ts b/packages/core/src/license/verify.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f2c528f6a570f8db3e4ee3f731529f9705fadc1
+--- /dev/null
++++ b/packages/core/src/license/verify.test.ts
+@@ -0,0 +1,118 @@
++import { LicenseEnv, ReservedPlanId } from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++import { type CryptoKey, type JWK, importJWK } from 'jose';
++
++import {
++  buildLicensePayload,
++  createLicenseKeyPair,
++  signLicenseKey,
++} from '#src/test-utils/license.js';
++
++const { jest } = import.meta;
++const { mockEsm } = createMockUtils(jest);
++const keyPair = await createLicenseKeyPair();
++const anotherKeyPair = await createLicenseKeyPair();
++
++/** The imported form of a generated key pair's public half, which is what verification takes. */
++const importPublicKey = async (serializedKeyPair: string): Promise<CryptoKey | Uint8Array> =>
++  importJWK(JSON.parse(serializedKeyPair) as JWK, 'EdDSA');
++
++/**
++ * The public key the module under test verifies against.
++ *
++ * A test drives it with `mockResolvedValue` for the key it expects, and for the two ways a key can
++ * be unusable: no key at all, and a key this build cannot load.
++ */
++const getLicensePublicKey = jest.fn<Promise<CryptoKey | Uint8Array | undefined>, never[]>(
++  async () => importPublicKey(keyPair.publicKey)
++);
++
++mockEsm('./public-key.js', () => ({ getLicensePublicKey }));
++
++// The mock has to be in place first, which a static import would hoist above.
++const { LicenseVerificationError, LicenseVerificationErrorCode, verifyLicenseKey } = await import(
++  './verify.js'
++);
++
++const expectVerificationError = async (licenseKey: string, code: string) => {
++  await expect(verifyLicenseKey(licenseKey)).rejects.toThrow(LicenseVerificationError);
++  await expect(verifyLicenseKey(licenseKey)).rejects.toMatchObject({ code });
++};
++
++describe('verifyLicenseKey()', () => {
++  it('should read the claims of a key signed by the trusted key', async () => {
++    const payload = buildLicensePayload({
++      plan: ReservedPlanId.SelfHostedEnterprise,
++      env: LicenseEnv.NonProduction,
++      quota: { hideLogtoBranding: true, samlApplicationsLimit: null },
++    });
++
++    await expect(
++      verifyLicenseKey(await signLicenseKey(payload, keyPair.privateKey))
++    ).resolves.toEqual(payload);
++  });
++
++  it('should strip claims it does not know, so a newer license service can add one', async () => {
++    const payload = buildLicensePayload();
++    const licenseKey = await signLicenseKey({ ...payload, seats: 42 }, keyPair.privateKey);
++
++    await expect(verifyLicenseKey(licenseKey)).resolves.toEqual(payload);
++  });
++
++  it('should read the claims of an expired key, which the grace period judges instead', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 3600;
++    const payload = buildLicensePayload({ iat: issuedAt, exp: issuedAt + 60 });
++
++    await expect(
++      verifyLicenseKey(await signLicenseKey(payload, keyPair.privateKey))
++    ).resolves.toEqual(payload);
++  });
++
++  it('should reject a key whose claims were edited after signing', async () => {
++    const licenseKey = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    const [header, , signature] = licenseKey.split('.');
++    const forged = Buffer.from(
++      JSON.stringify(buildLicensePayload({ plan: ReservedPlanId.SelfHostedEnterprise }))
++    ).toString('base64url');
++
++    await expectVerificationError(
++      [header, forged, signature].join('.'),
++      LicenseVerificationErrorCode.InvalidSignature
++    );
++  });
++
++  it('should reject a key signed by another key pair', async () => {
++    const licenseKey = await signLicenseKey(buildLicensePayload(), anotherKeyPair.privateKey);
++
++    await expectVerificationError(licenseKey, LicenseVerificationErrorCode.InvalidSignature);
++  });
++
++  it('should reject a value that is not a JWT at all', async () => {
++    await expectVerificationError(
++      'not-a-license-key',
++      LicenseVerificationErrorCode.InvalidSignature
++    );
++  });
++
++  it('should reject a properly signed key whose claims are not a license payload', async () => {
++    const licenseKey = await signLicenseKey({ hello: 'world' }, keyPair.privateKey);
++
++    await expectVerificationError(licenseKey, LicenseVerificationErrorCode.InvalidPayload);
++  });
++
++  it('should reject every key when the build trusts no public key', async () => {
++    const licenseKey = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    // A build with no key built in, which the mock takes as an explicit `undefined`.
++    // eslint-disable-next-line unicorn/no-useless-undefined -- `undefined` is the no-key result under test
++    getLicensePublicKey.mockResolvedValue(undefined);
++
++    await expectVerificationError(licenseKey, LicenseVerificationErrorCode.NoPublicKey);
++  });
++
++  it('should report a public key it cannot load as a verification error, not raise it', async () => {
++    const licenseKey = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    getLicensePublicKey.mockRejectedValue(new TypeError('Invalid license public key'));
++
++    await expectVerificationError(licenseKey, LicenseVerificationErrorCode.InvalidPublicKey);
++  });
++});
+diff --git a/packages/core/src/license/verify.ts b/packages/core/src/license/verify.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..59bc3b5d7463d3f7c4b1bd602d53c9de58245986
+--- /dev/null
++++ b/packages/core/src/license/verify.ts
+@@ -0,0 +1,76 @@
++import { type LicensePayload, licensePayloadGuard } from '@logto/schemas';
++import { trySafe } from '@silverhand/essentials';
++import { compactVerify } from 'jose';
++
++import { getLicensePublicKey } from './public-key.js';
++
++/** Why a license key could not be turned into a payload this instance trusts. */
++export enum LicenseVerificationErrorCode {
++  /** This build trusts no license public key, so nothing can be verified against it. */
++  NoPublicKey = 'no_public_key',
++  /** The public key this instance is configured with is not a usable Ed25519 key. */
++  InvalidPublicKey = 'invalid_public_key',
++  /** The key is not a compact JWS, or its signature does not match the public key. */
++  InvalidSignature = 'invalid_signature',
++  /** The signature is good, but the claims are not a license payload. */
++  InvalidPayload = 'invalid_payload',
++}
++
++export class LicenseVerificationError extends Error {
++  name = 'LicenseVerificationError';
++
++  constructor(
++    public readonly code: LicenseVerificationErrorCode,
++    options?: ErrorOptions
++  ) {
++    super(`Unable to verify the license key: ${code}.`, options);
++  }
++}
++
++/**
++ * Verify a license key against the public key this build trusts and read its claims.
++ *
++ * Signature only. The key's `exp` is deliberately not enforced: an installed key keeps its
++ * entitlements past its own expiration, and what ends them is the refresh grace period rather than
++ * the claim. A key is briefly expired by design on every renewal — it is re-signed a few days
++ * after the period it covers ends — so enforcing `exp` here would revoke a paying customer's
++ * entitlements between the renewal and the next refresh. Installing a key is the one place `exp`
++ * matters, and `PUT /api/systems/license` checks it there.
++ *
++ * Every failure is a {@link LicenseVerificationError}, a misconfigured public key included: the
++ * caller reads entitlements on the request path and has one thing to do with all of them — fall
++ * back to the self-hosted defaults — so none of them may reach it as a raw error.
++ *
++ * @throws {LicenseVerificationError} When no usable public key is configured, the key is not
++ * signed by it, or its claims are not a license payload.
++ */
++export const verifyLicenseKey = async (licenseKey: string): Promise<LicensePayload> => {
++  const publicKey = await getLicensePublicKey().catch((error: unknown) => {
++    throw new LicenseVerificationError(LicenseVerificationErrorCode.InvalidPublicKey, {
++      cause: error,
++    });
++  });
++
++  if (!publicKey) {
++    throw new LicenseVerificationError(LicenseVerificationErrorCode.NoPublicKey);
++  }
++
++  const { payload } = await compactVerify(licenseKey, publicKey, {
++    algorithms: ['EdDSA'],
++  }).catch((error: unknown) => {
++    throw new LicenseVerificationError(LicenseVerificationErrorCode.InvalidSignature, {
++      cause: error,
++    });
++  });
++
++  const claims = trySafe<unknown>(() => JSON.parse(new TextDecoder().decode(payload)));
++  const result = licensePayloadGuard.safeParse(claims);
++
++  if (!result.success) {
++    throw new LicenseVerificationError(LicenseVerificationErrorCode.InvalidPayload, {
++      cause: result.error,
++    });
++  }
++
++  return result.data;
++};
+diff --git a/packages/core/src/test-utils/license.ts b/packages/core/src/test-utils/license.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cc1711eff5467f172ed0abe21121d660e980890
+--- /dev/null
++++ b/packages/core/src/test-utils/license.ts
+@@ -0,0 +1,87 @@
++import { LicenseEnv, type LicensePayload, ReservedPlanId } from '@logto/schemas';
++import { type JWTPayload, SignJWT, exportJWK, generateKeyPair, importJWK } from 'jose';
++import { z } from 'zod';
++
++import { EnvSet } from '#src/env-set/index.js';
++
++/** A serialized Ed25519 key pair: the private half signs a license, the public half verifies it. */
++type LicenseKeyPair = {
++  publicKey: string;
++  privateKey: string;
++};
++
++/**
++ * Generate a throwaway Ed25519 key pair, so a test can sign license keys that this instance
++ * accepts.
++ *
++ * Nothing is committed: a test generates a pair, has the license module trust `publicKey`, and
++ * signs with `privateKey`, and the pair only has to live for that test run. Real keys are signed by
++ * the Logto Cloud license service, whose private half never leaves its environment.
++ */
++export const createLicenseKeyPair = async (): Promise<LicenseKeyPair> => {
++  const { publicKey, privateKey } = await generateKeyPair('Ed25519', { extractable: true });
++
++  return {
++    publicKey: JSON.stringify(await exportJWK(publicKey)),
++    privateKey: JSON.stringify(await exportJWK(privateKey)),
++  };
++};
++
++const oneYearInSeconds = 365 * 24 * 60 * 60;
++
++/** An Ed25519 private key in JWK form, i.e. the shape of the `privateKey` above. */
++const ed25519PrivateKeyGuard = z.object({
++  kty: z.literal('OKP'),
++  crv: z.literal('Ed25519'),
++  x: z.string(),
++  d: z.string(),
++});
++
++/**
++ * A license payload with everything a key needs, so a test only spells out the claims it is about.
++ *
++ * The entitlements default to none: what each plan grants is decided by the license service when
++ * it signs, not here, and a test that cares states them.
++ */
++export const buildLicensePayload = (overrides?: Partial<LicensePayload>): LicensePayload => {
++  const issuedAt = Math.floor(Date.now() / 1000);
++
++  return {
++    plan: ReservedPlanId.SelfHostedPro,
++    env: LicenseEnv.Production,
++    customerId: 'test_customer',
++    licenseId: 'test_license',
++    iat: issuedAt,
++    exp: issuedAt + oneYearInSeconds,
++    quota: {},
++    ...overrides,
++  };
++};
++
++/**
++ * Sign a license key the way the Logto Cloud license service does, for tests and local
++ * development.
++ *
++ * Pass the private half of another pair to produce a key this instance must reject. The claims are
++ * signed as given, including a malformed payload, so the verification path can be tested from the
++ * outside.
++ */
++export const signLicenseKey = async (
++  payload: JWTPayload,
++  privateKeyJwk: string
++): Promise<string> => {
++  const { isProduction, isIntegrationTest } = EnvSet.values;
++
++  if (isProduction && !isIntegrationTest) {
++    throw new Error(
++      'License keys are signed by the Logto Cloud license service. This signer is for tests and local development only.'
++    );
++  }
++
++  const privateKey = await importJWK(
++    ed25519PrivateKeyGuard.parse(JSON.parse(privateKeyJwk)),
++    'EdDSA'
++  );
++
++  return new SignJWT(payload).setProtectedHeader({ alg: 'EdDSA' }).sign(privateKey);
++};

@@ -1,0 +1,1413 @@
+diff --git a/.changeset/confirm-redirect-policy-sign-in-param.md b/.changeset/confirm-redirect-policy-sign-in-param.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..aecee834b59bc512419cf63b32ac6325fde3e5fa
+--- /dev/null
++++ b/.changeset/confirm-redirect-policy-sign-in-param.md
+@@ -0,0 +1,12 @@
++---
++"@logto/schemas": minor
++"@logto/core": minor
++"@logto/experience": minor
++"@logto/phrases-experience": minor
++---
++
++add the `confirm_redirect_policy` sign-in parameter to show a "Continue" page before returning to the app
++
++On iOS, `ASWebAuthenticationSession` closes as soon as it sees the app callback URL, so the system "Save Password" prompt is dismissed right after the user signs in with a password. Pass `confirm_redirect_policy=password` in the authorization request to show a "Return to the app" page after the user entered a password in the sign-in experience (password sign-in, password registration, setting a password, or a step-up password verification). The page returns to the app only when the user selects "Continue".
++
++Omit the parameter to keep redirecting back to the app right away. Third-party applications ignore it, because they usually show a consent page that already holds the session open.
+diff --git a/packages/core/src/oidc/init.test.ts b/packages/core/src/oidc/init.test.ts
+index 17f203415aa50bef698d65bb376d41e0aaba172a..cf9d6682d6ca24d9ffa13140b82cb31072a369f7 100644
+--- a/packages/core/src/oidc/init.test.ts
++++ b/packages/core/src/oidc/init.test.ts
+@@ -635,10 +635,11 @@ describe('getResourceServerInfo for CIMD clients', () => {
+ const runInteractionUrl = (
+   provider: ReturnType<typeof createProvider>,
+   promptClientId: string,
+-  prompt?: Record<string, unknown>
++  prompt?: Record<string, unknown>,
++  params: Record<string, unknown> = {}
+ ) => {
+   const configuration = getProviderConfiguration(provider);
+-  const ctx = createOidcContext({ provider });
++  const ctx = createOidcContext({ provider, params });
+   const interaction = {
+     params: { client_id: promptClientId },
+     prompt: prompt ?? { name: 'consent', reasons: [], details: {} },
+@@ -726,6 +727,31 @@ describe('experience cookie for login prompts', () => {
+   });
+ });
+ 
++describe('confirm_redirect_policy in the login prompt URL', () => {
++  const loginPrompt = { name: 'login', details: {} };
++
++  it.each([
++    { isThirdParty: false, expected: '/sign-in?app_id=foo&confirm_redirect_policy=password' },
++    // The consent screen that follows already holds the session open.
++    { isThirdParty: true, expected: '/sign-in?app_id=foo' },
++  ])(
++    'should forward it only for first-party apps (third-party: $isThirdParty)',
++    async ({ isThirdParty, expected }) => {
++      const provider = createProvider(
++        new MockTenant(undefined, {
++          applications: { findApplicationById: jest.fn().mockResolvedValue({ isThirdParty }) },
++        })
++      );
++
++      const { url } = runInteractionUrl(provider, 'foo', loginPrompt, {
++        confirm_redirect_policy: 'password',
++      });
++
++      await expect(url).resolves.toBe(expected);
++    }
++  );
++});
++
+ describe('loadExistingGrant for CIMD clients', () => {
+   const cimdClientId = 'https://client.example.com/client-metadata.json';
+ 
+diff --git a/packages/core/src/oidc/init.ts b/packages/core/src/oidc/init.ts
+index 866740967c126f5c19ea1ecee3da29889f46355c..0e98c356dce835f9e2919feacdb4b691a2431f65 100644
+--- a/packages/core/src/oidc/init.ts
++++ b/packages/core/src/oidc/init.ts
+@@ -276,7 +276,7 @@ export default function initOidc(
+       // Evaluate `acr_values` and `max_age` strictly and route step-up prompts; without the policy
+       // the provider ignores `acr_values`, which OIDC treats as voluntary.
+       policy: buildInteractionPolicy(),
+-      url: (ctx, { params: { client_id: appId }, prompt }) => {
++      url: async (ctx, { params: { client_id: appId }, prompt }) => {
+         const params = trySafe(() => extraParamsObjectGuard.parse(ctx.oidc.params ?? {})) ?? {};
+         const resolvedAppId = readOptionalQueryString(appId);
+         const sharedParams = {
+@@ -329,7 +329,24 @@ export default function initOidc(
+ 
+         switch (prompt.name) {
+           case 'login': {
+-            return '/' + buildLoginPromptUrl(params, sharedParams, prompt.details);
++            // Third-party and CIMD clients usually show the consent screen after sign-in, which
++            // already holds the session open. Re-authentication with an existing grant can skip
++            // consent and redirect right away; that falls back to the default behavior.
++            const { [ExtraParamsKey.ConfirmRedirectPolicy]: confirmRedirectPolicy, ...rest } =
++              params;
++            const shouldDropConfirmRedirect =
++              confirmRedirectPolicy !== undefined &&
++              resolvedAppId !== undefined &&
++              (await isThirdPartyApplication(queries, resolvedAppId));
++
++            return (
++              '/' +
++              buildLoginPromptUrl(
++                shouldDropConfirmRedirect ? rest : params,
++                sharedParams,
++                prompt.details
++              )
++            );
+           }
+ 
+           case 'consent': {
+diff --git a/packages/core/src/oidc/utils.test.ts b/packages/core/src/oidc/utils.test.ts
+index b85f7a880e19b0e549f9844f2ddc066b67622dd1..6c50272099138d3519b368fca429d40dbe2b03d4 100644
+--- a/packages/core/src/oidc/utils.test.ts
++++ b/packages/core/src/oidc/utils.test.ts
+@@ -1,9 +1,12 @@
++/* eslint-disable max-lines -- The OIDC utility cases share the mocks set up in this file. */
+ import {
+   ApplicationType,
++  AuthenticationContextMode,
+   CustomClientMetadataKey,
+   FirstScreen,
+   GrantType,
+   InteractionMode,
++  LogtoAcr,
+   Theme,
+   demoAppApplicationId,
+ } from '@logto/schemas';
+@@ -385,6 +388,23 @@ describe('buildLoginPromptUrl', () => {
+     expect(buildLoginPromptUrl({ direct_sign_in: '' })).toBe('sign-in');
+   });
+ 
++  it('should forward confirm_redirect_policy to every entry, including step-up', () => {
++    expect(buildLoginPromptUrl({ confirm_redirect_policy: 'password' }, { appId: 'foo' })).toBe(
++      'sign-in?app_id=foo&confirm_redirect_policy=password'
++    );
++    expect(
++      buildLoginPromptUrl({ confirm_redirect_policy: 'password', direct_sign_in: 'social:google' })
++    ).toBe('direct/social/google?confirm_redirect_policy=password&fallback=sign-in');
++    expect(
++      buildLoginPromptUrl({ confirm_redirect_policy: 'password' }, undefined, {
++        authenticationContext: {
++          mode: AuthenticationContextMode.StepUp,
++          requestedAcrValues: [LogtoAcr.Mfa],
++        },
++      })
++    ).toBe('step-up?confirm_redirect_policy=password');
++  });
++
+   it('should return the correct url for mixed parameters', () => {
+     expect(
+       buildLoginPromptUrl({
+@@ -450,3 +470,4 @@ describe('parseSharedExperienceParams', () => {
+     });
+   });
+ });
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/oidc/utils.ts b/packages/core/src/oidc/utils.ts
+index 2e12fb8c390c161559a8e154ea98852ad5297e96..de1ee380ea3d9aed78c119d8e1e5b1ca6f0cc0a2 100644
+--- a/packages/core/src/oidc/utils.ts
++++ b/packages/core/src/oidc/utils.ts
+@@ -345,9 +345,9 @@ export const isStepUpPrompt = (promptDetails: unknown): boolean => {
+ /**
+  * Build the Experience URL for a login prompt. A step-up prompt lands directly on the `step-up`
+  * route tree: the subject is pinned from the session, so the first screen, direct sign-in, and
+- * identifier hints do not apply and only the shared app, organization, and locale params are
+- * kept. A prompt whose details carry only the requested ACR values (no session) keeps the
+- * regular sign-in URL.
++ * identifier hints do not apply and only the shared app, organization, and locale params, plus
++ * `confirm_redirect_policy`, are kept. A prompt whose details carry only the requested ACR values
++ * (no session) keeps the regular sign-in URL.
+  */
+ // eslint-disable-next-line complexity
+ export const buildLoginPromptUrl = (
+@@ -362,6 +362,14 @@ export const buildLoginPromptUrl = (
+     appendSharedExperienceSearchParams(searchParams, sharedParams);
+   }
+ 
++  // Applies to every entry, including step-up, so the experience reads it at the final redirect.
++  if (params[ExtraParamsKey.ConfirmRedirectPolicy]) {
++    searchParams.append(
++      ExtraParamsKey.ConfirmRedirectPolicy,
++      params[ExtraParamsKey.ConfirmRedirectPolicy]
++    );
++  }
++
+   if (isStepUpPrompt(promptDetails)) {
+     return experience.routes.stepUp + getSearchParamString();
+   }
+diff --git a/packages/experience/src/App.tsx b/packages/experience/src/App.tsx
+index c91b7493eca8ab96f6cc3d60fb0cc9f399b4e405..3b33ecf42316da12ab9cc8c056548b2402bc7f07 100644
+--- a/packages/experience/src/App.tsx
++++ b/packages/experience/src/App.tsx
+@@ -15,9 +15,11 @@ import MfaVerificationGuard from './containers/MfaVerificationGuard';
+ import StepUpEntryGuard from './containers/StepUpEntryGuard';
+ import StepUpGuard from './containers/StepUpGuard';
+ import StepUpRecoveryGuard from './containers/StepUpRecoveryGuard';
++import { continueToAppPath } from './hooks/use-global-redirect-to';
+ import Callback from './pages/Callback';
+ import Consent from './pages/Consent';
+ import Continue from './pages/Continue';
++import ContinueToApp from './pages/ContinueToApp';
+ import Device from './pages/Device';
+ import DeviceSuccess from './pages/Device/Success';
+ import DirectSignIn from './pages/DirectSignIn';
+@@ -192,6 +194,9 @@ const App = () => {
+                       {/* Trusted device */}
+                       <Route path={experience.routes.trustedDevice} element={<TrustedDevice />} />
+ 
++                      {/* Confirm the redirect back to the app (`confirm_redirect_policy` sign-in parameter) */}
++                      <Route path={continueToAppPath} element={<ContinueToApp />} />
++
+                       {/* Step-up establishment and enrollment reuse the existing pages. */}
+                       <Route element={<StepUpRecoveryGuard />}>
+                         {/* Passwordless verification code */}
+diff --git a/packages/experience/src/Providers/UserInteractionContextProvider/UserInteractionContext.tsx b/packages/experience/src/Providers/UserInteractionContextProvider/UserInteractionContext.tsx
+index 83e003452c93b79645a15b14a4632938c4353746..c9c96c3f117811e28b781bd664064ea071a72466 100644
+--- a/packages/experience/src/Providers/UserInteractionContextProvider/UserInteractionContext.tsx
++++ b/packages/experience/src/Providers/UserInteractionContextProvider/UserInteractionContext.tsx
+@@ -53,6 +53,15 @@ export type UserInteractionContextType = {
+    * Set whether the user has any passkeys bound.
+    */
+   setHasBoundPasskey: React.Dispatch<React.SetStateAction<boolean>>;
++  /**
++   * Whether the user has entered a password in this interaction. A getter backed by a ref, so a
++   * redirect right after the password submission reads the latest value.
++   */
++  hasEnteredPassword: () => boolean;
++  /**
++   * Set whether the user has entered a password in this interaction.
++   */
++  setHasEnteredPassword: (hasEnteredPassword: boolean) => void;
+ };
+ 
+ export default createContext<UserInteractionContextType>({
+@@ -70,4 +79,6 @@ export default createContext<UserInteractionContextType>({
+   clearInteractionContextSessionStorage: noop,
+   hasBoundPasskey: false,
+   setHasBoundPasskey: noop,
++  hasEnteredPassword: () => false,
++  setHasEnteredPassword: noop,
+ });
+diff --git a/packages/experience/src/Providers/UserInteractionContextProvider/index.tsx b/packages/experience/src/Providers/UserInteractionContextProvider/index.tsx
+index ea1535f80be296652b09f6ae102f4dc09b7d7029..6227f053e365cc4c75109173c43cf290fad21171 100644
+--- a/packages/experience/src/Providers/UserInteractionContextProvider/index.tsx
++++ b/packages/experience/src/Providers/UserInteractionContextProvider/index.tsx
+@@ -1,5 +1,5 @@
+ import { type SsoConnectorMetadata, type VerificationType } from '@logto/schemas';
+-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
++import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ 
+ import useSessionStorage, { StorageKeys } from '@/hooks/use-session-storages';
+ import { useSieMethods } from '@/hooks/use-sie';
+@@ -40,6 +40,12 @@ const UserInteractionContextProvider = ({ children }: Props) => {
+   );
+ 
+   const [hasBoundPasskey, setHasBoundPasskey] = useState(false);
++  const hasEnteredPasswordRef = useRef(false);
++  const hasEnteredPassword = useCallback(() => hasEnteredPasswordRef.current, []);
++  const setHasEnteredPassword = useCallback((value: boolean) => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- Ref-backed so redirects read the latest value.
++    hasEnteredPasswordRef.current = value;
++  }, []);
+ 
+   useEffect(() => {
+     if (!ssoEmail) {
+@@ -117,6 +123,8 @@ const UserInteractionContextProvider = ({ children }: Props) => {
+       clearInteractionContextSessionStorage,
+       hasBoundPasskey,
+       setHasBoundPasskey,
++      hasEnteredPassword,
++      setHasEnteredPassword,
+     }),
+     [
+       ssoEmail,
+@@ -128,6 +136,8 @@ const UserInteractionContextProvider = ({ children }: Props) => {
+       setVerificationId,
+       clearInteractionContextSessionStorage,
+       hasBoundPasskey,
++      hasEnteredPassword,
++      setHasEnteredPassword,
+     ]
+   );
+ 
+diff --git a/packages/experience/src/containers/StepUpCodeVerification/index.test.tsx b/packages/experience/src/containers/StepUpCodeVerification/index.test.tsx
+index d36c57d19e15f796e6ab596553d3c0860b388ce6..0a92fcb5c7271518d4404bbba7cfc620cdb086bf 100644
+--- a/packages/experience/src/containers/StepUpCodeVerification/index.test.tsx
++++ b/packages/experience/src/containers/StepUpCodeVerification/index.test.tsx
+@@ -131,6 +131,8 @@ const userInteractionContext: UserInteractionContextType = {
+   verificationIdsMap: {},
+   hasBoundPasskey: false,
+   setHasBoundPasskey: noop,
++  hasEnteredPassword: () => false,
++  setHasEnteredPassword: noop,
+   clearInteractionContextSessionStorage: noop,
+ };
+ 
+diff --git a/packages/experience/src/containers/StepUpMethodList/index.test.tsx b/packages/experience/src/containers/StepUpMethodList/index.test.tsx
+index edb85af3968b42577954ebccfea1ef5cb13f3898..6417cee5b851bbe4c33430df23d32528ea57e7d5 100644
+--- a/packages/experience/src/containers/StepUpMethodList/index.test.tsx
++++ b/packages/experience/src/containers/StepUpMethodList/index.test.tsx
+@@ -107,6 +107,8 @@ const userInteractionContext: UserInteractionContextType = {
+   clearInteractionContextSessionStorage: noop,
+   hasBoundPasskey: false,
+   setHasBoundPasskey: noop,
++  hasEnteredPassword: () => false,
++  setHasEnteredPassword: noop,
+ };
+ 
+ /** Every method family, in the canonical server order. */
+diff --git a/packages/experience/src/hooks/use-connectors.test.tsx b/packages/experience/src/hooks/use-connectors.test.tsx
+index e3e8e377e2a3303dd9c765fc9d27d7580509fd7d..0104ec85a4b111f1cf978f1de96336aca92d5466 100644
+--- a/packages/experience/src/hooks/use-connectors.test.tsx
++++ b/packages/experience/src/hooks/use-connectors.test.tsx
+@@ -40,6 +40,8 @@ const createUserInteractionContext = (
+   verificationIdsMap: {},
+   hasBoundPasskey: false,
+   setHasBoundPasskey: noop,
++  hasEnteredPassword: () => false,
++  setHasEnteredPassword: noop,
+   clearInteractionContextSessionStorage: noop,
+ });
+ 
+diff --git a/packages/experience/src/hooks/use-global-redirect-to.test.tsx b/packages/experience/src/hooks/use-global-redirect-to.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ef396f3aa581dae10840665a2f694c938529e8b
+--- /dev/null
++++ b/packages/experience/src/hooks/use-global-redirect-to.test.tsx
+@@ -0,0 +1,212 @@
++import { SignInIdentifier } from '@logto/schemas';
++import { act, fireEvent, waitFor } from '@testing-library/react';
++import { HTTPError } from 'ky';
++import { useContext } from 'react';
++
++import ConfirmModalProvider from '@/Providers/ConfirmModalProvider';
++import UserInteractionContextProvider from '@/Providers/UserInteractionContextProvider';
++import UserInteractionContext from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
++import renderWithPageContext from '@/__mocks__/RenderWithPageContext';
++import SettingsProvider from '@/__mocks__/RenderWithPageContext/SettingsProvider';
++import { signInWithPasswordIdentifier } from '@/apis/experience';
++import PasswordForm from '@/pages/SignInPassword/PasswordForm';
++
++import useGlobalRedirectTo from './use-global-redirect-to';
++
++jest.mock('@/apis/experience', () => ({
++  signInWithPasswordIdentifier: jest.fn(async () => ({ redirectTo: '/oidc/auth/foo' })),
++}));
++
++const mockedNavigate = jest.fn();
++
++jest.mock('react-router-dom', () => ({
++  ...jest.requireActual('react-router-dom'),
++  useNavigate: () => mockedNavigate,
++}));
++
++const replace = jest.fn();
++const assign = jest.fn();
++const originalLocation = window.location;
++
++beforeAll(() => {
++  // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++  Object.defineProperty(window, 'location', { value: { replace, assign }, writable: true });
++});
++
++afterAll(() => {
++  // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++  Object.defineProperty(window, 'location', { value: originalLocation });
++});
++
++const redirectUrl = 'https://logto.dev/oidc/auth/foo';
++
++const Harness = ({ options }: { readonly options?: Parameters<typeof useGlobalRedirectTo>[0] }) => {
++  const redirectTo = useGlobalRedirectTo(options);
++  const { setHasEnteredPassword } = useContext(UserInteractionContext);
++
++  return (
++    <>
++      <button
++        onClick={() => {
++          setHasEnteredPassword(true);
++        }}
++      >
++        enter password
++      </button>
++      <button
++        onClick={async () => {
++          await redirectTo(redirectUrl);
++        }}
++      >
++        redirect
++      </button>
++    </>
++  );
++};
++
++const renderHarness = ({
++  hasEnteredPassword = true,
++  options,
++}: {
++  hasEnteredPassword?: boolean;
++  options?: Parameters<typeof useGlobalRedirectTo>[0];
++} = {}) => {
++  const { getByText } = renderWithPageContext(
++    <SettingsProvider>
++      <UserInteractionContextProvider>
++        <Harness options={options} />
++      </UserInteractionContextProvider>
++    </SettingsProvider>
++  );
++
++  if (hasEnteredPassword) {
++    fireEvent.click(getByText('enter password'));
++  }
++
++  fireEvent.click(getByText('redirect'));
++};
++
++const expectContinueToAppPage = (url: string) => {
++  expect(mockedNavigate).toHaveBeenCalledWith(
++    { pathname: '/continue-to-app' },
++    { replace: true, state: { redirectTo: url } }
++  );
++  expect(replace).not.toHaveBeenCalled();
++};
++
++const expectRedirectedRightAway = (location = replace) => {
++  expect(mockedNavigate).not.toHaveBeenCalled();
++  expect(location).toHaveBeenCalledWith(redirectUrl);
++};
++
++describe('useGlobalRedirectTo', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    sessionStorage.clear();
++  });
++
++  it('should show the continue-to-app page for confirm_redirect_policy=password after a password is entered', () => {
++    sessionStorage.setItem('confirm_redirect_policy', 'password');
++    renderHarness();
++    expectContinueToAppPage(redirectUrl);
++  });
++
++  it.each([
++    { name: 'confirm_redirect_policy is not set', policy: undefined },
++    { name: 'confirm_redirect_policy is unknown', policy: 'always' },
++    {
++      name: 'confirm_redirect_policy=password and no password was entered',
++      policy: 'password',
++      hasEnteredPassword: false,
++    },
++    {
++      name: 'the redirect opts out (the continue page itself)',
++      policy: 'password',
++      options: { canConfirmRedirect: false },
++    },
++  ])('should redirect right away when $name', ({ policy, ...rest }) => {
++    if (policy) {
++      sessionStorage.setItem('confirm_redirect_policy', policy);
++    }
++
++    renderHarness(rest);
++    expectRedirectedRightAway();
++  });
++
++  it('should never hold a social or SSO redirect', () => {
++    sessionStorage.setItem('confirm_redirect_policy', 'password');
++    renderHarness({ options: { shouldClearInteractionContextSession: false, isReplace: false } });
++    expectRedirectedRightAway(assign);
++  });
++
++  it('should show the continue-to-app page after a password sign-in', async () => {
++    sessionStorage.setItem('confirm_redirect_policy', 'password');
++    const { getByText, container } = renderWithPageContext(
++      <SettingsProvider>
++        <ConfirmModalProvider>
++          <UserInteractionContextProvider>
++            <PasswordForm identifier={SignInIdentifier.Username} value="foo" />
++          </UserInteractionContextProvider>
++        </ConfirmModalProvider>
++      </SettingsProvider>
++    );
++
++    const passwordInput = container.querySelector('input[name="password"]');
++
++    if (passwordInput) {
++      fireEvent.change(passwordInput, { target: { value: 'password' } });
++    }
++
++    act(() => {
++      fireEvent.submit(getByText('action.continue'));
++    });
++
++    await waitFor(() => {
++      expectContinueToAppPage('/oidc/auth/foo');
++    });
++  });
++
++  it('should redirect right away when the password was rejected and another method finishes', async () => {
++    sessionStorage.setItem('confirm_redirect_policy', 'password');
++    (signInWithPasswordIdentifier as jest.Mock).mockRejectedValueOnce(
++      new HTTPError(
++        {
++          json: async () => ({
++            code: 'session.invalid_credentials',
++            message: 'session.invalid_credentials',
++          }),
++        } as Response,
++        {} as Request,
++        {} as never
++      )
++    );
++    const { getByText, container } = renderWithPageContext(
++      <SettingsProvider>
++        <ConfirmModalProvider>
++          <UserInteractionContextProvider>
++            <PasswordForm identifier={SignInIdentifier.Username} value="foo" />
++            <Harness />
++          </UserInteractionContextProvider>
++        </ConfirmModalProvider>
++      </SettingsProvider>
++    );
++
++    const passwordInput = container.querySelector('input[name="password"]');
++
++    if (passwordInput) {
++      fireEvent.change(passwordInput, { target: { value: 'wrong' } });
++    }
++
++    act(() => {
++      fireEvent.submit(getByText('action.continue'));
++    });
++
++    await waitFor(() => {
++      expect(getByText('session.invalid_credentials')).not.toBeNull();
++    });
++
++    // E.g. the user switches to a verification code and finishes the sign-in with it.
++    fireEvent.click(getByText('redirect'));
++    expectRedirectedRightAway();
++  });
++});
+diff --git a/packages/experience/src/hooks/use-global-redirect-to.ts b/packages/experience/src/hooks/use-global-redirect-to.ts
+index ebba12dc1844904e84c79508fe787894fde0804d..bac5e3b3cbad194e174b361b9643ac5b4da5bbe9 100644
+--- a/packages/experience/src/hooks/use-global-redirect-to.ts
++++ b/packages/experience/src/hooks/use-global-redirect-to.ts
+@@ -3,6 +3,11 @@ import { useCallback, useContext } from 'react';
+ 
+ import PageContext from '@/Providers/PageContextProvider/PageContext';
+ import UserInteractionContext from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
++import useNavigateWithPreservedSearchParams from '@/hooks/use-navigate-with-preserved-search-params';
++import { confirmRedirectPolicyKey } from '@/shared/utils/search-parameters';
++
++/** The route of the "Continue to app" page that holds the redirect for `confirm_redirect_policy`. */
++export const continueToAppPath = 'continue-to-app';
+ 
+ type Options = {
+   /**
+@@ -17,6 +22,12 @@ type Options = {
+    * Use `false` if this is a 3rd-party URL redirection (social sign-in or single sign-on redirection) that should be added to the browser history.
+    */
+   isReplace?: boolean;
++  /**
++   * Whether the `confirm_redirect_policy` sign-in parameter may hold this redirect on the "Continue to
++   * app" page. Defaults to `true`.
++   * Set to `false` for the redirect from the "Continue to app" page itself.
++   */
++  canConfirmRedirect?: boolean;
+ };
+ 
+ /**
+@@ -33,44 +44,57 @@ type Options = {
+ function useGlobalRedirectTo({
+   shouldClearInteractionContextSession = true,
+   isReplace = true,
++  canConfirmRedirect = true,
+ }: Options = {}) {
+   const { setLoading } = useContext(PageContext);
+-  const { clearInteractionContextSessionStorage } = useContext(UserInteractionContext);
++  const { clearInteractionContextSessionStorage, hasEnteredPassword } =
++    useContext(UserInteractionContext);
++  const navigate = useNavigateWithPreservedSearchParams();
+ 
+   const redirectTo = useCallback(
+     async (url: string | URL): Promise<never> => {
+       /**
+-       * Set global loading state to true
+-       * This prevents further user interaction during the redirect process
++       * Hold the final sign-in redirect on the "Continue to app" page when the client asks for it
++       * with `confirm_redirect_policy` (see `ExtraParamsKey.ConfirmRedirectPolicy`). It works around iOS
++       * `ASWebAuthenticationSession`, which closes on the callback URL and dismisses the "Save
++       * Password" prompt. The page redirects through this hook once the user taps "Continue".
+        */
+-      setLoading(true);
+-      /**
+-       * Clear all identifier input values from the storage once the interaction is submitted.
+-       * The Identifier cache should be session-isolated, so it should be cleared after the interaction is completed.
+-       */
+-      if (shouldClearInteractionContextSession) {
+-        clearInteractionContextSessionStorage();
+-      }
+-      /**
+-       * Perform the actual redirect
+-       * This is a synchronous operation and will immediately unload the current page
+-       */
+-      if (isReplace) {
+-        window.location.replace(url);
++      const policy = sessionStorage.getItem(confirmRedirectPolicyKey);
++      const shouldConfirmRedirect =
++        canConfirmRedirect &&
++        shouldClearInteractionContextSession &&
++        policy === 'password' &&
++        hasEnteredPassword();
++
++      if (shouldConfirmRedirect) {
++        navigate(`/${continueToAppPath}`, { replace: true, state: { redirectTo: url.toString() } });
+       } else {
+-        window.location.assign(url);
++        // Set the global loading state to prevent further user interaction during the redirect
++        setLoading(true);
++
++        // The identifier cache is session-isolated, so clear it once the interaction is submitted
++        if (shouldClearInteractionContextSession) {
++          clearInteractionContextSessionStorage();
++        }
++
++        // Synchronous, and unloads the current page right away
++        if (isReplace) {
++          window.location.replace(url);
++        } else {
++          window.location.assign(url);
++        }
+       }
+ 
+-      /**
+-       * Return a Promise that never resolves
+-       * This ensures that any async function awaiting this redirect will never continue
+-       * Thus maintaining the loading state on the UI until the new page is loaded
+-       */
++      // Never resolve, so the caller keeps its loading state until the page leaves or switches to
++      // the "Continue to app" page
+       return new Promise<never>(noop);
+     },
+     [
++      canConfirmRedirect,
+       clearInteractionContextSessionStorage,
++      hasEnteredPassword,
+       isReplace,
++      navigate,
+       setLoading,
+       shouldClearInteractionContextSession,
+     ]
+diff --git a/packages/experience/src/hooks/use-password-sign-in.ts b/packages/experience/src/hooks/use-password-sign-in.ts
+index 05b599a003b65015b3c15d50123468765e0df082..8155a7ed217af24d6e1ab626fd17c54dd488eb65 100644
+--- a/packages/experience/src/hooks/use-password-sign-in.ts
++++ b/packages/experience/src/hooks/use-password-sign-in.ts
+@@ -32,7 +32,7 @@ const usePasswordSignIn = () => {
+   const navigate = useNavigateWithPreservedSearchParams();
+   const { isForgotPasswordEnabled } = useForgotPasswordSettings();
+ 
+-  const { identifierInputValue, setForgotPasswordIdentifierInputValue } =
++  const { identifierInputValue, setForgotPasswordIdentifierInputValue, setHasEnteredPassword } =
+     useContext(UserInteractionContext);
+ 
+   const clearErrorMessage = useCallback(() => {
+@@ -54,6 +54,8 @@ const usePasswordSignIn = () => {
+   const errorHandlers: ErrorHandlers = useMemo(
+     () => ({
+       'session.invalid_credentials': (error) => {
++        // The password was not accepted, so another method may finish the sign-in.
++        setHasEnteredPassword(false);
+         setErrorMessage(error.message);
+       },
+       ...conditional(
+@@ -74,7 +76,14 @@ const usePasswordSignIn = () => {
+       ),
+       ...preSignInErrorHandler,
+     }),
+-    [handleRedirectToForgotPassword, isForgotPasswordEnabled, preSignInErrorHandler, show, t]
++    [
++      handleRedirectToForgotPassword,
++      isForgotPasswordEnabled,
++      preSignInErrorHandler,
++      setHasEnteredPassword,
++      show,
++      t,
++    ]
+   );
+ 
+   const onSubmit = useCallback(
+@@ -91,6 +100,7 @@ const usePasswordSignIn = () => {
+         }
+       }
+ 
++      setHasEnteredPassword(true);
+       const [error, result] = await asyncSignIn(payload, captchaToken);
+ 
+       if (error) {
+@@ -103,7 +113,15 @@ const usePasswordSignIn = () => {
+         await redirectTo(result.redirectTo);
+       }
+     },
+-    [asyncSignIn, checkSingleSignOn, errorHandlers, executeCaptcha, handleError, redirectTo]
++    [
++      asyncSignIn,
++      checkSingleSignOn,
++      errorHandlers,
++      executeCaptcha,
++      handleError,
++      redirectTo,
++      setHasEnteredPassword,
++    ]
+   );
+ 
+   return {
+diff --git a/packages/experience/src/pages/Continue/SetPassword/index.tsx b/packages/experience/src/pages/Continue/SetPassword/index.tsx
+index f7cd36ae78df2c7dbd29b7df418ebf6bb0620100..95ff60bd19d26391afa572cd8b262c6d09fdebf1 100644
+--- a/packages/experience/src/pages/Continue/SetPassword/index.tsx
++++ b/packages/experience/src/pages/Continue/SetPassword/index.tsx
+@@ -1,6 +1,7 @@
+-import { useCallback, useMemo, useState } from 'react';
++import { useCallback, useContext, useMemo, useState } from 'react';
+ 
+ import SecondaryPageLayout from '@/Layout/SecondaryPageLayout';
++import UserInteractionContext from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
+ import { fulfillProfile } from '@/apis/experience';
+ import SetPasswordForm from '@/containers/SetPassword';
+ import useApi from '@/hooks/use-api';
+@@ -29,6 +30,7 @@ const SetPassword = ({ interactionEvent }: Props) => {
+   const navigate = useNavigateWithPreservedSearchParams();
+   const { show } = usePromiseConfirmModal();
+   const redirectTo = useGlobalRedirectTo();
++  const { setHasEnteredPassword } = useContext(UserInteractionContext);
+ 
+   const checkPassword = usePasswordPolicyChecker({ setErrorMessage });
+   const addPassword = useApi(fulfillProfile);
+@@ -59,6 +61,7 @@ const SetPassword = ({ interactionEvent }: Props) => {
+         return;
+       }
+ 
++      setHasEnteredPassword(true);
+       const [error, result] = await addPassword(
+         { type: 'password', value: password },
+         interactionEvent
+@@ -73,7 +76,15 @@ const SetPassword = ({ interactionEvent }: Props) => {
+         await redirectTo(result.redirectTo);
+       }
+     },
+-    [addPassword, checkPassword, errorHandlers, interactionEvent, handleError, redirectTo]
++    [
++      addPassword,
++      checkPassword,
++      errorHandlers,
++      interactionEvent,
++      handleError,
++      redirectTo,
++      setHasEnteredPassword,
++    ]
+   );
+ 
+   const {
+diff --git a/packages/experience/src/pages/ContinueToApp/index.module.scss b/packages/experience/src/pages/ContinueToApp/index.module.scss
+new file mode 100644
+index 0000000000000000000000000000000000000000..a550af57ffc79e6249319e43b5e7a9c424de31a2
+--- /dev/null
++++ b/packages/experience/src/pages/ContinueToApp/index.module.scss
+@@ -0,0 +1,37 @@
++@use '@/shared/scss/underscore' as _;
++
++.content {
++  flex: 1;
++  width: min(100%, 400px);
++  @include _.flex-column(center);
++  text-align: center;
++}
++
++.iconWrapper {
++  width: 80px;
++  height: 80px;
++  margin-bottom: _.unit(4);
++  border-radius: 50%;
++  background: var(--color-success-default);
++  color: var(--color-static-white);
++  display: flex;
++  align-items: center;
++  justify-content: center;
++}
++
++.icon {
++  width: 48px;
++  height: 48px;
++}
++
++.title {
++  margin-bottom: _.unit(2);
++  color: var(--color-type-primary);
++  font: var(--font-title-2);
++}
++
++.description {
++  margin-bottom: _.unit(8);
++  color: var(--color-type-secondary);
++  font: var(--font-body-2);
++}
+diff --git a/packages/experience/src/pages/ContinueToApp/index.test.tsx b/packages/experience/src/pages/ContinueToApp/index.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..516594772e89c11530c5089f6c9fd6916a77e10a
+--- /dev/null
++++ b/packages/experience/src/pages/ContinueToApp/index.test.tsx
+@@ -0,0 +1,43 @@
++import { fireEvent } from '@testing-library/react';
++
++import renderWithPageContext from '@/__mocks__/RenderWithPageContext';
++
++import ContinueToApp from '.';
++
++const replace = jest.fn();
++const originalLocation = window.location;
++
++beforeAll(() => {
++  // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++  Object.defineProperty(window, 'location', { value: { replace }, writable: true });
++});
++
++afterAll(() => {
++  // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++  Object.defineProperty(window, 'location', { value: originalLocation });
++});
++
++describe('ContinueToApp', () => {
++  it('should redirect to the original URL only after the user taps continue', () => {
++    const redirectTo = 'https://logto.dev/oidc/auth/foo';
++    const { getByText } = renderWithPageContext(<ContinueToApp />, {
++      initialEntries: [{ pathname: '/continue-to-app', state: { redirectTo } }],
++    });
++
++    expect(getByText('description.continue_to_app_title')).not.toBeNull();
++    expect(replace).not.toHaveBeenCalled();
++
++    fireEvent.click(getByText('action.continue'));
++
++    expect(replace).toHaveBeenCalledWith(redirectTo);
++  });
++
++  it('should show an error page without a redirect URL', () => {
++    const { queryByText } = renderWithPageContext(<ContinueToApp />, {
++      initialEntries: ['/continue-to-app'],
++    });
++
++    expect(queryByText('error.invalid_session')).not.toBeNull();
++    expect(queryByText('action.continue')).toBeNull();
++  });
++});
+diff --git a/packages/experience/src/pages/ContinueToApp/index.tsx b/packages/experience/src/pages/ContinueToApp/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..82a713448d722ce21611826bf46f84e9b4132f5d
+--- /dev/null
++++ b/packages/experience/src/pages/ContinueToApp/index.tsx
+@@ -0,0 +1,58 @@
++import { useContext } from 'react';
++import { useLocation } from 'react-router-dom';
++import { object, string, validate } from 'superstruct';
++
++import StaticPageLayout from '@/Layout/StaticPageLayout';
++import PageContext from '@/Providers/PageContextProvider/PageContext';
++import CheckMark from '@/assets/icons/check-mark.svg?react';
++import useGlobalRedirectTo from '@/hooks/use-global-redirect-to';
++import ErrorPage from '@/pages/ErrorPage';
++import Button from '@/shared/components/Button';
++import DynamicT from '@/shared/components/DynamicT';
++import PageMeta from '@/shared/components/PageMeta';
++
++import styles from './index.module.scss';
++
++export const continueToAppStateGuard = object({ redirectTo: string() });
++
++/**
++ * The "Return to the app / Continue" page that holds the final sign-in redirect for the
++ * `confirm_redirect_policy` sign-in parameter. See `useGlobalRedirectTo` for why it exists.
++ */
++const ContinueToApp = () => {
++  const { state } = useLocation();
++  const { loading } = useContext(PageContext);
++  const redirectTo = useGlobalRedirectTo({ canConfirmRedirect: false });
++  const [, continueToAppState] = validate(state, continueToAppStateGuard);
++
++  if (!continueToAppState) {
++    return <ErrorPage title="error.invalid_session" />;
++  }
++
++  // Laid out like the device activation success page: a centered result with a single action.
++  return (
++    <StaticPageLayout>
++      <PageMeta titleKey="description.continue_to_app_title" />
++      <div className={styles.content}>
++        <div className={styles.iconWrapper}>
++          <CheckMark className={styles.icon} />
++        </div>
++        <div className={styles.title}>
++          <DynamicT forKey="description.continue_to_app_title" />
++        </div>
++        <div className={styles.description}>
++          <DynamicT forKey="description.continue_to_app_description" />
++        </div>
++        <Button
++          title="action.continue"
++          isLoading={loading}
++          onClick={async () => {
++            await redirectTo(continueToAppState.redirectTo);
++          }}
++        />
++      </div>
++    </StaticPageLayout>
++  );
++};
++
++export default ContinueToApp;
+diff --git a/packages/experience/src/pages/RegisterPassword/index.tsx b/packages/experience/src/pages/RegisterPassword/index.tsx
+index b7fc96e853143e89ad11e1270272698a36da6b8b..6414a3eb679ef8dfc268522c1a101af6253dbcbf 100644
+--- a/packages/experience/src/pages/RegisterPassword/index.tsx
++++ b/packages/experience/src/pages/RegisterPassword/index.tsx
+@@ -1,7 +1,8 @@
+ import { InteractionEvent, SignInIdentifier } from '@logto/schemas';
+-import { useCallback, useMemo, useState } from 'react';
++import { useCallback, useContext, useMemo, useState } from 'react';
+ 
+ import SecondaryPageLayout from '@/Layout/SecondaryPageLayout';
++import UserInteractionContext from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
+ import { continueRegisterWithPassword } from '@/apis/experience';
+ import SetPassword from '@/containers/SetPassword';
+ import useApi from '@/hooks/use-api';
+@@ -21,6 +22,7 @@ const RegisterPassword = () => {
+ 
+   const navigate = useNavigateWithPreservedSearchParams();
+   const redirectTo = useGlobalRedirectTo();
++  const { setHasEnteredPassword } = useContext(UserInteractionContext);
+   const { show } = usePromiseConfirmModal();
+   const [errorMessage, setErrorMessage] = useState<string>();
+   const clearErrorMessage = useCallback(() => {
+@@ -57,6 +59,7 @@ const RegisterPassword = () => {
+         return;
+       }
+ 
++      setHasEnteredPassword(true);
+       const [error, result] = await asyncRegisterPassword(password);
+ 
+       if (error) {
+@@ -68,7 +71,14 @@ const RegisterPassword = () => {
+         await redirectTo(result.redirectTo);
+       }
+     },
+-    [asyncRegisterPassword, checkPassword, errorHandlers, handleError, redirectTo]
++    [
++      asyncRegisterPassword,
++      checkPassword,
++      errorHandlers,
++      handleError,
++      redirectTo,
++      setHasEnteredPassword,
++    ]
+   );
+ 
+   const {
+diff --git a/packages/experience/src/pages/StepUp/Password/use-step-up-password-verification.ts b/packages/experience/src/pages/StepUp/Password/use-step-up-password-verification.ts
+index bc07748bd48dc493af258cf1c65b2778c8daa6b7..a3356afbb53a75175c36228864c0eaa2fc7cae78 100644
+--- a/packages/experience/src/pages/StepUp/Password/use-step-up-password-verification.ts
++++ b/packages/experience/src/pages/StepUp/Password/use-step-up-password-verification.ts
+@@ -1,6 +1,7 @@
+ import { InteractionEvent } from '@logto/schemas';
+-import { useCallback, useMemo, useState } from 'react';
++import { useCallback, useContext, useMemo, useState } from 'react';
+ 
++import UserInteractionContext from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
+ import { verifyStepUpPassword } from '@/apis/experience';
+ import useApi from '@/hooks/use-api';
+ import type { ErrorHandlers } from '@/hooks/use-error-handler';
+@@ -26,6 +27,7 @@ const useStepUpPasswordVerification = () => {
+ 
+   const handleError = useErrorHandler();
+   const redirectTo = useGlobalRedirectTo();
++  const { setHasEnteredPassword } = useContext(UserInteractionContext);
+   const asyncVerifyStepUpPassword = useApi(verifyStepUpPassword);
+   const stepUpErrorHandlers = useStepUpErrorHandler();
+   const submitInteractionErrorHandler = useSubmitInteractionErrorHandler(InteractionEvent.SignIn, {
+@@ -39,16 +41,19 @@ const useStepUpPasswordVerification = () => {
+   const errorHandlers = useMemo<ErrorHandlers>(
+     () => ({
+       'session.invalid_credentials': (error) => {
++        // The password was not accepted, so another method may finish the sign-in.
++        setHasEnteredPassword(false);
+         setErrorMessage(error.message);
+       },
+       ...submitInteractionErrorHandler,
+       ...stepUpErrorHandlers,
+     }),
+-    [stepUpErrorHandlers, submitInteractionErrorHandler]
++    [setHasEnteredPassword, stepUpErrorHandlers, submitInteractionErrorHandler]
+   );
+ 
+   const onSubmit = useCallback(
+     async (password: string) => {
++      setHasEnteredPassword(true);
+       const [error, result] = await asyncVerifyStepUpPassword(password);
+ 
+       if (error) {
+@@ -60,7 +65,7 @@ const useStepUpPasswordVerification = () => {
+         await redirectTo(result.redirectTo);
+       }
+     },
+-    [asyncVerifyStepUpPassword, errorHandlers, handleError, redirectTo]
++    [asyncVerifyStepUpPassword, errorHandlers, handleError, redirectTo, setHasEnteredPassword]
+   );
+ 
+   return { errorMessage, clearErrorMessage, onSubmit };
+diff --git a/packages/experience/src/pages/StepUp/VerificationCode/index.test.tsx b/packages/experience/src/pages/StepUp/VerificationCode/index.test.tsx
+index 0b536f359fd20a4092ee0d4e204be4a1cdcb1cc9..dca69de28780f3258e79c0ddec96fed4656d7889 100644
+--- a/packages/experience/src/pages/StepUp/VerificationCode/index.test.tsx
++++ b/packages/experience/src/pages/StepUp/VerificationCode/index.test.tsx
+@@ -91,6 +91,8 @@ const userInteractionContext = (
+   verificationIdsMap,
+   hasBoundPasskey: false,
+   setHasBoundPasskey: noop,
++  hasEnteredPassword: () => false,
++  setHasEnteredPassword: noop,
+   clearInteractionContextSessionStorage: noop,
+ });
+ 
+diff --git a/packages/experience/src/shared/utils/search-parameters.test.ts b/packages/experience/src/shared/utils/search-parameters.test.ts
+index c4dcec07440edb49ba38978063a2df309068c160..37842cc5a7b413ab62c900fdf2fa13ed871d1423 100644
+--- a/packages/experience/src/shared/utils/search-parameters.test.ts
++++ b/packages/experience/src/shared/utils/search-parameters.test.ts
+@@ -1,4 +1,4 @@
+-import { removeSearchParameters } from './search-parameters';
++import { handleSearchParametersData, removeSearchParameters } from './search-parameters';
+ 
+ describe('search parameters utils', () => {
+   afterEach(() => {
+@@ -18,4 +18,33 @@ describe('search parameters utils', () => {
+     expect(window.location.search).toBe('?foo=bar');
+     expect(window.location.hash).toBe('#section');
+   });
++
++  it('stores confirm_redirect_policy and clears it when a later load does not pass it', () => {
++    window.history.pushState(
++      window.history.state,
++      '',
++      '/sign-in?app_id=foo&confirm_redirect_policy=password'
++    );
++    handleSearchParametersData();
++
++    expect(sessionStorage.getItem('confirm_redirect_policy')).toBe('password');
++    expect(window.location.search).toBe('?app_id=foo');
++
++    window.history.pushState(window.history.state, '', '/sign-in?app_id=foo');
++    handleSearchParametersData();
++
++    expect(sessionStorage.getItem('confirm_redirect_policy')).toBeNull();
++  });
++
++  it.each(['/callback/github', '/callback/social/github'])(
++    'keeps confirm_redirect_policy on a %s load',
++    (pathname) => {
++      sessionStorage.setItem('confirm_redirect_policy', 'password');
++      window.history.pushState(window.history.state, '', `${pathname}?code=foo&state=bar`);
++      handleSearchParametersData();
++
++      expect(sessionStorage.getItem('confirm_redirect_policy')).toBe('password');
++      expect(window.location.search).toBe('?code=foo&state=bar');
++    }
++  );
+ });
+diff --git a/packages/experience/src/shared/utils/search-parameters.ts b/packages/experience/src/shared/utils/search-parameters.ts
+index beff0cb530b1bbc36da390fe2e5e30217c6d1150..3b35ce450ac5c138b0654ac53d836cfb7dfdf5fb 100644
+--- a/packages/experience/src/shared/utils/search-parameters.ts
++++ b/packages/experience/src/shared/utils/search-parameters.ts
+@@ -20,6 +20,12 @@ export const searchKeys = Object.freeze({
+   uiLocales: 'ui_locales',
+ } satisfies Record<SearchKeysCamelCase, string>);
+ 
++/**
++ * The `confirm_redirect_policy` sign-in parameter. It is stored in the session storage like
++ * {@link searchKeys}, but it is not sent to the sign-in experience API.
++ */
++export const confirmRedirectPolicyKey = 'confirm_redirect_policy';
++
+ const replaceSearchParameters = (parameters: URLSearchParams) => {
+   const parameterString = parameters.toString();
+   const conditionalParamString = condString(parameterString && `?${parameterString}`);
+@@ -41,10 +47,16 @@ export const handleSearchParametersData = () => {
+   }
+ 
+   const parameters = new URLSearchParams(search);
++  // A social or SSO callback (`/callback/...?code=...`) resumes the same sign-in, so it keeps the
++  // stored `confirm_redirect_policy`.
++  const isRedirectCallback = window.location.pathname.startsWith('/callback/');
+ 
+   // Store known search keys to the session storage and remove them from the URL to keep the URL
+   // clean.
+-  for (const key of Object.values(searchKeys)) {
++  for (const key of [
++    ...Object.values(searchKeys),
++    ...(isRedirectCallback ? [] : [confirmRedirectPolicyKey]),
++  ]) {
+     const value = parameters.get(key);
+     if (value) {
+       sessionStorage.setItem(key, value);
+diff --git a/packages/phrases-experience/src/locales/ar/description.ts b/packages/phrases-experience/src/locales/ar/description.ts
+index 94c4581553e483ead802f659743668f0f19e2597..afaa5fed7961267dcb1145ef6014b30d566eda78 100644
+--- a/packages/phrases-experience/src/locales/ar/description.ts
++++ b/packages/phrases-experience/src/locales/ar/description.ts
+@@ -129,6 +129,8 @@ const description = {
+   switch_account_title: 'أنت حاليًا مسجل الدخول كـ {{account}}',
+   switch_account_description:
+     'للمتابعة، سيتم تسجيل الخروج من الحساب الحالي، والتبديل تلقائيًا إلى الحساب الجديد.',
++  continue_to_app_title: 'العودة إلى التطبيق',
++  continue_to_app_description: 'تابع للعودة إلى التطبيق.',
+   about_yourself: 'أخبرنا عن نفسك',
+   verify_identity: 'تحقق من هويتك',
+   choose_verification_method: 'اختر طريقة تسجيل الدخول',
+diff --git a/packages/phrases-experience/src/locales/cs/description.ts b/packages/phrases-experience/src/locales/cs/description.ts
+index 01b5569d188fda8d24fc76ddbcc787afd2fe11a2..391b23bd8affb364d6bb8c5cc54eb59055ac1c8f 100644
+--- a/packages/phrases-experience/src/locales/cs/description.ts
++++ b/packages/phrases-experience/src/locales/cs/description.ts
+@@ -131,6 +131,8 @@ const description = {
+   switch_account_title: 'Momentálně jsi přihlášen/a jako {{account}}',
+   switch_account_description:
+     'Pro pokračování budeš odhlášen/a z aktuálního účtu a automaticky přepnut/a na nový účet.',
++  continue_to_app_title: 'Návrat do aplikace',
++  continue_to_app_description: 'Pokračujte a vraťte se do aplikace.',
+   about_yourself: 'Řekni nám něco o sobě',
+   verify_identity: 'Ověř svou identitu',
+   choose_verification_method: 'Vyber, jak se chceš přihlásit',
+diff --git a/packages/phrases-experience/src/locales/de/description.ts b/packages/phrases-experience/src/locales/de/description.ts
+index 916e7d16594b8e706eea6253f0aafb0b2815cbfe..33314e633c9455f0f838e0059822a2c1ca32c1f5 100644
+--- a/packages/phrases-experience/src/locales/de/description.ts
++++ b/packages/phrases-experience/src/locales/de/description.ts
+@@ -136,6 +136,8 @@ const description = {
+   switch_account_title: 'Du bist derzeit als {{account}} angemeldet',
+   switch_account_description:
+     'Um fortzufahren, wirst du vom aktuellen Konto abgemeldet und automatisch zum neuen Konto gewechselt.',
++  continue_to_app_title: 'Zurück zur App',
++  continue_to_app_description: 'Fahre fort, um zur App zurückzukehren.',
+   about_yourself: 'Erzähl uns etwas über dich',
+   verify_identity: 'Bestätige deine Identität',
+   choose_verification_method: 'Wähle, wie du dich anmelden möchtest',
+diff --git a/packages/phrases-experience/src/locales/en/description.ts b/packages/phrases-experience/src/locales/en/description.ts
+index 426a119b8897d689cbf8b00b6c453e51ed1c7b78..b6aa1bd56b83c40031a56fcdee06452861f00e2d 100644
+--- a/packages/phrases-experience/src/locales/en/description.ts
++++ b/packages/phrases-experience/src/locales/en/description.ts
+@@ -131,6 +131,8 @@ const description = {
+   switch_account_title: 'You are currently signed in as {{account}}',
+   switch_account_description:
+     'To continue, you will be signed out of the current account, and switch to the new account automatically.',
++  continue_to_app_title: 'Return to the app',
++  continue_to_app_description: 'Continue to return to the app.',
+   about_yourself: 'Tell us about yourself',
+   verify_identity: 'Verify your identity',
+   choose_verification_method: 'Choose how you want to sign in',
+diff --git a/packages/phrases-experience/src/locales/es-mx/description.ts b/packages/phrases-experience/src/locales/es-mx/description.ts
+index 98005ecea10c9135566fd50289262f240e858335..439262f66558ecfe92965d88d42dc2fb78b12647 100644
+--- a/packages/phrases-experience/src/locales/es-mx/description.ts
++++ b/packages/phrases-experience/src/locales/es-mx/description.ts
+@@ -137,6 +137,8 @@ const description = {
+   switch_account_title: 'Actualmente has iniciado sesión como {{account}}',
+   switch_account_description:
+     'Para continuar, se cerrará la sesión de la cuenta actual, y se cambiará automáticamente a la nueva cuenta.',
++  continue_to_app_title: 'Regresar a la app',
++  continue_to_app_description: 'Continúa para regresar a la app.',
+   about_yourself: 'Cuéntanos sobre ti',
+   verify_identity: 'Verifica tu identidad',
+   choose_verification_method: 'Elige cómo quieres iniciar sesión',
+diff --git a/packages/phrases-experience/src/locales/es/description.ts b/packages/phrases-experience/src/locales/es/description.ts
+index 98005ecea10c9135566fd50289262f240e858335..3e31aa9c2aa577f56bb8bbf052ce11a92ab82398 100644
+--- a/packages/phrases-experience/src/locales/es/description.ts
++++ b/packages/phrases-experience/src/locales/es/description.ts
+@@ -137,6 +137,8 @@ const description = {
+   switch_account_title: 'Actualmente has iniciado sesión como {{account}}',
+   switch_account_description:
+     'Para continuar, se cerrará la sesión de la cuenta actual, y se cambiará automáticamente a la nueva cuenta.',
++  continue_to_app_title: 'Volver a la app',
++  continue_to_app_description: 'Continúa para volver a la app.',
+   about_yourself: 'Cuéntanos sobre ti',
+   verify_identity: 'Verifica tu identidad',
+   choose_verification_method: 'Elige cómo quieres iniciar sesión',
+diff --git a/packages/phrases-experience/src/locales/fa-ir/description.ts b/packages/phrases-experience/src/locales/fa-ir/description.ts
+index 1fb0cf079cacb89e397b3061f0f5b0b937a5e329..37155ac6cf3bd7aabe9f9c8db7e744dd9874736b 100644
+--- a/packages/phrases-experience/src/locales/fa-ir/description.ts
++++ b/packages/phrases-experience/src/locales/fa-ir/description.ts
+@@ -130,6 +130,8 @@ const description = {
+   switch_account_title: 'در حال حاضر با {{account}} وارد شده‌اید',
+   switch_account_description:
+     'برای ادامه، از حساب فعلی خارج می‌شوید و به‌طور خودکار به حساب جدید تغییر می‌کنید.',
++  continue_to_app_title: 'بازگشت به برنامه',
++  continue_to_app_description: 'برای بازگشت به برنامه ادامه دهید.',
+   about_yourself: 'درباره خودتان بگویید',
+   verify_identity: 'هویت خود را تأیید کنید',
+   choose_verification_method: 'روش ورود خود را انتخاب کنید',
+diff --git a/packages/phrases-experience/src/locales/fr/description.ts b/packages/phrases-experience/src/locales/fr/description.ts
+index 42ae20ec4404bdcedcb85dea5f48b982ab2714ab..30bcf323a40b9d5fb8714c41fd942e3eb58d88d3 100644
+--- a/packages/phrases-experience/src/locales/fr/description.ts
++++ b/packages/phrases-experience/src/locales/fr/description.ts
+@@ -136,6 +136,8 @@ const description = {
+   switch_account_title: 'Vous êtes actuellement connecté en tant que {{account}}',
+   switch_account_description:
+     'Pour continuer, vous serez déconnecté du compte actuel, et le passage au nouveau compte se fera automatiquement.',
++  continue_to_app_title: 'Revenir à l’application',
++  continue_to_app_description: 'Continuez pour revenir à l’application.',
+   about_yourself: 'Parlez-nous de vous',
+   verify_identity: 'Vérifiez votre identité',
+   choose_verification_method: 'Choisissez comment vous connecter',
+diff --git a/packages/phrases-experience/src/locales/it/description.ts b/packages/phrases-experience/src/locales/it/description.ts
+index f57bb0e5db96aebf36b03bef106ed895a73e6e8f..faca3b9410a751afd543af24e0b179a69433cea6 100644
+--- a/packages/phrases-experience/src/locales/it/description.ts
++++ b/packages/phrases-experience/src/locales/it/description.ts
+@@ -134,6 +134,8 @@ const description = {
+   switch_account_title: 'Attualmente sei connesso come {{account}}',
+   switch_account_description:
+     "Per continuare, verrai disconnesso dall'account attuale e passerai automaticamente al nuovo account.",
++  continue_to_app_title: 'Torna all’app',
++  continue_to_app_description: 'Continua per tornare all’app.',
+   about_yourself: 'Parlaci di te',
+   verify_identity: 'Verifica la tua identità',
+   choose_verification_method: 'Scegli come vuoi accedere',
+diff --git a/packages/phrases-experience/src/locales/ja/description.ts b/packages/phrases-experience/src/locales/ja/description.ts
+index 8ef191f64b88b3459a182696438ecb6e2eac5f52..0f2f310860ec00db9700266571d071879dca6dd4 100644
+--- a/packages/phrases-experience/src/locales/ja/description.ts
++++ b/packages/phrases-experience/src/locales/ja/description.ts
+@@ -128,6 +128,8 @@ const description = {
+   switch_account_title: '現在 {{account}} としてサインインしています',
+   switch_account_description:
+     '続行するには、現在のアカウントからサインアウトし、新しいアカウントに自動的に切り替わります。',
++  continue_to_app_title: 'アプリに戻る',
++  continue_to_app_description: '続行してアプリに戻ります。',
+   about_yourself: 'あなたについて教えてください',
+   verify_identity: '本人確認を行う',
+   choose_verification_method: 'サインイン方法を選択してください',
+diff --git a/packages/phrases-experience/src/locales/ko/description.ts b/packages/phrases-experience/src/locales/ko/description.ts
+index d7136e64cc15339b5d45025d6a013b163895d90c..ddb3e8e661b4e550ac28e910059a4654366b5184 100644
+--- a/packages/phrases-experience/src/locales/ko/description.ts
++++ b/packages/phrases-experience/src/locales/ko/description.ts
+@@ -123,6 +123,8 @@ const description = {
+   switch_account_title: '현재 {{account}}으로 로그인 중입니다',
+   switch_account_description:
+     '계속 진행하려면 현재 계정에서 로그아웃되고 새 계정으로 자동 전환됩니다.',
++  continue_to_app_title: '앱으로 돌아가기',
++  continue_to_app_description: '계속하여 앱으로 돌아가세요.',
+   about_yourself: '자신에 대해 알려주세요',
+   verify_identity: '신원 확인',
+   choose_verification_method: '로그인 방법을 선택하세요',
+diff --git a/packages/phrases-experience/src/locales/pl-pl/description.ts b/packages/phrases-experience/src/locales/pl-pl/description.ts
+index f065c3bc427f4dc04ddfac16d05fd0c12445f7c6..b25d03d79725032fc8016422f423ddebc11ace5f 100644
+--- a/packages/phrases-experience/src/locales/pl-pl/description.ts
++++ b/packages/phrases-experience/src/locales/pl-pl/description.ts
+@@ -134,6 +134,8 @@ const description = {
+   switch_account_title: 'Jesteś obecnie zalogowany jako {{account}}',
+   switch_account_description:
+     'Aby kontynuować, zostaniesz wylogowany z obecnego konta i automatycznie przełączony na nowe konto.',
++  continue_to_app_title: 'Powrót do aplikacji',
++  continue_to_app_description: 'Kontynuuj, aby wrócić do aplikacji.',
+   about_yourself: 'Opowiedz nam o sobie',
+   verify_identity: 'Zweryfikuj swoją tożsamość',
+   choose_verification_method: 'Wybierz sposób logowania',
+diff --git a/packages/phrases-experience/src/locales/pt-br/description.ts b/packages/phrases-experience/src/locales/pt-br/description.ts
+index e1fa4915e1074ddc672b2feee0e34f7670c981c2..48f579e8e9e07f3fd44221891356b9b2dcac2892 100644
+--- a/packages/phrases-experience/src/locales/pt-br/description.ts
++++ b/packages/phrases-experience/src/locales/pt-br/description.ts
+@@ -130,6 +130,8 @@ const description = {
+   switch_account_title: 'Você está atualmente conectado como {{account}}',
+   switch_account_description:
+     'Para continuar, você será desconectado da conta atual e automaticamente trocado para a nova conta.',
++  continue_to_app_title: 'Voltar ao app',
++  continue_to_app_description: 'Continue para voltar ao app.',
+   about_yourself: 'Conte-nos sobre você',
+   verify_identity: 'Verifique sua identidade',
+   choose_verification_method: 'Escolha como deseja fazer login',
+diff --git a/packages/phrases-experience/src/locales/pt-pt/description.ts b/packages/phrases-experience/src/locales/pt-pt/description.ts
+index b8a9e2a93e4cbf07680a0510dcb76cc3ddeeed45..921dde340f8e018799b2e5169b62bfe59c345186 100644
+--- a/packages/phrases-experience/src/locales/pt-pt/description.ts
++++ b/packages/phrases-experience/src/locales/pt-pt/description.ts
+@@ -133,6 +133,8 @@ const description = {
+   switch_account_title: 'Atualmente, você está conectado como {{account}}',
+   switch_account_description:
+     'Para continuar, você sairá da conta atual e mudará automaticamente para a nova conta.',
++  continue_to_app_title: 'Regressar à aplicação',
++  continue_to_app_description: 'Continue para regressar à aplicação.',
+   about_yourself: 'Fala-nos sobre ti',
+   verify_identity: 'Verifique a sua identidade',
+   choose_verification_method: 'Escolha como pretende iniciar sessão',
+diff --git a/packages/phrases-experience/src/locales/ru/description.ts b/packages/phrases-experience/src/locales/ru/description.ts
+index c08235f0425f4b32ff1ace18a375e0018e552dfa..9a52170985f7888a45e74ef6e339294cb4e58ddd 100644
+--- a/packages/phrases-experience/src/locales/ru/description.ts
++++ b/packages/phrases-experience/src/locales/ru/description.ts
+@@ -134,6 +134,8 @@ const description = {
+   switch_account_title: 'В настоящее время вы вошли как {{account}}',
+   switch_account_description:
+     'Чтобы продолжить, вы будете выйти из текущей учетной записи и автоматически переключены на новую учетную запись.',
++  continue_to_app_title: 'Вернуться в приложение',
++  continue_to_app_description: 'Продолжите, чтобы вернуться в приложение.',
+   about_yourself: 'Расскажите нам о себе',
+   verify_identity: 'Подтвердите свою личность',
+   choose_verification_method: 'Выберите способ входа',
+diff --git a/packages/phrases-experience/src/locales/th/description.ts b/packages/phrases-experience/src/locales/th/description.ts
+index 59b7bc550d0ffe82f415de0c4850c001c0bcacac..f7ad35ceee532ad3c0fa702ab12887e79cfa124d 100644
+--- a/packages/phrases-experience/src/locales/th/description.ts
++++ b/packages/phrases-experience/src/locales/th/description.ts
+@@ -129,6 +129,8 @@ const description = {
+   switch_account_title: 'คุณกำลังเข้าสู่ระบบในชื่อ {{account}}',
+   switch_account_description:
+     'ในการดำเนินการต่อ คุณจะออกจากบัญชีปัจจุบัน และสลับไปยังบัญชีใหม่โดยอัตโนมัติ',
++  continue_to_app_title: 'กลับไปยังแอป',
++  continue_to_app_description: 'ดำเนินการต่อเพื่อกลับไปยังแอป',
+   about_yourself: 'บอกเราเกี่ยวกับตัวคุณ',
+   verify_identity: 'ยืนยันตัวตนของคุณ',
+   choose_verification_method: 'เลือกวิธีการเข้าสู่ระบบ',
+diff --git a/packages/phrases-experience/src/locales/tr-tr/description.ts b/packages/phrases-experience/src/locales/tr-tr/description.ts
+index 36b0cfb577557185e9f26e1aa91b4dbbfb6fcb00..c9acd50c72574027c298e48502c7cfd9eee12c70 100644
+--- a/packages/phrases-experience/src/locales/tr-tr/description.ts
++++ b/packages/phrases-experience/src/locales/tr-tr/description.ts
+@@ -128,6 +128,8 @@ const description = {
+   switch_account_title: 'Şu anda {{account}} olarak oturum açtınız',
+   switch_account_description:
+     'Devam etmek için, mevcut hesaptan çıkış yapacak ve otomatik olarak yeni hesaba geçeceksiniz.',
++  continue_to_app_title: 'Uygulamaya dön',
++  continue_to_app_description: 'Uygulamaya dönmek için devam edin.',
+   about_yourself: 'Kendinizden bahsedin',
+   verify_identity: 'Kimliğinizi doğrulayın',
+   choose_verification_method: 'Nasıl giriş yapmak istediğinizi seçin',
+diff --git a/packages/phrases-experience/src/locales/uk-ua/description.ts b/packages/phrases-experience/src/locales/uk-ua/description.ts
+index 4585a847703da21aa0b7704736de7fa8c8c385e6..f595017c123b2197f3c50414d79198408b0f66a2 100644
+--- a/packages/phrases-experience/src/locales/uk-ua/description.ts
++++ b/packages/phrases-experience/src/locales/uk-ua/description.ts
+@@ -134,6 +134,8 @@ const description = {
+   switch_account_title: 'Ви ввійшли як {{account}}',
+   switch_account_description:
+     'Щоб продовжити, ви будете вийдені з поточного облікового запису та автоматично переключені на новий.',
++  continue_to_app_title: 'Повернутися до застосунку',
++  continue_to_app_description: 'Продовжте, щоб повернутися до застосунку.',
+   about_yourself: 'Розкажіть про себе',
+   verify_identity: 'Підтвердьте свою особу',
+   choose_verification_method: 'Виберіть спосіб входу',
+diff --git a/packages/phrases-experience/src/locales/zh-cn/description.ts b/packages/phrases-experience/src/locales/zh-cn/description.ts
+index 4413c3abe635d5524b60abac7d966de0e2b286b2..9756b40bd89b3837a209ea6a03837472d75cefc4 100644
+--- a/packages/phrases-experience/src/locales/zh-cn/description.ts
++++ b/packages/phrases-experience/src/locales/zh-cn/description.ts
+@@ -115,6 +115,8 @@ const description = {
+   support_website: '支持网站：<link></link>',
+   switch_account_title: '你当前登录的账号是 {{account}}',
+   switch_account_description: '要继续，你将退出当前账户，并自动切换到新账户。',
++  continue_to_app_title: '返回应用',
++  continue_to_app_description: '继续即可返回应用。',
+   about_yourself: '介绍一下你自己',
+   verify_identity: '验证你的身份',
+   choose_verification_method: '选择登录方式',
+diff --git a/packages/phrases-experience/src/locales/zh-hk/description.ts b/packages/phrases-experience/src/locales/zh-hk/description.ts
+index 9233f8d9b0e46225aee2e5c62811f68de61657b1..9ad1cf30a38fb3d6379d58a6750e99c5959cb7af 100644
+--- a/packages/phrases-experience/src/locales/zh-hk/description.ts
++++ b/packages/phrases-experience/src/locales/zh-hk/description.ts
+@@ -115,6 +115,8 @@ const description = {
+   support_website: '支持網站：<link></link>',
+   switch_account_title: '你當前以 {{account}} 登錄',
+   switch_account_description: '要繼續，你將退出當前帳號，並自動切換到新帳號。',
++  continue_to_app_title: '返回應用程式',
++  continue_to_app_description: '繼續即可返回應用程式。',
+   about_yourself: '講講你自己',
+   verify_identity: '驗證你的身份',
+   choose_verification_method: '選擇你要登入的方式',
+diff --git a/packages/phrases-experience/src/locales/zh-tw/description.ts b/packages/phrases-experience/src/locales/zh-tw/description.ts
+index a0ced644c49bdfa16bb4c0124f437260fdab7165..3019a95327724d0350e8b5c10a9ea741602cb787 100644
+--- a/packages/phrases-experience/src/locales/zh-tw/description.ts
++++ b/packages/phrases-experience/src/locales/zh-tw/description.ts
+@@ -115,6 +115,8 @@ const description = {
+   support_website: '支援網站: <link></link>',
+   switch_account_title: '目前以 {{account}} 登錄',
+   switch_account_description: '若要繼續，你將退出當前帳號，並自動切換到新帳號。',
++  continue_to_app_title: '返回應用程式',
++  continue_to_app_description: '繼續即可返回應用程式。',
+   about_yourself: '告訴我們一些關於你自己的事情',
+   verify_identity: '驗證你的身分',
+   choose_verification_method: '選擇你要登入的方式',
+diff --git a/packages/schemas/src/consts/oidc.ts b/packages/schemas/src/consts/oidc.ts
+index 9b5fe5de7c6677f0d073a4883ffaa515bbbcbf53..1873189ee7910a1693de295a927d4514440a2823 100644
+--- a/packages/schemas/src/consts/oidc.ts
++++ b/packages/schemas/src/consts/oidc.ts
+@@ -87,6 +87,20 @@ export enum ExtraParamsKey {
+    * The available values are `light` and `dark`.
+    */
+   Theme = 'theme',
++  /**
++   * Ask the end-user to confirm before the sign-in experience redirects back to the client after a
++   * successful sign-in, by showing a "Return to the app / Continue" page.
++   *
++   * It works around iOS `ASWebAuthenticationSession`, which closes as soon as it sees the callback
++   * URL and dismisses the system "Save Password" prompt with it.
++   *
++   * The only available value is `password`: confirm only when the end-user entered a password in
++   * the sign-in experience.
++   *
++   * Omit it to redirect right away. An unrecognized value is ignored without affecting the other
++   * parameters.
++   */
++  ConfirmRedirectPolicy = 'confirm_redirect_policy',
+ }
+ 
+ /** @deprecated Use {@link FirstScreen} instead. */
+@@ -118,6 +132,7 @@ export const extraParamsObjectGuard = z
+     [ExtraParamsKey.OneTimeToken]: z.string(),
+     [ExtraParamsKey.GoogleOneTapCredential]: z.string(),
+     [ExtraParamsKey.Theme]: z.string(),
++    [ExtraParamsKey.ConfirmRedirectPolicy]: z.string(),
+   })
+   .partial() satisfies ToZodObject<ExtraParamsObject>;
+ 
+@@ -132,4 +147,5 @@ export type ExtraParamsObject = Partial<{
+   [ExtraParamsKey.OneTimeToken]: string;
+   [ExtraParamsKey.GoogleOneTapCredential]: string;
+   [ExtraParamsKey.Theme]: string;
++  [ExtraParamsKey.ConfirmRedirectPolicy]: string;
+ }>;

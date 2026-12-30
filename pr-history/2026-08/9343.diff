@@ -1,0 +1,356 @@
+diff --git a/packages/core/src/libraries/action.cloud.test.ts b/packages/core/src/libraries/action.cloud.test.ts
+index de3399c4d0146195249781b6daf84fc6e91ffabf..c924e9a160ab1a9bedb2f5e06fab3567d6f1301d 100644
+--- a/packages/core/src/libraries/action.cloud.test.ts
++++ b/packages/core/src/libraries/action.cloud.test.ts
+@@ -162,7 +162,7 @@ describe('ActionLibrary Cloud execution routing', () => {
+     const runScriptRemotely = jest.spyOn(library, 'runScriptRemotely');
+ 
+     await expect(library.executeScript(payload)).resolves.toEqual({ action: 'continue' });
+-    expect(runScriptInLocalVm).toHaveBeenCalledWith(payload);
++    expect(runScriptInLocalVm).toHaveBeenCalledWith(payload, 'tenant_id');
+     expect(runScriptRemotely).not.toHaveBeenCalled();
+   });
+ 
+diff --git a/packages/core/src/libraries/action.ts b/packages/core/src/libraries/action.ts
+index 3630b96213dd78bdf6f93b50de2afbcf10d47021..e601978c24cdbcd18c3388c3a7937bac41ce18c9 100644
+--- a/packages/core/src/libraries/action.ts
++++ b/packages/core/src/libraries/action.ts
+@@ -34,7 +34,9 @@ import {
+ } from './action-telemetry.js';
+ import {
+   buildScriptExecutionErrorBody,
++  buildScriptFailureError,
+   getScriptFailureStatusCode,
++  runScriptOnWorkerPool,
+   ScriptExecutionError,
+ } from './script-runner/index.js';
+ 
+@@ -194,7 +196,40 @@ const applyActionExecutionErrorPolicyDecision = (decision: ActionExecutionErrorP
+ };
+ 
+ export class ActionLibrary {
+-  static async runScriptInLocalVm<Event>({
++  static async runScriptInLocalVm<Event>(
++    data: ActionRunnerData<Event>,
++    tenantId: string
++  ): Promise<unknown> {
++    // TODO (LOG-13956): drop the legacy `node:vm` path and the gate once the worker-thread
++    // runner has been manually verified and released.
++    if (!EnvSet.values.isDevFeaturesEnabled) {
++      return ActionLibrary.runScriptInLegacyVm(data);
++    }
++
++    const { script, event, environmentVariables } = data;
++    // No `api` capability for Actions: the payload stays `{ event, environmentVariables }`, and
++    // the worker only injects `api` for the Custom JWT entry.
++    const payload: ActionScriptPayload<Event> = {
++      event,
++      environmentVariables,
++    };
++
++    const result = await runScriptOnWorkerPool({
++      script,
++      entry: actionFunctionName,
++      payload,
++      tenantId,
++    });
++
++    if (!result.ok) {
++      throw buildScriptFailureError(result);
++    }
++
++    return result.value;
++  }
++
++  /** The pre-worker-runner execution path, still serving production until the gate above lifts. */
++  private static async runScriptInLegacyVm<Event>({
+     script,
+     event,
+     environmentVariables,
+@@ -242,8 +277,9 @@ export class ActionLibrary {
+ 
+   /**
+    * Shared entry point for production `runAction()` and Management API dry runs.
+-   * Cloud always executes remotely; OSS / self-hosted always uses the local VM.
+-   * Cloud remote failures must never fall back to the local VM.
++   * Cloud always executes remotely; OSS / self-hosted runs locally — on the worker pool behind
++   * dev features, otherwise in the legacy `node:vm`.
++   * Cloud remote failures must never fall back to the local runner.
+    */
+   async executeScript({
+     script,
+@@ -263,7 +299,7 @@ export class ActionLibrary {
+       return this.runScriptRemotely(payload);
+     }
+ 
+-    return ActionLibrary.runScriptInLocalVm(payload);
++    return ActionLibrary.runScriptInLocalVm(payload, this.tenantId);
+   }
+ 
+   /**
+diff --git a/packages/core/src/libraries/jwt-customizer.ts b/packages/core/src/libraries/jwt-customizer.ts
+index fc4caf50638405a1aa3cdb3bc3b870d464b477ef..d83d5a61da7750112cb4c8a2747cd0757aec9324 100644
+--- a/packages/core/src/libraries/jwt-customizer.ts
++++ b/packages/core/src/libraries/jwt-customizer.ts
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- The legacy `node:vm` path coexists with the worker-pool adapter until LOG-13956 removes it. */
+ import {
+   type CustomJwtErrorBody,
+   CustomJwtErrorCode,
+@@ -46,7 +47,9 @@ import { runScriptFunctionInLocalVm } from '#src/utils/local-vm/index.js';
+ import { type CloudConnectionLibrary } from './cloud-connection.js';
+ import {
+   buildScriptExecutionErrorBody,
++  buildScriptFailureError,
+   getScriptFailureStatusCode,
++  runScriptOnWorkerPool,
+   ScriptExecutionError,
+   scriptFailureStatusCodes,
+ } from './script-runner/index.js';
+@@ -69,8 +72,64 @@ const apiContext: CustomJwtApiContext = Object.freeze({
+ });
+ 
+ export class JwtCustomizerLibrary {
+-  // Convert errors to WithTyped client response error to share the error handling logic.
+-  static async runScriptInLocalVm(data: CustomJwtFetcher) {
++  // Convert failures to WithTyped client response errors to share the error handling logic.
++  static async runScriptInLocalVm(data: CustomJwtFetcher, tenantId: string) {
++    // TODO (LOG-13956): drop the legacy `node:vm` path and the gate once the worker-thread
++    // runner has been manually verified and released.
++    if (!EnvSet.values.isDevFeaturesEnabled) {
++      return JwtCustomizerLibrary.runScriptInLegacyVm(data);
++    }
++
++    /**
++     * `api` is not part of the payload: functions cannot cross the structured-clone boundary, so
++     * the worker constructs `denyAccess` itself and reports a denial as a `denied` failure.
++     */
++    const payload: Omit<CustomJwtScriptPayload, 'api'> = pick(
++      data,
++      'token',
++      'context',
++      'environmentVariables'
++    );
++
++    const result = await runScriptOnWorkerPool({
++      script: data.script,
++      entry: 'getCustomJwtClaims',
++      payload,
++      tenantId,
++    });
++
++    if (!result.ok) {
++      if (result.kind === 'denied') {
++        const error: CustomJwtErrorBody = {
++          code: CustomJwtErrorCode.AccessDenied,
++          message: result.message,
++        };
++
++        throw new ScriptExecutionError(
++          { message: result.message, error },
++          scriptFailureStatusCodes.denied
++        );
++      }
++
++      throw buildScriptFailureError(result);
++    }
++
++    // If the returned value is not a record, we cannot merge it to the existing token payload.
++    // This is call-site validation of a successful run, not a runner failure — it keeps the 400.
++    const parsed = z.record(z.unknown()).safeParse(result.value);
++
++    if (!parsed.success) {
++      throw new ScriptExecutionError(
++        { message: 'Invalid input', errors: parsed.error.errors },
++        400
++      );
++    }
++
++    return parsed.data;
++  }
++
++  /** The pre-worker-runner execution path, still serving production until the gate above lifts. */
++  private static async runScriptInLegacyVm(data: CustomJwtFetcher) {
+     try {
+       const payload: CustomJwtScriptPayload = {
+         ...pick(data, 'token', 'context', 'environmentVariables'),
+@@ -353,3 +412,4 @@ export class JwtCustomizerLibrary {
+     });
+   }
+ }
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/libraries/script-runner/index.ts b/packages/core/src/libraries/script-runner/index.ts
+index 94fdc91114c7c021118db00e1fb5bd8d4fc5bddf..b546700bb44747fb7f978ba87c70c4c192a0e013 100644
+--- a/packages/core/src/libraries/script-runner/index.ts
++++ b/packages/core/src/libraries/script-runner/index.ts
+@@ -1,2 +1,3 @@
+ export * from './errors.js';
++export * from './run.js';
+ export * from './types.js';
+diff --git a/packages/core/src/libraries/script-runner/run.ts b/packages/core/src/libraries/script-runner/run.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..17b9a5f55c348a368008485c11e5af99ceb0bf19
+--- /dev/null
++++ b/packages/core/src/libraries/script-runner/run.ts
+@@ -0,0 +1,100 @@
++import { ScriptExecutionError, scriptFailureStatusCodes } from './errors.js';
++import { type ScriptEntry, type ScriptLimits, type ScriptResult } from './types.js';
++import { type ScriptFailure } from './worker-protocol.js';
++import { WorkerThreadScriptRunner } from './worker-thread-script-runner.js';
++
++/**
++ * The resource budget applied to every script run on the worker thread runner.
++ *
++ * The wall clock is a real bound: it covers the whole run, including asynchronous work and worker
++ * startup, and the host terminates the thread on breach. The local VM it replaces only bounded
++ * synchronous execution (3 seconds up to the first `await`), so an async script used to run
++ * unbounded — a `fetch`-heavy script slower than this deadline now fails instead of hanging token
++ * issuance forever.
++ *
++ * `memoryMb` matches the Cloud per-isolate budget. On worker threads it caps the V8 old space
++ * only, and a process-global `--max-old-space-size` overrides it — the wall clock is the bound
++ * that always holds.
++ */
++export const ossScriptLimits: ScriptLimits = Object.freeze({
++  wallClockMs: 5000,
++  memoryMb: 128,
++});
++
++/**
++ * The process-wide runner shared by Custom JWT and Actions.
++ *
++ * A single pool is deliberate: workers are keyed by `{tenantId}:{entry}:{sha256(script)}`, so
++ * neither the two libraries nor two tenants can ever collide on a worker, and one pool keeps the
++ * worker cap a process-level bound. Never dispose it from a call site — it outlives every tenant.
++ */
++const sharedRunner = new WorkerThreadScriptRunner();
++
++/**
++ * Run a user script on the shared worker pool with the standard OSS limits.
++ *
++ * Reachable only when `EnvSet.values.isCloud` is `false` (Cloud runs scripts remotely) and, until
++ * the runner is manually verified and released, behind `isDevFeaturesEnabled` — production keeps
++ * the legacy `node:vm` path. The payload must be structured-cloneable — capability APIs such as
++ * `api.denyAccess` are injected by the worker and must not be part of it.
++ */
++export const runScriptOnWorkerPool = async ({
++  tenantId,
++  ...input
++}: {
++  script: string;
++  entry: ScriptEntry;
++  payload: Record<string, unknown>;
++  /**
++   * The tenant the script belongs to. Required, not optional: worker reuse deliberately persists
++   * top-level script state, so two tenants running byte-identical script text must never share a
++   * worker heap — the tenant id becomes the pool key's prefix to guarantee that.
++   */
++  tenantId: string;
++}): Promise<ScriptResult> =>
++  sharedRunner.run({
++    ...input,
++    keyPrefix: tenantId,
++    limits: ossScriptLimits,
++    egress: { mode: 'allowAll' },
++  });
++
++/**
++ * Convert a runner-reported failure into the {@link ScriptExecutionError} the routes already
++ * handle, with the status pinned by {@link scriptFailureStatusCodes}.
++ *
++ * `timeout` and `oom` carry no message of their own — the script never returned — so one is
++ * synthesized here: `parseCustomJwtResponseError` requires a top-level string `message`.
++ *
++ * The Custom JWT adapter intercepts `denied` before calling this to attach its
++ * `CustomJwtErrorBody`; the generic mapping below only carries the denial message.
++ */
++export const buildScriptFailureError = (failure: ScriptFailure): ScriptExecutionError => {
++  const statusCode = scriptFailureStatusCodes[failure.kind];
++
++  switch (failure.kind) {
++    case 'timeout': {
++      return new ScriptExecutionError(
++        { message: `Script execution timed out after ${ossScriptLimits.wallClockMs}ms.` },
++        statusCode
++      );
++    }
++    case 'oom': {
++      return new ScriptExecutionError(
++        { message: 'Script execution exceeded the memory limit.' },
++        statusCode
++      );
++    }
++    case 'denied': {
++      return new ScriptExecutionError({ message: failure.message }, statusCode);
++    }
++    case 'syntax':
++    case 'type':
++    case 'runtime': {
++      return new ScriptExecutionError(
++        { message: failure.message, stack: failure.stack },
++        statusCode
++      );
++    }
++  }
++};
+diff --git a/packages/core/src/oidc/extra-token-claims.ts b/packages/core/src/oidc/extra-token-claims.ts
+index a9ae77e3a7fa28b4b90738e252cd7f0dc80f9505..1494bb729e4875bdbd9480f55196334df406795e 100644
+--- a/packages/core/src/oidc/extra-token-claims.ts
++++ b/packages/core/src/oidc/extra-token-claims.ts
+@@ -334,7 +334,7 @@ export const getExtraTokenClaimsForJwtCustomization = async (
+ 
+     const result = EnvSet.values.isCloud
+       ? await libraries.jwtCustomizers.runScriptRemotely(payload)
+-      : await JwtCustomizerLibrary.runScriptInLocalVm(payload);
++      : await JwtCustomizerLibrary.runScriptInLocalVm(payload, envSet.tenantId);
+ 
+     ctx.prependAllLogEntries({ customTokenClaims: result });
+ 
+diff --git a/packages/core/src/routes/logto-config/jwt-customizer.ts b/packages/core/src/routes/logto-config/jwt-customizer.ts
+index 4b4894bb8e1c3042b71a3b39580eac4962e6b3ca..fb3ca981e1a24ad7c903af3b95bb3ba0b834de9e 100644
+--- a/packages/core/src/routes/logto-config/jwt-customizer.ts
++++ b/packages/core/src/routes/logto-config/jwt-customizer.ts
+@@ -241,7 +241,9 @@ export default function logtoConfigJwtCustomizerRoutes<T extends ManagementApiRo
+ 
+           ctx.body = await libraries.jwtCustomizers.runScriptRemotely(body, true);
+         } else {
+-          ctx.body = removeUndefinedKeys(await JwtCustomizerLibrary.runScriptInLocalVm(body));
++          ctx.body = removeUndefinedKeys(
++            await JwtCustomizerLibrary.runScriptInLocalVm(body, tenantId)
++          );
+         }
+       } catch (error: unknown) {
+         /**
+diff --git a/packages/core/src/workers/tasks/script-runner.ts b/packages/core/src/workers/tasks/script-runner.ts
+index bbabb8f45561db5b76d4ccc02b8c5fe14d6bd2c2..4c3fa8ec8cd82a93e8c4cc7274c6817956e63164 100644
+--- a/packages/core/src/workers/tasks/script-runner.ts
++++ b/packages/core/src/workers/tasks/script-runner.ts
+@@ -151,13 +151,13 @@ const startup = ((): Startup => {
+ const postResult = (runId: number, result: ScriptResult) => {
+   try {
+     port.postMessage({ type: 'result', runId, result } satisfies ScriptWorkerResponse);
+-  } catch (error: unknown) {
++  } catch {
+     /**
+      * Only reachable for a successful run: every failure shape is plain strings. The script
+      * returned something structured clone cannot carry — a function, symbol, proxy, promise or
+-     * `Response`. The replacement is constant-shape and total (`safeString`, not the
+-     * script-overridable global `String`), so it cannot throw in turn, which is what stops the
+-     * throw escaping and killing the worker along with its co-resident runs.
++     * `Response`. The replacement is constant and therefore cannot throw in turn, which is what
++     * stops the throw escaping and killing the worker along with its co-resident runs. The
++     * message is kept plain — a `DataCloneError` dump means nothing to a script author.
+      */
+     port.postMessage({
+       type: 'result',
+@@ -165,9 +165,7 @@ const postResult = (runId: number, result: ScriptResult) => {
+       result: {
+         ok: false,
+         kind: 'type',
+-        message: `The script returned a value that cannot be transferred from the worker thread: ${safeString(
+-          error
+-        )}`,
++        message: 'The script return value must be JSON-serializable.',
+       },
+     } satisfies ScriptWorkerResponse);
+   }

@@ -1,0 +1,762 @@
+diff --git a/.changeset/brave-providers-wait.md b/.changeset/brave-providers-wait.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..08c7b5b6a85f96a74af4b809aa59855cd4f25602
+--- /dev/null
++++ b/.changeset/brave-providers-wait.md
+@@ -0,0 +1,8 @@
++---
++"@logto/core": patch
++"@logto/phrases": patch
++---
++
++respond 502 `connector.social_provider_unreachable` when the social provider cannot be reached
++
++A social sign-in whose token exchange or user-info request failed at the transport level (timeout, connection reset, DNS failure) ended with a 500 "Internal server error.", indistinguishable from a bug in Logto. The social library now relays such a failure as a 502 that carries the network code and the connector id, whichever HTTP client the connector uses (`got` or `ky`), so a caller can tell a provider outage from a Logto error and the end user gets a translated message instead of a generic one. The request's method and URL are written to the server log.
+diff --git a/packages/core/src/libraries/social.test.ts b/packages/core/src/libraries/social.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..824a7d1a711930ffde26a633fcc02e6f3b98f912
+--- /dev/null
++++ b/packages/core/src/libraries/social.test.ts
+@@ -0,0 +1,201 @@
++import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
++import { ConnectorType } from '@logto/schemas';
++import { ConsoleLog } from '@logto/shared';
++import { Options, RequestError as GotRequestError } from 'got';
++
++import { mockConnector, mockLogtoConnector, mockMetadata } from '#src/__mocks__/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import type { ConnectorLibrary } from '#src/libraries/connector.js';
++import { type WithLogContext } from '#src/middleware/koa-audit-log.js';
++import { MockQueries } from '#src/test-utils/tenant.js';
++import type { LogtoConnector } from '#src/utils/connectors/types.js';
++
++const { jest } = import.meta;
++
++const { createSocialLibrary } = await import('./social.js');
++
++const tokenUrl = 'https://oauth2.googleapis.com/token';
++
++/** What a `got` based social connector throws when its token exchange with the IdP times out. */
++const gotTimeoutError = new GotRequestError(
++  'Timeout awaiting request',
++  { code: 'ETIMEDOUT' },
++  new Options({
++    method: 'POST',
++    url: `${tokenUrl}?client_secret=super-secret`,
++    form: { code: 'auth-code', client_id: 'client-id', client_secret: 'super-secret' },
++  })
++);
++
++/** A `got` error that received a response but could not read it to the end. */
++class GotReadErrorLike extends Error {
++  code = 'ECONNRESET';
++  options = { method: 'POST', url: tokenUrl };
++  // `got` sets `response` on every request-bound error once the headers arrived
++  response = { statusCode: 200 };
++}
++
++/** What `got` throws on a non-2xx response: the connectors handle these themselves. */
++class GotHttpErrorLike extends Error {
++  code = 'ERR_NON_2XX_3XX_RESPONSE';
++  options = { method: 'POST', url: tokenUrl };
++  response = { statusCode: 401 };
++}
++
++/** What `got` throws on an unparsable body. */
++class GotParseErrorLike extends Error {
++  code = 'ERR_BODY_PARSE_FAILURE';
++  options = { method: 'POST', url: tokenUrl };
++  response = { statusCode: 200 };
++}
++
++/** What a `ky` based social connector throws when its request to the IdP times out. */
++class KyTimeoutErrorLike extends Error {
++  name = 'TimeoutError';
++  request = { url: `${tokenUrl}?client_secret=super-secret`, method: 'POST' };
++
++  constructor() {
++    super('Request timed out');
++  }
++}
++
++/** What `fetch` (hence `ky`) throws when the IdP host cannot be reached. */
++class DnsFailure extends Error {
++  code = 'ENOTFOUND';
++}
++const fetchFailure = new TypeError('fetch failed', {
++  cause: new DnsFailure('getaddrinfo ENOTFOUND oauth2.googleapis.com'),
++});
++
++const createLibrary = (connector: Partial<LogtoConnector>) =>
++  createSocialLibrary(new MockQueries({}), {
++    getLogtoConnectorById: jest.fn().mockResolvedValue({
++      dbEntry: mockConnector,
++      metadata: mockMetadata,
++      type: ConnectorType.Social,
++      ...mockLogtoConnector,
++      ...connector,
++    }),
++  } as unknown as ConnectorLibrary);
++
++const createContext = () => {
++  const consoleLog = new ConsoleLog();
++  const warn = jest.spyOn(consoleLog, 'warn').mockImplementation(() => {
++    // Keep the test output clean
++  });
++
++  return { ctx: { console: consoleLog } as unknown as WithLogContext, warn };
++};
++
++const rejection = async (promise: Promise<unknown>): Promise<unknown> => {
++  try {
++    await promise;
++  } catch (error: unknown) {
++    return error;
++  }
++
++  throw new Error('Expected the promise to reject');
++};
++
++const unreachable = {
++  code: 'connector.social_provider_unreachable',
++  status: 502,
++  data: { code: 'ETIMEDOUT', connectorId: 'id' },
++};
++
++describe('social library', () => {
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  describe('getUserInfo()', () => {
++    it('should relay an unreachable provider as a 502 carrying the network code only', async () => {
++      const { getUserInfo } = createLibrary({
++        getUserInfo: jest.fn().mockRejectedValue(gotTimeoutError),
++      });
++
++      const error = await rejection(getUserInfo('id', {}, jest.fn()));
++
++      expect(error).toBeInstanceOf(RequestError);
++      expect(error).toMatchObject(unreachable);
++      expect(JSON.stringify(error)).not.toContain('super-secret');
++      expect(JSON.stringify(error)).not.toContain('googleapis.com');
++    });
++
++    it.each([
++      ['a `ky` timeout', new KyTimeoutErrorLike(), 'ETIMEDOUT'],
++      ['a `fetch` failure', fetchFailure, 'ENOTFOUND'],
++      [
++        'a `got` read error with a partial response',
++        new GotReadErrorLike('read ECONNRESET'),
++        'ECONNRESET',
++      ],
++    ])('should relay %s as a 502', async (_, thrown, code) => {
++      const { getUserInfo } = createLibrary({ getUserInfo: jest.fn().mockRejectedValue(thrown) });
++
++      const error = await rejection(getUserInfo('id', {}, jest.fn()));
++
++      expect(error).toMatchObject({ ...unreachable, data: { code, connectorId: 'id' } });
++      expect(JSON.stringify(error)).not.toContain('super-secret');
++    });
++
++    it.each([
++      ['a provider HTTP error', new GotHttpErrorLike('Response code 401 (Unauthorized)')],
++      ['an unparsable provider response', new GotParseErrorLike('Unexpected token')],
++      ['a connector error', new ConnectorError(ConnectorErrorCodes.SocialAuthCodeInvalid)],
++      ['any other error', new Error('boom')],
++    ])('should rethrow %s untouched', async (_, thrown) => {
++      const { getUserInfo } = createLibrary({ getUserInfo: jest.fn().mockRejectedValue(thrown) });
++
++      expect(await rejection(getUserInfo('id', {}, jest.fn()))).toBe(thrown);
++    });
++  });
++
++  describe('getUserInfoWithOptionalTokenResponse()', () => {
++    it('should relay an unreachable provider as a 502 and log the request server-side when token storage is enabled', async () => {
++      const { ctx, warn } = createContext();
++      const { getUserInfoWithOptionalTokenResponse } = createLibrary({
++        dbEntry: { ...mockConnector, enableTokenStorage: true },
++        metadata: { ...mockMetadata, isTokenStorageSupported: true },
++        getTokenResponseAndUserInfo: jest.fn().mockRejectedValue(gotTimeoutError),
++      });
++
++      const error = await rejection(getUserInfoWithOptionalTokenResponse('id', {}, jest.fn(), ctx));
++
++      expect(error).toMatchObject(unreachable);
++      expect(warn).toHaveBeenCalledTimes(1);
++      const logged = String(warn.mock.calls[0]?.[0]);
++      expect(logged).toContain('ETIMEDOUT');
++      expect(logged).toContain(`POST ${tokenUrl}`);
++      expect(logged).not.toContain('super-secret');
++    });
++
++    it('should relay an unreachable provider as a 502 when token storage is disabled', async () => {
++      const { ctx } = createContext();
++      const { getUserInfoWithOptionalTokenResponse } = createLibrary({
++        getUserInfo: jest.fn().mockRejectedValue(new KyTimeoutErrorLike()),
++      });
++
++      const error = await rejection(getUserInfoWithOptionalTokenResponse('id', {}, jest.fn(), ctx));
++
++      expect(error).toMatchObject(unreachable);
++    });
++  });
++
++  describe('refreshTokenSetSecret()', () => {
++    it('should relay an unreachable provider as a 502', async () => {
++      const { refreshTokenSetSecret } = createLibrary({
++        dbEntry: { ...mockConnector, enableTokenStorage: true },
++        metadata: { ...mockMetadata, isTokenStorageSupported: true },
++        getAccessTokenByRefreshToken: jest.fn().mockRejectedValue(fetchFailure),
++      });
++
++      const error = await rejection(refreshTokenSetSecret('id', 'secret-id', 'refresh-token'));
++
++      expect(error).toMatchObject({
++        ...unreachable,
++        data: { code: 'ENOTFOUND', connectorId: 'id' },
++      });
++    });
++  });
++});
+diff --git a/packages/core/src/libraries/social.ts b/packages/core/src/libraries/social.ts
+index 9fef4e4aa59435d1b69368fd00f841223e1cd1c2..7ee1c21f780346ac9f0882d6c610e280e9a124a9 100644
+--- a/packages/core/src/libraries/social.ts
++++ b/packages/core/src/libraries/social.ts
+@@ -14,7 +14,9 @@ import { type WithLogContext } from '#src/middleware/koa-audit-log.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import assertThat from '#src/utils/assert-that.js';
+ import { assertNoAuthorizationError } from '#src/utils/connectors/authorization-error.js';
++import { describeTransportFailure } from '#src/utils/connectors/transport-failure.js';
+ import type { LogtoConnector } from '#src/utils/connectors/types.js';
++import { getConsoleLogFromContext, unknownConsole } from '#src/utils/console.js';
+ import { buildAppInsightsTelemetry } from '#src/utils/request.js';
+ import {
+   deserializeEncryptedSecret,
+@@ -23,6 +25,46 @@ import {
+   isValidAccessTokenResponse,
+ } from '#src/utils/secret-encryption.js';
+ 
++/**
++ * Run a call to the social provider made through the connector.
++ *
++ * The connectors map the provider's HTTP errors to `ConnectorError`s, but a request that fails at
++ * the transport level (timeout, connection reset, DNS failure, TLS error) is rethrown as it is and
++ * used to surface as a 500 "Internal server error.", indistinguishable from a bug in Logto. Such a
++ * failure is relayed as a 502 instead, so the caller can tell "the provider is unreachable" from
++ * "Logto is broken". The response only carries the network code: the request's method and URL go
++ * to the server log, since the endpoint of an OIDC / OAuth 2.0 connector is admin-configured and
++ * may be an internal host.
++ */
++const callSocialProvider = async <T>(
++  connectorId: string,
++  run: () => Promise<T>,
++  ctx?: WithLogContext
++): Promise<T> => {
++  try {
++    return await run();
++  } catch (error: unknown) {
++    const failure = describeTransportFailure(error);
++
++    if (!failure) {
++      throw error;
++    }
++
++    const { code, method, url } = failure;
++    const consoleLog = ctx ? getConsoleLogFromContext(ctx) : unknownConsole;
++    consoleLog.warn(
++      `Social provider unreachable (${code}) for connector ${connectorId}: ${[method, url]
++        .filter(Boolean)
++        .join(' ')}`
++    );
++
++    throw new RequestError(
++      { code: 'connector.social_provider_unreachable', status: 502, reason: code },
++      { code, connectorId }
++    );
++  }
++};
++
+ const getUserInfoFromInteractionResult = async (
+   connectorId: string,
+   interactionResult: InteractionResults
+@@ -84,7 +126,9 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+ 
+     assertNoAuthorizationError(data);
+ 
+-    return connector.getUserInfo(data, getConnectorSession);
++    return callSocialProvider(connectorId, async () =>
++      connector.getUserInfo(data, getConnectorSession)
++    );
+   };
+ 
+   /**
+@@ -125,9 +169,10 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+     assertNoAuthorizationError(data);
+ 
+     if (enableTokenStorage && isTokenStorageSupported && getTokenResponseAndUserInfo) {
+-      const { userInfo, tokenResponse } = await getTokenResponseAndUserInfo(
+-        data,
+-        getConnectorSession
++      const { userInfo, tokenResponse } = await callSocialProvider(
++        connectorId,
++        async () => getTokenResponseAndUserInfo(data, getConnectorSession),
++        ctx
+       );
+ 
+       // Only store the token response if it contains an access token.
+@@ -152,7 +197,11 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+     }
+ 
+     return {
+-      userInfo: await getUserInfo(data, getConnectorSession),
++      userInfo: await callSocialProvider(
++        connectorId,
++        async () => getUserInfo(data, getConnectorSession),
++        ctx
++      ),
+     };
+   };
+ 
+@@ -245,7 +294,9 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+       })
+     );
+ 
+-    const tokenResponse = await getAccessTokenByRefreshToken(refreshToken);
++    const tokenResponse = await callSocialProvider(connectorId, async () =>
++      getAccessTokenByRefreshToken(refreshToken)
++    );
+ 
+     assertThat(
+       isValidAccessTokenResponse(tokenResponse),
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index 1148c496315b94d4c0b191777ed6e7db7ce328ca..7aaf71ac219f22afba6635483a2fa5be5dbb384d 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -715,6 +715,9 @@
+           },
+           "403": {
+             "description": "Permission denied, the access token does not include the identities scope, or the application is a third-party application. Stored third-party provider tokens are only available to first-party applications."
++          },
++          "502": {
++            "description": "The access token is expired and the social provider could not be reached to refresh it."
+           }
+         }
+       },
+diff --git a/packages/core/src/routes/account/third-party-tokens.ts b/packages/core/src/routes/account/third-party-tokens.ts
+index aace9799be8c9762979f4690a860dd093758e694..b5ac007434be56924ad6ac2febdea608d0f5a353 100644
+--- a/packages/core/src/routes/account/third-party-tokens.ts
++++ b/packages/core/src/routes/account/third-party-tokens.ts
+@@ -107,7 +107,7 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+       params: z.object({
+         target: z.string().min(1),
+       }),
+-      status: [200, 404, 403, 401, 422],
++      status: [200, 404, 403, 401, 422, 502],
+       response: getThirdPartyAccessTokenResponseGuard,
+     }),
+     async (ctx, next) => {
+diff --git a/packages/core/src/routes/experience/verification-routes/social-verification.openapi.json b/packages/core/src/routes/experience/verification-routes/social-verification.openapi.json
+index 1fdb3f892dce3479c6c76070aaf2dbbcfcc3d680..2720ee863bb77212900f8f617e37ff5235e20695 100644
+--- a/packages/core/src/routes/experience/verification-routes/social-verification.openapi.json
++++ b/packages/core/src/routes/experience/verification-routes/social-verification.openapi.json
+@@ -95,6 +95,9 @@
+           },
+           "500": {
+             "description": "Connector error. Failed to verify the social authorization response or fetch the user info from the social provider."
++          },
++          "502": {
++            "description": "The social provider could not be reached (timeout, connection reset, DNS or TLS failure)."
+           }
+         }
+       }
+diff --git a/packages/core/src/routes/experience/verification-routes/social-verification.ts b/packages/core/src/routes/experience/verification-routes/social-verification.ts
+index 003c3ab1103abeb8b0262bdf05ee5622e8d98412..b59940f25f087024275f741b1734da9a6b774d58 100644
+--- a/packages/core/src/routes/experience/verification-routes/social-verification.ts
++++ b/packages/core/src/routes/experience/verification-routes/social-verification.ts
+@@ -90,7 +90,7 @@ export default function socialVerificationRoutes<T extends ExperienceInteraction
+       response: z.object({
+         verificationId: z.string(),
+       }),
+-      status: [200, 400, 401, 404],
++      status: [200, 400, 401, 404, 502],
+     }),
+     koaExperienceVerificationsAuditLog({
+       type: VerificationType.Social,
+diff --git a/packages/core/src/routes/interaction/index.ts b/packages/core/src/routes/interaction/index.ts
+index 7605226081fd597ed2833b4f441f709d6dfb722e..2da09d123edbbe8ff0c523540164c9b3b55be352 100644
+--- a/packages/core/src/routes/interaction/index.ts
++++ b/packages/core/src/routes/interaction/index.ts
+@@ -69,7 +69,7 @@ export default function interactionRoutes<T extends AnonymousRouter>(
+         identifier: identifierPayloadGuard.optional(),
+         profile: profileGuard.optional(),
+       }),
+-      status: [204, 400, 401, 403, 422],
++      status: [204, 400, 401, 403, 422, 502],
+     }),
+     koaInteractionSie(queries),
+     async (ctx, next) => {
+@@ -171,7 +171,7 @@ export default function interactionRoutes<T extends AnonymousRouter>(
+     `${interactionPrefix}/identifiers`,
+     koaGuard({
+       body: identifierPayloadGuard,
+-      status: [204, 400, 401, 404, 422],
++      status: [204, 400, 401, 404, 422, 502],
+     }),
+     koaInteractionSie(queries),
+     async (ctx, next) => {
+diff --git a/packages/core/src/routes/verification/index.openapi.json b/packages/core/src/routes/verification/index.openapi.json
+index 5e9afcac4a13c5ba29a56b0cb5ca8186e85dd063..845a52a021c6692e4ee43afff3b619db9c3dcc19 100644
+--- a/packages/core/src/routes/verification/index.openapi.json
++++ b/packages/core/src/routes/verification/index.openapi.json
+@@ -217,6 +217,9 @@
+           },
+           "401": {
+             "description": "The user declined the authorization or cancelled at the social provider (`connector.authorization_failed`, with the provider's `error` and `error_description`)."
++          },
++          "502": {
++            "description": "The social provider could not be reached (timeout, connection reset, DNS or TLS failure)."
+           }
+         }
+       }
+diff --git a/packages/core/src/routes/verification/index.ts b/packages/core/src/routes/verification/index.ts
+index 68a5b934520428fd3d0ffbddc5ecbb330e35b10b..6aec48eb0f52d89b0ad5d30d07d084d25743ebc9 100644
+--- a/packages/core/src/routes/verification/index.ts
++++ b/packages/core/src/routes/verification/index.ts
+@@ -269,7 +269,7 @@ export default function verificationRoutes<T extends UserRouter>(
+       response: z.object({
+         verificationRecordId: z.string(),
+       }),
+-      status: [200, 400, 401, 404, 422],
++      status: [200, 400, 401, 404, 422, 502],
+     }),
+     async (ctx, next) => {
+       const { connectorData, verificationRecordId } = ctx.guard.body;
+diff --git a/packages/core/src/utils/connectors/transport-failure.ts b/packages/core/src/utils/connectors/transport-failure.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a80efb6e2237a72b5fd25ca381f9ad9116a6adb5
+--- /dev/null
++++ b/packages/core/src/utils/connectors/transport-failure.ts
+@@ -0,0 +1,91 @@
++/**
++ * @file Recognize the error a social connector lets through when its request to the provider failed
++ * at the transport level, whichever HTTP client the connector uses (`got` or `ky`).
++ */
++
++/** The slice of a `got` `RequestError` this module reads. */
++type GotRequestErrorLike = Error & {
++  code: string;
++  options: { method: string; url?: URL | string };
++};
++
++/**
++ * Duck-typed check for a `got` `RequestError`. Connectors ship their own copy of `got`, so an
++ * `instanceof` check against core's copy would silently miss the errors thrown from a connector.
++ */
++const isGotRequestError = (error: unknown): error is GotRequestErrorLike =>
++  error instanceof Error &&
++  'code' in error &&
++  typeof error.code === 'string' &&
++  'options' in error &&
++  typeof error.options === 'object' &&
++  error.options !== null &&
++  'method' in error.options &&
++  typeof error.options.method === 'string';
++
++/**
++ * The `got` errors that did receive and read a response: `HTTPError` (the connectors handle it
++ * themselves) and `ParseError` (an invalid body, not an unreachable provider). Every other
++ * `RequestError` is a transport failure, including the ones that carry a partial `response`
++ * (`ReadError`, a timeout firing mid-download).
++ */
++const gotResponseErrorCodes = new Set(['ERR_NON_2XX_3XX_RESPONSE', 'ERR_BODY_PARSE_FAILURE']);
++
++/** Duck-typed check for a `ky` `TimeoutError`: no `code`, but the `Request` it timed out on. */
++const isKyTimeoutError = (error: unknown): error is Error & { request: { url?: string } } =>
++  error instanceof Error &&
++  error.name === 'TimeoutError' &&
++  'request' in error &&
++  typeof error.request === 'object' &&
++  error.request !== null;
++
++/**
++ * Duck-typed check for the `fetch` failure `ky` lets through: a `TypeError('fetch failed')` whose
++ * `cause` carries the network code (`ENOTFOUND`, `ECONNREFUSED`, `UND_ERR_CONNECT_TIMEOUT`…).
++ */
++const isFetchFailure = (error: unknown): error is TypeError & { cause: { code: string } } =>
++  error instanceof TypeError &&
++  'cause' in error &&
++  typeof error.cause === 'object' &&
++  error.cause !== null &&
++  'code' in error.cause &&
++  typeof error.cause.code === 'string';
++
++/** Origin and pathname only: the query string of a token exchange can carry the client secret. */
++const toSafeUrl = (url: URL | string | undefined): string | undefined => {
++  if (url === undefined) {
++    return undefined;
++  }
++
++  try {
++    const { origin, pathname } = new URL(String(url));
++    return origin + pathname;
++  } catch {
++    return undefined;
++  }
++};
++
++type TransportFailure = { code: string; method?: string; url?: string };
++
++/**
++ * Describe the error a connector let through when its request to the provider failed at the
++ * transport level, whichever HTTP client the connector uses (`got` or `ky`); `undefined` for any
++ * other error.
++ */
++export const describeTransportFailure = (error: unknown): TransportFailure | undefined => {
++  if (isGotRequestError(error)) {
++    return gotResponseErrorCodes.has(error.code)
++      ? undefined
++      : { code: error.code, method: error.options.method, url: toSafeUrl(error.options.url) };
++  }
++
++  if (isKyTimeoutError(error)) {
++    return { code: 'ETIMEDOUT', url: toSafeUrl(error.request.url) };
++  }
++
++  if (isFetchFailure(error)) {
++    return { code: error.cause.code };
++  }
++
++  return undefined;
++};
+diff --git a/packages/phrases/src/locales/ar/errors/connector.ts b/packages/phrases/src/locales/ar/errors/connector.ts
+index 05eeaec4929d016b73cd183713824227334440e2..de827f64816de7efca22406364726c20ad487503 100644
+--- a/packages/phrases/src/locales/ar/errors/connector.ts
++++ b/packages/phrases/src/locales/ar/errors/connector.ts
+@@ -19,6 +19,8 @@ const connector = {
+   invalid_auth_code: 'رمز المصادقة للموصل غير صالح.',
+   social_invalid_id_token: 'رمز الهوية للموصل غير صالح.',
+   authorization_failed: 'فشلت عملية ترخيص المستخدم.',
++  social_provider_unreachable:
++    'تعذر الوصول إلى مزود تسجيل الدخول الاجتماعي ({{reason}}). يرجى المحاولة مرة أخرى لاحقًا.',
+   social_auth_code_invalid: 'تعذر الحصول على رمز الوصول، يرجى التحقق من رمز الترخيص.',
+   more_than_one_sms: 'عدد موصلات الرسائل القصيرة أكبر من 1.',
+   more_than_one_email: 'عدد موصلات البريد الإلكتروني أكبر من 1.',
+diff --git a/packages/phrases/src/locales/de/errors/connector.ts b/packages/phrases/src/locales/de/errors/connector.ts
+index 24ffd97941cd3fc1fa6e750920e5d602ad627d25..4a002c2f5c5108437e6af80385f767e33455367a 100644
+--- a/packages/phrases/src/locales/de/errors/connector.ts
++++ b/packages/phrases/src/locales/de/errors/connector.ts
+@@ -22,6 +22,8 @@ const connector = {
+   invalid_auth_code: 'Der Authentifizierungscode des Connectors ist ungültig.',
+   social_invalid_id_token: 'Der ID-Token des Connectors ist ungültig.',
+   authorization_failed: 'Der Autorisierungsprozess des Benutzers war erfolglos.',
++  social_provider_unreachable:
++    'Der Social-Anbieter konnte nicht erreicht werden ({{reason}}). Bitte versuche es später erneut.',
+   social_auth_code_invalid:
+     'Es konnte kein Access Token abgerufen werden. Bitte prüfen Sie den Autorisierungscode.',
+   more_than_one_sms: 'Die Anzahl der SMS-Connectors ist größer als 1.',
+diff --git a/packages/phrases/src/locales/en/errors/connector.ts b/packages/phrases/src/locales/en/errors/connector.ts
+index 1f095a0285611ac22f517c41999bd24e85c03b75..19cf968c6b96895c95080ddd6a8ec168db1a0bf3 100644
+--- a/packages/phrases/src/locales/en/errors/connector.ts
++++ b/packages/phrases/src/locales/en/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: "The connector's auth code is invalid.",
+   social_invalid_id_token: "The connector's id token is invalid.",
+   authorization_failed: "The user's authorization process is unsuccessful.",
++  social_provider_unreachable:
++    'The social provider could not be reached ({{reason}}). Please try again later.',
+   social_auth_code_invalid: 'Unable to get access token, please check authorization code.',
+   more_than_one_sms: 'The number of SMS connectors is larger then 1.',
+   more_than_one_email: 'The number of Email connectors is larger then 1.',
+diff --git a/packages/phrases/src/locales/es/errors/connector.ts b/packages/phrases/src/locales/es/errors/connector.ts
+index f89cb6c42115a91afd102c93aa5dbeacaf0cc3df..ee686792fe3351112ead3c6bcbf9eeb6e6d0459b 100644
+--- a/packages/phrases/src/locales/es/errors/connector.ts
++++ b/packages/phrases/src/locales/es/errors/connector.ts
+@@ -21,6 +21,8 @@ const connector = {
+   invalid_auth_code: 'El código de autenticación del conector es inválido.',
+   social_invalid_id_token: 'El token de identificación del conector es inválido.',
+   authorization_failed: 'El proceso de autorización del usuario no tuvo éxito.',
++  social_provider_unreachable:
++    'No se pudo contactar con el proveedor social ({{reason}}). Inténtalo de nuevo más tarde.',
+   social_auth_code_invalid:
+     'No se puede obtener el token de acceso, por favor revise el código de autorización.',
+   more_than_one_sms: 'El número de conectores de SMS es mayor que 1.',
+diff --git a/packages/phrases/src/locales/fa-ir/errors/connector.ts b/packages/phrases/src/locales/fa-ir/errors/connector.ts
+index 7c2be615d85fc782230d6e1a1f011702db0fd103..14bed34929eb5e9580969943c04b6848ab5740e8 100644
+--- a/packages/phrases/src/locales/fa-ir/errors/connector.ts
++++ b/packages/phrases/src/locales/fa-ir/errors/connector.ts
+@@ -19,6 +19,8 @@ const connector = {
+   invalid_auth_code: 'کد auth اتصال‌دهنده نامعتبر است.',
+   social_invalid_id_token: 'توکن شناسایی اتصال‌دهنده نامعتبر است.',
+   authorization_failed: 'فرایند مجوز کاربر ناموفق بود.',
++  social_provider_unreachable:
++    'امکان دسترسی به ارائه‌دهنده ورود اجتماعی وجود ندارد ({{reason}}). لطفاً بعداً دوباره تلاش کنید.',
+   social_auth_code_invalid: 'امکان دریافت توکن دسترسی نیست، لطفاً کد مجوز را بررسی کنید.',
+   more_than_one_sms: 'تعداد اتصال‌دهنده‌های پیامکی بیش از ۱ است.',
+   more_than_one_email: 'تعداد اتصال‌دهنده‌های ایمیل بیش از ۱ است.',
+diff --git a/packages/phrases/src/locales/fr/errors/connector.ts b/packages/phrases/src/locales/fr/errors/connector.ts
+index 0062e3acf6480a286cb1be324d54b062b7588a13..dbd18efebedf9e980b2f3329871a6f09b4b06e95 100644
+--- a/packages/phrases/src/locales/fr/errors/connector.ts
++++ b/packages/phrases/src/locales/fr/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: "Le code d'authentification du connecteur n'est pas valide.",
+   social_invalid_id_token: "Le jeton d'identification du connecteur n'est pas valide.",
+   authorization_failed: "Le processus d'autorisation de l'utilisateur n'a pas abouti.",
++  social_provider_unreachable:
++    "Le fournisseur social n'a pas pu être joint ({{reason}}). Veuillez réessayer plus tard.",
+   social_auth_code_invalid:
+     "Impossible d'obtenir le jeton d'accès, veuillez vérifier le code d'autorisation.",
+   more_than_one_sms: 'Le nombre de connecteurs SMS est supérieur à 1.',
+diff --git a/packages/phrases/src/locales/it/errors/connector.ts b/packages/phrases/src/locales/it/errors/connector.ts
+index 95867d34191caa517816a0d671d2f7304d493edf..203ab478ef1dc93873d45c62794cf504243ec10e 100644
+--- a/packages/phrases/src/locales/it/errors/connector.ts
++++ b/packages/phrases/src/locales/it/errors/connector.ts
+@@ -21,6 +21,8 @@ const connector = {
+   invalid_auth_code: 'Il codice di autenticazione del connettore non è valido.',
+   social_invalid_id_token: 'Il token ID del connettore non è valido.',
+   authorization_failed: "Il processo di autorizzazione dell'utente non è riuscito.",
++  social_provider_unreachable:
++    'Impossibile raggiungere il provider social ({{reason}}). Riprova più tardi.',
+   social_auth_code_invalid:
+     'Impossibile ottenere il token di accesso, controllare il codice di autorizzazione.',
+   more_than_one_sms: 'Il numero di connettori SMS è maggiore di 1.',
+diff --git a/packages/phrases/src/locales/ja/errors/connector.ts b/packages/phrases/src/locales/ja/errors/connector.ts
+index ea6425a830bf4310752487547c5b71270eeac181..29bc3b13ae633a188ac609fb55723a028f77845b 100644
+--- a/packages/phrases/src/locales/ja/errors/connector.ts
++++ b/packages/phrases/src/locales/ja/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: 'コネクタの認証コードが無効です。',
+   social_invalid_id_token: 'コネクタのIDトークンが無効です。',
+   authorization_failed: 'ユーザーの認証プロセスが失敗しました。',
++  social_provider_unreachable:
++    'ソーシャルプロバイダーに接続できませんでした（{{reason}}）。しばらくしてからもう一度お試しください。',
+   social_auth_code_invalid: 'アクセストークンを取得できません。承認コードを確認してください。',
+   more_than_one_sms: 'SMSコネクタの数が1より大きいです。',
+   more_than_one_email: '電子メールコネクタの数が1より大きいです。',
+diff --git a/packages/phrases/src/locales/ko/errors/connector.ts b/packages/phrases/src/locales/ko/errors/connector.ts
+index 27d2380bad29f3fb85063905a56a554c0cf2e559..15320ab2bae27ca8a22f0e4ef90dab699cc7d89d 100644
+--- a/packages/phrases/src/locales/ko/errors/connector.ts
++++ b/packages/phrases/src/locales/ko/errors/connector.ts
+@@ -19,6 +19,8 @@ const connector = {
+   invalid_auth_code: '연동 서비스의 Auth 코드가 유효하지 않아요.',
+   social_invalid_id_token: '연동 서비스의 ID 토큰이 유효하지 않아요.',
+   authorization_failed: '사용자의 인증 과정이 성공적으로 마무리되지 않았어요.',
++  social_provider_unreachable:
++    '소셜 제공자에 연결할 수 없습니다 ({{reason}}). 나중에 다시 시도해 주세요.',
+   social_auth_code_invalid: 'Access 토큰을 가져올 수 없어요. Authorization 코드를 확인해 주세요.',
+   more_than_one_sms: 'SMS 서비스는 1개만 연동되어야 해요.',
+   more_than_one_email: '이메일 서비스는 1개만 연동되어야 해요.',
+diff --git a/packages/phrases/src/locales/pl-pl/errors/connector.ts b/packages/phrases/src/locales/pl-pl/errors/connector.ts
+index 98e5709d0796dfb31730a6a1d242c6610ff0faaa..c34c5ed25d4e145b0486d01bb41e92126d439df0 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/connector.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/connector.ts
+@@ -21,6 +21,8 @@ const connector = {
+   invalid_auth_code: 'Kod autoryzacji łącznika jest nieprawidłowy.',
+   social_invalid_id_token: 'Token ID łącznika jest nieprawidłowy.',
+   authorization_failed: 'Proces autoryzacji użytkownika zakończył się niepowodzeniem.',
++  social_provider_unreachable:
++    'Nie udało się połączyć z dostawcą logowania społecznościowego ({{reason}}). Spróbuj ponownie później.',
+   social_auth_code_invalid:
+     'Nie udało się uzyskać tokenu dostępu, proszę sprawdzić kod autoryzacji.',
+   more_than_one_sms: 'Ilość łączników SMS jest większa niż 1.',
+diff --git a/packages/phrases/src/locales/pt-br/errors/connector.ts b/packages/phrases/src/locales/pt-br/errors/connector.ts
+index c99e63c6fc5e7378c3a3384eb8e33602e4241921..68165f86399732195bea8a7bb75d5f3a09c43b70 100644
+--- a/packages/phrases/src/locales/pt-br/errors/connector.ts
++++ b/packages/phrases/src/locales/pt-br/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: 'O código de autenticação do conector é inválido.',
+   social_invalid_id_token: 'O token de id do conector é inválido.',
+   authorization_failed: 'O processo de autorização do usuário não foi bem-sucedido.',
++  social_provider_unreachable:
++    'Não foi possível acessar o provedor social ({{reason}}). Tente novamente mais tarde.',
+   social_auth_code_invalid:
+     'Não foi possível obter o token de acesso, verifique o código de autorização.',
+   more_than_one_sms: 'O número de conectores SMS é maior que 1.',
+diff --git a/packages/phrases/src/locales/pt-pt/errors/connector.ts b/packages/phrases/src/locales/pt-pt/errors/connector.ts
+index 4133ce860ea8f344aee473d174d51baccb72d9e8..9fb978f451ac85beaca7561bf5b7c7cb60d7c2c0 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/connector.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: 'O código de autenticação do conector é inválido.',
+   social_invalid_id_token: 'O token de ID do conector é inválido.',
+   authorization_failed: 'O processo de autorização do usuário não foi bem-sucedido.',
++  social_provider_unreachable:
++    'Não foi possível contactar o fornecedor social ({{reason}}). Tente novamente mais tarde.',
+   social_auth_code_invalid:
+     'Não foi possível obter o token de acesso, verifique o código de autorização.',
+   more_than_one_sms: 'O número de conectores SMS é maior que 1.',
+diff --git a/packages/phrases/src/locales/ru/errors/connector.ts b/packages/phrases/src/locales/ru/errors/connector.ts
+index 3e556d2afe054ed529675c457ef0290573153eeb..0b56ac49f232a321d901e9195150f26359647479 100644
+--- a/packages/phrases/src/locales/ru/errors/connector.ts
++++ b/packages/phrases/src/locales/ru/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: 'Код аутентификации коннектора недействителен.',
+   social_invalid_id_token: 'Токен идентификатора коннектора недействителен.',
+   authorization_failed: 'Процесс авторизации пользователя неудачный.',
++  social_provider_unreachable:
++    'Не удалось связаться с социальным провайдером ({{reason}}). Повторите попытку позже.',
+   social_auth_code_invalid: 'Не удалось получить токен доступа, проверьте код авторизации.',
+   more_than_one_sms: 'Количество SMS-коннекторов больше 1.',
+   more_than_one_email: 'Количество email-коннекторов больше 1.',
+diff --git a/packages/phrases/src/locales/th/errors/connector.ts b/packages/phrases/src/locales/th/errors/connector.ts
+index 5d9bf43a458731d0a02afd7c56e3e0cf50756b10..44d57855ad8aa95f403e114227666a35e8c450bd 100644
+--- a/packages/phrases/src/locales/th/errors/connector.ts
++++ b/packages/phrases/src/locales/th/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: 'โค้ดยืนยันตัวตนของคอนเนคเตอร์นี้ไม่ถูกต้อง',
+   social_invalid_id_token: 'ID โทเคนของคอนเนคเตอร์นี้ไม่ถูกต้อง',
+   authorization_failed: 'กระบวนการขออนุญาตของผู้ใช้ไม่สำเร็จ',
++  social_provider_unreachable:
++    'ไม่สามารถเชื่อมต่อกับผู้ให้บริการโซเชียลได้ ({{reason}}) โปรดลองอีกครั้งในภายหลัง',
+   social_auth_code_invalid: 'ไม่สามารถดึงแอคเซสโทเคนได้ กรุณาตรวจสอบโค้ดการอนุญาต',
+   more_than_one_sms: 'มีจำนวนคอนเนคเตอร์ SMS มากกว่า 1',
+   more_than_one_email: 'มีจำนวนคอนเนคเตอร์อีเมลมากกว่า 1',
+diff --git a/packages/phrases/src/locales/tr-tr/errors/connector.ts b/packages/phrases/src/locales/tr-tr/errors/connector.ts
+index 0c315751eedad152924225ec1a562438a6a2f2b7..841ac021fb8f3390fc4d3ac35aea14e4faac276e 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/connector.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/connector.ts
+@@ -20,6 +20,8 @@ const connector = {
+   invalid_auth_code: 'Bağlayıcının yetki kodu geçersiz.',
+   social_invalid_id_token: 'Bağlayıcının kimliği geçersiz.',
+   authorization_failed: 'Kullanıcının yetkilendirme işlemi başarısız oldu.',
++  social_provider_unreachable:
++    'Sosyal sağlayıcıya ulaşılamadı ({{reason}}). Lütfen daha sonra tekrar deneyin.',
+   social_auth_code_invalid:
+     'Erişim belirtici alınamıyor, lütfen yetkilendirme kodunu kontrol edin.',
+   more_than_one_sms: "SMS bağlayıcılarının sayısı 1'den fazla.",
+diff --git a/packages/phrases/src/locales/zh-cn/errors/connector.ts b/packages/phrases/src/locales/zh-cn/errors/connector.ts
+index e8ac348a212a30e86ead62cfc42c6ed6e70f5500..8f662a4bdcff0c6389b2cade180b28d520e47331 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/connector.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/connector.ts
+@@ -19,6 +19,7 @@ const connector = {
+   invalid_auth_code: '当前连接器的授权码无效',
+   social_invalid_id_token: '当前连接器的 id_token 无效',
+   authorization_failed: '用户授权流程失败',
++  social_provider_unreachable: '无法连接到社交登录提供商（{{reason}}），请稍后重试。',
+   social_auth_code_invalid: '无法获取 access_token，请检查授权 code 是否有效',
+   more_than_one_sms: '同时存在超过 1 个短信连接器',
+   more_than_one_email: '同时存在超过 1 个邮件连接器',
+diff --git a/packages/phrases/src/locales/zh-hk/errors/connector.ts b/packages/phrases/src/locales/zh-hk/errors/connector.ts
+index 4d28336f95742c3ae879ca2cb54d5b9f33a9c1e2..17379759bf6b621486ee213dc1f85cc31282be76 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/connector.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/connector.ts
+@@ -19,6 +19,7 @@ const connector = {
+   invalid_auth_code: '當前連接器的授權碼無效',
+   social_invalid_id_token: '當前連接器的 id_token 無效',
+   authorization_failed: '用戶授權流程失敗',
++  social_provider_unreachable: '無法連接到社交登入提供者（{{reason}}），請稍後再試。',
+   social_auth_code_invalid: '無法獲取 access_token，請檢查授權 code 是否有效',
+   more_than_one_sms: '同時存在超過 1 個短信連接器',
+   more_than_one_email: '同時存在超過 1 個郵件連接器',
+diff --git a/packages/phrases/src/locales/zh-tw/errors/connector.ts b/packages/phrases/src/locales/zh-tw/errors/connector.ts
+index 57c916ed2d04f8759e7a93faaddafc998dd721be..69a73ec7017ff759d39c0c2a2a75a9396de12b2f 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/connector.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/connector.ts
+@@ -19,6 +19,7 @@ const connector = {
+   invalid_auth_code: '當前連接器的授權碼無效',
+   social_invalid_id_token: '當前連接器的 id_token 無效',
+   authorization_failed: '用戶授權流程失敗',
++  social_provider_unreachable: '無法連線至社交登入提供者（{{reason}}），請稍後再試。',
+   social_auth_code_invalid: '無法獲取 access_token，請檢查授權 code 是否有效',
+   more_than_one_sms: '同時存在超過 1 個短信連接器',
+   more_than_one_email: '同時存在超過 1 個郵件連接器',

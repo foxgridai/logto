@@ -1,0 +1,2399 @@
+diff --git a/packages/core/src/job-queue/waiting-row-cap-cache.test.ts b/packages/core/src/job-queue/waiting-row-cap-cache.test.ts
+index 6e1e1e8e034b065e4e65fcf583b9bfcc5ca24cbb..7af9a692e0ff35ce9e265fa14adfec503c974c54 100644
+--- a/packages/core/src/job-queue/waiting-row-cap-cache.test.ts
++++ b/packages/core/src/job-queue/waiting-row-cap-cache.test.ts
+@@ -220,4 +220,69 @@ describe('WaitingRowCapCache', () => {
+     expect(countByGroup).toHaveBeenCalledTimes(3);
+     expect(countByType).toHaveBeenCalledTimes(3);
+   });
++
++  it('releases a reservation idempotently and ignores stale releases after TTL refresh', async () => {
++    const now = jest.fn(() => 1000);
++    const cache = new WaitingRowCapCache({ ttlMs: 5000, now });
++    const countByGroup = jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(1);
++    const countByType = jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(1);
++
++    const first = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 2,
++      maxWaitingRowsPerTenant: 5,
++      countByGroup,
++      countByType,
++    });
++    expect(first.allowed).toBe(true);
++
++    if (first.allowed) {
++      first.release();
++      first.release();
++    }
++
++    // Because `first` was released (and decremented only once), a retry fits under cap = 2.
++    const second = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 2,
++      maxWaitingRowsPerTenant: 5,
++      countByGroup,
++      countByType,
++    });
++    expect(second.allowed).toBe(true);
++    expect(countByGroup).toHaveBeenCalledTimes(1);
++    expect(countByType).toHaveBeenCalledTimes(1);
++
++    // Expire TTL and refresh; calling `release()` on the stale reservation must not touch it.
++    now.mockReturnValue(7000);
++    const refreshed = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 2,
++      maxWaitingRowsPerTenant: 5,
++      countByGroup,
++      countByType,
++    });
++    expect(refreshed.allowed).toBe(true);
++
++    if (second.allowed) {
++      second.release();
++    }
++
++    const blocked = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 2,
++      maxWaitingRowsPerTenant: 5,
++      countByGroup,
++      countByType,
++    });
++    expect(blocked).toEqual({ allowed: false, scope: 'group' });
++  });
+ });
+diff --git a/packages/core/src/job-queue/waiting-row-cap-cache.ts b/packages/core/src/job-queue/waiting-row-cap-cache.ts
+index 44a4ce90bfa2b95f901f8785a6046849de7d702e..1e48ab5161651f876127d1e5e7102968960b8fc1 100644
+--- a/packages/core/src/job-queue/waiting-row-cap-cache.ts
++++ b/packages/core/src/job-queue/waiting-row-cap-cache.ts
+@@ -7,7 +7,7 @@ const defaultMaxCachedGroups = 50_000;
+ export type WaitingRowCapScope = 'group' | 'tenant';
+ 
+ export type WaitingRowReservation =
+-  | { allowed: true }
++  | { allowed: true; release: () => void }
+   | { allowed: false; scope: WaitingRowCapScope };
+ 
+ export type WaitingRowCapCheckInput = {
+@@ -154,7 +154,35 @@ export class WaitingRowCapCache {
+       this.#tenantCounts.set(tenantCacheKey, nextTenantEntry);
+     }
+ 
+-    return { allowed: true };
++    // eslint-disable-next-line @silverhand/fp/no-let -- ensure reservation release is idempotent
++    let released = false;
++
++    const release = () => {
++      if (released) {
++        return;
++      }
++
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- ensure reservation release is idempotent
++      released = true;
++      this.decrementIfMatching(this.#groupCounts, groupCacheKey, nextGroupEntry.expiresAt);
++      this.decrementIfMatching(this.#tenantCounts, tenantCacheKey, nextTenantEntry.expiresAt);
++    };
++
++    return { allowed: true, release };
++  }
++
++  private decrementIfMatching(
++    cache: LRUCache<string, CacheEntry>,
++    key: string,
++    expectedExpiresAt: number
++  ): void {
++    const current = this.getFresh(cache, key);
++
++    if (!current || current.expiresAt !== expectedExpiresAt || current.count <= 0) {
++      return;
++    }
++
++    cache.set(key, { count: current.count - 1, expiresAt: current.expiresAt });
+   }
+ 
+   private getFresh(cache: LRUCache<string, CacheEntry>, key: string): CacheEntry | undefined {
+diff --git a/packages/core/src/job-queue/webhook-handler.redeliver.test.ts b/packages/core/src/job-queue/webhook-handler.redeliver.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9537b8782f5d0fbc928295dd43ebec7ee570b577
+--- /dev/null
++++ b/packages/core/src/job-queue/webhook-handler.redeliver.test.ts
+@@ -0,0 +1,152 @@
++import { type ClaimedJob } from '@logto/job-queue';
++import { InteractionHookEvent, LogResult } from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++import { type Nullable } from '@silverhand/essentials';
++import { HTTPError, type NormalizedOptions } from 'ky';
++
++import { type WebhookDeliveryHook } from '#src/queries/job-queue.js';
++
++import { type WebhookJobPayload } from './webhook-handler.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const sendWebhookRequest = jest.fn();
++
++await mockEsmWithActual('#src/libraries/hook/utils.js', () => ({
++  sendWebhookRequest,
++}));
++
++const {
++  createWebhookJobHandler,
++  parseWebhookJobPayload,
++  serializeWebhookRedeliveryJobPayload,
++  webhookJobLeaseMs,
++  webhookJobType,
++} = await import('./webhook-handler.js');
++
++const createHookRecord = (overrides?: Partial<WebhookDeliveryHook>): WebhookDeliveryHook => ({
++  id: 'hook-1',
++  config: { url: 'https://example.com/hook', headers: { 'x-test': '1' }, retries: 3 },
++  signingKey: 'live-signing-key',
++  enabled: true,
++  ...overrides,
++});
++
++const createHttpError = (status: number) =>
++  new HTTPError(
++    new Response(`status ${status}`, { status }),
++    new Request('https://example.com/hook', { method: 'POST' }),
++    {} as NormalizedOptions
++  );
++
++const rawPayload = JSON.stringify({
++  event: InteractionHookEvent.PostSignIn,
++  createdAt: '2026-11-20T00:00:00.000Z',
++  hookId: 'hook-1',
++  deliveryId: 'delivery-1',
++  userId: 'user-1',
++});
++
++const createClaimedJob = (
++  overrides?: Partial<ClaimedJob<WebhookJobPayload>>
++): ClaimedJob<WebhookJobPayload> => ({
++  tenantId: 'tenant-1',
++  id: 'redelivery-log-1',
++  type: webhookJobType,
++  groupKey: 'hook-1',
++  dedupeKey: 'delivery-1',
++  rawPayload,
++  payload: parseWebhookJobPayload(rawPayload),
++  attempts: 1,
++  nextAttemptAt: Date.now() + webhookJobLeaseMs,
++  claimedBy: 'worker-1',
++  createdAt: Date.now(),
++  ...overrides,
++});
++
++describe('webhook job handler redelivery envelope', () => {
++  const findHookForDelivery = jest.fn<
++    Promise<Nullable<WebhookDeliveryHook>>,
++    [tenantId: string, hookId: string]
++  >();
++
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('parses redelivery envelopes, sends rawBody verbatim, and attaches redeliveredFrom to log metadata', async () => {
++    const envelopePayload = serializeWebhookRedeliveryJobPayload({
++      rawBody: rawPayload,
++      redeliveredFrom: 'original-log-1',
++    });
++
++    expect(parseWebhookJobPayload(envelopePayload)).toEqual({
++      event: InteractionHookEvent.PostSignIn,
++      rawBody: rawPayload,
++      redeliveredFrom: 'original-log-1',
++      body: JSON.parse(rawPayload) as Record<string, unknown>,
++    });
++
++    expect(() =>
++      parseWebhookJobPayload(
++        JSON.stringify({
++          rawBody: JSON.stringify({ event: 'Unknown.Event' }),
++          redeliveredFrom: 'original-log-1',
++        })
++      )
++    ).toThrow();
++    expect(() =>
++      parseWebhookJobPayload(
++        JSON.stringify({
++          rawBody: rawPayload,
++          redeliveredFrom: '',
++        })
++      )
++    ).toThrow();
++
++    const hook = createHookRecord();
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++    const redeliveryJob = createClaimedJob({
++      rawPayload: envelopePayload,
++      payload: parseWebhookJobPayload(envelopePayload),
++    });
++
++    findHookForDelivery.mockResolvedValueOnce(hook);
++    sendWebhookRequest.mockResolvedValueOnce({
++      status: 200,
++      text: async () => '{"ok":true}',
++    });
++    const successResult = await handler.handle(redeliveryJob);
++    expect(sendWebhookRequest).toHaveBeenCalledWith({
++      hookConfig: hook.config,
++      body: rawPayload,
++      signingKey: hook.signingKey,
++      signal: expect.any(AbortSignal) as AbortSignal,
++      disableRetries: true,
++    });
++    expect(successResult.status).toBe('done');
++    expect(successResult.meta?.log?.payload).toMatchObject({
++      result: LogResult.Success,
++      redeliveredFrom: 'original-log-1',
++    });
++
++    findHookForDelivery.mockResolvedValueOnce(hook);
++    sendWebhookRequest.mockRejectedValueOnce(createHttpError(503));
++    const retryResult = await handler.handle(redeliveryJob);
++    expect(retryResult.status).toBe('retry');
++    expect(retryResult.meta?.log?.payload).toMatchObject({
++      result: LogResult.Error,
++      redeliveredFrom: 'original-log-1',
++    });
++
++    findHookForDelivery.mockResolvedValueOnce(hook);
++    sendWebhookRequest.mockRejectedValueOnce(createHttpError(400));
++    const failResult = await handler.handle(redeliveryJob);
++    expect(failResult.status).toBe('fail');
++    expect(failResult.meta?.log?.payload).toMatchObject({
++      result: LogResult.Error,
++      redeliveredFrom: 'original-log-1',
++    });
++  });
++});
+diff --git a/packages/core/src/job-queue/webhook-handler.test.ts b/packages/core/src/job-queue/webhook-handler.test.ts
+index 2c2ce4cef22fb0620e74545d4322b72f1fd9fdb8..fce79ca6ecae0a46b4834471bbd04a40d4c33266 100644
+--- a/packages/core/src/job-queue/webhook-handler.test.ts
++++ b/packages/core/src/job-queue/webhook-handler.test.ts
+@@ -120,6 +120,7 @@ describe('webhook job handler', () => {
+     const parsed = parseWebhookJobPayload(rawPayload);
+     expect(parsed).toEqual({
+       event: InteractionHookEvent.PostSignIn,
++      rawBody: rawPayload,
+       body: {
+         event: InteractionHookEvent.PostSignIn,
+         createdAt: '2026-11-20T00:00:00.000Z',
+diff --git a/packages/core/src/job-queue/webhook-handler.ts b/packages/core/src/job-queue/webhook-handler.ts
+index e39c2a598b12f0001ef054ad97e43f762a5dce2e..bde983e4fda4d7d35defc02d2ef8359c9c69f886 100644
+--- a/packages/core/src/job-queue/webhook-handler.ts
++++ b/packages/core/src/job-queue/webhook-handler.ts
+@@ -34,6 +34,8 @@ const consoleLog = new ConsoleLog(chalk.magenta('webhook-job'));
+ export type WebhookJobPayload = {
+   event: HookEvent;
+   body: Record<string, unknown>;
++  rawBody: string;
++  redeliveredFrom?: string;
+ };
+ 
+ const webhookJobBodyGuard = z
+@@ -42,11 +44,40 @@ const webhookJobBodyGuard = z
+   })
+   .passthrough();
+ 
+-/** Parse the pre-serialized webhook request body stored in `jobs.payload`. */
++const webhookRedeliveryEnvelopeGuard = z
++  .object({
++    rawBody: z.string(),
++    redeliveredFrom: z.string().min(1),
++  })
++  .strict();
++
++/**
++ * Wrap a reconstructed webhook body for manual redelivery so the worker sends and signs
++ * `rawBody` verbatim while recording `redeliveredFrom` on the new audit log entry.
++ */
++export const serializeWebhookRedeliveryJobPayload = (input: {
++  rawBody: string;
++  redeliveredFrom: string;
++}): string => JSON.stringify(input);
++
++/** Parse the pre-serialized webhook request body (or redelivery envelope) stored in `jobs.payload`. */
+ export const parseWebhookJobPayload = (raw: string): WebhookJobPayload => {
+   const parsed: unknown = JSON.parse(raw);
++  const envelope = webhookRedeliveryEnvelopeGuard.safeParse(parsed);
++
++  if (envelope.success) {
++    const inner: unknown = JSON.parse(envelope.data.rawBody);
++    const body = webhookJobBodyGuard.parse(inner);
++    return {
++      event: body.event,
++      body,
++      rawBody: envelope.data.rawBody,
++      redeliveredFrom: envelope.data.redeliveredFrom,
++    };
++  }
++
+   const body = webhookJobBodyGuard.parse(parsed);
+-  return { event: body.event, body };
++  return { event: body.event, body, rawBody: raw };
+ };
+ 
+ const isRetryableWebhookStatus = (status: number): boolean =>
+@@ -131,6 +162,7 @@ export const buildExpiredWebhookLog = (row: ExpiredJobRow): JobLogUpsert | undef
+   logEntry.append({
+     hookId: row.groupKey,
+     attempts: row.attempts,
++    ...conditional(parsed.redeliveredFrom && { redeliveredFrom: parsed.redeliveredFrom }),
+     hookRequest: { body: parsed.body },
+     result: LogResult.Error,
+     error: 'Webhook delivery retry window expired while circuit breaker was open.',
+@@ -200,6 +232,9 @@ export const createWebhookJobHandler = (
+       logEntry.append({
+         hookId: job.groupKey,
+         attempts: job.attempts,
++        ...conditional(
++          job.payload.redeliveredFrom && { redeliveredFrom: job.payload.redeliveredFrom }
++        ),
+         hookRequest: { body: job.payload.body },
+       });
+ 
+@@ -211,7 +246,7 @@ export const createWebhookJobHandler = (
+       try {
+         const response = await sendWebhookRequest({
+           hookConfig: hook.config,
+-          body: job.rawPayload,
++          body: job.payload.rawBody,
+           signingKey: hook.signingKey,
+           signal: abortController.signal,
+           disableRetries: true,
+diff --git a/packages/core/src/job-queue/webhook-handler.utils.test.ts b/packages/core/src/job-queue/webhook-handler.utils.test.ts
+index b1d57bd0608973dff2f1531d866154db3fa37b06..fcc84db6a8c6c0a68a64dd5d2b6fe4afef4617f6 100644
+--- a/packages/core/src/job-queue/webhook-handler.utils.test.ts
++++ b/packages/core/src/job-queue/webhook-handler.utils.test.ts
+@@ -3,6 +3,7 @@ import { InteractionHookEvent, LogResult } from '@logto/schemas';
+ import {
+   buildExpiredWebhookLog,
+   parseRetryAfterMs,
++  serializeWebhookRedeliveryJobPayload,
+   webhookJobType,
+   webhookRetryMaxMs,
+ } from './webhook-handler.js';
+@@ -68,6 +69,33 @@ describe('buildExpiredWebhookLog', () => {
+     });
+   });
+ 
++  it('preserves redeliveredFrom when a redelivery expires behind an open circuit breaker', () => {
++    const built = buildExpiredWebhookLog({
++      tenantId: 'tenant-1',
++      id: 'redelivery-log-1',
++      type: webhookJobType,
++      groupKey: 'hook-1',
++      payload: serializeWebhookRedeliveryJobPayload({
++        rawBody: rawPayload,
++        redeliveredFrom: 'failed-log-1',
++      }),
++      attempts: 0,
++    });
++
++    expect(built).toEqual({
++      key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++      payload: {
++        key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++        result: LogResult.Error,
++        hookId: 'hook-1',
++        attempts: 0,
++        redeliveredFrom: 'failed-log-1',
++        hookRequest: { body: JSON.parse(rawPayload) as unknown },
++        error: 'Webhook delivery retry window expired while circuit breaker was open.',
++      },
++    });
++  });
++
+   it('returns undefined for non-webhook types or invalid payloads', () => {
+     expect(
+       buildExpiredWebhookLog({
+diff --git a/packages/core/src/libraries/hook/index.redeliver.test.ts b/packages/core/src/libraries/hook/index.redeliver.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d8ebb753b8e632083e9ac3c74d09df862b7f69f
+--- /dev/null
++++ b/packages/core/src/libraries/hook/index.redeliver.test.ts
+@@ -0,0 +1,394 @@
++import { InteractionHookEvent, LogResult, type Hook, type Log } from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++import { UniqueIntegrityConstraintViolationError } from '@silverhand/slonik';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { CoreJobQueue } from '#src/job-queue/index.js';
++import { WaitingRowCapCache } from '#src/job-queue/waiting-row-cap-cache.js';
++import {
++  serializeWebhookRedeliveryJobPayload,
++  webhookJobType,
++} from '#src/job-queue/webhook-handler.js';
++import type Queries from '#src/tenants/Queries.js';
++import { mockId, mockIdGenerators } from '#src/test-utils/nanoid.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++await mockIdGenerators();
++
++await mockEsmWithActual('./utils.js', () => ({}));
++
++const { MockQueries } = await import('#src/test-utils/tenant.js');
++const { createHookLibrary } = await import('./index.js');
++
++const makeHook = (overrides?: Partial<Hook>): Hook => ({
++  tenantId: 'tenant-1',
++  id: 'hook-1',
++  name: 'hook-1',
++  event: null,
++  events: [InteractionHookEvent.PostSignIn],
++  signingKey: 'signing-key-1',
++  enabled: true,
++  config: { url: 'https://example.com/hook' },
++  createdAt: 1_700_000_000_000,
++  ...overrides,
++});
++
++const requestBody = {
++  event: InteractionHookEvent.PostSignIn,
++  createdAt: '2026-11-20T00:00:00.000Z',
++  hookId: 'hook-1',
++  deliveryId: 'delivery-1',
++  userId: 'user-1',
++};
++
++const makeLog = (overrides?: Partial<Log>): Log => ({
++  tenantId: 'tenant-1',
++  id: 'delivery-1',
++  key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++  payloadHookId: 'hook-1',
++  payloadUserId: 'user-1',
++  payloadApplicationId: null,
++  createdAt: 1_700_000_000_000,
++  payload: {
++    key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++    result: LogResult.Error,
++    hookId: 'hook-1',
++    hookRequest: { body: requestBody },
++    error: 'HTTP 500',
++  },
++  ...overrides,
++});
++
++describe('createHookLibrary redeliverHookLog', () => {
++  const findHookById = jest.fn<Promise<Hook>, [id: string]>();
++  const findLogById = jest.fn<Promise<Log>, [id: string]>();
++  const enqueueJob = jest.fn<Promise<void>, Parameters<Queries['jobs']['enqueueJob']>>();
++  const countJobsByGroup = jest.fn<
++    Promise<number>,
++    Parameters<Queries['jobs']['countJobsByGroup']>
++  >();
++  const countJobsByType = jest.fn<
++    Promise<number>,
++    Parameters<Queries['jobs']['countJobsByType']>
++  >();
++
++  const setup = ({
++    waitingRowCaps,
++    waitingRowCapCache,
++  }: {
++    waitingRowCaps?: { perHook: number; perTenant: number };
++    waitingRowCapCache?: WaitingRowCapCache;
++  } = {}) => {
++    const queue = new CoreJobQueue({ waitingRowCapCache });
++    const wake = jest.spyOn(queue, 'wake');
++    const queries = new MockQueries({
++      hooks: { findHookById },
++      logs: { findLogById },
++      jobs: { enqueueJob, countJobsByGroup, countJobsByType },
++    });
++
++    return {
++      queue,
++      wake,
++      library: createHookLibrary(queries, { jobQueue: queue, waitingRowCaps }),
++    };
++  };
++
++  beforeEach(() => {
++    findHookById.mockReset().mockResolvedValue(makeHook());
++    findLogById.mockReset().mockResolvedValue(makeLog());
++    enqueueJob.mockReset().mockResolvedValue();
++    countJobsByGroup.mockReset().mockResolvedValue(0);
++    countJobsByType.mockReset().mockResolvedValue(0);
++  });
++
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('enqueues a redelivery job keeping deliveryId and linking redeliveredFrom', async () => {
++    const { library, wake } = setup();
++
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).resolves.toEqual({
++      logId: mockId,
++    });
++
++    expect(enqueueJob).toHaveBeenCalledTimes(1);
++    const enqueued = enqueueJob.mock.calls[0]?.[0];
++    expect(enqueued).toMatchObject({
++      id: mockId,
++      type: webhookJobType,
++      groupKey: 'hook-1',
++      dedupeKey: 'delivery-1',
++    });
++    const envelope = JSON.parse(enqueued?.payload ?? '') as {
++      rawBody: string;
++      redeliveredFrom: string;
++    };
++    expect(envelope.redeliveredFrom).toBe('delivery-1');
++    expect(JSON.parse(envelope.rawBody)).toEqual(requestBody);
++    expect(wake).toHaveBeenCalledTimes(1);
++  });
++
++  it('falls back to log.id as dedupeKey for legacy logs without body.deliveryId without mutating body', async () => {
++    const legacyBody = {
++      event: InteractionHookEvent.PostSignIn,
++      createdAt: '2026-11-20T00:00:00.000Z',
++      hookId: 'hook-1',
++      userId: 'user-1',
++    };
++    findLogById.mockResolvedValueOnce(
++      makeLog({
++        id: 'legacy-log-1',
++        payload: {
++          key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++          result: LogResult.Error,
++          hookId: 'hook-1',
++          hookRequest: { body: legacyBody },
++        },
++      })
++    );
++
++    const { library } = setup();
++    await expect(library.redeliverHookLog('hook-1', 'legacy-log-1')).resolves.toEqual({
++      logId: mockId,
++    });
++
++    expect(enqueueJob).toHaveBeenCalledWith({
++      id: mockId,
++      type: webhookJobType,
++      groupKey: 'hook-1',
++      dedupeKey: 'legacy-log-1',
++      payload: serializeWebhookRedeliveryJobPayload({
++        rawBody: JSON.stringify(legacyBody),
++        redeliveredFrom: 'legacy-log-1',
++      }),
++    });
++  });
++
++  it('propagates hook or log not found errors', async () => {
++    const { library, wake } = setup();
++
++    findHookById.mockRejectedValueOnce(
++      new RequestError({ code: 'entity.not_exists_with_id', status: 404 })
++    );
++    await expect(library.redeliverHookLog('missing-hook', 'delivery-1')).rejects.toMatchObject({
++      code: 'entity.not_exists_with_id',
++      status: 404,
++    });
++
++    findLogById.mockRejectedValueOnce(
++      new RequestError({ code: 'entity.not_exists_with_id', status: 404 })
++    );
++    await expect(library.redeliverHookLog('hook-1', 'missing-log')).rejects.toMatchObject({
++      code: 'entity.not_exists_with_id',
++      status: 404,
++    });
++
++    expect(enqueueJob).not.toHaveBeenCalled();
++    expect(wake).not.toHaveBeenCalled();
++  });
++
++  it('rejects disabled hooks with 422 hook.disabled', async () => {
++    findHookById.mockResolvedValueOnce(makeHook({ enabled: false }));
++    const { library, wake } = setup();
++
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject(
++      new RequestError({ code: 'hook.disabled', status: 422 })
++    );
++    expect(findLogById).not.toHaveBeenCalled();
++    expect(enqueueJob).not.toHaveBeenCalled();
++    expect(wake).not.toHaveBeenCalled();
++  });
++
++  it('rejects logs belonging to another hook or lacking TriggerHook prefix with 404', async () => {
++    const { library } = setup();
++
++    findLogById.mockResolvedValueOnce(makeLog({ payloadHookId: 'other-hook' }));
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'entity.not_exists_with_id',
++      status: 404,
++    });
++
++    findLogById.mockResolvedValueOnce(makeLog({ key: 'Interaction.SignIn.Submit' }));
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'entity.not_exists_with_id',
++      status: 404,
++    });
++
++    expect(enqueueJob).not.toHaveBeenCalled();
++  });
++
++  it('rejects succeeded or retrying logs with 422 hook.log_not_permanently_failed', async () => {
++    const { library } = setup();
++
++    findLogById.mockResolvedValueOnce(
++      makeLog({
++        payload: {
++          key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++          result: LogResult.Success,
++          hookRequest: { body: requestBody },
++        },
++      })
++    );
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'hook.log_not_permanently_failed',
++      status: 422,
++    });
++
++    findLogById.mockResolvedValueOnce(
++      makeLog({
++        payload: {
++          key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++          result: LogResult.Error,
++          nextAttemptAt: Date.now() + 10_000,
++          hookRequest: { body: requestBody },
++        },
++      })
++    );
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'hook.log_not_permanently_failed',
++      status: 422,
++    });
++
++    expect(enqueueJob).not.toHaveBeenCalled();
++  });
++
++  it('rejects logs with missing or invalid hookRequest.body with 422 hook.invalid_log_payload', async () => {
++    const { library } = setup();
++
++    findLogById.mockResolvedValueOnce(
++      makeLog({
++        payload: {
++          key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++          result: LogResult.Error,
++        },
++      })
++    );
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'hook.invalid_log_payload',
++      status: 422,
++    });
++
++    findLogById.mockResolvedValueOnce(
++      makeLog({
++        payload: {
++          key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++          result: LogResult.Error,
++          hookRequest: { body: { event: 'Unknown.Event', deliveryId: 'delivery-1' } },
++        },
++      })
++    );
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'hook.invalid_log_payload',
++      status: 422,
++    });
++
++    findLogById.mockResolvedValueOnce(
++      makeLog({
++        payload: {
++          key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++          result: LogResult.Error,
++          hookRequest: { body: { event: InteractionHookEvent.PostSignIn, deliveryId: '' } },
++        },
++      })
++    );
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'hook.invalid_log_payload',
++      status: 422,
++    });
++
++    expect(enqueueJob).not.toHaveBeenCalled();
++  });
++
++  it('maps jobs__type_dedupe_key unique constraint violation to 409 and skips wake', async () => {
++    enqueueJob.mockRejectedValueOnce(
++      new UniqueIntegrityConstraintViolationError(new Error('duplicate'), 'jobs__type_dedupe_key')
++    );
++
++    const { library, wake } = setup();
++
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'hook.redelivery_in_progress',
++      status: 409,
++    });
++    expect(wake).not.toHaveBeenCalled();
++  });
++
++  it('rethrows unexpected database errors on enqueue without waking', async () => {
++    enqueueJob.mockRejectedValueOnce(new Error('connection lost'));
++
++    const { library, wake } = setup();
++
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toThrow(
++      'connection lost'
++    );
++    expect(wake).not.toHaveBeenCalled();
++  });
++
++  it('rejects with 429 request.rate_limited when per-hook waiting-row cap is reached', async () => {
++    countJobsByGroup.mockResolvedValueOnce(2);
++
++    const { library, wake } = setup({
++      waitingRowCaps: { perHook: 2, perTenant: 10 },
++    });
++
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'request.rate_limited',
++      status: 429,
++    });
++    expect(countJobsByGroup).toHaveBeenCalledWith(webhookJobType, 'hook-1', 2);
++    expect(enqueueJob).not.toHaveBeenCalled();
++    expect(wake).not.toHaveBeenCalled();
++  });
++
++  it('rejects with 429 request.rate_limited when per-tenant waiting-row cap is reached', async () => {
++    countJobsByGroup.mockResolvedValueOnce(0);
++    countJobsByType.mockResolvedValueOnce(3);
++
++    const { library, wake } = setup({
++      waitingRowCaps: { perHook: 2, perTenant: 3 },
++    });
++
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'request.rate_limited',
++      status: 429,
++    });
++    expect(countJobsByType).toHaveBeenCalledWith(webhookJobType, 3);
++    expect(enqueueJob).not.toHaveBeenCalled();
++    expect(wake).not.toHaveBeenCalled();
++  });
++
++  it('releases reserved waiting-row capacity when enqueue fails with 409 or DB error', async () => {
++    const waitingRowCapCache = new WaitingRowCapCache({ ttlMs: 5000, now: () => 1000 });
++    countJobsByGroup.mockResolvedValueOnce(1);
++    countJobsByType.mockResolvedValueOnce(1);
++
++    const { library } = setup({
++      waitingRowCaps: { perHook: 2, perTenant: 2 },
++      waitingRowCapCache,
++    });
++
++    enqueueJob.mockRejectedValueOnce(
++      new UniqueIntegrityConstraintViolationError(new Error('duplicate'), 'jobs__type_dedupe_key')
++    );
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toMatchObject({
++      code: 'hook.redelivery_in_progress',
++      status: 409,
++    });
++
++    enqueueJob.mockRejectedValueOnce(new Error('connection lost'));
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).rejects.toThrow(
++      'connection lost'
++    );
++
++    // Both failed attempts rolled back their cache reservations so a subsequent retry succeeds.
++    await expect(library.redeliverHookLog('hook-1', 'delivery-1')).resolves.toEqual({
++      logId: mockId,
++    });
++    expect(countJobsByGroup).toHaveBeenCalledTimes(1);
++    expect(countJobsByType).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/packages/core/src/libraries/hook/index.ts b/packages/core/src/libraries/hook/index.ts
+index db43a4f9410fb8b1b7188f88c7af2b8f6ebb6bd9..0142176ac8ccd612e334eeddf4193040a69bccef 100644
+--- a/packages/core/src/libraries/hook/index.ts
++++ b/packages/core/src/libraries/hook/index.ts
+@@ -24,9 +24,11 @@ import {
+   type HookContext,
+ } from './context-manager.js';
+ import { createWebhookDispatcher, type TenantRequestSlot } from './delivery.js';
++import { createRedeliverHookLog } from './redeliver.js';
+ import { generateHookTestPayload, sendWebhookRequest } from './utils.js';
+ 
+ type CreateHookLibraryOptions = {
++  tenantId?: string;
+   requestSlot?: TenantRequestSlot;
+   jobQueue?: CoreJobQueue;
+   waitingRowCaps?: {
+@@ -38,19 +40,21 @@ type CreateHookLibraryOptions = {
+ export const createHookLibrary = (queries: Queries, options?: CreateHookLibraryOptions) => {
+   const {
+     applications: { findApplicationById },
+-    logs: { insertLog },
++    logs: { insertLog, findLogById },
+     // TODO: @gao should we use the library function thus we can pass full userinfo to the payload?
+     users: { findUserById },
+     hooks: { findAllHooks, findHookById },
+     jobs: { enqueueJob, countJobsByGroup, countJobsByType },
+   } = queries;
+ 
++  const queue = options?.jobQueue ?? jobQueue;
++
+   const { dispatchWebhooks, runWithTriggerLifecycle } = createWebhookDispatcher({
+     insertLog,
+     enqueueJob,
+     countJobsByGroup,
+     countJobsByType,
+-    queue: options?.jobQueue ?? jobQueue,
++    queue,
+     requestSlot: options?.requestSlot,
+     waitingRowCaps: options?.waitingRowCaps,
+   });
+@@ -308,11 +312,22 @@ export const createHookLibrary = (queries: Queries, options?: CreateHookLibraryO
+     });
+   };
+ 
++  const redeliverHookLog = createRedeliverHookLog({
++    findHookById,
++    findLogById,
++    enqueueJob,
++    countJobsByGroup,
++    countJobsByType,
++    queue,
++    waitingRowCaps: options?.waitingRowCaps,
++  });
++
+   return {
+     triggerInteractionHooks,
+     triggerDataHooks,
+     triggerExceptionHooks,
+     triggerTestHook,
+     triggerEvent,
++    redeliverHookLog,
+   };
+ };
+diff --git a/packages/core/src/libraries/hook/redeliver.ts b/packages/core/src/libraries/hook/redeliver.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8a679d57fcaaa4d2c146f0b75126c4256e1cddf
+--- /dev/null
++++ b/packages/core/src/libraries/hook/redeliver.ts
+@@ -0,0 +1,132 @@
++import { hook, hookEventGuard, LogResult, Logs } from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { UniqueIntegrityConstraintViolationError } from '@silverhand/slonik';
++import { z } from 'zod';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { type CoreJobQueue } from '#src/job-queue/index.js';
++import {
++  serializeWebhookRedeliveryJobPayload,
++  webhookJobType,
++  webhookMaxWaitingRowsPerHook,
++  webhookMaxWaitingRowsPerTenant,
++} from '#src/job-queue/webhook-handler.js';
++import type Queries from '#src/tenants/Queries.js';
++import assertThat from '#src/utils/assert-that.js';
++
++const redeliverableHookRequestGuard = z.object({
++  body: z
++    .object({
++      event: hookEventGuard,
++      deliveryId: z.string().min(1).optional(),
++    })
++    .passthrough(),
++});
++
++type CreateRedeliverHookLogInput = {
++  findHookById: Queries['hooks']['findHookById'];
++  findLogById: Queries['logs']['findLogById'];
++  enqueueJob: Queries['jobs']['enqueueJob'];
++  countJobsByGroup: Queries['jobs']['countJobsByGroup'];
++  countJobsByType: Queries['jobs']['countJobsByType'];
++  queue: Pick<CoreJobQueue, 'tryReserveWaitingRow' | 'wake'>;
++  waitingRowCaps?: {
++    perHook: number;
++    perTenant: number;
++  };
++};
++
++/**
++ * Create the manual redelivery handler that validates a permanently failed webhook log and
++ * re-enqueues it while preserving the original `deliveryId` for receiver deduplication.
++ */
++export const createRedeliverHookLog =
++  ({
++    findHookById,
++    findLogById,
++    enqueueJob,
++    countJobsByGroup,
++    countJobsByType,
++    queue,
++    waitingRowCaps,
++  }: CreateRedeliverHookLogInput) =>
++  async (hookId: string, logId: string): Promise<{ logId: string }> => {
++    const caps = waitingRowCaps ?? {
++      perHook: webhookMaxWaitingRowsPerHook,
++      perTenant: webhookMaxWaitingRowsPerTenant,
++    };
++    const hookRecord = await findHookById(hookId);
++    assertThat(hookRecord.enabled, new RequestError({ code: 'hook.disabled', status: 422 }));
++
++    const log = await findLogById(logId);
++    assertThat(
++      log.payloadHookId === hookId && log.key.startsWith(`${hook.Type.TriggerHook}.`),
++      new RequestError({
++        code: 'entity.not_exists_with_id',
++        name: Logs.table,
++        id: logId,
++        status: 404,
++      })
++    );
++    assertThat(
++      log.payload.result === LogResult.Error && log.payload.nextAttemptAt === undefined,
++      new RequestError({ code: 'hook.log_not_permanently_failed', status: 422 })
++    );
++
++    const parsedRequest = redeliverableHookRequestGuard.safeParse(log.payload.hookRequest);
++    assertThat(
++      parsedRequest.success,
++      new RequestError({ code: 'hook.invalid_log_payload', status: 422 })
++    );
++
++    const { body } = parsedRequest.data;
++    const deliveryId = body.deliveryId ?? log.id;
++    const rawBody = JSON.stringify(body);
++    const newLogId = generateStandardId();
++
++    const reservation = await queue.tryReserveWaitingRow({
++      tenantId: hookRecord.tenantId,
++      type: webhookJobType,
++      groupKey: hookId,
++      maxWaitingRowsPerGroup: caps.perHook,
++      maxWaitingRowsPerTenant: caps.perTenant,
++      countByGroup: async (limit) => countJobsByGroup(webhookJobType, hookId, limit),
++      countByType: async (limit) => countJobsByType(webhookJobType, limit),
++    });
++
++    assertThat(
++      reservation.allowed,
++      new RequestError({ code: 'request.rate_limited', status: 429 })
++    );
++
++    try {
++      await enqueueJob({
++        id: newLogId,
++        type: webhookJobType,
++        groupKey: hookId,
++        dedupeKey: deliveryId,
++        payload: serializeWebhookRedeliveryJobPayload({
++          rawBody,
++          redeliveredFrom: logId,
++        }),
++      });
++    } catch (error: unknown) {
++      reservation.release();
++
++      if (
++        error instanceof UniqueIntegrityConstraintViolationError &&
++        error.constraint === 'jobs__type_dedupe_key'
++      ) {
++        throw new RequestError({
++          code: 'hook.redelivery_in_progress',
++          status: 409,
++        });
++      }
++
++      throw error;
++    }
++
++    queue.wake();
++
++    return { logId: newLogId };
++  };
+diff --git a/packages/core/src/queries/job-queue.database.test.ts b/packages/core/src/queries/job-queue.database.test.ts
+index bf9c5124260938a22c4b73e08ba6e8e1c08c3d6f..712e90025629ad1355a4e585184a7cb4696c1d05 100644
+--- a/packages/core/src/queries/job-queue.database.test.ts
++++ b/packages/core/src/queries/job-queue.database.test.ts
+@@ -1798,5 +1798,185 @@ describeWithDatabase('job queue queries on Postgres', () => {
+       );
+     });
+   });
++
++  describe('manual redelivery and retrying-aware stats', () => {
++    it('redelivers a permanently failed log keeping deliveryId, rejects concurrent duplicates with 409, and updates only the new log row', async () => {
++      const receivedRequests: Array<{ rawBody: string; signature: string | undefined }> = [];
++
++      await withHttpFixture(
++        (request, response) => {
++          const chunks: Uint8Array[] = [];
++          request.on('data', (chunk: Uint8Array) => {
++            // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collect HTTP body chunks
++            chunks.push(chunk);
++          });
++          request.on('end', () => {
++            const rawBody = Buffer.concat(chunks).toString('utf8');
++            const signatureHeader = request.headers['logto-signature-sha-256'];
++            // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- capture received webhook request
++            receivedRequests.push({
++              rawBody,
++              signature: typeof signatureHeader === 'string' ? signatureHeader : undefined,
++            });
++            response.writeHead(200);
++            response.end('ok');
++          });
++        },
++        async (baseUrl) => {
++          await seedHook({
++            id: 'jq-redeliver-hook',
++            tenantId: defaultTenantId,
++            url: `${baseUrl}/hook`,
++            signingKey: 'rotated-signing-key',
++          });
++
++          const originalBody = {
++            event: InteractionHookEvent.PostSignIn,
++            createdAt: '2026-11-20T00:00:00.000Z',
++            hookId: 'jq-redeliver-hook',
++            deliveryId: 'jq-orig-delivery',
++            userId: 'user-1',
++          };
++          const originalLogId = 'jq-orig-log-1';
++
++          await pool.query(sql`
++            insert into logs (tenant_id, id, key, payload)
++            values (
++              ${defaultTenantId},
++              ${originalLogId},
++              ${`TriggerHook.${InteractionHookEvent.PostSignIn}`},
++              ${sql.jsonb({
++                key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++                result: LogResult.Error,
++                hookId: 'jq-redeliver-hook',
++                attempts: 1,
++                hookRequest: { body: originalBody },
++                error: 'HTTP 400',
++              })}
++            )
++          `);
++
++          const redeliveryResult = await runAsTenant(pool, defaultTenantId, async (connection) => {
++            const tenantQueries = new Queries(
++              connection,
++              new WellKnownCache(defaultTenantId, new TtlCache())
++            );
++            const library = createHookLibrary(tenantQueries, { tenantId: defaultTenantId });
++            return library.redeliverHookLog('jq-redeliver-hook', originalLogId);
++          });
++
++          // A concurrent redelivery for the same deliveryId must be rejected atomically by `jobs__type_dedupe_key`.
++          await expect(
++            runAsTenant(pool, defaultTenantId, async (connection) => {
++              const tenantQueries = new Queries(
++                connection,
++                new WellKnownCache(defaultTenantId, new TtlCache())
++              );
++              const library = createHookLibrary(tenantQueries, { tenantId: defaultTenantId });
++              return library.redeliverHookLog('jq-redeliver-hook', originalLogId);
++            })
++          ).rejects.toMatchObject({
++            code: 'hook.redelivery_in_progress',
++            status: 409,
++          });
++
++          expect(redeliveryResult.logId).not.toBe(originalLogId);
++          expect(await findJob(redeliveryResult.logId)).not.toBeNull();
++
++          const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries(), {
++            pollIntervalMs: 30,
++          });
++          worker.register(createWebhookJobHandler(queries()));
++          worker.start();
++
++          try {
++            await waitUntil(async () => (await findJob(redeliveryResult.logId)) === null);
++          } finally {
++            await worker.stop();
++          }
++
++          expect(receivedRequests).toHaveLength(1);
++          const received = receivedRequests[0]!;
++          expect(JSON.parse(received.rawBody)).toEqual(originalBody);
++          const expectedSignature = createHmac('sha256', 'rotated-signing-key')
++            .update(received.rawBody)
++            .digest('hex');
++          expect(received.signature).toBe(expectedSignature);
++
++          // New log entry records success and `redeliveredFrom`, while original log remains untouched.
++          await expect(findLog(redeliveryResult.logId)).resolves.toMatchObject({
++            id: redeliveryResult.logId,
++            payloadHookId: 'jq-redeliver-hook',
++            payload: {
++              result: LogResult.Success,
++              attempts: 1,
++              redeliveredFrom: originalLogId,
++            },
++          });
++          await expect(findLog(originalLogId)).resolves.toMatchObject({
++            id: originalLogId,
++            payload: {
++              result: LogResult.Error,
++              attempts: 1,
++              error: 'HTTP 400',
++            },
++          });
++          const originalLog = await findLog(originalLogId);
++          expect(originalLog?.payload).not.toHaveProperty('redeliveredFrom');
++        }
++      );
++    }, 15_000);
++
++    it('excludes retrying logs with nextAttemptAt from getHookExecutionStatsByHookId', async () => {
++      await pool.query(sql`
++        insert into logs (tenant_id, id, key, payload)
++        values
++          (
++            ${defaultTenantId},
++            'jq-stat-success',
++            ${`TriggerHook.${InteractionHookEvent.PostSignIn}`},
++            ${sql.jsonb({
++              key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++              result: LogResult.Success,
++              hookId: 'jq-stats-hook',
++            })}
++          ),
++          (
++            ${defaultTenantId},
++            'jq-stat-failed',
++            ${`TriggerHook.${InteractionHookEvent.PostSignIn}`},
++            ${sql.jsonb({
++              key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++              result: LogResult.Error,
++              hookId: 'jq-stats-hook',
++            })}
++          ),
++          (
++            ${defaultTenantId},
++            'jq-stat-retrying',
++            ${`TriggerHook.${InteractionHookEvent.PostSignIn}`},
++            ${sql.jsonb({
++              key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++              result: LogResult.Error,
++              hookId: 'jq-stats-hook',
++              nextAttemptAt: Date.now() + 60_000,
++            })}
++          )
++      `);
++
++      const stats = await runAsTenant(pool, defaultTenantId, async (connection) => {
++        const tenantQueries = new Queries(
++          connection,
++          new WellKnownCache(defaultTenantId, new TtlCache())
++        );
++        return tenantQueries.logs.getHookExecutionStatsByHookId('jq-stats-hook');
++      });
++
++      expect(stats).toEqual({
++        requestCount: 2,
++        successCount: 1,
++      });
++    });
++  });
+ });
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/queries/log.test.ts b/packages/core/src/queries/log.test.ts
+index 3b84c45799747c4d766c538589e320d94a1369c9..4ec432fafc2585618fd8f5e1c59de48710b9ca9c 100644
+--- a/packages/core/src/queries/log.test.ts
++++ b/packages/core/src/queries/log.test.ts
+@@ -89,11 +89,12 @@ describe('countLogs()', () => {
+ });
+ 
+ describe('getHookExecutionStatsByHookId()', () => {
+-  it('filters by the hook id column', async () => {
++  it('filters by the hook id column and excludes retrying logs', async () => {
+     mockQuery.mockImplementationOnce(async (query, values) => {
+       const statement = String(query);
+ 
+       expect(statement).toContain('"payload_hook_id" = $2');
++      expect(statement).toContain(`not ("payload" ? 'nextAttemptAt')`);
+       expect(statement).not.toContain(`->>'hookId'`);
+       expect(values).toEqual([expect.any(Number), 'hook-1']);
+ 
+diff --git a/packages/core/src/queries/log.ts b/packages/core/src/queries/log.ts
+index 59287b707847b5aa709affb1abc02141c952ac1f..aab913c85fa15f223f6662084f224e14532e1c63 100644
+--- a/packages/core/src/queries/log.ts
++++ b/packages/core/src/queries/log.ts
+@@ -201,6 +201,7 @@ export const createLogQueries = (pool: CommonQueryMethods) => {
+       from ${table}
+       where ${fields.createdAt} > to_timestamp(${startTimeExclusive}::double precision / 1000)
+       and ${fields.payloadHookId} = ${hookId}
++      and not (${fields.payload} ? 'nextAttemptAt')
+     `);
+   };
+ 
+diff --git a/packages/core/src/routes/hook.test.ts b/packages/core/src/routes/hook.test.ts
+index 35b38cf72182b56eed0bc2b50fc9df544ce90598..aec2c740d1df9929e808a3c4d3a3cefe1cd6a494 100644
+--- a/packages/core/src/routes/hook.test.ts
++++ b/packages/core/src/routes/hook.test.ts
+@@ -21,6 +21,8 @@ import {
+   mockNanoIdForHook,
+   mockTenantIdForHook,
+ } from '#src/__mocks__/hook.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
+ import { createMockQuotaLibrary } from '#src/test-utils/quota.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+@@ -89,9 +91,10 @@ const mockQueries = {
+ };
+ 
+ const triggerTestHook = jest.fn();
++const redeliverHookLog = jest.fn();
+ 
+ const mockLibraries = {
+-  hooks: { triggerTestHook },
++  hooks: { triggerTestHook, redeliverHookLog },
+   quota: createMockQuotaLibrary(),
+ };
+ 
+@@ -103,6 +106,7 @@ describe('hook routes', () => {
+   const hookRequest = createRequester({ authedRoutes: hookRoutes, tenantContext });
+ 
+   afterEach(() => {
++    resetDevFeaturesEnabled();
+     jest.clearAllMocks();
+   });
+ 
+@@ -155,6 +159,7 @@ describe('hook routes', () => {
+   });
+ 
+   it('GET /hooks/:id/recent-logs should call countLogs and findLogs with correct parameters', async () => {
++    setDevFeaturesEnabled(true);
+     jest.useFakeTimers().setSystemTime(100_000);
+ 
+     const hookId = 'foo';
+@@ -162,7 +167,7 @@ describe('hook routes', () => {
+     const page = 1;
+     const pageSize = 5;
+ 
+-    const startTime = subDays(new Date(100_000), 1).getTime();
++    const startTime = subDays(new Date(100_000), 2).getTime();
+ 
+     await hookRequest.get(
+       `/hooks/${hookId}/recent-logs?logKey=${logKey}&page=${page}&page_size=${pageSize}`
+@@ -213,7 +218,8 @@ describe('hook routes', () => {
+ 
+   describe('GET /hooks/:id/recent-logs start_time / end_time params', () => {
+     const now = 100_000_000;
+-    const internalFloor = subDays(new Date(now), 1).getTime();
++    const oneDayFloor = subDays(new Date(now), 1).getTime();
++    const twoDayFloor = subDays(new Date(now), 2).getTime();
+ 
+     beforeEach(() => {
+       jest.useFakeTimers().setSystemTime(now);
+@@ -223,11 +229,24 @@ describe('hook routes', () => {
+       jest.useRealTimers();
+     });
+ 
+-    it('uses the 24h default when no time params are supplied', async () => {
++    it('uses the 24h default when no time params are supplied and dev features are disabled', async () => {
++      setDevFeaturesEnabled(false);
+       await hookRequest.get(`/hooks/foo/recent-logs`);
+       expect(countLogs).toHaveBeenCalledWith(
+         expect.objectContaining({
+-          startTime: internalFloor,
++          startTime: oneDayFloor,
++          endTime: undefined,
++        }),
++        expect.any(Object)
++      );
++    });
++
++    it('uses the 48h default when no time params are supplied and dev features are enabled', async () => {
++      setDevFeaturesEnabled(true);
++      await hookRequest.get(`/hooks/foo/recent-logs`);
++      expect(countLogs).toHaveBeenCalledWith(
++        expect.objectContaining({
++          startTime: twoDayFloor,
+           endTime: undefined,
+         }),
+         expect.any(Object)
+@@ -293,6 +312,56 @@ describe('hook routes', () => {
+     });
+   });
+ 
++  describe('POST /hooks/:id/recent-logs/:logId/redeliver', () => {
++    it('returns 202 with the new logId when dev features are enabled', async () => {
++      setDevFeaturesEnabled(true);
++      const devRequest = createRequester({ authedRoutes: hookRoutes, tenantContext });
++      redeliverHookLog.mockResolvedValueOnce({ logId: 'new-log-id' });
++
++      const response = await devRequest.post('/hooks/hook-1/recent-logs/log-1/redeliver');
++
++      expect(response.status).toEqual(202);
++      expect(response.body).toEqual({ logId: 'new-log-id' });
++      expect(redeliverHookLog).toHaveBeenCalledWith('hook-1', 'log-1');
++    });
++
++    it('propagates 409, 422, and 429 errors from redeliverHookLog', async () => {
++      setDevFeaturesEnabled(true);
++      const devRequest = createRequester({ authedRoutes: hookRoutes, tenantContext });
++
++      redeliverHookLog.mockRejectedValueOnce(
++        new RequestError({ code: 'hook.redelivery_in_progress', status: 409 })
++      );
++      await expect(
++        devRequest.post('/hooks/hook-1/recent-logs/log-1/redeliver')
++      ).resolves.toHaveProperty('status', 409);
++
++      redeliverHookLog.mockRejectedValueOnce(
++        new RequestError({ code: 'hook.disabled', status: 422 })
++      );
++      await expect(
++        devRequest.post('/hooks/hook-1/recent-logs/log-1/redeliver')
++      ).resolves.toHaveProperty('status', 422);
++
++      redeliverHookLog.mockRejectedValueOnce(
++        new RequestError({ code: 'request.rate_limited', status: 429 })
++      );
++      await expect(
++        devRequest.post('/hooks/hook-1/recent-logs/log-1/redeliver')
++      ).resolves.toHaveProperty('status', 429);
++    });
++
++    it('returns 404 when dev features are disabled', async () => {
++      setDevFeaturesEnabled(false);
++      const productionRequest = createRequester({ authedRoutes: hookRoutes, tenantContext });
++
++      const response = await productionRequest.post('/hooks/hook-1/recent-logs/log-1/redeliver');
++
++      expect(response.status).toEqual(404);
++      expect(redeliverHookLog).not.toHaveBeenCalled();
++    });
++  });
++
+   it('POST /hooks', async () => {
+     const name = 'fooName';
+     const events: HookEvents = [InteractionHookEvent.PostRegister];
+diff --git a/packages/core/src/routes/hook.ts b/packages/core/src/routes/hook.ts
+index 6a2e724e9bf025a89381c81d4813eb674f0ab4af..b870c76ced95a7feb064753342a2eed41c087c95 100644
+--- a/packages/core/src/routes/hook.ts
++++ b/packages/core/src/routes/hook.ts
+@@ -15,6 +15,7 @@ import { conditional, deduplicate, yes } from '@silverhand/essentials';
+ import { subDays } from 'date-fns';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+@@ -56,7 +57,7 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+   } = queries;
+ 
+   const {
+-    hooks: { triggerTestHook },
++    hooks: { triggerTestHook, redeliverHookLog },
+     quota,
+   } = libraries;
+ 
+@@ -157,11 +158,14 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+       validateTimeWindow(userStart, userEnd);
+ 
+       const includeKeyPrefix: WebhookLogPrefix[] = [hook.Type.TriggerHook];
+-      // Backward compat: when neither time param is supplied, fall back to the
+-      // historical 24h lower bound. When the caller supplies either bound,
+-      // honor their window as-is and skip the default.
++      // Durable job queue: widen the default lookback window from 24h to 48h when dev features are
++      // enabled so entries that fail after the 24h retry window remain visible for 24h to redeliver.
++      // When the caller supplies either bound, honor their window as-is and skip the default.
++      const defaultLookbackDays = EnvSet.values.isDevFeaturesEnabled ? 2 : 1;
+       const hasExplicitWindow = userStart !== undefined || userEnd !== undefined;
+-      const startTime = hasExplicitWindow ? userStart : subDays(new Date(), 1).getTime();
++      const startTime = hasExplicitWindow
++        ? userStart
++        : subDays(new Date(), defaultLookbackDays).getTime();
+       const endTime = userEnd;
+ 
+       const [{ count, isCapped }, logs] = await Promise.all([
+@@ -192,6 +196,26 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+     }
+   );
+ 
++  // Durable job queue: expose webhook manual redelivery only when dev features are enabled.
++  if (EnvSet.values.isDevFeaturesEnabled) {
++    router.post(
++      '/hooks/:id/recent-logs/:logId/redeliver',
++      koaGuard({
++        params: z.object({ id: z.string(), logId: z.string() }),
++        response: z.object({ logId: z.string() }),
++        status: [202, 404, 409, 422, 429],
++      }),
++      async (ctx, next) => {
++        const { id, logId } = ctx.guard.params;
++
++        ctx.body = await redeliverHookLog(id, logId);
++        ctx.status = 202;
++
++        return next();
++      }
++    );
++  }
++
+   router.post(
+     '/hooks',
+     koaQuotaGuard({ key: 'hooksLimit', quota }),
+diff --git a/packages/core/src/routes/hooks.openapi.json b/packages/core/src/routes/hooks.openapi.json
+index 372c7f9f48d605a5ff59ddd14ccb661c8ae0ee56..5965f0e9de358e9a57cef9a3c1da1ccfc4fd2bcc 100644
+--- a/packages/core/src/routes/hooks.openapi.json
++++ b/packages/core/src/routes/hooks.openapi.json
+@@ -201,6 +201,41 @@
+         }
+       }
+     },
++    "/api/hooks/{id}/recent-logs/{logId}/redeliver": {
++      "post": {
++        "tags": ["Dev feature"],
++        "summary": "Redeliver a failed webhook log",
++        "description": "Re-enqueue a permanently failed webhook delivery log entry for the specified hook. Reconstructs the request body from the stored log payload while keeping the original `deliveryId`, signs it with the hook's current signing key, and sends it to the hook's current endpoint. Because the request body is read from the sanitized audit log, fields redacted when the log was recorded (such as masked secrets or passwords replaced with `******` and omitted `script` keys) are sent in their sanitized form. Delivery results are written to a new log entry linked to the original via `redeliveredFrom`.",
++        "responses": {
++          "202": {
++            "description": "The redelivery has been accepted and queued.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "properties": {
++                    "logId": {
++                      "description": "The ID of the log entry that will record this redelivery once its first attempt finishes."
++                    }
++                  }
++                }
++              }
++            }
++          },
++          "404": {
++            "description": "Hook or log entry not found, or the log entry does not belong to the specified hook."
++          },
++          "409": {
++            "description": "A delivery or redelivery for the same `deliveryId` is already queued or in progress."
++          },
++          "422": {
++            "description": "The hook is disabled, the log entry is not a permanently failed webhook delivery, or its stored request payload cannot be redelivered."
++          },
++          "429": {
++            "description": "The waiting delivery queue cap for this hook or tenant has been reached."
++          }
++        }
++      }
++    },
+     "/api/hooks/{id}/test": {
+       "post": {
+         "summary": "Test hook",
+diff --git a/packages/core/src/routes/log.openapi.test.ts b/packages/core/src/routes/log.openapi.test.ts
+index b480ca565c558d18e5fa158d1efc0a3530d8eeb6..97d2f624e9d62e196cb18971e7386e3f131bacc4 100644
+--- a/packages/core/src/routes/log.openapi.test.ts
++++ b/packages/core/src/routes/log.openapi.test.ts
+@@ -13,14 +13,20 @@ import {
+   assembleSwaggerDocument,
+   buildManagementApiBaseDocument,
+ } from './swagger/utils/documents.js';
+-import { devFeatureSchemaExtension } from './swagger/utils/general.js';
++import {
++  devFeatureSchemaExtension,
++  removeUnnecessaryOperations,
++  validateSupplement,
++} from './swagger/utils/general.js';
+ import { buildRouterObjects, groupRoutesByPath } from './swagger/utils/operation.js';
+ import { type ManagementApiRouter } from './types.js';
+ 
+ const loadSupplement = async (relativePath: string): Promise<DeepPartial<OpenAPIV3.Document>> =>
+-  JSON.parse(
+-    await fs.readFile(new URL(relativePath, import.meta.url), 'utf8')
+-  ) as DeepPartial<OpenAPIV3.Document>;
++  removeUnnecessaryOperations(
++    JSON.parse(
++      await fs.readFile(new URL(relativePath, import.meta.url), 'utf8')
++    ) as DeepPartial<OpenAPIV3.Document>
++  );
+ 
+ const buildLogOpenApiDocument = async () => {
+   const router: ManagementApiRouter = new Router();
+@@ -37,6 +43,10 @@ const buildLogOpenApiDocument = async () => {
+     loadSupplement('./log.openapi.json'),
+   ]);
+ 
++  for (const supplement of supplements) {
++    validateSupplement(baseDocument, supplement);
++  }
++
+   return assembleSwaggerDocument(supplements, baseDocument, createContextWithRouteParameters());
+ };
+ 
+@@ -92,6 +102,7 @@ describe('webhook log payload OpenAPI fields', () => {
+       expect(payloadProperties).not.toHaveProperty('redeliveredFrom');
+     }
+ 
++    expect(document.paths).not.toHaveProperty('/api/hooks/{id}/recent-logs/{logId}/redeliver');
+     expect(JSON.stringify(document)).not.toContain(devFeatureSchemaExtension);
+   });
+ 
+@@ -119,6 +130,37 @@ describe('webhook log payload OpenAPI fields', () => {
+       });
+     }
+ 
++    const redeliverOperation =
++      document.paths['/api/hooks/{id}/recent-logs/{logId}/redeliver']?.post;
++    expect(redeliverOperation?.description).toContain('sanitized');
++    expect(redeliverOperation?.description).toContain('******');
++    expect(redeliverOperation).toMatchObject({
++      operationId: 'CreateHookRecentLogRedeliver',
++      summary: 'Redeliver a failed webhook log',
++      tags: ['Hooks', 'Dev feature'],
++      responses: {
++        202: {
++          content: {
++            'application/json': {
++              schema: {
++                type: 'object',
++                required: ['logId'],
++                properties: {
++                  logId: {
++                    type: 'string',
++                    description:
++                      'The ID of the log entry that will record this redelivery once its first attempt finishes.',
++                  },
++                },
++              },
++            },
++          },
++        },
++        429: {
++          description: 'The waiting delivery queue cap for this hook or tenant has been reached.',
++        },
++      },
++    });
+     expect(JSON.stringify(document)).not.toContain(devFeatureSchemaExtension);
+   });
+ });
+diff --git a/packages/core/src/routes/swagger/index.test.ts b/packages/core/src/routes/swagger/index.test.ts
+index e8bc20fed79406484604d15145cbe77a841ec10a..0cf65911675f5e6efb000dd1bb46d773b64f5abf 100644
+--- a/packages/core/src/routes/swagger/index.test.ts
++++ b/packages/core/src/routes/swagger/index.test.ts
+@@ -266,6 +266,45 @@ describe('GET /swagger.json', () => {
+     });
+   });
+ 
++  it('should include response schema for 202 routes that declare a response guard', async () => {
++    const acceptedRouter = new Router();
++    acceptedRouter.post(
++      '/accepted',
++      koaGuard({
++        response: object({
++          logId: string(),
++        }),
++        status: [202, 409],
++      }),
++      () => ({})
++    );
++    const swaggerRequest = createSwaggerRequest([acceptedRouter]);
++    const response = await swaggerRequest.get('/swagger.json');
++    expect(response.body.paths).toMatchObject({
++      '/api/accepted': {
++        post: {
++          responses: {
++            202: {
++              description: 'Accepted',
++              content: {
++                'application/json': {
++                  schema: {
++                    type: 'object',
++                    required: ['logId'],
++                    properties: {
++                      logId: { type: 'string' },
++                    },
++                  },
++                },
++              },
++            },
++            409: { description: 'Conflict' },
++          },
++        },
++      },
++    });
++  });
++
+   it('should fall back to default when no response guard found', async () => {
+     const swaggerRequest = createSwaggerRequest([mockRouter]);
+     const response = await swaggerRequest.get('/swagger.json');
+diff --git a/packages/core/src/routes/swagger/utils/operation.ts b/packages/core/src/routes/swagger/utils/operation.ts
+index 2a53e027e03bb3479de4ec941ae292476f4bef02..6ed3b5f4f4c095695e815b11a6762d4ab5b12c7c 100644
+--- a/packages/core/src/routes/swagger/utils/operation.ts
++++ b/packages/core/src/routes/swagger/utils/operation.ts
+@@ -77,7 +77,7 @@ const buildOperation = (
+         throw new Error(`Invalid status code ${status}.`);
+       }
+ 
+-      if (status === 200 || status === 201) {
++      if (status === 200 || status === 201 || (status === 202 && Boolean(documentedResponse))) {
+         return [
+           status,
+           {
+diff --git a/packages/integration-tests/src/api/logs.ts b/packages/integration-tests/src/api/logs.ts
+index b3834a6c0403d416a9de6da0ddfbadd34eb49981..5525afc1bde0b832a50b2fca13c01a9108523ca8 100644
+--- a/packages/integration-tests/src/api/logs.ts
++++ b/packages/integration-tests/src/api/logs.ts
+@@ -18,3 +18,6 @@ export const getWebhookRecentLogs = async (hookId: string, params?: URLSearchPar
+ 
+ export const getLog = async (logId: string) =>
+   authedAdminApi.get(`logs/${logId}`).json<LogResponse>();
++
++export const redeliverWebhookLog = async (hookId: string, logId: string) =>
++  authedAdminApi.post(`hooks/${hookId}/recent-logs/${logId}/redeliver`);
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.redeliver.test.ts b/packages/integration-tests/src/tests/api/hook/hook.redeliver.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ced744f9d7f1c806360128fe1c305e8859214f4
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/hook/hook.redeliver.test.ts
+@@ -0,0 +1,423 @@
++/* eslint-disable @silverhand/fp/no-mutation, @silverhand/fp/no-mutating-methods -- mock webhook fixture state is updated per request */
++import { type HookResponse, LogResult, type LogResponse, defaultTenantId } from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql } from '@silverhand/slonik';
++import { HTTPError } from 'ky';
++import { z } from 'zod';
++
++import { authedAdminApi } from '#src/api/api.js';
++import { getAuditLogs, getLog, getWebhookRecentLogs, redeliverWebhookLog } from '#src/api/logs.js';
++import { createRole, deleteRole } from '#src/api/role.js';
++import { WebHookApiTest } from '#src/helpers/hook.js';
++import { expectRejects } from '#src/helpers/index.js';
++import { devFeatureDisabledTest, devFeatureTest, waitFor } from '#src/utils.js';
++
++import WebhookMockServer, { mockHookResponseGuard, verifySignature } from './WebhookMockServer.js';
++
++const redeliverPort = 9981;
++const hookName = 'webhookRedeliverHook';
++const hookEvent = 'Role.Created';
++
++type MockServerState = {
++  requestCount: number;
++  statusCode: number;
++  succeedOnAttempt: number;
++  retryAfter: string | undefined;
++  receivedPayloads: Array<{ rawPayload: string; signature: string; deliveryId: unknown }>;
++};
++
++const state: MockServerState = {
++  requestCount: 0,
++  statusCode: 200,
++  succeedOnAttempt: Number.POSITIVE_INFINITY,
++  retryAfter: undefined,
++  receivedPayloads: [],
++};
++
++const pollHookLog = async (
++  hookId: string,
++  predicate: (logs: LogResponse[]) => LogResponse | undefined,
++  retriesLeft = 150
++): Promise<LogResponse | undefined> => {
++  const logs = await getWebhookRecentLogs(
++    hookId,
++    new URLSearchParams({ logKey: `TriggerHook.${hookEvent}`, page_size: '20' })
++  );
++  const matched = predicate(logs);
++
++  if (matched) {
++    return matched;
++  }
++
++  if (retriesLeft <= 1) {
++    return undefined;
++  }
++
++  await waitFor(100);
++  return pollHookLog(hookId, predicate, retriesLeft - 1);
++};
++
++const triggerRoleCreatedAndWaitForLog = async (hookId: string, description: string) => {
++  const role = await createRole({ description });
++
++  try {
++    const log = await pollHookLog(hookId, (logs) => logs[0]);
++    expect(log).toBeDefined();
++    return log!;
++  } finally {
++    await deleteRole(role.id);
++  }
++};
++
++const insertHistoricalHookLog = async ({
++  hookId,
++  hoursAgo,
++  result = LogResult.Error,
++}: {
++  hookId: string;
++  hoursAgo: number;
++  result?: LogResult;
++}) => {
++  const pool = await createPool(assertEnv('DB_URL'), {
++    interceptors: createInterceptorsPreset(),
++  });
++  const id = generateStandardId();
++  const key = `TriggerHook.${hookEvent}`;
++
++  try {
++    await pool.query(sql`
++      insert into logs (tenant_id, id, key, payload, created_at)
++      values (
++        ${defaultTenantId},
++        ${id},
++        ${key},
++        ${sql.jsonb({
++          key,
++          result,
++          hookId,
++          attempts: 1,
++          hookRequest: {
++            body: {
++              event: hookEvent,
++              hookId,
++              deliveryId: id,
++              createdAt: new Date(Date.now() - hoursAgo * 60 * 60 * 1000).toISOString(),
++            },
++          },
++          error: 'HTTP 500',
++        })},
++        now() - ${hoursAgo} * interval '1 hour'
++      )
++    `);
++  } finally {
++    await pool.end();
++  }
++
++  return id;
++};
++
++const cleanupLogsByIds = async (ids: string[]) => {
++  if (ids.length === 0) {
++    return;
++  }
++
++  const pool = await createPool(assertEnv('DB_URL'), {
++    interceptors: createInterceptorsPreset(),
++  });
++
++  try {
++    await pool.query(sql`
++      delete from logs
++      where tenant_id = ${defaultTenantId}
++        and id = any(${sql.array(ids, 'varchar')})
++    `);
++  } finally {
++    await pool.end();
++  }
++};
++
++const webhookBodyWithDeliveryIdGuard = z.object({
++  deliveryId: z.string().optional(),
++});
++
++describe('webhook manual redelivery and 48-hour recent-logs window', () => {
++  const webHookApi = new WebHookApiTest();
++  const webhookServer = new WebhookMockServer(redeliverPort, (body, _request, response) => {
++    state.requestCount += 1;
++
++    const parsedBody: unknown = JSON.parse(body);
++    const parsed = mockHookResponseGuard.parse({ body: parsedBody });
++    const { deliveryId } = webhookBodyWithDeliveryIdGuard.parse(parsed.body.payload);
++    state.receivedPayloads.push({
++      rawPayload: parsed.body.rawPayload,
++      signature: parsed.body.signature,
++      deliveryId,
++    });
++
++    const status = state.requestCount >= state.succeedOnAttempt ? 200 : state.statusCode;
++
++    if (status >= 400) {
++      if (state.retryAfter !== undefined) {
++        response.setHeader('Retry-After', state.retryAfter);
++      }
++      response.statusCode = status;
++      response.end();
++    }
++  });
++
++  beforeAll(async () => {
++    await webhookServer.listen();
++  });
++
++  afterAll(async () => {
++    await webhookServer.close();
++  });
++
++  beforeEach(async () => {
++    state.requestCount = 0;
++    state.statusCode = 200;
++    state.succeedOnAttempt = Number.POSITIVE_INFINITY;
++    state.retryAfter = undefined;
++    state.receivedPayloads = [];
++
++    await webHookApi.create({
++      name: hookName,
++      events: [hookEvent],
++      config: { url: webhookServer.endpoint },
++    });
++  });
++
++  afterEach(async () => {
++    await webHookApi.cleanUp();
++  });
++
++  devFeatureDisabledTest.it(
++    'hides the redeliver route and keeps the 24-hour default recent-logs window when dev features are disabled',
++    async () => {
++      const hook = webHookApi.hooks.get(hookName)!;
++
++      const responseError = await redeliverWebhookLog(hook.id, 'any-log-id').catch(
++        (error: unknown) => error
++      );
++      expect(responseError instanceof HTTPError && responseError.response.status).toBe(404);
++
++      const oldLogId = await insertHistoricalHookLog({ hookId: hook.id, hoursAgo: 36 });
++
++      try {
++        const logs = await getWebhookRecentLogs(hook.id, new URLSearchParams({ page_size: '50' }));
++        expect(logs.some((entry) => entry.id === oldLogId)).toBe(false);
++      } finally {
++        await cleanupLogsByIds([oldLogId]);
++      }
++    }
++  );
++
++  devFeatureTest.it(
++    'validates hook, ownership, key prefix, and terminal failure state',
++    async () => {
++      const primaryHook = webHookApi.hooks.get(hookName)!;
++      const secondaryHook = await webHookApi.create({
++        name: `${hookName}-secondary`,
++        events: [hookEvent],
++        config: { url: webhookServer.endpoint },
++      });
++
++      // Nonexistent hook -> 404
++      await expectRejects(redeliverWebhookLog('nonexistent-hook', 'any-log-id'), {
++        code: 'entity.not_exists_with_id',
++        status: 404,
++      });
++
++      // Trigger a succeeded log on primaryHook
++      const succeededLog = await triggerRoleCreatedAndWaitForLog(
++        primaryHook.id,
++        'redeliver-validate-success'
++      );
++      expect(succeededLog.payload.result).toBe(LogResult.Success);
++
++      // Nonexistent log -> 404
++      await expectRejects(redeliverWebhookLog(primaryHook.id, 'nonexistent-log'), {
++        code: 'entity.not_exists_with_id',
++        status: 404,
++      });
++
++      // Log belonging to another hook -> 404
++      await expectRejects(redeliverWebhookLog(secondaryHook.id, succeededLog.id), {
++        code: 'entity.not_exists_with_id',
++        status: 404,
++      });
++
++      // Non-TriggerHook audit log -> 404
++      const auditLogs = await getAuditLogs(new URLSearchParams({ page_size: '1' }));
++      expect(auditLogs.length).toBeGreaterThan(0);
++      await expectRejects(redeliverWebhookLog(primaryHook.id, auditLogs[0]!.id), {
++        code: 'entity.not_exists_with_id',
++        status: 404,
++      });
++
++      // Succeeded webhook log -> 422
++      await expectRejects(redeliverWebhookLog(primaryHook.id, succeededLog.id), {
++        code: 'hook.log_not_permanently_failed',
++        status: 422,
++      });
++
++      // Disabled hook -> 422
++      await authedAdminApi.patch(`hooks/${primaryHook.id}`, { json: { enabled: false } });
++      await expectRejects(redeliverWebhookLog(primaryHook.id, succeededLog.id), {
++        code: 'hook.disabled',
++        status: 422,
++      });
++    }
++  );
++
++  devFeatureTest.it(
++    'redelivers a failed delivery with rotated signing key, keeps deliveryId, and writes only to the new log row',
++    async () => {
++      const hook = webHookApi.hooks.get(hookName)!;
++      state.statusCode = 400;
++
++      const originalLog = await triggerRoleCreatedAndWaitForLog(hook.id, 'redeliver-happy-path');
++      expect(originalLog.payload.result).toBe(LogResult.Error);
++      expect(originalLog.payload.nextAttemptAt).toBeUndefined();
++
++      const rotatedHook = await authedAdminApi
++        .patch(`hooks/${hook.id}/signing-key`)
++        .json<HookResponse>();
++
++      state.statusCode = 200;
++      state.receivedPayloads = [];
++
++      const redeliverResponse = await redeliverWebhookLog(hook.id, originalLog.id);
++      expect(redeliverResponse.status).toBe(202);
++      const { logId: redeliveryLogId } = await redeliverResponse.json<{ logId: string }>();
++      expect(redeliveryLogId).toBeTruthy();
++      expect(redeliveryLogId).not.toBe(originalLog.id);
++
++      const redeliveryLog = await pollHookLog(hook.id, (logs) =>
++        logs.find(
++          (entry) => entry.id === redeliveryLogId && entry.payload.result === LogResult.Success
++        )
++      );
++      expect(redeliveryLog).toBeDefined();
++      expect(redeliveryLog?.payload.attempts).toBe(1);
++      expect(redeliveryLog?.payload.nextAttemptAt).toBeUndefined();
++      expect(redeliveryLog?.payload.redeliveredFrom).toBe(originalLog.id);
++
++      // Verify receiver saw the exact original deliveryId signed with the rotated key.
++      expect(state.receivedPayloads).toHaveLength(1);
++      const received = state.receivedPayloads[0]!;
++      expect(received.deliveryId).toBe(originalLog.id);
++      expect(verifySignature(received.rawPayload, rotatedHook.signingKey, received.signature)).toBe(
++        true
++      );
++
++      // Original failed log remains untouched.
++      const untouchedOriginal = await getLog(originalLog.id);
++      expect(untouchedOriginal.payload.result).toBe(LogResult.Error);
++      expect(untouchedOriginal.payload.redeliveredFrom).toBeUndefined();
++    }
++  );
++
++  devFeatureTest.it(
++    'retries a redelivery that receives 503 then 200 and updates only the new log entry',
++    async () => {
++      const hook = webHookApi.hooks.get(hookName)!;
++      state.statusCode = 400;
++
++      const originalLog = await triggerRoleCreatedAndWaitForLog(hook.id, 'redeliver-retry-200');
++      expect(originalLog.payload.result).toBe(LogResult.Error);
++
++      state.requestCount = 0;
++      state.statusCode = 503;
++      state.retryAfter = '0';
++      state.succeedOnAttempt = 2;
++
++      const redeliverResponse = await redeliverWebhookLog(hook.id, originalLog.id);
++      expect(redeliverResponse.status).toBe(202);
++      const { logId: redeliveryLogId } = await redeliverResponse.json<{ logId: string }>();
++
++      const settledLog = await pollHookLog(hook.id, (logs) =>
++        logs.find(
++          (entry) => entry.id === redeliveryLogId && entry.payload.result === LogResult.Success
++        )
++      );
++      expect(settledLog?.payload.attempts).toBe(2);
++      expect(settledLog?.payload.nextAttemptAt).toBeUndefined();
++      expect(settledLog?.payload.redeliveredFrom).toBe(originalLog.id);
++
++      const untouchedOriginal = await getLog(originalLog.id);
++      expect(untouchedOriginal.payload.result).toBe(LogResult.Error);
++      expect(untouchedOriginal.payload.attempts).toBe(1);
++      expect(untouchedOriginal.payload.redeliveredFrom).toBeUndefined();
++    }
++  );
++
++  devFeatureTest.it(
++    'rejects concurrent duplicate redeliveries with 409, rejects retrying logs with 422, and excludes retrying logs from executionStats',
++    async () => {
++      const hook = webHookApi.hooks.get(hookName)!;
++      state.statusCode = 400;
++
++      const originalLog = await triggerRoleCreatedAndWaitForLog(
++        hook.id,
++        'redeliver-conflict-and-stats'
++      );
++      expect(originalLog.payload.result).toBe(LogResult.Error);
++
++      state.statusCode = 503;
++      state.retryAfter = '3600';
++
++      const redeliverResponse = await redeliverWebhookLog(hook.id, originalLog.id);
++      expect(redeliverResponse.status).toBe(202);
++      const { logId: retryingLogId } = await redeliverResponse.json<{ logId: string }>();
++
++      const retryingLog = await pollHookLog(hook.id, (logs) =>
++        logs.find(
++          (entry) => entry.id === retryingLogId && typeof entry.payload.nextAttemptAt === 'number'
++        )
++      );
++      expect(retryingLog).toBeDefined();
++
++      // Same deliveryId is active in `jobs` -> 409 conflict.
++      await expectRejects(redeliverWebhookLog(hook.id, originalLog.id), {
++        code: 'hook.redelivery_in_progress',
++        status: 409,
++      });
++
++      // Retrying log entry itself is not permanently failed -> 422.
++      await expectRejects(redeliverWebhookLog(hook.id, retryingLogId), {
++        code: 'hook.log_not_permanently_failed',
++        status: 422,
++      });
++
++      // Only the permanently failed original log is counted in executionStats; the retrying row is excluded.
++      const hookWithStats = await authedAdminApi
++        .get(`hooks/${hook.id}?includeExecutionStats=true`)
++        .json<HookResponse>();
++      expect(hookWithStats.executionStats).toEqual({
++        requestCount: 1,
++        successCount: 0,
++      });
++    }
++  );
++
++  devFeatureTest.it(
++    'uses a 48-hour default recent-logs window when neither start_time nor end_time is supplied',
++    async () => {
++      const hook = webHookApi.hooks.get(hookName)!;
++      const withinWindowId = await insertHistoricalHookLog({ hookId: hook.id, hoursAgo: 36 });
++      const outsideWindowId = await insertHistoricalHookLog({ hookId: hook.id, hoursAgo: 50 });
++
++      try {
++        const logs = await getWebhookRecentLogs(hook.id, new URLSearchParams({ page_size: '50' }));
++        expect(logs.some((entry) => entry.id === withinWindowId)).toBe(true);
++        expect(logs.some((entry) => entry.id === outsideWindowId)).toBe(false);
++      } finally {
++        await cleanupLogsByIds([withinWindowId, outsideWindowId]);
++      }
++    }
++  );
++});
++
++/* eslint-enable @silverhand/fp/no-mutation, @silverhand/fp/no-mutating-methods */
+diff --git a/packages/integration-tests/src/tests/api/query-plan/logs.test.ts b/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
+index 6ba16e5fdaf182ff6dff55fc428e011a9b72b335..7b2533b70f45e31cb16352edbe2262d99d8c2f19 100644
+--- a/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
++++ b/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
+@@ -98,6 +98,7 @@ describe('logs query plans under the tenant role', () => {
+       from logs
+       where created_at > to_timestamp(${startTimeExclusive}::double precision / 1000)
+         and payload_hook_id = ${'qp-hook-1'}
++        and not (payload ? 'nextAttemptAt')
+     `);
+ 
+     expectIndexCondition(plan, 'payload_hook_id');
+diff --git a/packages/phrases/src/locales/ar/errors/hook.ts b/packages/phrases/src/locales/ar/errors/hook.ts
+index 5caa005656a262f6295e2b8ba6f79fb02be9ab65..e87766d718620ee75bfeb52cc7e305a7a527c874 100644
+--- a/packages/phrases/src/locales/ar/errors/hook.ts
++++ b/packages/phrases/src/locales/ar/errors/hook.ts
+@@ -2,6 +2,10 @@ const hook = {
+   missing_events: 'يجب أن تقدم على الأقل حدث واحد.',
+   send_test_payload_failed: 'فشل في إرسال حمولة الاختبار: {{message}}',
+   endpoint_responded_with_error: 'ردت النقطة النهائية بخطأ.',
++  disabled: 'الخطاف معطل ولا يمكنه إعادة تسليم الأحداث.',
++  log_not_permanently_failed: 'يمكن إعادة تسليم عمليات تسليم الخطاف التي فشلت بشكل دائم فقط.',
++  invalid_log_payload: 'لا يحتوي إدخال سجل الخطاف على حمولة طلب صالحة لإعادة التسليم.',
++  redelivery_in_progress: 'هناك عملية تسليم أو إعادة تسليم قيد التنفيذ بالفعل لحدث الخطاف هذا.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/de/errors/hook.ts b/packages/phrases/src/locales/de/errors/hook.ts
+index 5d4f974cd38d3c8033890c9767573424cd1baf8f..ad3d41a3ca050f7913ae6a0e20a840345eb3594e 100644
+--- a/packages/phrases/src/locales/de/errors/hook.ts
++++ b/packages/phrases/src/locales/de/errors/hook.ts
+@@ -2,6 +2,13 @@ const hook = {
+   missing_events: 'Sie müssen mindestens ein Ereignis angeben.',
+   send_test_payload_failed: 'Fehler beim Senden des Testpayloads: {{message}}',
+   endpoint_responded_with_error: 'Endpunkt antwortete mit Fehler.',
++  disabled: 'Der Hook ist deaktiviert und kann Ereignisse nicht erneut zustellen.',
++  log_not_permanently_failed:
++    'Nur dauerhaft fehlgeschlagene Webhook-Zustellungen können erneut zugestellt werden.',
++  invalid_log_payload:
++    'Der Webhook-Protokolleintrag enthält keine gültige Anfrage-Nutzlast für eine erneute Zustellung.',
++  redelivery_in_progress:
++    'Für dieses Webhook-Ereignis läuft bereits eine Zustellung oder erneute Zustellung.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/en/errors/hook.ts b/packages/phrases/src/locales/en/errors/hook.ts
+index 957515fab6ae1f711a914b4155a5f5510f32e817..24d7206d4a51a65ba1df142b949b1e823bdf54a5 100644
+--- a/packages/phrases/src/locales/en/errors/hook.ts
++++ b/packages/phrases/src/locales/en/errors/hook.ts
+@@ -2,6 +2,11 @@ const hook = {
+   missing_events: 'You need to provide at least one event.',
+   send_test_payload_failed: 'Failed to send test payload: {{message}}',
+   endpoint_responded_with_error: 'Endpoint responded with error.',
++  disabled: 'The hook is disabled and cannot redeliver events.',
++  log_not_permanently_failed: 'Only permanently failed webhook deliveries can be redelivered.',
++  invalid_log_payload:
++    'The webhook log entry does not contain a valid request payload to redeliver.',
++  redelivery_in_progress: 'A delivery or redelivery for this webhook event is already in progress.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/es/errors/hook.ts b/packages/phrases/src/locales/es/errors/hook.ts
+index 2ead27ef260ba0093cb4bc041035613d29116def..617d24156f6f5c851458a289f6a6bdd7e01d201d 100644
+--- a/packages/phrases/src/locales/es/errors/hook.ts
++++ b/packages/phrases/src/locales/es/errors/hook.ts
+@@ -2,6 +2,12 @@ const hook = {
+   missing_events: 'Necesita proporcionar al menos un evento.',
+   send_test_payload_failed: 'Error al enviar carga útil de prueba: {{message}}',
+   endpoint_responded_with_error: 'El punto de enlace respondió con un error.',
++  disabled: 'El hook está deshabilitado y no puede reenviar eventos.',
++  log_not_permanently_failed:
++    'Solo se pueden reenviar las entregas de webhook que hayan fallado de forma permanente.',
++  invalid_log_payload:
++    'La entrada del registro del webhook no contiene una carga de solicitud válida para reenviar.',
++  redelivery_in_progress: 'Ya hay una entrega o un reenvío en curso para este evento de webhook.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/fa-ir/errors/hook.ts b/packages/phrases/src/locales/fa-ir/errors/hook.ts
+index 0aa1ff0f36d9d4dd689a0a8cd4cb1a86e7062934..8beef5783ccaed224258aac2f9400f8a76faa39c 100644
+--- a/packages/phrases/src/locales/fa-ir/errors/hook.ts
++++ b/packages/phrases/src/locales/fa-ir/errors/hook.ts
+@@ -2,6 +2,12 @@ const hook = {
+   missing_events: 'باید حداقل یک رویداد ارائه دهید.',
+   send_test_payload_failed: 'ارسال بار آزمایشی ناموفق بود: {{message}}',
+   endpoint_responded_with_error: 'مقصد با خطا پاسخ داد.',
++  disabled: 'هوک غیرفعال است و نمی‌تواند رویدادها را دوباره تحویل دهد.',
++  log_not_permanently_failed:
++    'فقط تحویل‌های وب‌هوک که به‌طور دائم ناموفق بوده‌اند قابل ارسال مجدد هستند.',
++  invalid_log_payload: 'ورودی گزارش وب‌هوک حاوی بار درخواست معتبری برای ارسال مجدد نیست.',
++  redelivery_in_progress:
++    'یک تحویل یا ارسال مجدد برای این رویداد وب‌هوک هم‌اکنون در حال انجام است.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/fr/errors/hook.ts b/packages/phrases/src/locales/fr/errors/hook.ts
+index de67050d1152b0d13af984316816781ecec04a74..ef23bbe38b73d9be99b891c9d572fc02c6a141ad 100644
+--- a/packages/phrases/src/locales/fr/errors/hook.ts
++++ b/packages/phrases/src/locales/fr/errors/hook.ts
+@@ -2,6 +2,13 @@ const hook = {
+   missing_events: 'Vous devez fournir au moins un événement.',
+   send_test_payload_failed: "Échec de l'envoi de la charge utile de test : {{message}}",
+   endpoint_responded_with_error: 'Le point de terminaison a répondu avec une erreur.',
++  disabled: 'Le hook est désactivé et ne peut pas relivrer les événements.',
++  log_not_permanently_failed:
++    'Seules les livraisons de webhook ayant échoué définitivement peuvent être relivrées.',
++  invalid_log_payload:
++    "L'entrée du journal de webhook ne contient pas de charge utile de requête valide à relivrer.",
++  redelivery_in_progress:
++    'Une livraison ou une relivraison pour cet événement de webhook est déjà en cours.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/it/errors/hook.ts b/packages/phrases/src/locales/it/errors/hook.ts
+index 6eef3626973dd31808f4516d3c507a9d7771c6e8..a6f641b0c771c80e5c6a03281cca40dc724fb2a0 100644
+--- a/packages/phrases/src/locales/it/errors/hook.ts
++++ b/packages/phrases/src/locales/it/errors/hook.ts
+@@ -2,6 +2,12 @@ const hook = {
+   missing_events: 'È necessario fornire almeno un evento.',
+   send_test_payload_failed: 'Impossibile inviare il payload di prova: {{message}}',
+   endpoint_responded_with_error: 'Il punto di accesso ha risposto con un errore.',
++  disabled: "L'hook è disabilitato e non può riconsegnare gli eventi.",
++  log_not_permanently_failed:
++    'È possibile riconsegnare solo gli invii webhook falliti in modo permanente.',
++  invalid_log_payload:
++    'La voce del registro webhook non contiene un payload di richiesta valido da riconsegnare.',
++  redelivery_in_progress: 'Una consegna o riconsegna per questo evento webhook è già in corso.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/ja/errors/hook.ts b/packages/phrases/src/locales/ja/errors/hook.ts
+index 212eb372212751efc3065f74423000591be50104..35d3419e6eada52ac2f77ace941193c98b2c9df8 100644
+--- a/packages/phrases/src/locales/ja/errors/hook.ts
++++ b/packages/phrases/src/locales/ja/errors/hook.ts
+@@ -2,6 +2,11 @@ const hook = {
+   missing_events: '少なくとも1つのイベントを提供する必要があります。',
+   send_test_payload_failed: 'テストペイロードの送信に失敗しました：{{message}}',
+   endpoint_responded_with_error: 'エンドポイントがエラーで応答しました：{{message}}。',
++  disabled: 'フックが無効になっているため、イベントを再配信できません。',
++  log_not_permanently_failed: '完全に失敗した Webhook 配信のみ再配信できます。',
++  invalid_log_payload:
++    'Webhook ログエントリに再配信できる有効なリクエストペイロードが含まれていません。',
++  redelivery_in_progress: 'この Webhook イベントの配信または再配信がすでに進行中です。',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/ko/errors/hook.ts b/packages/phrases/src/locales/ko/errors/hook.ts
+index c690e125894acf3782b9b8c3071fc475abd47282..77de8827973dca249331a8239a47ca8cbf896831 100644
+--- a/packages/phrases/src/locales/ko/errors/hook.ts
++++ b/packages/phrases/src/locales/ko/errors/hook.ts
+@@ -2,6 +2,10 @@ const hook = {
+   missing_events: '최소한 하나의 이벤트를 제공해야 합니다.',
+   send_test_payload_failed: '테스트 페이로드 보내기 실패: {{message}}',
+   endpoint_responded_with_error: '엔드포인트가 오류로 응답했습니다.',
++  disabled: '후크가 비활성화되어 이벤트를 다시 전송할 수 없습니다.',
++  log_not_permanently_failed: '영구적으로 실패한 웹훅 전송만 다시 전송할 수 있습니다.',
++  invalid_log_payload: '웹훅 로그 항목에 다시 전송할 유효한 요청 페이로드가 없습니다.',
++  redelivery_in_progress: '이 웹훅 이벤트에 대한 전송 또는 재전송이 이미 진행 중입니다.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/pl-pl/errors/hook.ts b/packages/phrases/src/locales/pl-pl/errors/hook.ts
+index c0640598fbc9ddc2a0bf548f001ea355bdfb7200..19d76640159316b0292bb8643a00c6dca707519c 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/hook.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/hook.ts
+@@ -2,6 +2,13 @@ const hook = {
+   missing_events: 'Musisz podać przynajmniej jedno zdarzenie.',
+   send_test_payload_failed: 'Błąd podczas wysyłania testowego ładunku: {{message}}',
+   endpoint_responded_with_error: 'Punkt końcowy odpowiedział błędem.',
++  disabled: 'Hook jest wyłączony i nie może ponownie dostarczać zdarzeń.',
++  log_not_permanently_failed:
++    'Ponownie można dostarczyć tylko trwale nieudane dostarczenia webhooka.',
++  invalid_log_payload:
++    'Wpis dziennika webhooka nie zawiera prawidłowego ładunku żądania do ponownego dostarczenia.',
++  redelivery_in_progress:
++    'Dostarczanie lub ponowne dostarczanie dla tego zdarzenia webhooka jest już w toku.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/pt-br/errors/hook.ts b/packages/phrases/src/locales/pt-br/errors/hook.ts
+index d6eeb71a1c5e85a601eabe69d82821a91afcc888..92fb8b5fee213ed4beea85fb53c6e008cac145b3 100644
+--- a/packages/phrases/src/locales/pt-br/errors/hook.ts
++++ b/packages/phrases/src/locales/pt-br/errors/hook.ts
+@@ -2,6 +2,13 @@ const hook = {
+   missing_events: 'Você precisa fornecer pelo menos um evento.',
+   send_test_payload_failed: 'Falha ao enviar uma carga de teste: {{message}}',
+   endpoint_responded_with_error: 'O ponto de extremidade respondeu com erro.',
++  disabled: 'O hook está desabilitado e não pode reenviar eventos.',
++  log_not_permanently_failed:
++    'Apenas entregas de webhook que falharam permanentemente podem ser reenviadas.',
++  invalid_log_payload:
++    'A entrada de registro do webhook não contém uma carga de solicitação válida para reenvio.',
++  redelivery_in_progress:
++    'Já existe uma entrega ou reenvio em andamento para este evento de webhook.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/pt-pt/errors/hook.ts b/packages/phrases/src/locales/pt-pt/errors/hook.ts
+index fddfd6b68cbeba45e5f672921af149cf13f58c5a..574455c20b6934bafd3a5c0be99874d01484ef73 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/hook.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/hook.ts
+@@ -2,6 +2,12 @@ const hook = {
+   missing_events: 'Você precisa fornecer pelo menos um evento.',
+   send_test_payload_failed: 'Falha ao enviar carga de teste: {{message}}',
+   endpoint_responded_with_error: 'O ponto de extremidade respondeu com erro.',
++  disabled: 'O hook está desativado e não pode reenviar eventos.',
++  log_not_permanently_failed:
++    'Apenas entregas de webhook que falharam permanentemente podem ser reenviadas.',
++  invalid_log_payload:
++    'A entrada de registo do webhook não contém uma carga de pedido válida para reenviar.',
++  redelivery_in_progress: 'Já existe uma entrega ou reenvio em curso para este evento de webhook.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/ru/errors/hook.ts b/packages/phrases/src/locales/ru/errors/hook.ts
+index b6ef741f14eac83aa7d68067a477739fae7406a6..923760c7d582e96f685795c28efe9905a03c0760 100644
+--- a/packages/phrases/src/locales/ru/errors/hook.ts
++++ b/packages/phrases/src/locales/ru/errors/hook.ts
+@@ -2,6 +2,13 @@ const hook = {
+   missing_events: 'Вы должны предоставить как минимум одно событие.',
+   send_test_payload_failed: 'Не удалось отправить тестовую нагрузку: {{message}}',
+   endpoint_responded_with_error: 'Конечная точка ответила ошибкой.',
++  disabled: 'Вебхук отключён и не может повторно отправлять события.',
++  log_not_permanently_failed:
++    'Повторно отправить можно только окончательно неудачные доставки вебхука.',
++  invalid_log_payload:
++    'Запись журнала вебхука не содержит допустимую полезную нагрузку запроса для повторной отправки.',
++  redelivery_in_progress:
++    'Доставка или повторная отправка для этого события вебхука уже выполняется.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/th/errors/hook.ts b/packages/phrases/src/locales/th/errors/hook.ts
+index 2ae10c53b5914961d27288c6dcc65800bd1430eb..52388c8f120663a9377952161d1dcbefb4361df9 100644
+--- a/packages/phrases/src/locales/th/errors/hook.ts
++++ b/packages/phrases/src/locales/th/errors/hook.ts
+@@ -2,6 +2,10 @@ const hook = {
+   missing_events: 'คุณต้องระบุเหตุการณ์อย่างน้อยหนึ่งรายการ',
+   send_test_payload_failed: 'ส่งข้อมูลทดสอบไม่สำเร็จ: {{message}}',
+   endpoint_responded_with_error: 'ปลายทางตอบกลับด้วยข้อผิดพลาด',
++  disabled: 'ฮุกถูกปิดใช้งานอยู่และไม่สามารถส่งเหตุการณ์ซ้ำได้',
++  log_not_permanently_failed: 'สามารถส่งซ้ำได้เฉพาะการส่งเว็บฮุกที่ล้มเหลวถาวรเท่านั้น',
++  invalid_log_payload: 'รายการบันทึกเว็บฮุกไม่มีเพย์โหลดคำขอที่ถูกต้องสำหรับส่งซ้ำ',
++  redelivery_in_progress: 'กำลังดำเนินการส่งหรือส่งซ้ำสำหรับเหตุการณ์เว็บฮุกนี้อยู่แล้ว',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/tr-tr/errors/hook.ts b/packages/phrases/src/locales/tr-tr/errors/hook.ts
+index de4133058f90bb2edce3a21efc99966783ba0672..40f38f5a0f0dd27fc631e7b4bb22625134096b0b 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/hook.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/hook.ts
+@@ -2,6 +2,12 @@ const hook = {
+   missing_events: 'En az bir etkinlik sağlamanız gerekiyor.',
+   send_test_payload_failed: 'Test yükü gönderilemedi: {{message}}',
+   endpoint_responded_with_error: 'Nokta yanıt verdi hatayla.',
++  disabled: 'Hook devre dışı olduğu için olayları yeniden teslim edemez.',
++  log_not_permanently_failed:
++    'Yalnızca kalıcı olarak başarısız olan webhook teslimleri yeniden teslim edilebilir.',
++  invalid_log_payload: 'Webhook günlük kaydı yeniden teslim için geçerli bir istek yükü içermiyor.',
++  redelivery_in_progress:
++    'Bu webhook olayı için zaten bir teslim veya yeniden teslim devam ediyor.',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/zh-cn/errors/hook.ts b/packages/phrases/src/locales/zh-cn/errors/hook.ts
+index 45d462c320c222abba2cc599b1dffcbd9fdad48e..9ddb300df1a88e54362ec1b26f93f2a2864c1cc3 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/hook.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/hook.ts
+@@ -2,6 +2,10 @@ const hook = {
+   missing_events: '你需要提供至少一个事件。',
+   send_test_payload_failed: '无法发送测试内容：{{message}}',
+   endpoint_responded_with_error: '端点返回了错误。',
++  disabled: 'Hook 已禁用，无法重新投递事件。',
++  log_not_permanently_failed: '仅可重新投递永久失败的 Webhook 投递记录。',
++  invalid_log_payload: 'Webhook 日志条目不包含可用于重新投递的有效请求负载。',
++  redelivery_in_progress: '该 Webhook 事件已有正在进行的投递或重新投递任务。',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/zh-hk/errors/hook.ts b/packages/phrases/src/locales/zh-hk/errors/hook.ts
+index f734af64da3d98eec12c812b952e11ad887d82a3..fd2d70f39433b977323ac1d00dd062bd8b8f8781 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/hook.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/hook.ts
+@@ -2,6 +2,10 @@ const hook = {
+   missing_events: '你需要至少提供一個事件。',
+   send_test_payload_failed: '無法發送測試内容：{{message}}',
+   endpoint_responded_with_error: '端點返回了錯誤。',
++  disabled: 'Hook 已停用，無法重新傳遞事件。',
++  log_not_permanently_failed: '僅可重新傳遞永久失敗的 Webhook 傳遞記錄。',
++  invalid_log_payload: 'Webhook 日誌項目不包含可用於重新傳遞的有效請求負載。',
++  redelivery_in_progress: '此 Webhook 事件已有正在進行的傳遞或重新傳遞工作。',
+ };
+ 
+ export default Object.freeze(hook);
+diff --git a/packages/phrases/src/locales/zh-tw/errors/hook.ts b/packages/phrases/src/locales/zh-tw/errors/hook.ts
+index a71639a0dc5f1e25b10788eb96473e75b9ad2ec6..f848aaa2ecb96f358a8810af85c3f0c94febbc70 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/hook.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/hook.ts
+@@ -2,6 +2,10 @@ const hook = {
+   missing_events: '你需要至少提供一個事件。',
+   send_test_payload_failed: '無法发送測試内容：{{message}}',
+   endpoint_responded_with_error: '端點返回了錯誤。',
++  disabled: 'Hook 已停用，無法重新傳遞事件。',
++  log_not_permanently_failed: '僅可重新傳遞永久失敗的 Webhook 傳遞記錄。',
++  invalid_log_payload: 'Webhook 日誌項目不包含可用於重新傳遞的有效請求負載。',
++  redelivery_in_progress: '此 Webhook 事件已有正在進行的傳遞或重新傳遞工作。',
+ };
+ 
+ export default Object.freeze(hook);

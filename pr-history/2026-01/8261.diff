@@ -1,0 +1,1304 @@
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 245e7a8da8e96264e0d0963a940d244c167cf05d..427315c568a4dc4c5ca005ae77a741fdde57447b 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -62,6 +62,7 @@
+     "find-up": "^7.0.0",
+     "got": "^14.0.0",
+     "hash-wasm": "^4.11.0",
++    "haversine-distance": "1.2.4",
+     "helmet": "^7.1.0",
+     "http-errors": "^2.0.0",
+     "i18next": "^22.4.15",
+diff --git a/packages/core/src/queries/user-sign-in-countries.ts b/packages/core/src/queries/user-sign-in-countries.ts
+index 448646167ebea863c71d3ec13839be82059147df..879329def81c1651ef16c8f1f6b980635c19a283 100644
+--- a/packages/core/src/queries/user-sign-in-countries.ts
++++ b/packages/core/src/queries/user-sign-in-countries.ts
+@@ -20,15 +20,15 @@ export const createUserSignInCountriesQueries = (pool: CommonQueryMethods) => {
+   };
+ 
+   const findRecentSignInCountriesByUserId = async (userId: string, withinDays: number) => {
+-    const rows = await pool.any<Pick<UserSignInCountry, 'country'>>(sql`
+-      select ${fields.country}
++    const rows = await pool.any<UserSignInCountry>(sql`
++      select ${sql.join(Object.values(fields), sql`, `)}
+       from ${table}
+       where ${fields.userId} = ${userId}
+         and ${fields.lastSignInAt} >= now() - ${withinDays} * interval '1 day'
+       order by ${fields.lastSignInAt} desc
+     `);
+ 
+-    return rows.map(({ country }) => country);
++    return rows.map(({ country, lastSignInAt }) => ({ country, lastSignInAt }));
+   };
+ 
+   const pruneUserSignInCountriesByUserId = async (userId: string, retentionDays: number) => {
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.adaptive-mfa.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.adaptive-mfa.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2222c0b50a274757a5364d98ee3c8e261a25524
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/experience-interaction.adaptive-mfa.test.ts
+@@ -0,0 +1,92 @@
++import { InteractionEvent, MfaFactor, MfaPolicy, type User } from '@logto/schemas';
++import { createMockUtils, pickDefault } from '@logto/shared/esm';
++
++import { mockSignInExperience } from '#src/__mocks__/sign-in-experience.js';
++import { mockUserWithMfaVerifications } from '#src/__mocks__/user.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import { createMockLogContext } from '#src/test-utils/koa-audit-log.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
++
++import { type WithHooksAndLogsContext } from '../types.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const mockEnvSetValues = {
++  isDevFeaturesEnabled: true,
++};
++
++await mockEsmWithActual('#src/env-set/index.js', () => ({
++  EnvSet: {
++    values: mockEnvSetValues,
++  },
++}));
++
++const signInExperiences = {
++  findDefaultSignInExperience: jest.fn().mockResolvedValue({
++    ...mockSignInExperience,
++    adaptiveMfa: { enabled: true },
++    mfa: {
++      policy: MfaPolicy.PromptAtSignInAndSignUp,
++      factors: [MfaFactor.TOTP],
++    },
++  }),
++};
++
++const users = {
++  findUserById: jest.fn(),
++};
++
++const tenant = new MockTenant(undefined, { signInExperiences, users });
++
++const ExperienceInteraction = await pickDefault(import('./experience-interaction.js'));
++
++describe('ExperienceInteraction adaptive MFA', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('requires MFA even when skipMfaOnSignIn is true if adaptive MFA triggers', async () => {
++    const user: User = {
++      ...mockUserWithMfaVerifications,
++      logtoConfig: {
++        mfa: {
++          skipMfaOnSignIn: true,
++        },
++      },
++    };
++
++    users.findUserById.mockResolvedValueOnce(user);
++
++    // @ts-expect-error -- mock test context
++    const ctx: WithHooksAndLogsContext = {
++      assignInteractionHookResult: jest.fn(),
++      appendDataHookContext: jest.fn(),
++      ...createContextWithRouteParameters({
++        headers: {
++          'x-logto-cf-bot-score': '10',
++        },
++      }),
++      ...createMockLogContext(),
++    };
++
++    const interactionDetails = {
++      result: {
++        interactionEvent: InteractionEvent.SignIn,
++        userId: user.id,
++      },
++    } as unknown as ConstructorParameters<typeof ExperienceInteraction>[2];
++    const experienceInteraction = new ExperienceInteraction(ctx, tenant, interactionDetails);
++
++    await expect(experienceInteraction.guardMfaVerificationStatus()).rejects.toMatchError(
++      new RequestError(
++        { code: 'session.mfa.require_mfa_verification', status: 403 },
++        {
++          availableFactors: [MfaFactor.TOTP],
++          maskedIdentifiers: {},
++        }
++      )
++    );
++  });
++});
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 8540539c61be07e1ac0ef3e75d3f817cf7358319..376ae732dabc58a1e880d9881a4fd7ee992a4f84 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -25,6 +25,7 @@ import {
+   identifyUserByVerificationRecord,
+   mergeUserMfaVerifications,
+ } from './helpers.js';
++import { AdaptiveMfaValidator } from './libraries/adaptive-mfa-validator/index.js';
+ import { CaptchaValidator } from './libraries/captcha-validator.js';
+ import { MfaValidator } from './libraries/mfa-validator.js';
+ import { ProvisionLibrary } from './libraries/provision-library.js';
+@@ -58,6 +59,7 @@ export default class ExperienceInteraction {
+   /** The userId of the user for the current interaction. Only available once the user is identified. */
+   private userId?: string;
+   private userCache?: User;
++  private readonly adaptiveMfaValidator: AdaptiveMfaValidator;
+ 
+   /** The captcha verification status for the current interaction. */
+   private readonly captcha = {
+@@ -89,6 +91,11 @@ export default class ExperienceInteraction {
+ 
+     this.signInExperienceValidator = new SignInExperienceValidator(libraries, queries);
+     this.provisionLibrary = new ProvisionLibrary(tenant, ctx);
++    this.adaptiveMfaValidator = new AdaptiveMfaValidator({
++      ctx,
++      queries,
++      signInExperienceValidator: this.signInExperienceValidator,
++    });
+ 
+     const interactionContext: InteractionContext = {
+       getInteractionEvent: () => this.#interactionEvent,
+@@ -342,7 +349,11 @@ export default class ExperienceInteraction {
+ 
+     const user = await this.getIdentifiedUser();
+     const mfaSettings = await this.signInExperienceValidator.getMfaSettings();
+-    const mfaValidator = new MfaValidator(mfaSettings, user);
++    const adaptiveMfaResult = await this.adaptiveMfaValidator.getResult(user);
++    const requiresAdaptiveMfa = adaptiveMfaResult?.requiresMfa ?? false;
++    const mfaValidator = new MfaValidator(mfaSettings, user, {
++      forceMfaVerification: requiresAdaptiveMfa,
++    });
+     const isVerified = mfaValidator.isMfaVerified(this.verificationRecordsArray);
+ 
+     const { primaryEmail, primaryPhone } = user;
+@@ -597,6 +608,13 @@ export default class ExperienceInteraction {
+       ...this.toJson(),
+     });
+ 
++    await trySafe(
++      async () => this.adaptiveMfaValidator.persistContext(user),
++      (error) => {
++        void appInsights.trackException(error, buildAppInsightsTelemetry(this.ctx));
++      }
++    );
++
+     this.ctx.body = { redirectTo };
+ 
+     this.ctx.assignInteractionHookResult({ userId: user.id });
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/constants.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/constants.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c6a4b670e6d3753bf2a070a77158f84c24c3b23
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/constants.ts
+@@ -0,0 +1,7 @@
++export const adaptiveMfaNewCountryWindowDays = 180;
++export const adaptiveMfaGeoVelocityThresholdKmh = 900;
++export const adaptiveMfaLongInactivityThresholdDays = 30;
++export const adaptiveMfaMinBotScore = 30;
++
++export const msPerHour = 1000 * 60 * 60;
++export const msPerDay = msPerHour * 24;
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/context.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/context.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..41c4cf0004fd1086399f731f05f2cf2cd96415bd
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/context.ts
+@@ -0,0 +1,72 @@
++import { conditional, type Optional, yes } from '@silverhand/essentials';
++
++import type { AdaptiveMfaContext } from './types.js';
++
++const normalizeString = (value: Optional<string>): Optional<string> => value?.trim();
++
++// Normalize country code to upper-case 2-letter format, which is used in ISO 3166-1 alpha-2.
++// Ref: https://en.wikipedia.org/wiki/ISO_3166-1_alpha-2
++const normalizeCountryCode = (value?: string) => {
++  if (!value) {
++    return;
++  }
++
++  const normalized = value.trim().toUpperCase();
++  return conditional(/^[A-Z]{2}$/.test(normalized) && normalized);
++};
++
++const parseNumber = (value: Optional<string>): Optional<number> => {
++  const normalized = normalizeString(value);
++  if (!normalized) {
++    return;
++  }
++
++  const parsed = Number(normalized);
++  if (!Number.isFinite(parsed)) {
++    return;
++  }
++
++  return parsed;
++};
++
++const parseBoolean = (value: Optional<string>): Optional<boolean> => {
++  const normalized = normalizeString(value)?.toLowerCase();
++  return conditional(normalized && yes(normalized));
++};
++
++export const parseAdaptiveMfaContext = (
++  injectedHeaders?: Record<string, string>
++): Optional<AdaptiveMfaContext> => {
++  if (!injectedHeaders) {
++    return;
++  }
++
++  const rawCountry = normalizeString(injectedHeaders.country);
++  const country = normalizeCountryCode(rawCountry);
++  const city = normalizeString(injectedHeaders.city);
++  const latitude = parseNumber(injectedHeaders.latitude);
++  const longitude = parseNumber(injectedHeaders.longitude);
++  const botScore = parseNumber(injectedHeaders.botScore);
++  const botVerified = parseBoolean(injectedHeaders.botVerified);
++
++  const location = conditional(
++    (country ?? city ?? latitude ?? longitude) !== undefined && {
++      country,
++      city,
++      latitude,
++      longitude,
++    }
++  );
++  const ipRiskSignals = conditional(
++    (botScore ?? botVerified) !== undefined && {
++      botScore,
++      botVerified,
++    }
++  );
++
++  if (!location && !ipRiskSignals) {
++    return;
++  }
++
++  return { location, ipRiskSignals };
++};
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/index.test.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/index.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fed9f555dcacbb319d5acf61b998c9feda855674
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/index.test.ts
+@@ -0,0 +1,284 @@
++import { type User } from '@logto/schemas';
++
++import { mockUser } from '#src/__mocks__/user.js';
++import { EnvSet } from '#src/env-set/index.js';
++
++import type { SignInExperienceValidator } from '../sign-in-experience-validator.js';
++
++import { AdaptiveMfaValidator, adaptiveMfaNewCountryWindowDays } from './index.js';
++
++const { jest } = import.meta;
++const originalIsDevFeaturesEnabled = EnvSet.values.isDevFeaturesEnabled;
++const setDevFeaturesEnabled = (value: boolean) => {
++  // eslint-disable-next-line @silverhand/fp/no-mutation
++  (EnvSet.values as { isDevFeaturesEnabled: boolean }).isDevFeaturesEnabled = value;
++};
++
++const createQueries = (overrides?: {
++  recentCountries?: Array<{ country: string; lastSignInAt: number }>;
++  geoLocation?: { latitude: number; longitude: number } | undefined;
++}) => {
++  return {
++    userSignInCountries: {
++      upsertUserSignInCountry: jest.fn(),
++      findRecentSignInCountriesByUserId: jest
++        .fn()
++        .mockResolvedValue(overrides?.recentCountries ?? []),
++      pruneUserSignInCountriesByUserId: jest.fn(),
++    },
++    userGeoLocations: {
++      findUserGeoLocationByUserId: jest.fn().mockResolvedValue(overrides?.geoLocation ?? null),
++      upsertUserGeoLocation: jest.fn(),
++    },
++  };
++};
++
++const createSignInExperienceValidator = (enabled = true) =>
++  ({
++    getSignInExperienceData: jest.fn().mockResolvedValue({
++      adaptiveMfa: { enabled },
++    }),
++  }) as unknown as SignInExperienceValidator;
++
++describe('AdaptiveMfaValidator', () => {
++  beforeEach(() => {
++    setDevFeaturesEnabled(true);
++  });
++
++  afterAll(() => {
++    setDevFeaturesEnabled(originalIsDevFeaturesEnabled);
++  });
++
++  it('triggers new country rule when current country is not in recent list', async () => {
++    const now = new Date('2024-01-02T00:00:00Z');
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: now.getTime() - 60 * 60 * 1000,
++    };
++    const queries = createQueries({
++      recentCountries: [
++        {
++          country: 'US',
++          lastSignInAt: now.getTime() - 2 * 60 * 60 * 1000,
++        },
++      ],
++    });
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      signInExperienceValidator: createSignInExperienceValidator(),
++    });
++
++    const result = await validator.getResult(user, {
++      now,
++      currentContext: { location: { country: 'FR' } },
++    });
++
++    expect(result?.requiresMfa).toBe(true);
++    expect(result?.triggeredRules).toEqual(
++      expect.arrayContaining([expect.objectContaining({ rule: 'new_country' })])
++    );
++  });
++
++  it('triggers geo velocity rule when travel speed exceeds threshold', async () => {
++    const now = new Date('2024-01-02T00:00:00Z');
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: now.getTime() - 2 * 60 * 60 * 1000,
++    };
++    const queries = createQueries({
++      recentCountries: [],
++      geoLocation: { latitude: 0, longitude: 0 },
++    });
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      signInExperienceValidator: createSignInExperienceValidator(),
++    });
++
++    const result = await validator.getResult(user, {
++      now,
++      currentContext: {
++        location: {
++          latitude: 50,
++          longitude: 0,
++          country: 'DE',
++          city: 'Frankfurt',
++        },
++      },
++    });
++
++    expect(result?.requiresMfa).toBe(true);
++    expect(result?.triggeredRules).toEqual(
++      expect.arrayContaining([expect.objectContaining({ rule: 'geo_velocity' })])
++    );
++  });
++
++  it('triggers long inactivity rule after threshold', async () => {
++    const now = new Date('2024-01-02T00:00:00Z');
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: now.getTime() - 40 * 24 * 60 * 60 * 1000,
++    };
++    const queries = createQueries();
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      signInExperienceValidator: createSignInExperienceValidator(),
++    });
++
++    const result = await validator.getResult(user, {
++      now,
++      currentContext: {},
++    });
++
++    expect(result?.requiresMfa).toBe(true);
++    expect(result?.triggeredRules).toEqual(
++      expect.arrayContaining([expect.objectContaining({ rule: 'long_inactivity' })])
++    );
++  });
++
++  it('triggers untrusted ip rule when bot score is low', async () => {
++    const now = new Date('2024-01-02T00:00:00Z');
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: null,
++    };
++    const queries = createQueries();
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      signInExperienceValidator: createSignInExperienceValidator(),
++    });
++
++    const result = await validator.getResult(user, {
++      now,
++      currentContext: {
++        ipRiskSignals: {
++          botScore: 10,
++        },
++      },
++    });
++
++    expect(result?.requiresMfa).toBe(true);
++    expect(result?.triggeredRules).toEqual(
++      expect.arrayContaining([expect.objectContaining({ rule: 'untrusted_ip' })])
++    );
++  });
++
++  it('persists geo location and country when context has data', async () => {
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: Date.now(),
++    };
++    const queries = createQueries();
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      signInExperienceValidator: createSignInExperienceValidator(),
++    });
++
++    await validator.persistContext(user, {
++      currentContext: {
++        location: {
++          latitude: 12.3,
++          longitude: 45.6,
++          country: 'US',
++        },
++      },
++    });
++
++    expect(queries.userGeoLocations.upsertUserGeoLocation).toHaveBeenCalledWith(
++      user.id,
++      12.3,
++      45.6
++    );
++    expect(queries.userSignInCountries.upsertUserSignInCountry).toHaveBeenCalledWith(user.id, 'US');
++    expect(queries.userSignInCountries.pruneUserSignInCountriesByUserId).toHaveBeenCalledWith(
++      user.id,
++      adaptiveMfaNewCountryWindowDays
++    );
++  });
++
++  it('parses zero coordinates from injected headers', async () => {
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: Date.now(),
++    };
++    const queries = createQueries();
++    const ctx = {
++      request: {
++        headers: {
++          'x-logto-cf-latitude': '0',
++          'x-logto-cf-longitude': '0',
++        },
++      },
++    };
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      ctx,
++      signInExperienceValidator: createSignInExperienceValidator(),
++    });
++
++    await validator.persistContext(user);
++
++    expect(queries.userGeoLocations.upsertUserGeoLocation).toHaveBeenCalledWith(user.id, 0, 0);
++  });
++
++  it('skips persisting context when adaptive MFA is disabled', async () => {
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: Date.now(),
++    };
++    const queries = createQueries();
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      signInExperienceValidator: createSignInExperienceValidator(false),
++    });
++
++    await validator.persistContext(user, {
++      currentContext: {
++        location: {
++          latitude: 12.3,
++          longitude: 45.6,
++          country: 'US',
++        },
++      },
++    });
++
++    expect(queries.userGeoLocations.upsertUserGeoLocation).not.toHaveBeenCalled();
++    expect(queries.userSignInCountries.upsertUserSignInCountry).not.toHaveBeenCalled();
++    expect(queries.userSignInCountries.pruneUserSignInCountriesByUserId).not.toHaveBeenCalled();
++  });
++
++  it('skips persisting context when dev features are disabled', async () => {
++    setDevFeaturesEnabled(false);
++
++    const user: User = {
++      ...mockUser,
++      lastSignInAt: Date.now(),
++    };
++    const queries = createQueries();
++
++    const validator = new AdaptiveMfaValidator({
++      queries,
++      signInExperienceValidator: createSignInExperienceValidator(),
++    });
++
++    await validator.persistContext(user, {
++      currentContext: {
++        location: {
++          latitude: 12.3,
++          longitude: 45.6,
++          country: 'US',
++        },
++      },
++    });
++
++    expect(queries.userGeoLocations.upsertUserGeoLocation).not.toHaveBeenCalled();
++    expect(queries.userSignInCountries.upsertUserSignInCountry).not.toHaveBeenCalled();
++    expect(queries.userSignInCountries.pruneUserSignInCountriesByUserId).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/index.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fbc080b4a753a124d635bab293764b551aa43b1
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/index.ts
+@@ -0,0 +1,192 @@
++import type { User, UserGeoLocation } from '@logto/schemas';
++import { conditional, type Nullable, type Optional, trySafe } from '@silverhand/essentials';
++
++import { EnvSet } from '#src/env-set/index.js';
++import type Queries from '#src/tenants/Queries.js';
++import { getInjectedHeaderValues } from '#src/utils/injected-header-mapping.js';
++
++import type { SignInExperienceValidator } from '../sign-in-experience-validator.js';
++
++import { adaptiveMfaNewCountryWindowDays } from './constants.js';
++import { parseAdaptiveMfaContext } from './context.js';
++import type { AdaptiveMfaRuleValidator, RuleDependencies } from './rules/base-rule.js';
++import { GeoVelocityRule } from './rules/geo-velocity.js';
++import { LongInactivityRule } from './rules/long-inactivity.js';
++import { NewCountryRule } from './rules/new-country.js';
++import { UntrustedIpRule } from './rules/untrusted-ip.js';
++import type {
++  AdaptiveMfaContext,
++  AdaptiveMfaEvaluationOptions,
++  AdaptiveMfaEvaluationState,
++  AdaptiveMfaRule,
++  AdaptiveMfaResult,
++  AdaptiveMfaValidatorContext,
++  AdaptiveMfaValidatorOptions,
++  RecentCountry,
++  TriggeredRule,
++} from './types.js';
++
++export { adaptiveMfaNewCountryWindowDays } from './constants.js';
++
++export class AdaptiveMfaValidator {
++  private readonly queries: Pick<Queries, 'userGeoLocations' | 'userSignInCountries'>;
++  private readonly signInExperienceValidator: SignInExperienceValidator;
++  private readonly ctx?: AdaptiveMfaValidatorContext;
++  private readonly recentCountriesCache = new Map<string, RecentCountry[]>();
++  private readonly ruleDependencies: RuleDependencies;
++  private readonly ruleValidators: Array<AdaptiveMfaRuleValidator<AdaptiveMfaRule>>;
++
++  private readonly userGeoLocationCache = new Map<string, Nullable<UserGeoLocation>>();
++
++  private adaptiveMfaContext?: AdaptiveMfaContext;
++  private isAdaptiveMfaEnabledCache?: boolean;
++
++  constructor({ queries, signInExperienceValidator, ctx }: AdaptiveMfaValidatorOptions) {
++    this.queries = queries;
++    this.signInExperienceValidator = signInExperienceValidator;
++    this.ctx = ctx;
++    this.ruleDependencies = {
++      getRecentCountries: async (user: User) => this.getRecentCountries(user),
++      getUserGeoLocation: async (user: User) => this.getUserGeoLocation(user),
++    };
++    this.ruleValidators = [
++      new NewCountryRule(this.ruleDependencies),
++      new GeoVelocityRule(this.ruleDependencies),
++      new LongInactivityRule(this.ruleDependencies),
++      new UntrustedIpRule(this.ruleDependencies),
++    ];
++  }
++
++  public async getResult(
++    user: User,
++    options: AdaptiveMfaEvaluationOptions = {}
++  ): Promise<Optional<AdaptiveMfaResult>> {
++    if (!(await this.isAdaptiveMfaEnabled())) {
++      return;
++    }
++
++    const state = this.buildEvaluationState(user, options);
++    return this.evaluateRules(state);
++  }
++
++  public async persistContext(user: User, options: AdaptiveMfaEvaluationOptions = {}) {
++    if (!(await this.isAdaptiveMfaEnabled())) {
++      return;
++    }
++
++    const context = this.getCurrentContext(options.currentContext);
++    if (!context) {
++      return;
++    }
++
++    const { location } = context;
++    if (!location) {
++      return;
++    }
++
++    const { latitude, longitude, country } = location;
++    const hasCoordinates = typeof latitude === 'number' && typeof longitude === 'number';
++
++    if (hasCoordinates) {
++      await this.queries.userGeoLocations.upsertUserGeoLocation(user.id, latitude, longitude);
++    }
++
++    await this.queries.userSignInCountries.upsertUserSignInCountry(user.id, country);
++    await trySafe(async () =>
++      this.queries.userSignInCountries.pruneUserSignInCountriesByUserId(
++        user.id,
++        adaptiveMfaNewCountryWindowDays
++      )
++    );
++  }
++
++  private buildEvaluationState(
++    user: User,
++    options: AdaptiveMfaEvaluationOptions
++  ): AdaptiveMfaEvaluationState {
++    return {
++      user,
++      now: options.now ?? new Date(),
++      context: this.getCurrentContext(options.currentContext),
++    };
++  }
++
++  private async evaluateRules(state: AdaptiveMfaEvaluationState): Promise<AdaptiveMfaResult> {
++    const triggeredRules = new Set<TriggeredRule>();
++    for (const ruleValidator of this.ruleValidators) {
++      // eslint-disable-next-line no-await-in-loop
++      const triggeredRule = await ruleValidator.validate(state);
++      if (triggeredRule) {
++        triggeredRules.add(triggeredRule);
++      }
++    }
++
++    const triggeredRulesList = Array.from(triggeredRules);
++
++    return {
++      requiresMfa: triggeredRulesList.length > 0,
++      triggeredRules: triggeredRulesList,
++    };
++  }
++
++  private async getRecentCountries(user: User) {
++    if (this.recentCountriesCache.has(user.id)) {
++      return this.recentCountriesCache.get(user.id) ?? [];
++    }
++
++    const recentCountries =
++      await this.queries.userSignInCountries.findRecentSignInCountriesByUserId(
++        user.id,
++        adaptiveMfaNewCountryWindowDays
++      );
++    this.recentCountriesCache.set(user.id, recentCountries);
++    return recentCountries;
++  }
++
++  private async getUserGeoLocation(user: User) {
++    if (this.userGeoLocationCache.has(user.id)) {
++      return this.userGeoLocationCache.get(user.id) ?? null;
++    }
++
++    const geoLocation = await this.queries.userGeoLocations.findUserGeoLocationByUserId(user.id);
++    this.userGeoLocationCache.set(user.id, geoLocation);
++    return geoLocation;
++  }
++
++  private getCurrentContext(contextOverride?: AdaptiveMfaContext): Optional<AdaptiveMfaContext> {
++    if (!EnvSet.values.isDevFeaturesEnabled) {
++      return;
++    }
++
++    if (contextOverride !== undefined) {
++      return contextOverride;
++    }
++
++    if (this.adaptiveMfaContext) {
++      return this.adaptiveMfaContext;
++    }
++
++    const injectedHeaders = conditional(
++      this.ctx && getInjectedHeaderValues(this.ctx.request.headers)
++    );
++    const context = parseAdaptiveMfaContext(injectedHeaders);
++
++    this.adaptiveMfaContext = context;
++    return this.adaptiveMfaContext;
++  }
++
++  private async isAdaptiveMfaEnabled(): Promise<Optional<boolean>> {
++    if (!EnvSet.values.isDevFeaturesEnabled) {
++      return;
++    }
++
++    if (this.isAdaptiveMfaEnabledCache !== undefined) {
++      return this.isAdaptiveMfaEnabledCache;
++    }
++
++    const { adaptiveMfa } = await this.signInExperienceValidator.getSignInExperienceData();
++    this.isAdaptiveMfaEnabledCache = adaptiveMfa.enabled;
++
++    return this.isAdaptiveMfaEnabledCache;
++  }
++}
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/base-rule.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/base-rule.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e452520462ed89c8e918bddcd83c6e1931a1c2c3
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/base-rule.ts
+@@ -0,0 +1,20 @@
++import type { User, UserGeoLocation } from '@logto/schemas';
++import type { Nullable, Optional } from '@silverhand/essentials';
++
++import type {
++  AdaptiveMfaEvaluationState,
++  AdaptiveMfaRule,
++  RecentCountry,
++  TriggeredRuleByRule,
++} from '../types.js';
++
++export type RuleDependencies = {
++  getRecentCountries: (user: User) => Promise<RecentCountry[]>;
++  getUserGeoLocation: (user: User) => Promise<Nullable<UserGeoLocation>>;
++};
++
++export abstract class AdaptiveMfaRuleValidator<R extends AdaptiveMfaRule> {
++  constructor(protected readonly dependencies: RuleDependencies) {}
++
++  abstract validate(state: AdaptiveMfaEvaluationState): Promise<Optional<TriggeredRuleByRule<R>>>;
++}
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/geo-velocity.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/geo-velocity.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bd886a74945bd980708592184f291c0b8eb1560
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/geo-velocity.ts
+@@ -0,0 +1,66 @@
++import type { Optional } from '@silverhand/essentials';
++
++import { adaptiveMfaGeoVelocityThresholdKmh, msPerHour } from '../constants.js';
++import type { AdaptiveMfaEvaluationState, TriggeredRuleByRule } from '../types.js';
++import { AdaptiveMfaRule } from '../types.js';
++import { haversineDistance, roundTo } from '../utils.js';
++
++import { AdaptiveMfaRuleValidator } from './base-rule.js';
++
++export class GeoVelocityRule extends AdaptiveMfaRuleValidator<AdaptiveMfaRule.GeoVelocity> {
++  async validate(
++    state: AdaptiveMfaEvaluationState
++  ): Promise<Optional<TriggeredRuleByRule<AdaptiveMfaRule.GeoVelocity>>> {
++    const { latitude, longitude, country, city } = state.context?.location ?? {};
++    if (typeof latitude !== 'number' || typeof longitude !== 'number') {
++      return;
++    }
++
++    if (state.user.lastSignInAt === null) {
++      return;
++    }
++
++    const geoLocation = await this.dependencies.getUserGeoLocation(state.user);
++    const lastLatitude = geoLocation?.latitude;
++    const lastLongitude = geoLocation?.longitude;
++
++    if (typeof lastLatitude !== 'number' || typeof lastLongitude !== 'number') {
++      return;
++    }
++
++    const distanceKm = haversineDistance(latitude, longitude, lastLatitude, lastLongitude);
++    const durationHours = (state.now.getTime() - state.user.lastSignInAt) / msPerHour;
++
++    if (durationHours <= 0) {
++      return;
++    }
++
++    const speedKmh = distanceKm / durationHours;
++
++    if (speedKmh <= adaptiveMfaGeoVelocityThresholdKmh) {
++      return;
++    }
++
++    const recentCountries = await this.dependencies.getRecentCountries(state.user);
++    const previousCountry = recentCountries[0];
++
++    return {
++      rule: AdaptiveMfaRule.GeoVelocity,
++      details: {
++        previous: {
++          country: previousCountry,
++          at: new Date(state.user.lastSignInAt).toISOString(),
++        },
++        current: {
++          country,
++          city,
++          at: state.now.toISOString(),
++        },
++        distanceKm: roundTo(distanceKm),
++        durationHours: roundTo(durationHours),
++        speedKmh: roundTo(speedKmh),
++        thresholdKmh: adaptiveMfaGeoVelocityThresholdKmh,
++      },
++    };
++  }
++}
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/long-inactivity.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/long-inactivity.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cc8be6be95debfc996348dbc65c642ebaa9836b
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/long-inactivity.ts
+@@ -0,0 +1,33 @@
++import type { Optional } from '@silverhand/essentials';
++
++import { adaptiveMfaLongInactivityThresholdDays, msPerDay } from '../constants.js';
++import type { AdaptiveMfaEvaluationState, TriggeredRuleByRule } from '../types.js';
++import { AdaptiveMfaRule } from '../types.js';
++import { roundTo } from '../utils.js';
++
++import { AdaptiveMfaRuleValidator } from './base-rule.js';
++
++export class LongInactivityRule extends AdaptiveMfaRuleValidator<AdaptiveMfaRule.LongInactivity> {
++  async validate(
++    state: AdaptiveMfaEvaluationState
++  ): Promise<Optional<TriggeredRuleByRule<AdaptiveMfaRule.LongInactivity>>> {
++    if (state.user.lastSignInAt === null) {
++      return;
++    }
++
++    const inactivityDays = (state.now.getTime() - state.user.lastSignInAt) / msPerDay;
++
++    if (inactivityDays <= adaptiveMfaLongInactivityThresholdDays) {
++      return;
++    }
++
++    return {
++      rule: AdaptiveMfaRule.LongInactivity,
++      details: {
++        lastSignInAt: new Date(state.user.lastSignInAt).toISOString(),
++        inactivityDays: roundTo(inactivityDays),
++        thresholdDays: adaptiveMfaLongInactivityThresholdDays,
++      },
++    };
++  }
++}
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/new-country.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/new-country.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b33ef329bfa804857cd4c09265f08277cc3b1d6d
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/new-country.ts
+@@ -0,0 +1,41 @@
++import { conditional, type Optional } from '@silverhand/essentials';
++
++import { adaptiveMfaNewCountryWindowDays } from '../constants.js';
++import type { AdaptiveMfaEvaluationState, TriggeredRuleByRule } from '../types.js';
++import { AdaptiveMfaRule } from '../types.js';
++
++import { AdaptiveMfaRuleValidator } from './base-rule.js';
++
++export class NewCountryRule extends AdaptiveMfaRuleValidator<AdaptiveMfaRule.NewCountry> {
++  async validate(
++    state: AdaptiveMfaEvaluationState
++  ): Promise<Optional<TriggeredRuleByRule<AdaptiveMfaRule.NewCountry>>> {
++    const currentCountry = state.context?.location?.country;
++    if (!currentCountry) {
++      return;
++    }
++
++    if (state.user.lastSignInAt === null) {
++      return;
++    }
++
++    const recentCountries = await this.dependencies.getRecentCountries(state.user);
++    const normalizedCurrent = currentCountry.toUpperCase();
++    const hasRecentVisit = recentCountries.some(
++      ({ country }) => country.toUpperCase() === normalizedCurrent
++    );
++
++    if (hasRecentVisit) {
++      return;
++    }
++
++    return {
++      rule: AdaptiveMfaRule.NewCountry,
++      details: {
++        currentCountry,
++        windowDays: adaptiveMfaNewCountryWindowDays,
++        recentCountries: conditional(recentCountries.length > 0 && recentCountries),
++      },
++    };
++  }
++}
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/untrusted-ip.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/untrusted-ip.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bf0f2d14ee095c6f42292d8f176fa011041dbb7
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/rules/untrusted-ip.ts
+@@ -0,0 +1,53 @@
++import type { Optional } from '@silverhand/essentials';
++
++import { adaptiveMfaMinBotScore } from '../constants.js';
++import type { AdaptiveMfaEvaluationState, IpRiskSignals, TriggeredRuleByRule } from '../types.js';
++import { AdaptiveMfaRule } from '../types.js';
++
++import { AdaptiveMfaRuleValidator } from './base-rule.js';
++
++const cleanIpRiskSignals = (signals: IpRiskSignals): IpRiskSignals => ({
++  ...(signals.botScore !== undefined && { botScore: signals.botScore }),
++  ...(signals.botVerified !== undefined && { botVerified: signals.botVerified }),
++});
++
++export class UntrustedIpRule extends AdaptiveMfaRuleValidator<AdaptiveMfaRule.UntrustedIp> {
++  async validate(
++    state: AdaptiveMfaEvaluationState
++  ): Promise<Optional<TriggeredRuleByRule<AdaptiveMfaRule.UntrustedIp>>> {
++    const signals = state.context?.ipRiskSignals;
++    if (!signals) {
++      return;
++    }
++
++    const hasRiskSignal = typeof signals.botScore === 'number' || signals.botVerified !== undefined;
++
++    if (!hasRiskSignal) {
++      return;
++    }
++
++    const matchedSignals: string[] = [];
++
++    if (typeof signals.botScore === 'number' && signals.botScore < adaptiveMfaMinBotScore) {
++      // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++      matchedSignals.push(`botScore<${adaptiveMfaMinBotScore}`);
++    }
++
++    if (signals.botVerified === true) {
++      // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++      matchedSignals.push('botVerified');
++    }
++
++    if (matchedSignals.length === 0) {
++      return;
++    }
++
++    return {
++      rule: AdaptiveMfaRule.UntrustedIp,
++      details: {
++        signals: cleanIpRiskSignals(signals),
++        matchedSignals,
++      },
++    };
++  }
++}
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/types.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/types.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a2e178d3b5edcf8eea9e36f24025b7d5f05ab3f
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/types.ts
+@@ -0,0 +1,107 @@
++import type { IncomingHttpHeaders } from 'node:http';
++
++import type { User, UserSignInCountry } from '@logto/schemas';
++
++import type Queries from '#src/tenants/Queries.js';
++
++import type { SignInExperienceValidator } from '../sign-in-experience-validator.js';
++
++export type IpRiskSignals = {
++  botScore?: number;
++  botVerified?: boolean;
++};
++
++type CurrentLocation = {
++  country?: string;
++  city?: string;
++  latitude?: number;
++  longitude?: number;
++};
++
++export type AdaptiveMfaContext = {
++  location?: CurrentLocation;
++  ipRiskSignals?: IpRiskSignals;
++};
++
++export enum AdaptiveMfaRule {
++  NewCountry = 'new_country',
++  GeoVelocity = 'geo_velocity',
++  LongInactivity = 'long_inactivity',
++  UntrustedIp = 'untrusted_ip',
++}
++
++export type TriggeredRule =
++  | {
++      rule: AdaptiveMfaRule.NewCountry;
++      details: {
++        currentCountry: string;
++        windowDays: number;
++        recentCountries?: Array<Pick<UserSignInCountry, 'country' | 'lastSignInAt'>>;
++      };
++    }
++  | {
++      rule: AdaptiveMfaRule.GeoVelocity;
++      details: {
++        previous: {
++          country?: Pick<UserSignInCountry, 'country' | 'lastSignInAt'>;
++          city?: string;
++          at?: string;
++        };
++        current: {
++          country?: string;
++          city?: string;
++          at?: string;
++        };
++        distanceKm: number;
++        durationHours: number;
++        speedKmh: number;
++        thresholdKmh: number;
++      };
++    }
++  | {
++      rule: AdaptiveMfaRule.LongInactivity;
++      details: {
++        lastSignInAt?: string;
++        inactivityDays: number;
++        thresholdDays: number;
++      };
++    }
++  | {
++      rule: AdaptiveMfaRule.UntrustedIp;
++      details: {
++        signals: IpRiskSignals;
++        matchedSignals: string[];
++      };
++    };
++
++export type TriggeredRuleByRule<R extends AdaptiveMfaRule> = Extract<TriggeredRule, { rule: R }>;
++
++export type AdaptiveMfaResult = {
++  requiresMfa: boolean;
++  triggeredRules: TriggeredRule[];
++};
++
++export type AdaptiveMfaValidatorContext = {
++  request: {
++    headers: IncomingHttpHeaders;
++  };
++};
++
++export type AdaptiveMfaValidatorOptions = {
++  queries: Pick<Queries, 'userGeoLocations' | 'userSignInCountries'>;
++  signInExperienceValidator: SignInExperienceValidator;
++  ctx?: AdaptiveMfaValidatorContext;
++};
++
++export type AdaptiveMfaEvaluationOptions = {
++  currentContext?: AdaptiveMfaContext;
++  now?: Date;
++};
++
++export type AdaptiveMfaEvaluationState = {
++  user: User;
++  now: Date;
++  context?: AdaptiveMfaContext;
++};
++
++export type RecentCountry = Pick<UserSignInCountry, 'country' | 'lastSignInAt'>;
+diff --git a/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/utils.ts b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/utils.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a580021e93e6ba5e8ecd2dee0517fad143ba5416
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/adaptive-mfa-validator/utils.ts
+@@ -0,0 +1,25 @@
++import haversine from 'haversine-distance';
++
++export const roundTo = (value: number, fractionDigits = 2) => Number(value.toFixed(fractionDigits));
++
++/**
++ * @param latitudeA Latitude of point A.
++ * @param longitudeA Longitude of point A.
++ * @param latitudeB Latitude of point B.
++ * @param longitudeB Longitude of point B.
++ * @returns distance in kilometers between point A and point B.
++ */
++export const haversineDistance = (
++  latitudeA: number,
++  longitudeA: number,
++  latitudeB: number,
++  longitudeB: number
++) => {
++  // Return distance in meters.
++  const distanceInMeters = haversine(
++    { lat: latitudeA, lon: longitudeA },
++    { lat: latitudeB, lon: longitudeB }
++  );
++
++  return distanceInMeters / 1000;
++};
+diff --git a/packages/core/src/routes/experience/classes/libraries/mfa-validator.ts b/packages/core/src/routes/experience/classes/libraries/mfa-validator.ts
+index 036be752fff6381d779da81d6780a3f120fdc3db..cc35d5f593673ae15c61419c15eeff6b09308540 100644
+--- a/packages/core/src/routes/experience/classes/libraries/mfa-validator.ts
++++ b/packages/core/src/routes/experience/classes/libraries/mfa-validator.ts
+@@ -54,10 +54,15 @@ const isMfaVerificationRecord = (
+   return mfaVerificationTypes.includes(verification.type);
+ };
+ 
++type MfaValidatorOptions = {
++  forceMfaVerification?: boolean;
++};
++
+ export class MfaValidator {
+   constructor(
+     private readonly mfaSettings: Mfa,
+-    private readonly user: User
++    private readonly user: User,
++    private readonly options: MfaValidatorOptions = {}
+   ) {}
+ 
+   /**
+@@ -101,7 +106,11 @@ export class MfaValidator {
+     const mfaData = userMfaDataGuard.safeParse(this.user.logtoConfig[userMfaDataKey]);
+     const skipMfaOnSignIn = mfaData.success ? mfaData.data.skipMfaOnSignIn : undefined;
+ 
+-    if (skipMfaOnSignIn && this.mfaSettings.policy !== MfaPolicy.Mandatory) {
++    if (
++      !this.options.forceMfaVerification &&
++      skipMfaOnSignIn &&
++      this.mfaSettings.policy !== MfaPolicy.Mandatory
++    ) {
+       return false;
+     }
+ 
+diff --git a/packages/core/src/utils/injected-header-mapping.ts b/packages/core/src/utils/injected-header-mapping.ts
+index 5e42f492cdedafa6cf2e7eb7216e1691f3ed6b17..1327764eeae4fc238245a41405d5d3dd8adc5b79 100644
+--- a/packages/core/src/utils/injected-header-mapping.ts
++++ b/packages/core/src/utils/injected-header-mapping.ts
+@@ -13,9 +13,6 @@ const defaultInjectedHeaderMapping: InjectedHeaderMapping = Object.freeze({
+   city: 'x-logto-cf-city',
+   latitude: 'x-logto-cf-latitude',
+   longitude: 'x-logto-cf-longitude',
+-  isProxy: 'x-logto-cf-is-proxy',
+-  isVpn: 'x-logto-cf-is-vpn',
+-  ipUsageType: 'x-logto-cf-ip-usage-type',
+   botScore: 'x-logto-cf-bot-score',
+   botVerified: 'x-logto-cf-bot-verified',
+ });
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 8277a906831f09cc340f28ad094e4bde5e830c1d..a173f263af2701d30fd8b0e9f4b707a5d719f9f8 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -3813,6 +3813,9 @@ importers:
+       hash-wasm:
+         specifier: ^4.11.0
+         version: 4.11.0
++      haversine-distance:
++        specifier: 1.2.4
++        version: 1.2.4
+       helmet:
+         specifier: ^7.1.0
+         version: 7.1.0
+@@ -10828,6 +10831,9 @@ packages:
+   hastscript@9.0.1:
+     resolution: {integrity: sha512-g7df9rMFX/SPi34tyGCyUBREQoKkapwdY/T04Qn9TDWfHhAYt4/I0gMVirzK5wEzeUqIjEB+LXC/ypb7Aqno5w==}
+ 
++  haversine-distance@1.2.4:
++    resolution: {integrity: sha512-8MHQBQXR7GXZJIvitCf/ux+gwLtWOxmXNNz5dReG+jJbuvaEoj6QIXlaIO3cPr433BFWM4jececJaLYpwxnZhg==}
++
+   helmet@7.1.0:
+     resolution: {integrity: sha512-g+HZqgfbpXdCkme/Cd/mZkV0aV3BZZZSugecH03kl38m/Kmdx8jKjBikpDj2cr+Iynv4KpYEviojNdTJActJAg==}
+     engines: {node: '>=16.0.0'}
+@@ -18458,10 +18464,10 @@ snapshots:
+       eslint-config-prettier: 9.1.0(eslint@8.57.0)
+       eslint-config-xo: 0.44.0(eslint@8.57.0)
+       eslint-config-xo-typescript: 4.0.0(@typescript-eslint/eslint-plugin@7.7.0(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0)(typescript@5.5.3))(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0)(typescript@5.5.3)
+-      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0)
++      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1)(eslint@8.57.0)
+       eslint-plugin-consistent-default-export-name: 0.0.15
+       eslint-plugin-eslint-comments: 3.2.0(eslint@8.57.0)
+-      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
++      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
+       eslint-plugin-n: 17.2.1(eslint@8.57.0)
+       eslint-plugin-no-use-extend-native: 0.5.0
+       eslint-plugin-prettier: 5.1.3(eslint-config-prettier@9.1.0(eslint@8.57.0))(eslint@8.57.0)(prettier@3.5.3)
+@@ -21874,13 +21880,13 @@ snapshots:
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0):
++  eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1)(eslint@8.57.0):
+     dependencies:
+       debug: 4.4.1(supports-color@5.5.0)
+       enhanced-resolve: 5.16.0
+       eslint: 8.57.0
+-      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
+-      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
++      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
++      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
+       fast-glob: 3.3.2
+       get-tsconfig: 4.7.3
+       is-core-module: 2.13.1
+@@ -21891,14 +21897,14 @@ snapshots:
+       - eslint-import-resolver-webpack
+       - supports-color
+ 
+-  eslint-module-utils@2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0):
++  eslint-module-utils@2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0):
+     dependencies:
+       debug: 3.2.7
+     optionalDependencies:
+       '@typescript-eslint/parser': 7.7.0(eslint@8.57.0)(typescript@5.5.3)
+       eslint: 8.57.0
+       eslint-import-resolver-node: 0.3.9
+-      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0)
++      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1)(eslint@8.57.0)
+     transitivePeerDependencies:
+       - supports-color
+ 
+@@ -21920,7 +21926,7 @@ snapshots:
+       eslint: 8.57.0
+       ignore: 5.3.1
+ 
+-  eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0):
++  eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0):
+     dependencies:
+       array-includes: 3.1.8
+       array.prototype.findlastindex: 1.2.5
+@@ -21930,7 +21936,7 @@ snapshots:
+       doctrine: 2.1.0
+       eslint: 8.57.0
+       eslint-import-resolver-node: 0.3.9
+-      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
++      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
+       hasown: 2.0.2
+       is-core-module: 2.13.1
+       is-glob: 4.0.3
+@@ -22894,6 +22900,8 @@ snapshots:
+       property-information: 7.0.0
+       space-separated-tokens: 2.0.1
+ 
++  haversine-distance@1.2.4: {}
++
+   helmet@7.1.0: {}
+ 
+   highlight.js@10.7.3: {}

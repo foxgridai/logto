@@ -1,0 +1,316 @@
+diff --git a/.changeset/tidy-saml-requests.md b/.changeset/tidy-saml-requests.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..10d5606670ce0dc3c5dee60b0ff4905acfce00a8
+--- /dev/null
++++ b/.changeset/tidy-saml-requests.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": patch
++---
++
++reject SAML authentication requests whose XML is not well-formed
++
++`GET` and `POST /api/saml/:id/authn` now reject a SAML request whose XML is not well-formed, such as one with an unescaped `&` or a mismatched end tag, with a 400 `application.saml.invalid_saml_request` error. The audit log entry of such a request records the format error under `samlRequestError` (`category: "xml_format"`, the error code, line, column and message). A request that cannot be decoded or parsed also gets this 400 error instead of a 500 when the application does not require signed authentication requests.
+diff --git a/packages/core/src/routes/saml-application/anonymous.ts b/packages/core/src/routes/saml-application/anonymous.ts
+index a5d35abd22852a7e0bda08c157bf276aceb17e46..61420fa632072adf0a38eada5c2bf4bb663d456a 100644
+--- a/packages/core/src/routes/saml-application/anonymous.ts
++++ b/packages/core/src/routes/saml-application/anonymous.ts
+@@ -273,14 +273,18 @@ export default function samlApplicationAnonymousRoutes<T extends AnonymousRouter
+       const { SAMLRequest, SigAlg } = rest;
+ 
+       // Parse login request
+-      const loginRequestResult = await samlApplication.parseLoginRequest('redirect', {
+-        query: removeUndefinedKeys({
+-          SAMLRequest,
+-          Signature,
+-          SigAlg,
+-        }),
+-        octetString,
+-      });
++      const loginRequestResult = await samlApplication.parseLoginRequest(
++        'redirect',
++        {
++          query: removeUndefinedKeys({
++            SAMLRequest,
++            Signature,
++            SigAlg,
++          }),
++          octetString,
++        },
++        log
++      );
+ 
+       log.append({ loginRequestResult });
+       const extractResult = authRequestInfoGuard.safeParse(loginRequestResult.extract);
+@@ -373,11 +377,15 @@ export default function samlApplicationAnonymousRoutes<T extends AnonymousRouter
+       const samlApplication = new SamlApplication(details, id, envSet);
+ 
+       // Parse login request
+-      const loginRequestResult = await samlApplication.parseLoginRequest('post', {
+-        body: {
+-          SAMLRequest,
++      const loginRequestResult = await samlApplication.parseLoginRequest(
++        'post',
++        {
++          body: {
++            SAMLRequest,
++          },
+         },
+-      });
++        log
++      );
+ 
+       log.append({ loginRequestResult });
+       const extractResult = authRequestInfoGuard.safeParse(loginRequestResult.extract);
+diff --git a/packages/core/src/saml-application/SamlApplication/index.ts b/packages/core/src/saml-application/SamlApplication/index.ts
+index 7d3ff68c55ccec3d40b839a8c9f68f9e5418ed7c..0cdd03f45cdbb70048d2bc1cbaf13bd1c59642a8 100644
+--- a/packages/core/src/saml-application/SamlApplication/index.ts
++++ b/packages/core/src/saml-application/SamlApplication/index.ts
+@@ -13,7 +13,7 @@ import {
+ import { generateStandardId } from '@logto/shared';
+ import { cond, conditional, tryThat, type Nullable, type Optional } from '@silverhand/essentials';
+ import camelcaseKeys, { type CamelCaseKeys } from 'camelcase-keys';
+-import { XMLValidator } from 'fast-xml-parser';
++import { XMLValidator, type ValidationError } from 'fast-xml-parser';
+ import { jwtVerify } from 'jose';
+ import saml from 'samlify';
+ import { ZodError, z } from 'zod';
+@@ -24,6 +24,7 @@ import {
+   buildSingleSignOnUrl,
+   buildSamlIdentityProviderEntityId,
+ } from '#src/libraries/saml-application/utils.js';
++import { type LogEntry } from '#src/middleware/koa-audit-log.js';
+ import { type SamlApplicationDetails } from '#src/queries/saml-application/index.js';
+ import {
+   fetchOidcConfigRaw,
+@@ -148,6 +149,7 @@ export class SamlApplication {
+ 
+   private _idp?: saml.IdentityProviderInstance;
+   private _sp?: saml.ServiceProviderInstance;
++  private xmlFormatError?: ValidationError['err'];
+ 
+   constructor(
+     details: SamlApplicationDetails,
+@@ -185,17 +187,30 @@ export class SamlApplication {
+ 
+   public async parseLoginRequest(
+     binding: 'post' | 'redirect',
+-    loginRequest: Parameters<typeof saml.IdentityProviderInstance.prototype.parseLoginRequest>[2]
++    loginRequest: Parameters<typeof saml.IdentityProviderInstance.prototype.parseLoginRequest>[2],
++    log: LogEntry
+   ) {
+-    if (!this.config.authnRequestConfig?.requireSignedAuthnRequests) {
+-      return this.idp.parseLoginRequest(this.sp, binding, loginRequest);
+-    }
++    const result = await tryThat(this.idp.parseLoginRequest(this.sp, binding, loginRequest), () => {
++      if (this.xmlFormatError) {
++        const { code, line, col, msg } = this.xmlFormatError;
++        log.append({
++          samlRequestError: {
++            category: 'xml_format',
++            code,
++            line,
++            column: col,
++            // A lone surrogate, from the parser or from the cut, would make the audit log insert fail.
++            message: msg
++              .replaceAll(/\p{Cc}/gu, '')
++              .slice(0, 256)
++              .toWellFormed(),
++          },
++        });
++      }
+ 
+-    const result = await tryThat(
+-      this.idp.parseLoginRequest(this.sp, binding, loginRequest),
+-      new RequestError('application.saml.invalid_saml_request')
+-    );
+-    if (binding === 'post') {
++      throw new RequestError('application.saml.invalid_saml_request');
++    });
++    if (this.config.authnRequestConfig?.requireSignedAuthnRequests && binding === 'post') {
+       assertSamlAuthnRequestSignatureScope(result.samlContent);
+     }
+     return result;
+@@ -577,15 +592,16 @@ export class SamlApplication {
+   // Used to check whether xml content is valid in format.
+   private setSchemaValidator() {
+     saml.setSchemaValidator({
++      // Samlify ignores the resolved value and fails the request only when this throws.
+       validate: async (xmlContent: string) => {
+-        try {
+-          XMLValidator.validate(xmlContent, {
+-            allowBooleanAttributes: true,
+-          });
+-
+-          return true;
+-        } catch {
+-          return false;
++        const result = XMLValidator.validate(xmlContent, {
++          allowBooleanAttributes: true,
++        });
++
++        if (result !== true) {
++          // Samlify's redirect flow rejects with a generic `ERR_INVALID_XML`, so record the details for `parseLoginRequest` to log.
++          this.xmlFormatError = result.err;
++          throw new Error(result.err.msg);
+         }
+       },
+     });
+diff --git a/packages/core/src/saml-application/SamlApplication/signature.test.ts b/packages/core/src/saml-application/SamlApplication/signature.test.ts
+index a377b2baa21f633b51fa200d5bb7c3a6197c093d..ce40a22f29509278f9c1f8f0d648d491b247081b 100644
+--- a/packages/core/src/saml-application/SamlApplication/signature.test.ts
++++ b/packages/core/src/saml-application/SamlApplication/signature.test.ts
+@@ -7,6 +7,7 @@ import {
+   generateKeyPairAndCertificate,
+   validateSamlAuthnRequestConfig,
+ } from '#src/libraries/saml-application/utils.js';
++import { LogEntry } from '#src/middleware/koa-audit-log.js';
+ 
+ import {
+   createMockSamlApplicationDetails,
+@@ -15,6 +16,7 @@ import {
+ import { SamlApplication } from './index.js';
+ import { getSamlRedirectSignatureInput, assertSamlAuthnRequestSignatureScope } from './utils.js';
+ 
++const createLog = () => new LogEntry('SamlApplication.AuthnRequest');
+ const keys = await generateKeyPairAndCertificate(1);
+ const wrongKeys = await generateKeyPairAndCertificate(1);
+ const createApplication = (required = true, certificate = keys.certificate) => {
+@@ -82,7 +84,7 @@ describe('SAML request signatures', () => {
+   describe.each(['post', 'redirect'] as const)('%s binding', (binding) => {
+     it('accepts a request signed by the configured SP', async () => {
+       await expect(
+-        createApplication().parseLoginRequest(binding, createRequest(binding))
++        createApplication().parseLoginRequest(binding, createRequest(binding), createLog())
+       ).resolves.toBeDefined();
+     });
+ 
+@@ -90,15 +92,19 @@ describe('SAML request signatures', () => {
+       await expect(
+         createApplication(true, wrongKeys.certificate).parseLoginRequest(
+           binding,
+-          createRequest(binding)
++          createRequest(binding),
++          createLog()
+         )
+       ).rejects.toThrow();
+     });
+ 
+-    it('rejects a tampered request', async () => {
++    it('rejects a tampered request without logging a format error', async () => {
++      const log = createLog();
++
+       await expect(
+-        createApplication().parseLoginRequest(binding, createRequest(binding, true))
++        createApplication().parseLoginRequest(binding, createRequest(binding, true), log)
+       ).rejects.toThrow();
++      expect(log.payload).not.toHaveProperty('samlRequestError');
+     });
+ 
+     it.each([true, false])('handles unsigned requests with requirement %s', async (required) => {
+@@ -106,7 +112,7 @@ describe('SAML request signatures', () => {
+         binding === 'post'
+           ? { body: { SAMLRequest: Buffer.from(unsignedXml).toString('base64') } }
+           : { query: { SAMLRequest: deflateRawSync(unsignedXml).toString('base64') } };
+-      const result = createApplication(required).parseLoginRequest(binding, request);
++      const result = createApplication(required).parseLoginRequest(binding, request, createLog());
+       if (required) {
+         await expect(result).rejects.toThrow();
+         return;
+diff --git a/packages/core/src/saml-application/SamlApplication/xml-format.test.ts b/packages/core/src/saml-application/SamlApplication/xml-format.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..99766d31db4cd3ac42e68e6401e40bd73b89c555
+--- /dev/null
++++ b/packages/core/src/saml-application/SamlApplication/xml-format.test.ts
+@@ -0,0 +1,91 @@
++import { deflateRawSync } from 'node:zlib';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { LogEntry } from '#src/middleware/koa-audit-log.js';
++
++import {
++  createMockSamlApplicationDetails,
++  createMockSamlEnvSet,
++} from './__mocks__/saml-application.js';
++import { SamlApplication } from './index.js';
++
++const createRequestXml = (extensions = '') =>
++  `<?xml version="1.0" encoding="UTF-8"?><samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="request-id" Version="2.0" IssueInstant="2026-11-02T00:00:00Z"><saml:Issuer>sp-entity-id</saml:Issuer>${extensions}</samlp:AuthnRequest>`;
++
++describe.each(['post', 'redirect'] as const)('SAML request XML format (%s binding)', (binding) => {
++  const parse = async (xml: string, log: LogEntry) =>
++    new SamlApplication(
++      createMockSamlApplicationDetails(),
++      'saml-app-id',
++      createMockSamlEnvSet()
++    ).parseLoginRequest(
++      binding,
++      binding === 'post'
++        ? { body: { SAMLRequest: Buffer.from(xml).toString('base64') } }
++        : { query: { SAMLRequest: deflateRawSync(xml).toString('base64') } },
++      log
++    );
++
++  it.each([
++    ['without extensions', ''],
++    [
++      'with escaped text',
++      '<samlp:Extensions><x:Note xmlns:x="urn:x">a &amp; b</x:Note></samlp:Extensions>',
++    ],
++  ])('accepts well-formed XML %s', async (_, extensions) => {
++    const log = new LogEntry('SamlApplication.AuthnRequest');
++
++    await expect(parse(createRequestXml(extensions), log)).resolves.toBeDefined();
++    expect(log.payload).not.toHaveProperty('samlRequestError');
++  });
++
++  it.each([
++    {
++      name: 'an unescaped ampersand',
++      extensions: '<samlp:Extensions><x:Note xmlns:x="urn:x">a & b</x:Note></samlp:Extensions>',
++      error: { code: 'InvalidChar', column: 310, message: "char '&' is not expected." },
++    },
++    {
++      name: 'a mismatched end tag',
++      extensions: '<samlp:Extensions><x:Note xmlns:x="urn:x">a</x:Other></samlp:Extensions>',
++      error: {
++        code: 'InvalidTag',
++        column: 309,
++        message:
++          "Expected closing tag 'x:Note' (opened in line 1, col 284) instead of closing tag 'x:Other'.",
++      },
++    },
++  ])('rejects XML with $name and logs the format error', async ({ extensions, error }) => {
++    const log = new LogEntry('SamlApplication.AuthnRequest');
++
++    await expect(parse(createRequestXml(extensions), log)).rejects.toMatchError(
++      new RequestError('application.saml.invalid_saml_request')
++    );
++    expect(log.payload.samlRequestError).toEqual({ category: 'xml_format', line: 1, ...error });
++  });
++
++  const prefix = 'a'.repeat(250);
++
++  it.each([
++    {
++      name: 'a control character',
++      xml: createRequestXml('<samlp:Extensions><x\u0001y/></samlp:Extensions>'),
++      message: "Tag 'xy' is an invalid name.",
++    },
++    {
++      name: 'a character split by the length cap',
++      xml: createRequestXml(`<samlp:Extensions><${prefix}😀b/></samlp:Extensions>`),
++      message: `Tag '${prefix}�`,
++    },
++    {
++      name: 'a lone surrogate in the parser message',
++      xml: createRequestXml().replace('?>', '?>😀'),
++      message: "char '�' is not expected.",
++    },
++  ])('sanitizes the logged message with $name', async ({ xml, message }) => {
++    const log = new LogEntry('SamlApplication.AuthnRequest');
++
++    await expect(parse(xml, log)).rejects.toThrow();
++    expect(log.payload.samlRequestError).toMatchObject({ message });
++  });
++});

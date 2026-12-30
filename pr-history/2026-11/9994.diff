@@ -1,0 +1,517 @@
+diff --git a/.changeset/preserve-linked-social-identities.md b/.changeset/preserve-linked-social-identities.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..c98e76518761a00c4d0e9977fe732d06da229687
+--- /dev/null
++++ b/.changeset/preserve-linked-social-identities.md
+@@ -0,0 +1,5 @@
++---
++'@logto/core': patch
++---
++
++preserve explicitly linked social accounts and their stored tokens during verified-email sign-in with another account from the same provider
+diff --git a/packages/core/src/queries/secret.ts b/packages/core/src/queries/secret.ts
+index 3f8a730b456849013019222e1030c954b864e471..fe86268bb835c85cbee5565f535215099d48340f 100644
+--- a/packages/core/src/queries/secret.ts
++++ b/packages/core/src/queries/secret.ts
+@@ -11,13 +11,17 @@ import {
+   SecretSocialConnectorRelations,
+   SecretType,
+   type SocialTokenSetSecret,
++  Users,
+ } from '@logto/schemas';
+ import { sql, type CommonQueryMethods } from '@silverhand/slonik';
+ 
++import RequestError from '#src/errors/RequestError/index.js';
++
+ import { buildInsertIntoWithPool } from '../database/insert-into.js';
+ import SchemaQueries from '../utils/SchemaQueries.js';
+ import { convertToIdentifiers } from '../utils/sql.js';
+ 
++const users = convertToIdentifiers(Users, true);
+ const secrets = convertToIdentifiers(Secrets, true);
+ const secretSocialConnectorRelations = convertToIdentifiers(SecretSocialConnectorRelations, true);
+ const secretEnterpriseSsoConnectorRelations = convertToIdentifiers(
+@@ -42,8 +46,19 @@ class SecretQueries extends SchemaQueries<SecretKeys, CreateSecret, Secret> {
+     socialConnectorRelationPayload: SecretSocialConnectorRelationPayload
+   ) {
+     return this.pool.transaction(async (transaction) => {
+-      // Delete any existing secret for the same social target and identity
+-      // This is to ensure only one secret exists for a given social target and identity
++      // A delayed login must not replace tokens after another account was linked or unlinked.
++      const linked = await transaction.maybeOne(sql`
++        select ${users.fields.id} from ${users.table}
++        where ${users.fields.id}=${secret.userId}
++          and ${users.fields.identities}::jsonb -> ${socialConnectorRelationPayload.target}
++            ->> 'userId' = ${socialConnectorRelationPayload.identityId}
++        for update
++      `);
++      if (!linked) {
++        throw new RequestError({ code: 'user.identity_not_exists_in_current_user', status: 422 });
++      }
++
++      // Replace tokens only while the matching identity remains locked.
+       await transaction.query(sql`
+         delete from ${secrets.table}
+         using ${secretSocialConnectorRelations.table}
+diff --git a/packages/core/src/queries/user.ts b/packages/core/src/queries/user.ts
+index 0fc05e367a821cdca5f3f4203dede28f743bb122..69e71bf636070bdeab5edf4e2cde280d2486c436 100644
+--- a/packages/core/src/queries/user.ts
++++ b/packages/core/src/queries/user.ts
+@@ -454,6 +454,22 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     });
+   };
+ 
++  const updateUserFromSignIn = async (id: string, set: Partial<OmitAutoSetFields<CreateUser>>) =>
++    pool.transaction(async (connection) => {
++      // Serialize with Link and Unlink, and evaluate the identity against the current row.
++      const current = await connection.one<Pick<User, 'identities'>>(sql`
++        select ${fields.identities} from ${table} where ${fields.id}=${id} for update
++      `);
++      const { identities = {}, ...profile } = set;
++      const accepted = Object.fromEntries(
++        Object.entries(identities).filter(([target, identity]) => {
++          const linked = current.identities[target];
++          return !linked || linked.userId === identity.userId;
++        })
++      );
++      return createUserQueries(connection).updateUserById(id, { ...profile, identities: accepted });
++    });
++
+   const updateUserTotpMfaVerificationLastUsed = async (
+     id: string,
+     mfaVerificationId: string,
+@@ -572,6 +588,7 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     findUsers,
+     findUsersByIds,
+     updateUserById,
++    updateUserFromSignIn,
+     updateUserTotpMfaVerificationLastUsed,
+     insertUser,
+     deleteUserById,
+diff --git a/packages/core/src/routes/account/identities.ts b/packages/core/src/routes/account/identities.ts
+index 14dc33a2e724ded288b10f53fc11fd35adc2f228..99d2846ebcb30f0477aa8b2e1c530e13c143b2f5 100644
+--- a/packages/core/src/routes/account/identities.ts
++++ b/packages/core/src/routes/account/identities.ts
+@@ -74,7 +74,6 @@ export default function identitiesRoutes<T extends UserRouter>(
+ 
+     const updatedUser = await updateUserById(user.id, {
+       identities: {
+-        ...currentUser.identities,
+         [target]: {
+           userId: userInfo.id,
+           details: userInfo,
+diff --git a/packages/core/src/routes/admin-user/social.test.ts b/packages/core/src/routes/admin-user/social.test.ts
+index 07527fa417c2c3988fed226874e4a1f68525ca2f..45dd088b93f70ab8f91e5c2e02b2919ad8eb88c3 100644
+--- a/packages/core/src/routes/admin-user/social.test.ts
++++ b/packages/core/src/routes/admin-user/social.test.ts
+@@ -140,7 +140,6 @@ describe('Admin user social identities APIs', () => {
+       ).resolves.toHaveProperty('status', 201);
+       expect(updateUserById).toHaveBeenCalledWith('foo', {
+         identities: {
+-          connectorTarget1: { userId: 'socialIdForTarget1' },
+           [newTarget]: newIdentity,
+         },
+       });
+@@ -227,7 +226,6 @@ describe('Admin user social identities APIs', () => {
+       ).resolves.toHaveProperty('status', 200);
+       expect(updateUserById).toHaveBeenCalledWith('foo', {
+         identities: {
+-          connectorTarget1: { userId: 'socialIdForTarget1' },
+           connector_0: { userId: 'socialId', details: mockedSocialUserInfo },
+         },
+       });
+diff --git a/packages/core/src/routes/admin-user/social.ts b/packages/core/src/routes/admin-user/social.ts
+index 0b3d85c5e3769515debf6c3f96edb3481c3df488..9654e1c9261f6771094b1fb36d94ca927272ce9f 100644
+--- a/packages/core/src/routes/admin-user/social.ts
++++ b/packages/core/src/routes/admin-user/social.ts
+@@ -60,7 +60,6 @@ export default function adminUserSocialRoutes<T extends ManagementApiRouter>(
+ 
+       const updatedUser = await updateUserById(userId, {
+         identities: {
+-          ...user.identities,
+           [target]: identity,
+         },
+       });
+@@ -88,7 +87,7 @@ export default function adminUserSocialRoutes<T extends ManagementApiRouter>(
+         body: { connectorId, connectorData },
+       } = ctx.guard;
+ 
+-      const [connector, user] = await Promise.all([
++      const [connector] = await Promise.all([
+         getLogtoConnectorById(connectorId),
+         findUserById(userId),
+       ]);
+@@ -122,7 +121,6 @@ export default function adminUserSocialRoutes<T extends ManagementApiRouter>(
+ 
+       const updatedUser = await updateUserById(userId, {
+         identities: {
+-          ...user.identities,
+           [target]: {
+             userId: socialUserInfo.id,
+             details: socialUserInfo,
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.adaptive-mfa.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.adaptive-mfa.test.ts
+index 8d6682f94f9b077276ca05c6b0b0b3a27b2722a2..488ac6fdeb2eed46a39fb9f9472fbbde6c28b744 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.adaptive-mfa.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.adaptive-mfa.test.ts
+@@ -50,7 +50,7 @@ const signInExperiences = {
+ 
+ const users = {
+   findUserById: jest.fn(),
+-  updateUserById: jest.fn(),
++  updateUserFromSignIn: jest.fn(),
+   hasUser: jest.fn().mockResolvedValue(false),
+   hasUserWithEmail: jest.fn().mockResolvedValue(false),
+   hasUserWithNormalizedPhone: jest.fn().mockResolvedValue(false),
+@@ -627,7 +627,7 @@ describe('ExperienceInteraction adaptive MFA', () => {
+     };
+ 
+     users.findUserById.mockResolvedValueOnce(user);
+-    users.updateUserById.mockResolvedValueOnce(user);
++    users.updateUserFromSignIn.mockResolvedValueOnce(user);
+ 
+     // @ts-expect-error -- mock test context
+     const ctx: WithHooksAndLogsContext = {
+@@ -668,7 +668,7 @@ describe('ExperienceInteraction adaptive MFA', () => {
+     };
+ 
+     users.findUserById.mockResolvedValueOnce(user);
+-    users.updateUserById.mockResolvedValueOnce(user);
++    users.updateUserFromSignIn.mockResolvedValueOnce(user);
+ 
+     // @ts-expect-error -- mock test context
+     const ctx: WithHooksAndLogsContext = {
+@@ -743,7 +743,7 @@ describe('ExperienceInteraction adaptive MFA', () => {
+       };
+ 
+       users.findUserById.mockResolvedValueOnce(user);
+-      users.updateUserById.mockResolvedValueOnce(user);
++      users.updateUserFromSignIn.mockResolvedValueOnce(user);
+ 
+       // @ts-expect-error -- mock test context
+       const ctx: WithHooksAndLogsContext = {
+@@ -795,7 +795,7 @@ describe('ExperienceInteraction adaptive MFA', () => {
+     };
+ 
+     users.findUserById.mockResolvedValueOnce(user);
+-    users.updateUserById.mockResolvedValueOnce(user);
++    users.updateUserFromSignIn.mockResolvedValueOnce(user);
+ 
+     // @ts-expect-error -- mock test context
+     const ctx: WithHooksAndLogsContext = {
+@@ -847,7 +847,7 @@ describe('ExperienceInteraction adaptive MFA', () => {
+     };
+ 
+     users.findUserById.mockResolvedValueOnce(user);
+-    users.updateUserById.mockResolvedValueOnce(user);
++    users.updateUserFromSignIn.mockResolvedValueOnce(user);
+ 
+     // @ts-expect-error -- mock test context
+     const ctx: WithHooksAndLogsContext = {
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 4124d20944d77342eaf8ed66330a18510a989a23..ffb37ee9d0e43631b5a464be4a6dbbdc604c7884 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -107,6 +107,7 @@ const userQueries = {
+   hasUserWithIdentity: jest.fn().mockResolvedValue(false),
+   findUserById: jest.fn().mockResolvedValue(mockUser),
+   updateUserById: jest.fn().mockResolvedValue(mockUser),
++  updateUserFromSignIn: jest.fn().mockResolvedValue(mockUser),
+ };
+ const userLibraries = {
+   checkIdentifierCollision: jest.fn().mockResolvedValue(null),
+@@ -211,6 +212,7 @@ const createSignInInteraction = ({
+     findUserByUsername: jest.fn().mockResolvedValue(user),
+     findUserByEmail: jest.fn().mockResolvedValue(user),
+     updateUserById: jest.fn().mockResolvedValue(user),
++    updateUserFromSignIn: jest.fn().mockResolvedValue(user),
+   };
+   const runActionHandler = jest.fn(
+     async (_input: { event: unknown; key: LogtoActionKey }): Promise<unknown> => undefined
+@@ -2288,7 +2290,7 @@ describe('ExperienceInteraction class', () => {
+           },
+         })
+       );
+-      expect(signInUserQueries.updateUserById).toHaveBeenCalledTimes(1);
++      expect(signInUserQueries.updateUserFromSignIn).toHaveBeenCalledTimes(1);
+     });
+ 
+     const requestedMfaPursuitCases: Array<{
+@@ -2332,7 +2334,7 @@ describe('ExperienceInteraction class', () => {
+         // factor the tenant lets the user enroll — so the password that reached `1fa` never ends
+         // the pursuit at the weaker listed class.
+         await expect(experienceInteraction.submit()).rejects.toMatchObject(error);
+-        expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++        expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+         expect(provider.interactionResult).not.toHaveBeenCalled();
+       }
+     );
+@@ -2368,7 +2370,7 @@ describe('ExperienceInteraction class', () => {
+         })
+       );
+       // The sign-in side effects run exactly once, on the submission that passes.
+-      expect(signInUserQueries.updateUserById).toHaveBeenCalledTimes(1);
++      expect(signInUserQueries.updateUserFromSignIn).toHaveBeenCalledTimes(1);
+     });
+ 
+     it('asks for a verifiable first factor on a social sign-in under a requested 1fa', async () => {
+@@ -2401,7 +2403,7 @@ describe('ExperienceInteraction class', () => {
+           maskedIdentifiers: { email: '****@logto.io' },
+         },
+       });
+-      expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++      expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+       expect(provider.interactionResult).not.toHaveBeenCalled();
+     });
+ 
+@@ -2504,7 +2506,7 @@ describe('ExperienceInteraction class', () => {
+           expect.anything(),
+           expect.objectContaining({ error: 'unmet_authentication_requirements' })
+         );
+-        expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++        expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+         expect(runAction).not.toHaveBeenCalled();
+         expect(signInContext.appendDataHookContext).not.toHaveBeenCalled();
+       }
+@@ -2572,7 +2574,7 @@ describe('ExperienceInteraction class', () => {
+           await expect(experienceInteraction.toSanitizedJson()).resolves.toMatchObject({
+             authenticationContext: { establishableMethods: [MissingProfile.password] },
+           });
+-          expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++          expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+           expect(provider.interactionResult).not.toHaveBeenCalled();
+ 
+           await experienceInteraction.profile.setPasswordDigestWithValidation(
+@@ -2622,7 +2624,7 @@ describe('ExperienceInteraction class', () => {
+           await experienceInteraction.mfa.addBackupCodeByVerificationId('new-backup-codes');
+         }
+ 
+-        expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++        expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+         expect(runAction).not.toHaveBeenCalled();
+         expect(provider.interactionResult).not.toHaveBeenCalled();
+ 
+@@ -2645,9 +2647,10 @@ describe('ExperienceInteraction class', () => {
+             },
+           })
+         );
+-        expect(signInUserQueries.updateUserById).toHaveBeenCalledTimes(1);
++        expect(signInUserQueries.updateUserFromSignIn).toHaveBeenCalledTimes(1);
+         expect(runAction).toHaveBeenCalledTimes(1);
+-        const written = jest.mocked(signInTenant.queries.users.updateUserById).mock.calls[0]?.[1];
++        const written = jest.mocked(signInTenant.queries.users.updateUserFromSignIn).mock
++          .calls[0]?.[1];
+         if (social) {
+           expect(written?.passwordEncrypted).toEqual(expect.any(String));
+           expect(written?.passwordEncryptionMethod).toBe(UsersPasswordEncryptionMethod.Argon2i);
+@@ -2683,7 +2686,7 @@ describe('ExperienceInteraction class', () => {
+         code: 'session.step_up.require_verification',
+         data: { availableMethods: [VerificationType.Password] },
+       });
+-      expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++      expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+       expect(provider.interactionResult).not.toHaveBeenCalled();
+     });
+ 
+@@ -3038,7 +3041,7 @@ describe('ExperienceInteraction class', () => {
+         expect.anything(),
+         expect.objectContaining({ error: 'unmet_authentication_requirements' })
+       );
+-      expect(unmet.signInUserQueries.updateUserById).not.toHaveBeenCalled();
++      expect(unmet.signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+       expect(unmet.runAction).not.toHaveBeenCalled();
+       expect(unmet.signInContext.appendDataHookContext).not.toHaveBeenCalled();
+       expect(userLibraries.insertUser).not.toHaveBeenCalled();
+@@ -3504,7 +3507,7 @@ describe('ExperienceInteraction class', () => {
+         status: 422,
+         data: { availableFactors: [MfaFactor.TOTP] },
+       });
+-      expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++      expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+     });
+   });
+ 
+@@ -3584,7 +3587,7 @@ describe('ExperienceInteraction class', () => {
+               data: { availableFactors: [MfaFactor.EmailVerificationCode] },
+             })
+           : expect(experienceInteraction.guardMfaVerificationStatus()).resolves.toBeUndefined());
+-        expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++        expect(signInUserQueries.updateUserFromSignIn).not.toHaveBeenCalled();
+       }
+     );
+ 
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 475343a026984740a427d05ae92934e75e46da5b..d94fcd04a34f31db89b5cbc71bac718d8d80775f 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -1226,8 +1226,8 @@ export default class ExperienceInteraction {
+     const userMfaVerifications = this.mfa.toUserMfaVerifications();
+     const { mfaVerifications } = userMfaVerifications;
+ 
+-    // Update user profile
+-    const updatedUser = await userQueries.updateUserById(user.id, {
++    // Preserve identities linked while this sign-in was in progress.
++    const updatedUser = await userQueries.updateUserFromSignIn(user.id, {
+       ...rest,
+       ...conditional(
+         passwordEncrypted &&
+@@ -1239,10 +1239,7 @@ export default class ExperienceInteraction {
+       ),
+       ...conditional(
+         socialIdentity && {
+-          identities: {
+-            ...user.identities,
+-            ...toUserSocialIdentityData(socialIdentity),
+-          },
++          identities: toUserSocialIdentityData(socialIdentity),
+         }
+       ),
+       ...conditional(
+diff --git a/packages/core/src/routes/experience/classes/helpers.social.test.ts b/packages/core/src/routes/experience/classes/helpers.social.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bc7ed4a74ac774b27eb823e233a3d96b5be6e4c
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/helpers.social.test.ts
+@@ -0,0 +1,98 @@
++import { ConnectorType } from '@logto/connector-kit';
++import { VerificationType, type User } from '@logto/schemas';
++
++import { mockConnector } from '#src/__mocks__/connector.js';
++import { mockUser } from '#src/__mocks__/user.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++
++import { identifyUserByVerificationRecord } from './helpers.js';
++import { SocialVerification } from './verifications/social-verification.js';
++
++const { jest } = import.meta;
++const socialUserInfo = { id: 'incoming-account', email: 'user@example.test', name: 'Incoming' };
++const encryptedTokenSet = {
++  encryptedTokenSetBase64: 'encrypted-token-set',
++  metadata: { scope: 'openid email', hasRefreshToken: true },
++};
++
++const createVerification = (identities: User['identities']) => {
++  const user = { ...mockUser, primaryEmail: socialUserInfo.email, identities };
++  const tenant = new MockTenant(
++    undefined,
++    {
++      users: {
++        findUserByIdentity: jest
++          .fn()
++          .mockResolvedValue(identities.google?.userId === socialUserInfo.id ? user : null),
++        findUserByEmail: jest.fn().mockResolvedValue(user),
++      },
++    },
++    undefined,
++    {
++      socials: {
++        getConnector: jest.fn().mockResolvedValue({
++          ...mockConnector,
++          type: ConnectorType.Social,
++          metadata: { ...mockConnector.metadata, target: 'google' },
++          dbEntry: { syncProfile: true },
++        }),
++      },
++    }
++  );
++  const verification = new SocialVerification(tenant.libraries, tenant.queries, {
++    id: 'verified-social-account',
++    type: VerificationType.Social,
++    connectorId: 'google',
++    socialUserInfo,
++    encryptedTokenSet,
++  });
++  return { user, verification };
++};
++
++describe('social sign-in identity preservation', () => {
++  it('authenticates an email match without staging another linked account or its tokens', async () => {
++    const { user, verification } = createVerification({ google: { userId: 'linked-account' } });
++
++    await expect(identifyUserByVerificationRecord(verification, true)).resolves.toEqual({ user });
++  });
++
++  it('still stages the first identity for a provider when linking an email match', async () => {
++    const { user, verification } = createVerification({ github: { userId: 'github-account' } });
++
++    await expect(identifyUserByVerificationRecord(verification, true)).resolves.toMatchObject({
++      user,
++      syncedProfile: {
++        name: socialUserInfo.name,
++        socialIdentity: { target: 'google', userInfo: socialUserInfo },
++        socialConnectorTokenSetSecret: { encryptedTokenSet },
++      },
++    });
++  });
++
++  it('continues refreshing the linked account profile and tokens on ordinary sign-in', async () => {
++    const { user, verification } = createVerification({ google: { userId: socialUserInfo.id } });
++
++    await expect(identifyUserByVerificationRecord(verification, false)).resolves.toEqual({
++      user,
++      syncedProfile: {
++        name: socialUserInfo.name,
++        socialConnectorTokenSetSecret: {
++          encryptedTokenSet,
++          socialConnectorRelationPayload: {
++            connectorId: 'google',
++            target: 'google',
++            identityId: socialUserInfo.id,
++          },
++        },
++      },
++    });
++  });
++
++  it('does not authenticate an email match when account linking is disabled', async () => {
++    const { verification } = createVerification({ google: { userId: 'linked-account' } });
++
++    await expect(identifyUserByVerificationRecord(verification, false)).rejects.toMatchObject({
++      code: 'user.identity_not_exist',
++    });
++  });
++});
+diff --git a/packages/core/src/routes/experience/classes/helpers.ts b/packages/core/src/routes/experience/classes/helpers.ts
+index 157eb88ba7922ea4465e91165412e95a20c5b49e..b865f068491a07e471342925cbd5e14663dd0ff8 100644
+--- a/packages/core/src/routes/experience/classes/helpers.ts
++++ b/packages/core/src/routes/experience/classes/helpers.ts
+@@ -148,9 +148,18 @@ export const identifyUserByVerificationRecord = async (
+         ? await verificationRecord.identifyRelatedUser()
+         : await verificationRecord.identifyUser();
+ 
++      const profile = await verificationRecord.toUserProfile();
++      const { target, userInfo } = profile.socialIdentity;
++      const linked = user.identities[target];
++
++      // Email-based sign-in must not replace an already linked account or its tokens.
++      if (linkSocialIdentity && linked && linked.userId !== userInfo.id) {
++        return { user };
++      }
++
+       const syncedProfile = {
+         ...(await verificationRecord.toSyncedProfile()),
+-        ...conditional(linkSocialIdentity && (await verificationRecord.toUserProfile())),
++        ...conditional(linkSocialIdentity && profile),
+         socialConnectorTokenSetSecret: await verificationRecord.getTokenSetSecret(),
+       };
+ 
+diff --git a/packages/core/src/routes/experience/index.test.ts b/packages/core/src/routes/experience/index.test.ts
+index f2e8d15106a6635a83b77b0673fd253c5487e2f1..bd68cc171a104560571b0498581afccce1332be5 100644
+--- a/packages/core/src/routes/experience/index.test.ts
++++ b/packages/core/src/routes/experience/index.test.ts
+@@ -199,6 +199,7 @@ const createRequesterWithMocks = ({
+   const users = {
+     findUserById: jest.fn().mockResolvedValue(user),
+     updateUserById: jest.fn().mockResolvedValue(user),
++    updateUserFromSignIn: jest.fn().mockResolvedValue(user),
+     hasUser: jest.fn().mockResolvedValue(false),
+     hasUserWithEmail: jest.fn().mockResolvedValue(false),
+     hasUserWithNormalizedPhone: jest.fn().mockResolvedValue(false),
+@@ -2066,7 +2067,7 @@ describe('POST /experience/submit', () => {
+       expect(optInResponse.status).toBe(204);
+       expect(submitResponse.status).toBe(200);
+ 
+-      expect(users.updateUserById).toHaveBeenCalledWith(
++      expect(users.updateUserFromSignIn).toHaveBeenCalledWith(
+         user.id,
+         expect.objectContaining(updatePatch)
+       );

@@ -1,0 +1,370 @@
+diff --git a/.changeset/purge-region-lookup-cache.md b/.changeset/purge-region-lookup-cache.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..be02b94d7ecd9b1b3961a94811a7218a7da19afb
+--- /dev/null
++++ b/.changeset/purge-region-lookup-cache.md
+@@ -0,0 +1,10 @@
++---
++'@logto/schemas': patch
++'@logto/core': patch
++---
++
++purge the edge region-lookup cache on custom domain changes
++
++In multi-region Cloud deployments, the edge worker caches hostname → region bindings, but adding or deleting a custom domain only cleared the region-local Redis cache. When a custom domain was deleted from one tenant and re-added to a tenant in a different region, the edge kept proxying to the old region until the cache entry expired (up to 8 hours), and requests failed with 404.
++
++A new optional `cloudflareRegionLookupKvProvider` system configuration (account ID, KV namespace ID, key prefix, and an API token with KV Storage Edit permission) lets core delete the corresponding Cloudflare KV entry whenever a custom domain is added, deleted, or cleaned up, so hostname re-bindings take effect at the edge immediately. The purge is best-effort and skipped when the configuration is absent, so OSS and single-region deployments are unaffected.
+diff --git a/packages/core/src/libraries/domain.test.ts b/packages/core/src/libraries/domain.test.ts
+index 1137c2e1e8bc9ef710d0db2e456631c1dbf8907f..655203fdb5e5affd3d94d84237dd0c5fb43b697c 100644
+--- a/packages/core/src/libraries/domain.test.ts
++++ b/packages/core/src/libraries/domain.test.ts
+@@ -15,15 +15,18 @@ import { mockFallbackOrigin } from '#src/utils/cloudflare/mock.js';
+ const { jest } = import.meta;
+ const { mockEsmWithActual } = createMockUtils(jest);
+ 
+-const { getCustomHostname, createCustomHostname, deleteCustomHostname } = await mockEsmWithActual(
+-  '#src/utils/cloudflare/index.js',
+-  () => ({
+-    createCustomHostname: jest.fn(async () => mockCloudflareData),
+-    getCustomHostname: jest.fn(async () => mockCloudflareData),
+-    deleteCustomHostname: jest.fn(),
+-    getFallbackOrigin: jest.fn(async () => mockFallbackOrigin),
+-  })
+-);
++const {
++  getCustomHostname,
++  createCustomHostname,
++  deleteCustomHostname,
++  deleteRegionLookupKvRecord,
++} = await mockEsmWithActual('#src/utils/cloudflare/index.js', () => ({
++  createCustomHostname: jest.fn(async () => mockCloudflareData),
++  getCustomHostname: jest.fn(async () => mockCloudflareData),
++  deleteCustomHostname: jest.fn(),
++  deleteRegionLookupKvRecord: jest.fn(),
++  getFallbackOrigin: jest.fn(async () => mockFallbackOrigin),
++}));
+ 
+ const { clearCustomDomainCache } = await mockEsmWithActual('#src/utils/tenant.js', () => ({
+   clearCustomDomainCache: jest.fn(),
+@@ -43,19 +46,28 @@ const { syncDomainStatus, addDomain, deleteDomain, cleanupDomains } = createDoma
+   })
+ );
+ 
++const mockRegionLookupKvProviderConfig = {
++  accountIdentifier: 'fake_account_id',
++  namespaceIdentifier: 'fake_namespace_id',
++  keyName: 'region',
++  apiToken: '',
++};
++
++/* eslint-disable @silverhand/fp/no-mutation */
+ beforeAll(() => {
+-  // eslint-disable-next-line @silverhand/fp/no-mutation
+   SystemContext.shared.hostnameProviderConfig = {
+     zoneId: 'fake_zone_id',
+     apiToken: '',
+     blockedDomains: ['blocked.com'],
+   };
++  SystemContext.shared.regionLookupKvProviderConfig = mockRegionLookupKvProviderConfig;
+ });
+ 
+ afterAll(() => {
+-  // eslint-disable-next-line @silverhand/fp/no-mutation
+   SystemContext.shared.hostnameProviderConfig = undefined;
++  SystemContext.shared.regionLookupKvProviderConfig = undefined;
+ });
++/* eslint-enable @silverhand/fp/no-mutation */
+ 
+ afterEach(() => {
+   clearCustomDomainCache.mockClear();
+@@ -65,6 +77,7 @@ afterEach(() => {
+   findAllDomains.mockClear();
+   deleteDomainById.mockClear();
+   deleteCustomHostname.mockClear();
++  deleteRegionLookupKvRecord.mockClear();
+   getCustomHostname.mockClear();
+ });
+ 
+@@ -74,6 +87,10 @@ describe('addDomain()', () => {
+     expect(createCustomHostname).toBeCalledTimes(1);
+     expect(insertDomain).toBeCalledTimes(1);
+     expect(clearCustomDomainCache).toBeCalledTimes(1);
++    expect(deleteRegionLookupKvRecord).toHaveBeenCalledWith(
++      mockRegionLookupKvProviderConfig,
++      mockDomain.domain
++    );
+     expect(response.cloudflareData).toMatchObject(mockCloudflareData);
+     expect(response.dnsRecords).toContainEqual({
+       type: 'CNAME',
+@@ -87,6 +104,21 @@ describe('addDomain()', () => {
+       new RequestError({ code: 'domain.domain_is_not_allowed' })
+     );
+   });
++
++  it('should skip the edge region cache purge when the provider is not configured', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    SystemContext.shared.regionLookupKvProviderConfig = undefined;
++
++    try {
++      await addDomain(mockDomain.domain);
++    } finally {
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      SystemContext.shared.regionLookupKvProviderConfig = mockRegionLookupKvProviderConfig;
++    }
++
++    expect(clearCustomDomainCache).toBeCalledTimes(1);
++    expect(deleteRegionLookupKvRecord).not.toHaveBeenCalled();
++  });
+ });
+ 
+ describe('syncDomainStatus()', () => {
+@@ -103,6 +135,7 @@ describe('syncDomainStatus()', () => {
+     });
+     expect(getCustomHostname).toBeCalledTimes(1);
+     expect(clearCustomDomainCache).toBeCalledTimes(1);
++    expect(deleteRegionLookupKvRecord).not.toHaveBeenCalled();
+     expect(response.cloudflareData).toMatchObject(mockCloudflareData);
+   });
+ 
+@@ -160,6 +193,10 @@ describe('cleanupDomains()', () => {
+     });
+     expect(deleteDomainById).toHaveBeenCalledWith(orphanDomain.id);
+     expect(clearCustomDomainCache).toHaveBeenCalledWith(orphanDomain.domain);
++    expect(deleteRegionLookupKvRecord).toHaveBeenCalledWith(
++      mockRegionLookupKvProviderConfig,
++      orphanDomain.domain
++    );
+     expect(getCustomHostname).not.toHaveBeenCalled();
+   });
+ 
+@@ -286,6 +323,10 @@ describe('deleteDomain()', () => {
+     await deleteDomain(mockDomain.id);
+     expect(deleteCustomHostname).toBeCalledTimes(1);
+     expect(clearCustomDomainCache).toBeCalledTimes(1);
++    expect(deleteRegionLookupKvRecord).toHaveBeenCalledWith(
++      mockRegionLookupKvProviderConfig,
++      mockDomainWithCloudflareData.domain
++    );
+     expect(deleteDomainById).toBeCalledTimes(1);
+   });
+ 
+@@ -306,4 +347,12 @@ describe('deleteDomain()', () => {
+     expect(clearCustomDomainCache).toBeCalledTimes(1);
+     expect(deleteDomainById).toBeCalledTimes(1);
+   });
++
++  it('should tolerate edge region cache purge failures', async () => {
++    findDomainById.mockResolvedValueOnce(mockDomainWithCloudflareData);
++    deleteRegionLookupKvRecord.mockRejectedValueOnce(new Error('Cloudflare KV is down'));
++    await expect(deleteDomain(mockDomain.id)).resolves.not.toThrow();
++    expect(deleteRegionLookupKvRecord).toBeCalledTimes(1);
++    expect(deleteDomainById).toBeCalledTimes(1);
++  });
+ });
+diff --git a/packages/core/src/libraries/domain.ts b/packages/core/src/libraries/domain.ts
+index a02d68e544bf98c559c31b6689c8b9877bb1ba05..ee3ee58ff49e8fff4a58947a9fcff84b6c926289 100644
+--- a/packages/core/src/libraries/domain.ts
++++ b/packages/core/src/libraries/domain.ts
+@@ -10,12 +10,28 @@ import {
+   getCustomHostname,
+   createCustomHostname,
+   deleteCustomHostname,
++  deleteRegionLookupKvRecord,
+   getFallbackOrigin,
+   getDomainStatusFromCloudflareData,
+ } from '#src/utils/cloudflare/index.js';
+ import { isSubdomainOf } from '#src/utils/domain.js';
+ import { clearCustomDomainCache } from '#src/utils/tenant.js';
+ 
++/**
++ * Clears the region-local custom domain cache and best-effort purges the edge region-lookup
++ * cache, so a hostname that is re-bound to a tenant in another region stops being proxied to
++ * this region right away instead of when the edge cache entry expires.
++ */
++const clearDomainCache = async (hostname: string) => {
++  await clearCustomDomainCache(hostname);
++
++  const { regionLookupKvProviderConfig } = SystemContext.shared;
++
++  if (regionLookupKvProviderConfig) {
++    await trySafe(async () => deleteRegionLookupKvRecord(regionLookupKvProviderConfig, hostname));
++  }
++};
++
+ export type DomainCleanupSummary = {
+   scannedCount: number;
+   deletedCount: number;
+@@ -97,7 +113,7 @@ export const createDomainLibrary = (queries: Queries) => {
+         },
+       ],
+     });
+-    await clearCustomDomainCache(hostname);
++    await clearDomainCache(hostname);
+     return insertedDomain;
+   };
+ 
+@@ -119,7 +135,7 @@ export const createDomainLibrary = (queries: Queries) => {
+     }
+ 
+     await deleteDomainById(id);
+-    await clearCustomDomainCache(domain.domain);
++    await clearDomainCache(domain.domain);
+   };
+ 
+   const cleanupDomains = async (staleDays: number): Promise<DomainCleanupSummary> => {
+@@ -142,7 +158,7 @@ export const createDomainLibrary = (queries: Queries) => {
+       if (!domain.cloudflareData) {
+         try {
+           await deleteDomainById(domain.id);
+-          await clearCustomDomainCache(domain.domain);
++          await clearDomainCache(domain.domain);
+           summary.deletedCount += 1;
+         } catch {
+           summary.failedCount += 1;
+@@ -159,7 +175,7 @@ export const createDomainLibrary = (queries: Queries) => {
+         if (error instanceof RequestError && error.code === 'domain.cloudflare_not_found') {
+           try {
+             await deleteDomainById(domain.id);
+-            await clearCustomDomainCache(domain.domain);
++            await clearDomainCache(domain.domain);
+             summary.deletedCount += 1;
+           } catch {
+             summary.failedCount += 1;
+diff --git a/packages/core/src/tenants/SystemContext.ts b/packages/core/src/tenants/SystemContext.ts
+index ed5bb17cd360a33a6957e27e29607267bea4e270..f460df98105f86535c4c9e553b4eb8fe6275551a 100644
+--- a/packages/core/src/tenants/SystemContext.ts
++++ b/packages/core/src/tenants/SystemContext.ts
+@@ -8,6 +8,8 @@ import {
+   type SystemKey,
+   type ProtectedAppConfigProviderData,
+   protectedAppConfigProviderDataGuard,
++  type RegionLookupKvProviderData,
++  regionLookupKvProviderDataGuard,
+ } from '@logto/schemas';
+ import type { CommonQueryMethods } from '@silverhand/slonik';
+ import { type ZodType } from 'zod';
+@@ -23,6 +25,7 @@ export default class SystemContext {
+   public hostnameProviderConfig?: HostnameProviderData;
+   public protectedAppConfigProviderConfig?: ProtectedAppConfigProviderData;
+   public protectedAppHostnameProviderConfig?: HostnameProviderData;
++  public regionLookupKvProviderConfig?: RegionLookupKvProviderData;
+ 
+   async loadProviderConfigs(pool: CommonQueryMethods) {
+     await Promise.all([
+@@ -68,6 +71,13 @@ export default class SystemContext {
+           hostnameProviderDataGuard
+         );
+       })(),
++      (async () => {
++        this.regionLookupKvProviderConfig = await this.loadConfig(
++          pool,
++          CloudflareKey.RegionLookupKvProvider,
++          regionLookupKvProviderDataGuard
++        );
++      })(),
+     ]);
+   }
+ 
+diff --git a/packages/core/src/utils/cloudflare/kv.ts b/packages/core/src/utils/cloudflare/kv.ts
+index ecbd0996d5f54f8a5f2351c5e1550537eb89778a..0b395cb8c6aa39c82fda4adb355ce9244ef78ae6 100644
+--- a/packages/core/src/utils/cloudflare/kv.ts
++++ b/packages/core/src/utils/cloudflare/kv.ts
+@@ -1,6 +1,9 @@
+ import path from 'node:path';
+ 
+-import { type ProtectedAppConfigProviderData } from '@logto/schemas';
++import {
++  type ProtectedAppConfigProviderData,
++  type RegionLookupKvProviderData,
++} from '@logto/schemas';
+ import { got } from 'got';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+@@ -76,3 +79,39 @@ export const deleteProtectedAppSiteConfigs = async (
+ 
+   handleResponse(response);
+ };
++
++/**
++ * Deletes the edge region-lookup cache entry (`<keyName>:<host>`, e.g. `region:auth.example.com`)
++ * so the edge worker resolves the hostname's region afresh on the next request. Needed when a
++ * custom domain is re-bound to a tenant in another region, since the edge cache is otherwise only
++ * evicted by TTL.
++ */
++export const deleteRegionLookupKvRecord = async (
++  auth: RegionLookupKvProviderData,
++  host: string
++) => {
++  const response = await got.delete(
++    new URL(
++      path.join(
++        baseUrl.pathname,
++        `/accounts/${auth.accountIdentifier}/storage/kv/namespaces/${
++          auth.namespaceIdentifier
++        }/values/${encodeURIComponent(`${auth.keyName}:${host}`)}`
++      ),
++      baseUrl
++    ),
++    {
++      headers: {
++        Authorization: `Bearer ${auth.apiToken}`,
++      },
++      throwHttpErrors: false,
++    }
++  );
++
++  // The cache entry may have expired or never been written; a missing key is not an error.
++  if (response.statusCode === 404) {
++    return;
++  }
++
++  handleResponse(response);
++};
+diff --git a/packages/schemas/src/types/system.ts b/packages/schemas/src/types/system.ts
+index b6387f2705e41afc9a72937aa405dc22c237b053..8cb7e7fb86aba293b2300a1d9843210afdc8310a 100644
+--- a/packages/schemas/src/types/system.ts
++++ b/packages/schemas/src/types/system.ts
+@@ -184,6 +184,19 @@ export const protectedAppConfigProviderDataGuard = z.object({
+ 
+ export type ProtectedAppConfigProviderData = z.infer<typeof protectedAppConfigProviderDataGuard>;
+ 
++// Cloudflare KV for the edge region-lookup cache (hostname → region/tenant bindings)
++export const regionLookupKvProviderDataGuard = z.object({
++  /* Cloudflare Workers & Pages account ID */
++  accountIdentifier: z.string(),
++  /* KV namespace ID */
++  namespaceIdentifier: z.string(),
++  /* Key prefix for region lookup cache entries (e.g. `region`) */
++  keyName: z.string(),
++  apiToken: z.string(), // Requires account permission for "KV Storage Edit"
++});
++
++export type RegionLookupKvProviderData = z.infer<typeof regionLookupKvProviderDataGuard>;
++
+ /**
+  * Cloudflare workers config for custom JWT.
+  * Ref: https://developers.cloudflare.com/api/
+@@ -206,6 +219,7 @@ export enum CloudflareKey {
+   ProtectedAppConfigProvider = 'cloudflareProtectedAppConfigProvider',
+   ProtectedAppHostnameProvider = 'cloudflareProtectedAppHostnameProvider',
+   CustomJwtWorkerConfig = 'cloudflareCustomJwtWorkerConfig',
++  RegionLookupKvProvider = 'cloudflareRegionLookupKvProvider',
+ }
+ 
+ export type CloudflareType = {
+@@ -213,6 +227,7 @@ export type CloudflareType = {
+   [CloudflareKey.ProtectedAppConfigProvider]: ProtectedAppConfigProviderData;
+   [CloudflareKey.ProtectedAppHostnameProvider]: HostnameProviderData;
+   [CloudflareKey.CustomJwtWorkerConfig]: CustomJwtWorkerConfig;
++  [CloudflareKey.RegionLookupKvProvider]: RegionLookupKvProviderData;
+ };
+ 
+ export const cloudflareGuard: Readonly<{
+@@ -222,6 +237,7 @@ export const cloudflareGuard: Readonly<{
+   [CloudflareKey.ProtectedAppConfigProvider]: protectedAppConfigProviderDataGuard,
+   [CloudflareKey.ProtectedAppHostnameProvider]: hostnameProviderDataGuard,
+   [CloudflareKey.CustomJwtWorkerConfig]: customJwtWorkerConfigGuard,
++  [CloudflareKey.RegionLookupKvProvider]: regionLookupKvProviderDataGuard,
+ });
+ 
+ // Summary

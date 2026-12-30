@@ -1,0 +1,167 @@
+diff --git a/.changeset/quiet-roles-seed.md b/.changeset/quiet-roles-seed.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbd2372ef233db758e94f18156a6327a0ef1b819
+--- /dev/null
++++ b/.changeset/quiet-roles-seed.md
+@@ -0,0 +1,7 @@
++---
++"@logto/cli": patch
++---
++
++explain existing PostgreSQL tenant roles before database seeding stops
++
++The database seed command now checks for the roles it needs before creating tables. If roles from a previous Logto database remain in the PostgreSQL cluster, the command reports the conflict and explains why dropping the database did not remove them, so an administrator can clean them up safely before retrying.
+diff --git a/packages/cli/src/commands/database/seed/index.ts b/packages/cli/src/commands/database/seed/index.ts
+index 2e88b1add037b8e226f6f49cd1d729590c200a74..4010868e344f920356b29ea2975e74acd261a44e 100644
+--- a/packages/cli/src/commands/database/seed/index.ts
++++ b/packages/cli/src/commands/database/seed/index.ts
+@@ -2,6 +2,7 @@ import type { DatabasePool } from '@silverhand/slonik';
+ import type { CommandModule } from 'yargs';
+ 
+ import { createPoolAndDatabaseIfNeeded } from '../../../database.js';
++import { assertNoExistingTenantRoles, getDatabaseName } from '../../../queries/database.js';
+ import { doesConfigsTableExist } from '../../../queries/logto-config.js';
+ import { consoleLog, oraPromise } from '../../../utils.js';
+ import { getLatestAlterationTimestamp } from '../alteration/index.js';
+@@ -26,6 +27,11 @@ export const seedByPool = async (
+     disablePwnedPasswordCheck = false,
+   }: SeedByPoolOptions = {}
+ ) => {
++  // Roles left behind by an old installation are a cluster-level precondition, so fail here before
++  // opening the transaction.
++  const database = await getDatabaseName(pool, true);
++  await assertNoExistingTenantRoles(pool, database);
++
+   await pool.transaction(async (connection) => {
+     // Check alteration scripts available in order to insert correct timestamp
+     const latestTimestamp = await getLatestAlterationTimestamp();
+diff --git a/packages/cli/src/queries/database.test.ts b/packages/cli/src/queries/database.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e199e51cd51b765f9f50ba8933eaa7f040ba0ba9
+--- /dev/null
++++ b/packages/cli/src/queries/database.test.ts
+@@ -0,0 +1,72 @@
++import { createMockPool, createMockQueryResult, sql } from '@silverhand/slonik';
++import { beforeEach, describe, expect, it, vi, type MockedFunction } from 'vitest';
++
++import type { QueryType } from '../test-utils.js';
++import { expectSqlAssert } from '../test-utils.js';
++
++import { assertNoExistingTenantRoles, getDatabaseName } from './database.js';
++
++const mockQuery: MockedFunction<QueryType> = vi.fn();
++const pool = createMockPool({
++  query: async (query, values) => mockQuery(query, values),
++});
++
++beforeEach(() => {
++  mockQuery.mockReset();
++});
++
++describe('getDatabaseName()', () => {
++  it('returns the current database name and optionally normalizes hyphens', async () => {
++    mockQuery.mockResolvedValueOnce(createMockQueryResult([{ currentDatabase: 'logto-db' }]));
++
++    await expect(getDatabaseName(pool)).resolves.toBe('logto-db');
++
++    mockQuery.mockResolvedValueOnce(createMockQueryResult([{ currentDatabase: 'logto-db' }]));
++
++    await expect(getDatabaseName(pool, true)).resolves.toBe('logto_db');
++  });
++});
++
++describe('assertNoExistingTenantRoles()', () => {
++  const database = 'logto';
++  const roleNames = [
++    'logto_tenant_logto',
++    'logto_tenant_logto_default',
++    'logto_tenant_logto_admin',
++  ];
++  const expectedSql = sql`
++    select rolname as "roleName"
++    from pg_roles
++    where rolname in (${sql.join(
++      roleNames.map((roleName) => sql`${roleName}`),
++      sql`, `
++    )})
++    order by rolname
++  `;
++
++  it('resolves when none of the seed roles exist', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      expectSqlAssert(query, expectedSql.sql);
++      expect(values).toEqual(roleNames);
++
++      return createMockQueryResult([]);
++    });
++
++    await expect(assertNoExistingTenantRoles(pool, database)).resolves.toBeUndefined();
++  });
++
++  it('reports existing roles before the seed can create them', async () => {
++    mockQuery.mockResolvedValueOnce(createMockQueryResult([{ roleName: 'logto_tenant_logto' }]));
++
++    await expect(assertNoExistingTenantRoles(pool, database)).rejects.toThrow(
++      [
++        'Cannot seed database "logto" because these PostgreSQL roles already exist:',
++        '  - logto_tenant_logto',
++        '',
++        'PostgreSQL roles are cluster-wide and are not removed when a database is dropped.',
++        'Verify that the roles belong to an old Logto installation, remove them as a PostgreSQL administrator, and run the seed command again.',
++      ].join('\n')
++    );
++    expect(mockQuery).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/packages/cli/src/queries/database.ts b/packages/cli/src/queries/database.ts
+index 2f8f715a43c9feb4242855860af06176824ab915..e71e644062e27974fbdb8674defb84ea9352e62b 100644
+--- a/packages/cli/src/queries/database.ts
++++ b/packages/cli/src/queries/database.ts
+@@ -1,3 +1,5 @@
++import { createTenantDatabaseMetadata } from '@logto/core-kit';
++import { adminTenantId, defaultTenantId } from '@logto/schemas';
+ import type { CommonQueryMethods } from '@silverhand/slonik';
+ import { sql } from '@silverhand/slonik';
+ 
+@@ -8,3 +10,41 @@ export const getDatabaseName = async (pool: CommonQueryMethods, normalized = fal
+ 
+   return normalized ? currentDatabase.replaceAll('-', '_') : currentDatabase;
+ };
++
++/**
++ * Check the roles that a fresh Logto database needs before the seed opens its transaction.
++ *
++ * PostgreSQL roles are shared by the whole cluster, so dropping a database does not remove the
++ * roles that were created for it. Reusing an existing role could change the permissions of another
++ * Logto installation, therefore the seed command must stop and let an administrator inspect the
++ * roles instead.
++ */
++export const assertNoExistingTenantRoles = async (pool: CommonQueryMethods, database: string) => {
++  // Derive the names from the same helper `createTenant()` uses at seed time, so this check keeps
++  // matching if the naming scheme ever changes.
++  const defaultTenant = createTenantDatabaseMetadata(database, defaultTenantId);
++  const adminTenant = createTenantDatabaseMetadata(database, adminTenantId);
++  const roleNames = [defaultTenant.parentRole, defaultTenant.role, adminTenant.role];
++
++  const existingRoles = await pool.any<{ roleName: string }>(sql`
++    select rolname as "roleName"
++    from pg_roles
++    where rolname in (${sql.join(
++      roleNames.map((roleName) => sql`${roleName}`),
++      sql`, `
++    )})
++    order by rolname
++  `);
++
++  if (existingRoles.length > 0) {
++    throw new Error(
++      [
++        `Cannot seed database "${database}" because these PostgreSQL roles already exist:`,
++        ...existingRoles.map(({ roleName }) => `  - ${roleName}`),
++        '',
++        'PostgreSQL roles are cluster-wide and are not removed when a database is dropped.',
++        'Verify that the roles belong to an old Logto installation, remove them as a PostgreSQL administrator, and run the seed command again.',
++      ].join('\n')
++    );
++  }
++};

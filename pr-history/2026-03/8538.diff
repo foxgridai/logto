@@ -1,0 +1,590 @@
+diff --git a/packages/cli/package.json b/packages/cli/package.json
+index 7f123915eb18790612511de3b2d8df42d5331e1d..0deae2b007f568b0c73dd04943491e6ad1d00a93 100644
+--- a/packages/cli/package.json
++++ b/packages/cli/package.json
+@@ -59,6 +59,7 @@
+     "p-limit": "^6.0.0",
+     "p-retry": "^6.0.0",
+     "pg-protocol": "^1.6.0",
++    "redis": "^4.6.14",
+     "semver": "^7.3.8",
+     "tar": "^7.5.7",
+     "yargs": "^17.6.0",
+diff --git a/packages/cli/src/commands/database/domain.ts b/packages/cli/src/commands/database/domain.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e1bc214c9e1bf4fa8559c258748a1a886222c9d
+--- /dev/null
++++ b/packages/cli/src/commands/database/domain.ts
+@@ -0,0 +1,410 @@
++/* eslint-disable max-lines */
++import path from 'node:path';
++
++import {
++  type CloudflareData,
++  DomainStatus,
++  CloudflareKey,
++  hostnameProviderDataGuard,
++  cloudflareDataGuard,
++} from '@logto/schemas';
++import { noop } from '@silverhand/essentials';
++import chalk from 'chalk';
++import { got } from 'got';
++import { createClient } from 'redis';
++import type { CommandModule } from 'yargs';
++import { z } from 'zod';
++
++import { createPoolFromConfig } from '../../database.js';
++import {
++  findAllDomainsAcrossTenants,
++  updateDomainStatusById,
++  deleteDomainById,
++} from '../../queries/domain.js';
++import { getRowByKey } from '../../queries/system.js';
++import { consoleLog } from '../../utils.js';
++
++const cloudflareBaseUrl = new URL('https://api.cloudflare.com/client/v4');
++
++const cloudflareResponseGuard = z.object({
++  success: z.boolean(),
++  result: z.unknown(),
++});
++
++type CloudflareAuth = { zoneId: string; apiToken: string };
++
++const buildCloudflareHostnameUrl = (auth: CloudflareAuth, identifier: string) =>
++  new URL(
++    path.join(cloudflareBaseUrl.pathname, `/zones/${auth.zoneId}/custom_hostnames/${identifier}`),
++    cloudflareBaseUrl
++  );
++
++const getDomainStatusFromCloudflareData = (data: CloudflareData): DomainStatus => {
++  switch (data.status) {
++    case 'active': {
++      return data.ssl.status === 'active' ? DomainStatus.Active : DomainStatus.PendingSsl;
++    }
++    default: {
++      return DomainStatus.PendingVerification;
++    }
++  }
++};
++
++const getCloudflareHostname = async (auth: CloudflareAuth, identifier: string) => {
++  try {
++    const response = await got.get(buildCloudflareHostnameUrl(auth, identifier), {
++      headers: { Authorization: `Bearer ${auth.apiToken}` },
++      throwHttpErrors: false,
++      timeout: { request: 30_000 }, // 30 second timeout
++    });
++
++    if (!response.ok) {
++      return { ok: false as const, statusCode: response.statusCode };
++    }
++
++    // Safe JSON parsing
++    const body = ((): unknown => {
++      try {
++        return JSON.parse(response.body);
++      } catch {
++        return null;
++      }
++    })();
++    if (body === null) {
++      return { ok: false as const, statusCode: 500 };
++    }
++
++    const parsed = cloudflareResponseGuard.safeParse(body);
++    if (!parsed.success || !parsed.data.success) {
++      return { ok: false as const, statusCode: response.statusCode };
++    }
++
++    const result = cloudflareDataGuard.safeParse(parsed.data.result);
++    if (!result.success) {
++      return { ok: false as const, statusCode: response.statusCode };
++    }
++
++    return { ok: true as const, data: result.data };
++  } catch {
++    return { ok: false as const, statusCode: 500 };
++  }
++};
++
++const deleteCloudflareHostname = async (auth: CloudflareAuth, identifier: string) => {
++  try {
++    const response = await got.delete(buildCloudflareHostnameUrl(auth, identifier), {
++      headers: { Authorization: `Bearer ${auth.apiToken}` },
++      throwHttpErrors: false,
++      timeout: { request: 30_000 }, // 30 second timeout
++    });
++
++    // 404 means already deleted, which is fine
++    if (response.statusCode === 404) {
++      return { ok: true as const, alreadyGone: true };
++    }
++
++    if (!response.ok) {
++      return { ok: false as const, statusCode: response.statusCode };
++    }
++
++    return { ok: true as const, alreadyGone: false };
++  } catch {
++    return { ok: false as const, statusCode: 500 };
++  }
++};
++
++const sleep = async (ms: number) =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, ms);
++  });
++
++const cacheKey = 'custom-domain';
++
++const clearDomainCache = async (domain: string) => {
++  const redisUrl = process.env.REDIS_URL;
++  if (!redisUrl) {
++    return;
++  }
++  try {
++    const client = createClient({ url: redisUrl });
++    await client.connect();
++    await client.del(`${cacheKey}:${domain}`);
++    await client.quit();
++  } catch {
++    // Redis errors are non-fatal - cache will expire naturally
++  }
++};
++
++const syncDomainFromCloudflare = async (
++  pool: Awaited<ReturnType<typeof createPoolFromConfig>>,
++  auth: CloudflareAuth,
++  domain: Awaited<ReturnType<typeof findAllDomainsAcrossTenants>>[number]
++): Promise<'synced' | 'skipped' | 'error'> => {
++  if (!domain.cloudflareData?.id) {
++    consoleLog.warn(
++      `  ${chalk.yellow('SKIP')} ${domain.domain} (tenant: ${domain.tenantId}) — no cloudflare_data`
++    );
++    return 'skipped';
++  }
++
++  await sleep(100);
++
++  const result = await getCloudflareHostname(auth, domain.cloudflareData.id);
++
++  if (!result.ok) {
++    if (result.statusCode === 404) {
++      consoleLog.warn(
++        `  ${chalk.red('NOT_FOUND')} ${domain.domain} (tenant: ${domain.tenantId}) — not found in Cloudflare`
++      );
++      await updateDomainStatusById({
++        pool,
++        id: domain.id,
++        status: DomainStatus.Error,
++        errorMessage: 'Custom hostname not found in Cloudflare',
++        cloudflareData: domain.cloudflareData,
++      });
++      return 'error';
++    }
++
++    if (result.statusCode === 401) {
++      consoleLog.fatal(
++        'Cloudflare API authentication failed. Check the apiToken in hostname provider config.'
++      );
++    }
++
++    consoleLog.warn(
++      `  ${chalk.red('ERROR')} ${domain.domain} — Cloudflare API error ${result.statusCode}`
++    );
++    return 'error';
++  }
++
++  const newStatus = getDomainStatusFromCloudflareData(result.data);
++  const {
++    verification_errors: verificationErrors,
++    ssl: { validation_errors: sslErrors },
++  } = result.data;
++  const errorMessage = [
++    ...(verificationErrors ?? []),
++    ...(sslErrors ?? []).map(({ message }) => message),
++  ]
++    .filter(Boolean)
++    .join('\n');
++
++  await updateDomainStatusById({
++    pool,
++    id: domain.id,
++    status: newStatus,
++    errorMessage,
++    cloudflareData: result.data,
++  });
++  await clearDomainCache(domain.domain);
++  return 'synced';
++};
++
++const cleanupStaleDomain = async (
++  pool: Awaited<ReturnType<typeof createPoolFromConfig>>,
++  auth: CloudflareAuth,
++  domain: Awaited<ReturnType<typeof findAllDomainsAcrossTenants>>[number]
++): Promise<boolean> => {
++  // Re-check domain status from Cloudflare before deleting (race condition prevention)
++  if (domain.cloudflareData?.id) {
++    const currentStatus = await getCloudflareHostname(auth, domain.cloudflareData.id);
++
++    // If lookup failed, abort cleanup (except 404 which means already deleted)
++    if (currentStatus.ok) {
++      const newStatus = getDomainStatusFromCloudflareData(currentStatus.data);
++      if (newStatus === DomainStatus.Active) {
++        consoleLog.info(
++          `  ${chalk.yellow('SKIP')} ${domain.domain} — domain became active since sync, not deleting`
++        );
++        return false;
++      }
++      // Status is non-active, proceed with deletion
++    } else if (currentStatus.statusCode === 404) {
++      consoleLog.info(
++        `  ${chalk.gray('CF_GONE')} ${domain.domain} — already deleted in Cloudflare`
++      );
++    } else {
++      consoleLog.warn(
++        `  ${chalk.red('CF_ERROR')} ${domain.domain} — failed to re-check status (${currentStatus.statusCode}), skipping`
++      );
++      return false;
++    }
++
++    await sleep(100);
++
++    const result = await deleteCloudflareHostname(auth, domain.cloudflareData.id);
++
++    if (!result.ok) {
++      consoleLog.warn(
++        `  ${chalk.red('CF_ERROR')} ${domain.domain} — failed to delete from Cloudflare (${result.statusCode}), skipping`
++      );
++      return false;
++    }
++
++    if (result.alreadyGone) {
++      consoleLog.info(
++        `  ${chalk.gray('CF_GONE')} ${domain.domain} — already deleted in Cloudflare`
++      );
++    } else {
++      consoleLog.info(`  ${chalk.green('CF_DEL')} ${domain.domain} — deleted from Cloudflare`);
++    }
++  }
++
++  await deleteDomainById(pool, domain.id);
++  consoleLog.info(
++    `  ${chalk.green('DB_DEL')} ${domain.domain} (tenant: ${domain.tenantId}) — deleted from database`
++  );
++  await clearDomainCache(domain.domain);
++  return true;
++};
++
++const printReport = (
++  updatedDomains: Awaited<ReturnType<typeof findAllDomainsAcrossTenants>>,
++  staleDays: number
++) => {
++  const active = updatedDomains.filter((entry) => entry.status === DomainStatus.Active);
++  const pending = updatedDomains.filter(
++    (entry) =>
++      entry.status === DomainStatus.PendingVerification || entry.status === DomainStatus.PendingSsl
++  );
++  const errored = updatedDomains.filter((entry) => entry.status === DomainStatus.Error);
++
++  const staleThreshold = new Date();
++  staleThreshold.setDate(staleThreshold.getDate() - staleDays);
++
++  const staleDomains = updatedDomains.filter(
++    (entry) => entry.status !== DomainStatus.Active && new Date(entry.updatedAt) < staleThreshold
++  );
++
++  consoleLog.info('');
++  consoleLog.info(`  ${chalk.green('Active')}: ${active.length}`);
++  consoleLog.info(`  ${chalk.yellow('Pending')}: ${pending.length}`);
++  consoleLog.info(`  ${chalk.red('Error')}: ${errored.length}`);
++  consoleLog.info(
++    `  ${chalk.magenta('Stale')} (non-active, >${staleDays} days): ${staleDomains.length}`
++  );
++
++  if (staleDomains.length > 0) {
++    consoleLog.info('');
++    consoleLog.info('Stale domains:');
++    for (const entry of staleDomains) {
++      consoleLog.info(
++        `  - ${entry.domain} (tenant: ${entry.tenantId}, status: ${entry.status}, updated: ${entry.updatedAt})`
++      );
++    }
++  }
++
++  return staleDomains;
++};
++
++const sync: CommandModule<unknown, { cleanup: boolean; 'stale-days': number }> = {
++  command: 'sync',
++  describe: 'Sync custom domain statuses from Cloudflare and optionally clean up stale domains',
++  builder: (yargs) =>
++    yargs
++      .option('cleanup', {
++        describe: 'Delete stale domains from both Cloudflare and database',
++        type: 'boolean',
++        default: false,
++      })
++      .option('stale-days', {
++        describe: 'Number of days after which a non-active domain is considered stale',
++        type: 'number',
++        default: 14,
++      }),
++  handler: async ({ cleanup, 'stale-days': staleDays }) => {
++    // Validate stale-days parameter
++    if (!Number.isFinite(staleDays) || staleDays < 1) {
++      consoleLog.fatal('Invalid --stale-days value. Must be a positive integer >= 1.');
++    }
++
++    const pool = await createPoolFromConfig();
++
++    // Load Cloudflare hostname provider config from systems table
++    const configRow = await getRowByKey(pool, CloudflareKey.HostnameProvider);
++    if (!configRow) {
++      consoleLog.fatal('Cloudflare hostname provider is not configured in the systems table.');
++    }
++
++    const configResult = hostnameProviderDataGuard.safeParse(configRow.value);
++    if (!configResult.success) {
++      consoleLog.fatal('Invalid hostname provider config:', configResult.error.message);
++    }
++
++    const auth = configResult.data;
++
++    // Fetch all domains across all tenants
++    const domains = await findAllDomainsAcrossTenants(pool);
++    consoleLog.info(`Found ${chalk.bold(domains.length)} domains across all tenants`);
++
++    if (domains.length === 0) {
++      consoleLog.succeed('No domains to process.');
++      await pool.end();
++      return;
++    }
++
++    // Determine staleness BEFORE syncing (sync updates updatedAt which would make all domains look fresh)
++    const staleDomains = printReport(domains, staleDays);
++
++    // Phase 1: Sync domain statuses from Cloudflare
++    consoleLog.info('Syncing domain statuses from Cloudflare...');
++    const syncResults = [];
++    for (const entry of domains) {
++      // eslint-disable-next-line no-await-in-loop
++      const result = await syncDomainFromCloudflare(pool, auth, entry);
++      // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++      syncResults.push(result);
++    }
++
++    const syncedCount = syncResults.filter((result) => result === 'synced').length;
++    const syncErrorCount = syncResults.filter((result) => result === 'error').length;
++    consoleLog.info(`Sync complete: ${syncedCount} updated, ${syncErrorCount} errors`);
++
++    // Phase 2: Cleanup stale domains (if flag is set)
++    if (!cleanup) {
++      if (staleDomains.length > 0) {
++        consoleLog.info('');
++        consoleLog.info(`Run with ${chalk.bold('--cleanup')} to delete these stale domains.`);
++      }
++      await pool.end();
++      return;
++    }
++
++    if (staleDomains.length === 0) {
++      consoleLog.succeed('No stale domains to clean up.');
++      await pool.end();
++      return;
++    }
++
++    consoleLog.info('');
++    consoleLog.info(`Cleaning up ${staleDomains.length} stale domains...`);
++
++    const cleanupResults = [];
++    for (const entry of staleDomains) {
++      // eslint-disable-next-line no-await-in-loop
++      const success = await cleanupStaleDomain(pool, auth, entry);
++      // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++      cleanupResults.push(success);
++    }
++
++    const deletedCount = cleanupResults.filter(Boolean).length;
++    const deleteErrorCount = cleanupResults.filter((result) => !result).length;
++
++    consoleLog.info('');
++    consoleLog.succeed(`Cleanup complete: ${deletedCount} deleted, ${deleteErrorCount} errors`);
++
++    await pool.end();
++  },
++};
++
++const domain: CommandModule = {
++  command: ['domain'],
++  describe: 'Commands for Logto custom domain management',
++  builder: (yargs) => yargs.command(sync).demandCommand(1),
++  handler: noop,
++};
++
++export default domain;
++
++/* eslint-enable max-lines */
+diff --git a/packages/cli/src/commands/database/index.ts b/packages/cli/src/commands/database/index.ts
+index e0479ee7bb6f4e512ec97d813383d051298edce1..5feef04840e7739608e2cd188d0b52f580ec0875 100644
+--- a/packages/cli/src/commands/database/index.ts
++++ b/packages/cli/src/commands/database/index.ts
+@@ -3,6 +3,7 @@ import type { CommandModule } from 'yargs';
+ 
+ import alteration from './alteration/index.js';
+ import config from './config.js';
++import domain from './domain.js';
+ import seed from './seed/index.js';
+ import system from './system.js';
+ 
+@@ -10,7 +11,13 @@ const database: CommandModule = {
+   command: ['database', 'db'],
+   describe: 'Commands for Logto database',
+   builder: (yargs) =>
+-    yargs.command(config).command(seed).command(alteration).command(system).demandCommand(1),
++    yargs
++      .command(config)
++      .command(seed)
++      .command(alteration)
++      .command(system)
++      .command(domain)
++      .demandCommand(1),
+   handler: noop,
+ };
+ 
+diff --git a/packages/cli/src/queries/domain.ts b/packages/cli/src/queries/domain.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5000378552744aada1a7df712edd14fd2be982d
+--- /dev/null
++++ b/packages/cli/src/queries/domain.ts
+@@ -0,0 +1,50 @@
++import type { CommonQueryMethods } from '@silverhand/slonik';
++import { sql } from '@silverhand/slonik';
++
++type DomainRow = {
++  id: string;
++  tenantId: string;
++  domain: string;
++  status: string;
++  errorMessage?: string;
++  cloudflareData?: { id: string; status: string; ssl: { status: string } };
++  createdAt: string;
++  updatedAt: string;
++};
++
++export const findAllDomainsAcrossTenants = async (pool: CommonQueryMethods) =>
++  pool.any<DomainRow>(sql`
++    select id, tenant_id as "tenantId", domain, status, error_message as "errorMessage",
++      cloudflare_data as "cloudflareData", created_at as "createdAt", updated_at as "updatedAt"
++    from domains
++    order by created_at
++  `);
++
++type UpdateDomainStatusParams = {
++  pool: CommonQueryMethods;
++  id: string;
++  status: string;
++  errorMessage: string;
++  cloudflareData: unknown;
++};
++
++export const updateDomainStatusById = async ({
++  pool,
++  id,
++  status,
++  errorMessage,
++  cloudflareData,
++}: UpdateDomainStatusParams) =>
++  pool.query(sql`
++    update domains
++    set status = ${status},
++      error_message = ${errorMessage},
++      cloudflare_data = ${JSON.stringify(cloudflareData)},
++      updated_at = now()
++    where id = ${id}
++  `);
++
++export const deleteDomainById = async (pool: CommonQueryMethods, id: string) =>
++  pool.query(sql`
++    delete from domains where id = ${id}
++  `);
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 402228af4c2d4b03f442064e3bb7aa59db22d2a6..c947932c0456af151af5f106fe84514ad209461b 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -361,6 +361,9 @@ importers:
+       pg-protocol:
+         specifier: ^1.6.0
+         version: 1.6.0
++      redis:
++        specifier: ^4.6.14
++        version: 4.6.14
+       semver:
+         specifier: ^7.3.8
+         version: 7.7.1
+@@ -18660,10 +18663,10 @@ snapshots:
+       eslint-config-prettier: 9.1.0(eslint@8.57.0)
+       eslint-config-xo: 0.44.0(eslint@8.57.0)
+       eslint-config-xo-typescript: 4.0.0(@typescript-eslint/eslint-plugin@7.7.0(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0)(typescript@5.5.3))(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0)(typescript@5.5.3)
+-      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1)(eslint@8.57.0)
++      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0)
+       eslint-plugin-consistent-default-export-name: 0.0.15
+       eslint-plugin-eslint-comments: 3.2.0(eslint@8.57.0)
+-      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
++      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
+       eslint-plugin-n: 17.2.1(eslint@8.57.0)
+       eslint-plugin-no-use-extend-native: 0.5.0
+       eslint-plugin-prettier: 5.1.3(eslint-config-prettier@9.1.0(eslint@8.57.0))(eslint@8.57.0)(prettier@3.5.3)
+@@ -22209,13 +22212,13 @@ snapshots:
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1)(eslint@8.57.0):
++  eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0):
+     dependencies:
+       debug: 4.4.1(supports-color@5.5.0)
+       enhanced-resolve: 5.16.0
+       eslint: 8.57.0
+-      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
+-      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
++      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
++      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
+       fast-glob: 3.3.2
+       get-tsconfig: 4.7.3
+       is-core-module: 2.13.1
+@@ -22243,14 +22246,14 @@ snapshots:
+       - eslint-import-resolver-webpack
+       - supports-color
+ 
+-  eslint-module-utils@2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0):
++  eslint-module-utils@2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0):
+     dependencies:
+       debug: 3.2.7
+     optionalDependencies:
+       '@typescript-eslint/parser': 7.7.0(eslint@8.57.0)(typescript@5.5.3)
+       eslint: 8.57.0
+       eslint-import-resolver-node: 0.3.9
+-      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1)(eslint@8.57.0)
++      eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0)
+     transitivePeerDependencies:
+       - supports-color
+ 
+@@ -22283,7 +22286,7 @@ snapshots:
+       eslint: 8.57.0
+       ignore: 5.3.1
+ 
+-  eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0):
++  eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0):
+     dependencies:
+       array-includes: 3.1.8
+       array.prototype.findlastindex: 1.2.5
+@@ -22293,7 +22296,7 @@ snapshots:
+       doctrine: 2.1.0
+       eslint: 8.57.0
+       eslint-import-resolver-node: 0.3.9
+-      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
++      eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
+       hasown: 2.0.2
+       is-core-module: 2.13.1
+       is-glob: 4.0.3

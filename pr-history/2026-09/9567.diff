@@ -1,0 +1,2994 @@
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 622add539c09d8de686494299949335058624106..9c1ae5342fac9a0d5ed2cc62e3ad493d399ca1f4 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -3,15 +3,20 @@ import { TemplateType } from '@logto/connector-kit';
+ import {
+   adminConsoleApplicationId,
+   adminTenantId,
++  AuthenticationContextMode,
+   AuthenticationFactor,
+   AuthenticationFactorClass,
+   AuthenticationMethodReference,
+   AuthenticationProofRole,
+   type AuthenticationProof,
++  ConnectorType,
+   type CreateUser,
+   InteractionEvent,
++  LogtoAcr,
+   LogtoActionKey,
+   type JwtCustomizerUserContext,
++  MfaFactor,
++  MfaPolicy,
+   type SignInExperience,
+   SignInIdentifier,
+   SignInMode,
+@@ -20,6 +25,7 @@ import {
+   VerificationType,
+ } from '@logto/schemas';
+ import { createMockUtils, pickDefault } from '@logto/shared/esm';
++import { conditional } from '@silverhand/essentials';
+ 
+ import { mockSignInExperience } from '#src/__mocks__/sign-in-experience.js';
+ import { mockUser, mockUserWithMfaVerifications } from '#src/__mocks__/user.js';
+@@ -34,6 +40,7 @@ import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
+ import { type Interaction, type WithHooksAndLogsContext } from '../types.js';
+ 
+ import { EmailCodeVerification } from './verifications/code-verification.js';
++import { TotpVerification } from './verifications/totp-verification.js';
+ import { SignInPasskeyVerification } from './verifications/web-authn-verification.js';
+ 
+ const { jest } = import.meta;
+@@ -526,7 +533,7 @@ describe('ExperienceInteraction class', () => {
+       expect(experienceInteraction.toJson().authenticationProofs).toEqual([]);
+     });
+ 
+-    it('keeps the proofs out of the sanitized interaction data', () => {
++    it('keeps the proofs out of the sanitized interaction data', async () => {
+       const { experienceInteraction } = createSignInInteraction({
+         interactionResult: {
+           authenticationProofs: [passwordProof(AuthenticationProofRole.Identify)],
+@@ -534,7 +541,9 @@ describe('ExperienceInteraction class', () => {
+       });
+ 
+       expect(experienceInteraction.toJson().authenticationProofs).toHaveLength(1);
+-      expect(experienceInteraction.toSanitizedJson()).not.toHaveProperty('authenticationProofs');
++      await expect(experienceInteraction.toSanitizedJson()).resolves.not.toHaveProperty(
++        'authenticationProofs'
++      );
+     });
+ 
+     it('finishes with the account id only when dev features are disabled', async () => {
+@@ -881,6 +890,256 @@ describe('ExperienceInteraction class', () => {
+     });
+   });
+ 
++  describe('step-up creation', () => {
++    const stepUpContext = {
++      requestedAcrValues: [LogtoAcr.Mfa],
++      selectedAcr: LogtoAcr.Mfa,
++      mode: AuthenticationContextMode.StepUp,
++    };
++    const requestedOnlyContext = { requestedAcrValues: [LogtoAcr.Mfa, LogtoAcr.FirstFactor] };
++
++    const createInteraction = ({
++      interactionEvent = InteractionEvent.SignIn,
++      details,
++      withoutSession = false,
++      user = mockUserWithMfaVerifications,
++      connectors = [],
++    }: {
++      interactionEvent?: InteractionEvent;
++      details?: Record<string, unknown>;
++      /** Create the interaction without an authenticated session. */
++      withoutSession?: boolean;
++      user?: User;
++      connectors?: Array<{ type: ConnectorType }>;
++    } = {}) => {
++      const interactionDetails = {
++        jti: 'session-id',
++        params: { client_id: adminConsoleApplicationId },
++        prompt: { name: 'login', reasons: ['acr_unmet'], details },
++        ...conditional(
++          !withoutSession && {
++            session: { accountId: user.id, acr: LogtoAcr.FirstFactor, amr: ['pwd'] },
++          }
++        ),
++      } as unknown as Interaction;
++      const provider = createMockProvider(jest.fn().mockResolvedValue(interactionDetails));
++      const stepUpTenant = new MockTenant(
++        provider,
++        {
++          users: { ...userQueries, findUserById: jest.fn().mockResolvedValue(user) },
++          signInExperiences: {
++            findDefaultSignInExperience: jest.fn().mockResolvedValue({
++              ...mockSignInExperience,
++              mfa: { policy: MfaPolicy.UserControlled, factors: [MfaFactor.TOTP] },
++            }),
++          },
++        },
++        { getLogtoConnectors: jest.fn().mockResolvedValue(connectors) },
++        { users: userLibraries, ssoConnectors }
++      );
++      const stepUpCtx: WithHooksAndLogsContext = { ...ctx, interactionDetails };
++
++      return {
++        provider,
++        stepUpTenant,
++        stepUpCtx,
++        experienceInteraction: new ExperienceInteraction(stepUpCtx, stepUpTenant, interactionEvent),
++      };
++    };
++
++    it('pins the subject and sets the mode from a step-up prompt', async () => {
++      const { experienceInteraction } = createInteraction({
++        details: { authenticationContext: stepUpContext },
++      });
++
++      expect(experienceInteraction.isStepUp).toBe(true);
++      // The subject is readable, but nothing has verified it: `userId` stays unset.
++      expect(experienceInteraction.subjectUserId).toBe(mockUserWithMfaVerifications.id);
++      expect(experienceInteraction.identifiedUserId).toBeUndefined();
++      expect(experienceInteraction.carriedContributions).toEqual([
++        { factor: AuthenticationFactor.Password, class: AuthenticationFactorClass.FirstFactor },
++      ]);
++      expect(experienceInteraction.toJson()).toMatchObject({
++        interactionEvent: InteractionEvent.SignIn,
++        authenticationContext: stepUpContext,
++      });
++      expect(experienceInteraction.toJson().userId).toBeUndefined();
++    });
++
++    it('promotes the subject once an MFA challenge is answered for it', async () => {
++      const { experienceInteraction, stepUpTenant } = createInteraction({
++        details: { authenticationContext: stepUpContext },
++      });
++      const { libraries, queries } = stepUpTenant;
++
++      experienceInteraction.setVerificationRecord(
++        new TotpVerification(libraries, queries, {
++          id: 'totp-verification-id',
++          type: VerificationType.TOTP,
++          userId: mockUserWithMfaVerifications.id,
++          verified: true,
++        })
++      );
++      experienceInteraction.consumeForMfa(VerificationType.TOTP, 'totp-verification-id');
++
++      expect(experienceInteraction.identifiedUserId).toBe(mockUserWithMfaVerifications.id);
++      expect(experienceInteraction.toJson().authenticationProofs).toHaveLength(1);
++    });
++
++    it('rejects switching a pure step-up away from sign-in', async () => {
++      const { experienceInteraction } = createInteraction({
++        details: { authenticationContext: stepUpContext },
++      });
++
++      await expect(
++        experienceInteraction.setInteractionEvent(InteractionEvent.Register)
++      ).rejects.toThrow(
++        new RequestError({ code: 'session.step_up.invalid_interaction_event', status: 400 })
++      );
++      await expect(
++        experienceInteraction.setInteractionEvent(InteractionEvent.SignIn)
++      ).resolves.toBeUndefined();
++    });
++
++    it('stores a requested-only context without pinning', () => {
++      const { experienceInteraction } = createInteraction({
++        details: { authenticationContext: requestedOnlyContext },
++        withoutSession: true,
++      });
++
++      expect(experienceInteraction.isStepUp).toBe(false);
++      expect(experienceInteraction.identifiedUserId).toBeUndefined();
++      expect(experienceInteraction.toJson().authenticationContext).toEqual(requestedOnlyContext);
++    });
++
++    it.each([
++      { name: 'no context', details: {} },
++      { name: 'unparsable context', details: { authenticationContext: { mode: 'stepUp' } } },
++      { name: 'no details', details: undefined },
++    ])('creates a plain sign-in with $name', ({ details }) => {
++      const { experienceInteraction } = createInteraction({ details });
++      const plain = new ExperienceInteraction(ctx, tenant, InteractionEvent.SignIn);
++
++      expect(experienceInteraction.isStepUp).toBe(false);
++      expect(experienceInteraction.identifiedUserId).toBeUndefined();
++      expect(experienceInteraction.toJson()).toEqual(plain.toJson());
++      expect(experienceInteraction.toJson()).not.toHaveProperty('authenticationContext');
++    });
++
++    it('ignores the prompt details when dev features are disabled', () => {
++      setDevFeaturesEnabled(false);
++
++      const { experienceInteraction } = createInteraction({
++        details: { authenticationContext: stepUpContext },
++      });
++
++      expect(experienceInteraction.isStepUp).toBe(false);
++      expect(experienceInteraction.identifiedUserId).toBeUndefined();
++    });
++
++    it('rejects a pure step-up with a non-sign-in event', () => {
++      expect(() =>
++        createInteraction({
++          interactionEvent: InteractionEvent.Register,
++          details: { authenticationContext: stepUpContext },
++        })
++      ).toThrow(
++        new RequestError({ code: 'session.step_up.invalid_interaction_event', status: 400 })
++      );
++    });
++
++    it('rejects a pure step-up without a session subject', () => {
++      expect(() =>
++        createInteraction({
++          details: { authenticationContext: stepUpContext },
++          withoutSession: true,
++        })
++      ).toThrow(new RequestError({ code: 'session.step_up.subject_not_found', status: 400 }));
++    });
++
++    it('keeps the mode and the pinned subject across the storage round-trip', () => {
++      const { experienceInteraction, stepUpCtx, stepUpTenant } = createInteraction({
++        details: { authenticationContext: stepUpContext },
++      });
++      const restored = new ExperienceInteraction(stepUpCtx, stepUpTenant, {
++        ...stepUpCtx.interactionDetails,
++        result: experienceInteraction.toJson(),
++      } as unknown as Interaction);
++
++      expect(restored.isStepUp).toBe(true);
++      expect(restored.subjectUserId).toBe(mockUserWithMfaVerifications.id);
++      expect(restored.identifiedUserId).toBeUndefined();
++      expect(restored.toJson().authenticationContext).toEqual(stepUpContext);
++    });
++
++    it('exposes the computed context through the sanitized data', async () => {
++      const { experienceInteraction } = createInteraction({
++        details: { authenticationContext: stepUpContext },
++        connectors: [{ type: ConnectorType.Email }],
++      });
++
++      await expect(experienceInteraction.toSanitizedJson()).resolves.toMatchObject({
++        authenticationContext: {
++          ...stepUpContext,
++          availableMethods: [VerificationType.TOTP],
++          establishableMethods: [],
++          enrollableFactors: [],
++          subjectProofConnectors: [],
++          maskedIdentifiers: { email: '****@logto.io' },
++        },
++      });
++    });
++
++    it('exposes the requested-only context with nothing computed before identification', async () => {
++      const { experienceInteraction } = createInteraction({
++        details: { authenticationContext: requestedOnlyContext },
++        withoutSession: true,
++      });
++
++      await expect(experienceInteraction.toSanitizedJson()).resolves.toMatchObject({
++        authenticationContext: {
++          ...requestedOnlyContext,
++          availableMethods: [],
++          maskedIdentifiers: {},
++        },
++      });
++    });
++
++    it('leaves the sanitized data of a plain interaction unchanged', async () => {
++      const plain = new ExperienceInteraction(ctx, tenant, InteractionEvent.SignIn);
++
++      await expect(plain.toSanitizedJson()).resolves.not.toHaveProperty('authenticationContext');
++    });
++
++    it('finishes an unreachable step-up as unmet and leaves a reachable one alone', async () => {
++      const unreachable = createInteraction({
++        details: { authenticationContext: stepUpContext },
++        user: mockUser,
++      });
++
++      await expect(unreachable.experienceInteraction.finishUnreachableStepUp()).resolves.toBe(
++        'redirectTo'
++      );
++      expect(unreachable.provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({ error: 'unmet_authentication_requirements' })
++      );
++
++      const reachable = createInteraction({ details: { authenticationContext: stepUpContext } });
++
++      await expect(
++        reachable.experienceInteraction.finishUnreachableStepUp()
++      ).resolves.toBeUndefined();
++      expect(reachable.provider.interactionResult).not.toHaveBeenCalled();
++
++      const plain = createInteraction({ details: { authenticationContext: requestedOnlyContext } });
++
++      await expect(plain.experienceInteraction.finishUnreachableStepUp()).resolves.toBeUndefined();
++      expect(plain.provider.interactionResult).not.toHaveBeenCalled();
++    });
++  });
++
+   describe('guardMfaVerificationStatus', () => {
+     it('skips MFA verification check when sign-in passkey is already verified', async () => {
+       const { libraries, queries } = tenant;
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 161a43aa882d100c62796c03e9ee3c8de6235a79..9db0bc78e126611758588275b9e206e2cd8b66ba 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -2,17 +2,23 @@
+ 
+ import { appInsights } from '@logto/app-insights/node';
+ import {
++  AuthenticationContextMode,
+   AuthenticationProofRole,
++  ConnectorType,
+   InteractionEvent,
+   InteractionHookEvent,
+   LogtoActionKey,
++  loginPromptAuthenticationContextDetailsGuard,
+   MfaFactor,
++  type InteractionAuthenticationContext,
+   type PostSignInEvent,
++  type RequestedAuthenticationContext,
+   VerificationType,
+   type User,
+ } from '@logto/schemas';
+ import { maskEmail, maskPhone } from '@logto/shared';
+ import { conditional, trySafe } from '@silverhand/essentials';
++import { z } from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+@@ -41,12 +47,20 @@ import {
+ import { validatePostSignInActionResult } from './libraries/action-result-validation.js';
+ import { AdaptiveMfaValidator } from './libraries/adaptive-mfa-validator/index.js';
+ import { type AdaptiveMfaResult } from './libraries/adaptive-mfa-validator/types.js';
+-import { aggregateAuthenticationContext } from './libraries/authentication-context.js';
++import {
++  aggregateAuthenticationContext,
++  deriveCarriedContributions,
++  type AuthenticationContribution,
++} from './libraries/authentication-context.js';
+ import { AuthenticationProofs } from './libraries/authentication-proofs.js';
+ import { CaptchaValidator } from './libraries/captcha-validator.js';
+ import { MfaValidator, isMfaVerificationRecord } from './libraries/mfa-validator.js';
+ import { ProvisionLibrary } from './libraries/provision-library.js';
+ import { SignInExperienceValidator } from './libraries/sign-in-experience-validator.js';
++import {
++  computeStepUpEligibility,
++  type StepUpEligibility,
++} from './libraries/step-up-eligibility.js';
+ import { UserUpdateLibrary } from './libraries/user-update-library.js';
+ import { Mfa } from './mfa.js';
+ import { Profile } from './profile.js';
+@@ -59,6 +73,40 @@ import {
+ } from './verifications/index.js';
+ import { VerificationRecordsMap } from './verifications/verification-records-map.js';
+ 
++/**
++ * The login prompt details the OIDC interaction policy wrote, read from the provider interaction
++ * at creation. Parsed leniently because the prompt payload is untyped, and anything that does not
++ * parse is a regular sign-in.
++ */
++const loginPromptInteractionGuard = z.object({
++  prompt: z.object({
++    name: z.literal('login'),
++    details: loginPromptAuthenticationContextDetailsGuard.optional(),
++  }),
++});
++
++/**
++ * The session fields a pure step-up reads on every request (the provider copies the session into
++ * the interaction payload); see {@link ExperienceInteraction.subjectUserId}.
++ */
++const stepUpSessionGuard = z.object({
++  accountId: z.string().min(1),
++  amr: z.string().array().optional(),
++});
++
++/**
++ * Read the requested authentication context from the login prompt details. `PUT /experience`
++ * always re-derives the context from the prompt details, which never change, so a retry or
++ * double-mount cannot drop the step-up flag and land the user in an unpinned sign-in.
++ */
++const readLoginPromptAuthenticationContext = (
++  interactionDetails: unknown
++): RequestedAuthenticationContext | undefined => {
++  const result = loginPromptInteractionGuard.safeParse(interactionDetails);
++
++  return conditional(result.success && result.data.prompt.details?.authenticationContext);
++};
++
+ /**
+  * Interaction is a short-lived session session that is initiated when a user starts an interaction flow with the Logto platform.
+  * This class is used to manage all the interaction data and status.
+@@ -78,8 +126,18 @@ export default class ExperienceInteraction {
+ 
+   /** The user verification record list for the current interaction. */
+   private readonly verificationRecords = new VerificationRecordsMap();
+-  /** The userId of the user for the current interaction. Only available once the user is identified. */
++  /**
++   * The userId of the user for the current interaction. Only ever written by something that
++   * verified: identification, account creation, or an MFA challenge answered for the step-up
++   * subject (see {@link consumeForMfa}). A pure step-up's subject is read through
++   * {@link subjectUserId} until then.
++   */
+   private userId?: string;
++  /**
++   * The authentication context the OIDC interaction policy wrote into the login prompt details.
++   * Copied verbatim at creation and never mutated; see {@link isStepUp}.
++   */
++  private readonly authenticationContext?: RequestedAuthenticationContext;
+   /**
+    * What the user proved about the account in this interaction, recorded at the touchpoint that
+    * consumed each credential. Staged like `profile` and `mfa`, persisted by {@link save}, and
+@@ -104,6 +162,13 @@ export default class ExperienceInteraction {
+   constructor(ctx: WithHooksAndLogsContext, tenant: TenantContext, interactionDetails: Interaction);
+   /**
+    * Create a new `ExperienceInteraction` instance.
++   *
++   * When the login prompt details carry a requested authentication context, it is copied into the
++   * new interaction. A pure step-up (`mode: 'stepUp'`) additionally pins the subject from the OIDC
++   * session's `accountId`.
++   *
++   * @throws {RequestError} with 400 if a pure step-up is created with a non-`SignIn` event
++   * @throws {RequestError} with 400 if a pure step-up has no session subject to pin
+    */
+   constructor(
+     ctx: WithHooksAndLogsContext,
+@@ -146,6 +211,26 @@ export default class ExperienceInteraction {
+       this.profile = new Profile(libraries, queries, {}, interactionContext);
+       this.mfa = new Mfa(libraries, queries, {}, interactionContext);
+       this.trustedDevice = new TrustedDevice(ctx, tenant, {});
++
++      if (!EnvSet.values.isDevFeaturesEnabled) {
++        return;
++      }
++
++      this.authenticationContext = readLoginPromptAuthenticationContext(ctx.interactionDetails);
++
++      // The subject is not written into `userId`: nothing has been verified yet. It stays
++      // readable through `subjectUserId` until an MFA challenge or an identification proves it.
++      if (this.isStepUp) {
++        assertThat(
++          interactionData === InteractionEvent.SignIn,
++          new RequestError({ code: 'session.step_up.invalid_interaction_event', status: 400 })
++        );
++        assertThat(
++          this.subjectUserId,
++          new RequestError({ code: 'session.step_up.subject_not_found', status: 400 })
++        );
++      }
++
+       return;
+     }
+ 
+@@ -162,6 +247,7 @@ export default class ExperienceInteraction {
+       profile = {},
+       mfa = {},
+       userId,
++      authenticationContext,
+       authenticationProofs = [],
+       trustedDeviceOptIn,
+       interactionEvent,
+@@ -173,6 +259,7 @@ export default class ExperienceInteraction {
+ 
+     this.#interactionEvent = interactionEvent;
+     this.userId = userId;
++    this.authenticationContext = authenticationContext;
+     this.authenticationProofs = new AuthenticationProofs(authenticationProofs);
+     this.profile = new Profile(libraries, queries, profile, interactionContext);
+     this.mfa = new Mfa(libraries, queries, mfa, interactionContext);
+@@ -194,6 +281,40 @@ export default class ExperienceInteraction {
+     return this.#interactionEvent;
+   }
+ 
++  /**
++   * Whether this is a pure step-up: a `SignIn` interaction created from a login prompt whose
++   * details carry `mode: 'stepUp'`, with the subject pinned from the OIDC session. This is the
++   * only place that reads the mode; never re-parse the storage elsewhere.
++   */
++  get isStepUp(): boolean {
++    return this.authenticationContext?.mode === AuthenticationContextMode.StepUp;
++  }
++
++  /**
++   * The user this interaction is about: the identified user, or in a pure step-up the subject the
++   * OIDC session pinned, read from the provider's interaction record (the session is copied into
++   * it at creation, so it survives a save). Challenge paths read this to know whose secret to
++   * check; it never grants the "identified" guarantee that {@link identifiedUserId} carries.
++   */
++  get subjectUserId(): string | undefined {
++    return this.userId ?? this.stepUpSession?.accountId;
++  }
++
++  /**
++   * The context the OIDC session carries into a pure step-up, derived from its `amr`; empty for
++   * every other interaction. The single place the session's context is read.
++   */
++  get carriedContributions(): AuthenticationContribution[] {
++    return deriveCarriedContributions(this.stepUpSession?.amr);
++  }
++
++  /** The session of a pure step-up, from the provider's interaction record. */
++  private get stepUpSession(): z.infer<typeof stepUpSessionGuard> | undefined {
++    const result = stepUpSessionGuard.safeParse(this.ctx.interactionDetails.session);
++
++    return conditional(this.isStepUp && result.success && result.data);
++  }
++
+   /**
+    * Switch the interaction event for the current interaction sign-in <> register
+    *
+@@ -202,10 +323,18 @@ export default class ExperienceInteraction {
+    *   at one event can never inflate the context of another
+    *
+    * @throws RequestError with 403 if the interaction event is not allowed by the `SignInExperienceValidator`
++   * @throws RequestError with 400 if a pure step-up switches away from `SignIn`
+    * @throws RequestError with 400 if the interaction event is `ForgotPassword` and the current interaction event is not `ForgotPassword`
+    * @throws RequestError with 400 if the interaction event is not `ForgotPassword` and the current interaction event is `ForgotPassword`
+    */
+   public async setInteractionEvent(interactionEvent: InteractionEvent) {
++    // A pure step-up is a `SignIn` from creation to completion: switching the event would walk
++    // past the creation assertion and reach registration with a session-pinned subject.
++    assertThat(
++      !this.isStepUp || interactionEvent === InteractionEvent.SignIn,
++      new RequestError({ code: 'session.step_up.invalid_interaction_event', status: 400 })
++    );
++
+     await this.signInExperienceValidator.guardInteractionEvent(
+       interactionEvent,
+       this.verificationRecords.get(VerificationType.OneTimeToken)?.isVerified
+@@ -268,12 +397,14 @@ export default class ExperienceInteraction {
+     const { id, isSuspended } = user;
+     assertThat(!isSuspended, new RequestError({ code: 'user.suspended', status: 401 }));
+ 
+-    // Throws an 409 error if the current session has already identified a different user
++    // Throws an 409 error if the current session has already identified a different user, or if
++    // a pure step-up identifies someone other than the subject its session pinned
++    assertThat(
++      !this.subjectUserId || this.subjectUserId === id,
++      new RequestError({ code: 'session.identity_conflict', status: 409 })
++    );
++
+     if (this.userId) {
+-      assertThat(
+-        this.userId === id,
+-        new RequestError({ code: 'session.identity_conflict', status: 409 })
+-      );
+       return;
+     }
+ 
+@@ -405,6 +536,11 @@ export default class ExperienceInteraction {
+    * so the verify routes call this right after a successful verification. A new-enrollment record
+    * is never a challenge; its proof is the `bind` one recorded when the factor is added.
+    *
++   * In a pure step-up the answered challenge is what proves the pinned subject, so it promotes
++   * {@link subjectUserId} into `userId`. The challenge routes create every record for the subject
++   * (WebAuthn asserts the resolved account is the subject before consuming), so no conflict check
++   * is needed here.
++   *
+    * @throws {RequestError} with 404 if the verification record is not found
+    * @throws {RequestError} with 400 if the record is not a verified MFA challenge
+    */
+@@ -419,6 +555,7 @@ export default class ExperienceInteraction {
+       new RequestError({ code: 'session.verification_failed', status: 400 })
+     );
+ 
++    this.userId = this.subjectUserId;
+     this.authenticationProofs.stage(record, AuthenticationProofRole.Mfa);
+ 
+     return record;
+@@ -544,6 +681,35 @@ export default class ExperienceInteraction {
+     this.captcha.skipped = true;
+   }
+ 
++  /**
++   * Fast-fail a pure step-up whose pinned user cannot reach `selectedAcr` with the methods they
++   * have: the interaction is finished with `unmet_authentication_requirements`, which the provider
++   * returns to the client's `redirect_uri` as a standard OIDC error, instead of rendering a
++   * step-up UI with nothing to offer. Decided here at creation rather than in the UI. A step-up
++   * that can proceed, and any other interaction, is left untouched.
++   *
++   * @returns The URL to redirect the user to when the step-up was finished as unmet.
++   */
++  public async finishUnreachableStepUp(): Promise<string | undefined> {
++    if (!this.isStepUp) {
++      return;
++    }
++
++    const decision = await this.getStepUpDecision();
++
++    if (decision?.isReachable) {
++      return;
++    }
++
++    const { provider } = this.tenant;
++
++    return provider.interactionResult(this.ctx.req, this.ctx.res, {
++      error: 'unmet_authentication_requirements',
++      error_description:
++        'the user has no method that can reach the requested authentication context',
++    });
++  }
++
+   /** Save the current interaction result. */
+   public async save() {
+     const { provider } = this.tenant;
+@@ -810,12 +976,13 @@ export default class ExperienceInteraction {
+ 
+   /** Convert the current interaction to JSON, so that it can be stored as the OIDC provider interaction result */
+   public toJson(): InteractionStorage {
+-    const { interactionEvent, userId, captcha } = this;
++    const { interactionEvent, userId, captcha, authenticationContext } = this;
+     const signInContext = this.adaptiveMfaValidator.getSignInContext();
+ 
+     return {
+       interactionEvent,
+       userId,
++      ...conditional(authenticationContext && { authenticationContext }),
+       authenticationProofs: this.authenticationProofs.data,
+       ...this.trustedDevice.data,
+       profile: this.profile.data,
+@@ -826,17 +993,28 @@ export default class ExperienceInteraction {
+     };
+   }
+ 
+-  public toSanitizedJson(): SanitizedInteractionStorageData {
++  /**
++   * The sanitized projection of the interaction for `GET /experience/interaction`, the single
++   * source of step-up UI state: secrets are stripped, and the authentication context, when
++   * present, carries the method lists evaluated on this read.
++   */
++  public async toSanitizedJson(): Promise<SanitizedInteractionStorageData> {
+     // The trusted-device opt-in decision and the authentication proofs are internal
+     // authentication state; a proof's role in particular never leaves the server.
+     const {
+       trustedDeviceOptIn: _,
+       authenticationProofs: __,
++      authenticationContext,
+       ...interactionStorage
+     } = this.toJson();
+ 
+     return {
+       ...interactionStorage,
++      ...conditional(
++        authenticationContext && {
++          authenticationContext: await this.toSanitizedAuthenticationContext(authenticationContext),
++        }
++      ),
+       profile: this.profile.sanitizedData,
+       mfa: this.mfa.sanitizedData,
+       verificationRecords: this.verificationRecordsArray.map((record) => record.toSanitizedJson()),
+@@ -912,6 +1090,64 @@ export default class ExperienceInteraction {
+     return this.verificationRecords.array();
+   }
+ 
++  /**
++   * The step-up decision for the subject and the selected class: what `PUT /experience` acts on
++   * and `GET /experience/interaction` projects, computed from the same inputs so the two cannot
++   * disagree. Evaluated on read and never persisted. `undefined` while no subject
++   * is known or the interaction carries no requested class. A pure step-up pairs the context its
++   * session carries; a sign-in with requested ACR has no session, and its selected class is the
++   * first requested one.
++   */
++  private async getStepUpDecision(): Promise<StepUpEligibility | undefined> {
++    const { authenticationContext, subjectUserId } = this;
++    const selectedAcr =
++      authenticationContext?.selectedAcr ?? authenticationContext?.requestedAcrValues[0];
++
++    if (!selectedAcr || !subjectUserId) {
++      return;
++    }
++
++    // The subject is fetched without touching the identified user's cache: it may be unproven,
++    // and `getIdentifiedUser` must keep failing until something verified it.
++    const [user, mfaSettings, connectors] = await Promise.all([
++      this.tenant.queries.users.findUserById(subjectUserId),
++      this.signInExperienceValidator.getMfaSettings(),
++      this.tenant.connectors.getLogtoConnectors(),
++    ]);
++
++    return computeStepUpEligibility({
++      user,
++      mfaSettings,
++      selectedAcr,
++      connectors: {
++        email: connectors.some(({ type }) => type === ConnectorType.Email),
++        sms: connectors.some(({ type }) => type === ConnectorType.Sms),
++      },
++      carried: this.carriedContributions,
++      proofs: this.authenticationProofs.proofs,
++    });
++  }
++
++  /**
++   * The authentication context for the sanitized projection: the stored context plus the lists
++   * computed on this read. Establishing a first factor, enrolling a factor, and subject-proof
++   * connectors are not offered yet, so their lists are empty.
++   */
++  private async toSanitizedAuthenticationContext(
++    authenticationContext: RequestedAuthenticationContext
++  ): Promise<InteractionAuthenticationContext> {
++    const decision = await this.getStepUpDecision();
++
++    return {
++      ...authenticationContext,
++      availableMethods: decision?.availableMethods ?? [],
++      establishableMethods: [],
++      enrollableFactors: [],
++      subjectProofConnectors: [],
++      maskedIdentifiers: decision?.maskedIdentifiers ?? {},
++    };
++  }
++
+   /**
+    * Assert the interaction is identified and return the identified user.
+    * @throws RequestError with 404 if the if the user is not identified or not found
+diff --git a/packages/core/src/routes/experience/classes/libraries/authentication-context.test.ts b/packages/core/src/routes/experience/classes/libraries/authentication-context.test.ts
+index 503f2eae322c3d479a31a598573eb5adb6267f49..67475fab3090778316eeef31db63240d927f14b6 100644
+--- a/packages/core/src/routes/experience/classes/libraries/authentication-context.test.ts
++++ b/packages/core/src/routes/experience/classes/libraries/authentication-context.test.ts
+@@ -6,7 +6,10 @@ import {
+   type AuthenticationProof,
+ } from '@logto/schemas';
+ 
+-import { aggregateAuthenticationContext } from './authentication-context.js';
++import {
++  aggregateAuthenticationContext,
++  deriveCarriedContributions,
++} from './authentication-context.js';
+ 
+ const { FirstFactor, Mfa, Both } = AuthenticationFactorClass;
+ const { Password, Otp, Sms, ProofOfPossession, UserPresence, Federated } =
+@@ -29,7 +32,10 @@ const proof = (
+   role,
+ });
+ 
+-const aggregate = (proofs: AuthenticationProof[]) => aggregateAuthenticationContext(proofs);
++const aggregate = (
++  proofs: AuthenticationProof[],
++  carried: ReturnType<typeof deriveCarriedContributions> = []
++) => aggregateAuthenticationContext(proofs, carried);
+ 
+ const password = (role?: AuthenticationProofRole) =>
+   proof(AuthenticationFactor.Password, FirstFactor, [Password], role);
+@@ -171,4 +177,47 @@ describe('aggregateAuthenticationContext', () => {
+   it('seeds nothing for an interaction without a proof', () => {
+     expect(aggregateAuthenticationContext([])).toEqual({});
+   });
++
++  describe('carried context of a pure step-up', () => {
++    const passwordSession = deriveCarriedContributions([Password]);
++
++    it('pairs with a proof of this interaction but contributes nothing to amr', () => {
++      expect(aggregate([totp(AuthenticationProofRole.Mfa)], passwordSession)).toEqual({
++        acr: mfaAcr,
++        amr: ['otp', 'mfa'],
++      });
++    });
++
++    it('never achieves anything alone', () => {
++      expect(aggregateAuthenticationContext([], passwordSession)).toEqual({});
++      expect(
++        aggregateAuthenticationContext(
++          [],
++          deriveCarriedContributions([ProofOfPossession, UserPresence])
++        )
++      ).toEqual({});
++    });
++
++    it('counts a repeated factor once', () => {
++      expect(aggregate([password()], passwordSession)).toEqual({
++        acr: firstFactorAcr,
++        amr: ['pwd'],
++      });
++    });
++
++    it('is derived from the session amr by factor', () => {
++      expect(
++        deriveCarriedContributions([Password, Sms, ProofOfPossession, UserPresence, Federated])
++      ).toEqual([
++        { factor: AuthenticationFactor.Password, class: FirstFactor },
++        { factor: AuthenticationFactor.Phone, class: FirstFactor },
++        { factor: AuthenticationFactor.WebAuthn, class: Both },
++        { factor: AuthenticationFactor.Federated },
++      ]);
++      // `otp` identifies no factor (email, TOTP, or backup code) and `mfa` is a summary marker.
++      expect(deriveCarriedContributions([Otp, AuthenticationMethodReference.Mfa])).toEqual([]);
++      expect(deriveCarriedContributions([ProofOfPossession])).toEqual([]);
++      expect(deriveCarriedContributions()).toEqual([]);
++    });
++  });
+ });
+diff --git a/packages/core/src/routes/experience/classes/libraries/authentication-context.ts b/packages/core/src/routes/experience/classes/libraries/authentication-context.ts
+index 6fe959a9062788aab406797026dd787004d2a96a..b81026c1c088911e29a37398cef64472710c628b 100644
+--- a/packages/core/src/routes/experience/classes/libraries/authentication-context.ts
++++ b/packages/core/src/routes/experience/classes/libraries/authentication-context.ts
+@@ -1,8 +1,9 @@
+ import {
++  AuthenticationFactor,
+   AuthenticationFactorClass,
++  AuthenticationMethodReference,
+   LogtoAcr,
+   buildAuthenticationMethodReferences,
+-  type AuthenticationMethodReference,
+   type AuthenticationProof,
+ } from '@logto/schemas';
+ import { conditional } from '@silverhand/essentials';
+@@ -13,24 +14,62 @@ type AuthenticationContext = {
+   amr?: AuthenticationMethodReference[];
+ };
+ 
+-/** The distinct factors of the proofs whose class fills the given role. */
++/**
++ * What a credential contributes to the ACR: the factor it is a proof of and the role that factor
++ * can fill. A recorded {@link AuthenticationProof} is a contribution with an id, a role, and the
++ * AMR values it carries; a candidate method and the context carried by the OIDC session are
++ * contributions too, so eligibility and aggregation read one shape. `amr` is not part of it:
++ * only the proofs of this interaction contribute to `amr`.
++ */
++export type AuthenticationContribution = Pick<AuthenticationProof, 'factor' | 'class'>;
++
++/** The distinct factors of the contributions whose class fills the given role. */
+ const factorsOfRole = (
+-  proofs: readonly AuthenticationProof[],
++  contributions: readonly AuthenticationContribution[],
+   role: AuthenticationFactorClass.FirstFactor | AuthenticationFactorClass.Mfa
+ ) =>
+   new Set(
+-    proofs
++    contributions
+       .filter(({ class: factorClass }) =>
+         factorClass ? [role, AuthenticationFactorClass.Both].includes(factorClass) : false
+       )
+       .map(({ factor }) => factor)
+   );
+ 
++/** The ACR a set of contributions reaches by the combination rule, if any. */
++const reachAcr = (contributions: readonly AuthenticationContribution[]): LogtoAcr | undefined => {
++  const firstFactors = factorsOfRole(contributions, AuthenticationFactorClass.FirstFactor);
++  const mfaFactors = factorsOfRole(contributions, AuthenticationFactorClass.Mfa);
++  const hasDistinctPair = [...mfaFactors].some((factor) =>
++    [...firstFactors].some((firstFactor) => firstFactor !== factor)
++  );
++  const hasSelfSufficient = contributions.some(
++    ({ class: factorClass }) => factorClass === AuthenticationFactorClass.Both
++  );
++
++  if (hasDistinctPair || hasSelfSufficient) {
++    return LogtoAcr.Mfa;
++  }
++
++  return conditional((firstFactors.size > 0 || mfaFactors.size > 0) && LogtoAcr.FirstFactor);
++};
++
++/**
++ * The ACR the proofs of this interaction achieve on top of the carried context, if any. The one
++ * definition of "what a set of contributions reaches", read by the aggregation below and by the
++ * step-up eligibility search, so the methods offered can never disagree with what a submission
++ * derives.
++ */
++export const achieveAcr = (
++  proofs: readonly AuthenticationContribution[],
++  carried: readonly AuthenticationContribution[] = []
++): LogtoAcr | undefined => conditional(proofs.length > 0 && reachAcr([...carried, ...proofs]));
++
+ /**
+- * Aggregate the authentication context an interaction achieved from the proofs it recorded. The
+- * aggregation reads nothing but the proof list: which credentials count was decided at the
+- * touchpoints that recorded them (see `AuthenticationProofs`), and the role of a proof plays no
+- * part here.
++ * Aggregate the authentication context an interaction achieved from the proofs it recorded, on
++ * top of the context carried by the OIDC session. The aggregation reads nothing but these lists:
++ * which credentials count was decided at the touchpoints that recorded them (see
++ * `AuthenticationProofs`), and the role of a proof plays no part here.
+  *
+  * - A `1fa`-class proof reaches `urn:logto:acr:1fa`; an `mfa`-class proof alone also reaches only
+  *   `urn:logto:acr:1fa`.
+@@ -38,26 +77,19 @@ const factorsOfRole = (
+  *   (a user-verified WebAuthn authenticator) alone, reaches `urn:logto:acr:mfa`. Repeated proofs
+  *   of one factor count once, so a one-time token plus an MFA email code stays at
+  *   `urn:logto:acr:1fa`.
++ * - The carried context (see {@link deriveCarriedContributions}) fills the other side of the pair
++ *   for a proof of this interaction: a TOTP proof on a password session reaches
++ *   `urn:logto:acr:mfa`. It never achieves anything alone, so an interaction without a proof
++ *   seeds nothing, and it contributes nothing to `amr`: `amr` describes only this interaction.
+  * - Federated proofs carry no class: they contribute `fed` to `amr` and nothing to the ACR.
+  * - `amr` is the union of the proofs' references in first-seen order with `mfa` last.
+  * - No `ts` is seeded: the provider stamps `auth_time` with the submission time itself.
+  */
+ export const aggregateAuthenticationContext = (
+-  proofs: readonly AuthenticationProof[]
++  proofs: ReadonlyArray<Pick<AuthenticationProof, 'factor' | 'class' | 'amr'>>,
++  carried: readonly AuthenticationContribution[] = []
+ ): AuthenticationContext => {
+-  const firstFactors = factorsOfRole(proofs, AuthenticationFactorClass.FirstFactor);
+-  const mfaFactors = factorsOfRole(proofs, AuthenticationFactorClass.Mfa);
+-  const hasDistinctPair = [...mfaFactors].some((factor) =>
+-    [...firstFactors].some((firstFactor) => firstFactor !== factor)
+-  );
+-  const hasSelfSufficient = proofs.some(
+-    ({ class: factorClass }) => factorClass === AuthenticationFactorClass.Both
+-  );
+-
+-  const acr =
+-    hasDistinctPair || hasSelfSufficient
+-      ? LogtoAcr.Mfa
+-      : conditional((firstFactors.size > 0 || mfaFactors.size > 0) && LogtoAcr.FirstFactor);
++  const acr = achieveAcr(proofs, carried);
+   const amr = buildAuthenticationMethodReferences(
+     proofs.map(({ amr }) => amr),
+     acr
+@@ -68,3 +100,43 @@ export const aggregateAuthenticationContext = (
+     ...conditional(amr.length > 0 && { amr }),
+   };
+ };
++
++/**
++ * Derive the context an OIDC session carries into a pure step-up from the session's `amr`, as
++ * contributions of the same shape as the proofs, so "the context so far" has one definition for
++ * eligibility and aggregation. The session's `acr` is not read: the combination rule needs the
++ * factor, which only `amr` identifies.
++ *
++ * | `amr`          | contribution                                                    |
++ * |----------------|-----------------------------------------------------------------|
++ * | `pwd`          | password, `1fa`-class                                           |
++ * | `sms`          | phone, `1fa`-class                                              |
++ * | `pop` + `user` | WebAuthn, `both`-class                                          |
++ * | `fed`          | federated, no class (contributes nothing to the ACR)            |
++ * | `otp`          | ambiguous (email, TOTP, or backup code): nothing; a fresh `1fa` |
++ * |                | verification is required                                        |
++ *
++ * The `mfa` marker is a summary of the others and adds nothing. The result only ever pairs with a
++ * proof of this interaction; see {@link aggregateAuthenticationContext}.
++ */
++export const deriveCarriedContributions = (
++  amr: readonly string[] = []
++): AuthenticationContribution[] => {
++  const references = new Set(amr);
++
++  return [
++    ...(references.has(AuthenticationMethodReference.Password)
++      ? [{ factor: AuthenticationFactor.Password, class: AuthenticationFactorClass.FirstFactor }]
++      : []),
++    ...(references.has(AuthenticationMethodReference.Sms)
++      ? [{ factor: AuthenticationFactor.Phone, class: AuthenticationFactorClass.FirstFactor }]
++      : []),
++    ...(references.has(AuthenticationMethodReference.ProofOfPossession) &&
++    references.has(AuthenticationMethodReference.UserPresence)
++      ? [{ factor: AuthenticationFactor.WebAuthn, class: AuthenticationFactorClass.Both }]
++      : []),
++    ...(references.has(AuthenticationMethodReference.Federated)
++      ? [{ factor: AuthenticationFactor.Federated }]
++      : []),
++  ];
++};
+diff --git a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.test.ts b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..47dcf3d475eaebb47cbff378956c71740a351144
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.test.ts
+@@ -0,0 +1,421 @@
++import {
++  AuthenticationFactor,
++  AuthenticationFactorClass,
++  AuthenticationMethodReference,
++  AuthenticationProofRole,
++  LogtoAcr,
++  MfaFactor,
++  MfaPolicy,
++  VerificationType,
++  acrSatisfies,
++  getAuthenticationFactor,
++  getAuthenticationFactorClass,
++  type AuthenticationProof,
++  type Mfa,
++  type User,
++} from '@logto/schemas';
++
++import {
++  mockUser,
++  mockUserBackupCodeMfaVerification,
++  mockUserTotpMfaVerification,
++  mockUserWebAuthnMfaVerification,
++} from '#src/__mocks__/user.js';
++
++import { achieveAcr, deriveCarriedContributions } from './authentication-context.js';
++import { computeStepUpEligibility, type StepUpEligibilityInput } from './step-up-eligibility.js';
++
++const allFactors: Mfa = {
++  policy: MfaPolicy.UserControlled,
++  factors: [
++    MfaFactor.TOTP,
++    MfaFactor.WebAuthn,
++    MfaFactor.BackupCode,
++    MfaFactor.EmailVerificationCode,
++    MfaFactor.PhoneVerificationCode,
++  ],
++};
++
++const bothConnectors = { email: true, sms: true };
++const noConnectors = { email: false, sms: false };
++
++/** A user with a password, a primary email and phone, and no enrolled MFA factor. */
++const passwordUser: User = { ...mockUser, mfaVerifications: [] };
++/** A social-only user: no password, no primary identifier, no enrolled factor. */
++const socialOnlyUser: User = {
++  ...mockUser,
++  passwordEncrypted: null,
++  passwordEncryptionMethod: null,
++  primaryEmail: null,
++  primaryPhone: null,
++  mfaVerifications: [],
++};
++const withTotp = (user: User): User => ({
++  ...user,
++  mfaVerifications: [...user.mfaVerifications, mockUserTotpMfaVerification],
++});
++
++const proof = (
++  type: VerificationType,
++  factor: AuthenticationFactor,
++  factorClass: AuthenticationFactorClass | undefined,
++  amr: AuthenticationMethodReference[]
++): AuthenticationProof => ({
++  id: `${type}-record`,
++  factor,
++  class: factorClass,
++  amr,
++  role: AuthenticationProofRole.Identify,
++});
++
++const passwordProof = proof(
++  VerificationType.Password,
++  AuthenticationFactor.Password,
++  AuthenticationFactorClass.FirstFactor,
++  [AuthenticationMethodReference.Password]
++);
++const emailCodeProof = proof(
++  VerificationType.EmailVerificationCode,
++  AuthenticationFactor.Email,
++  AuthenticationFactorClass.FirstFactor,
++  [AuthenticationMethodReference.Otp]
++);
++const totpProof = proof(
++  VerificationType.TOTP,
++  AuthenticationFactor.Totp,
++  AuthenticationFactorClass.Mfa,
++  [AuthenticationMethodReference.Otp]
++);
++const mfaEmailCodeProof = proof(
++  VerificationType.MfaEmailVerificationCode,
++  AuthenticationFactor.Email,
++  AuthenticationFactorClass.Mfa,
++  [AuthenticationMethodReference.Otp]
++);
++
++/** The context a password session carries in. */
++const passwordSession = deriveCarriedContributions([AuthenticationMethodReference.Password]);
++
++const compute = (input: Partial<StepUpEligibilityInput> = {}) =>
++  computeStepUpEligibility({
++    user: passwordUser,
++    mfaSettings: allFactors,
++    connectors: bothConnectors,
++    selectedAcr: LogtoAcr.FirstFactor,
++    carried: [],
++    proofs: [],
++    ...input,
++  });
++
++describe('computeStepUpEligibility', () => {
++  describe('eligibility table', () => {
++    it('lists every method of a fully enrolled user for `1fa`', () => {
++      const user: User = {
++        ...withTotp(passwordUser),
++        mfaVerifications: [
++          mockUserTotpMfaVerification,
++          mockUserWebAuthnMfaVerification,
++          mockUserBackupCodeMfaVerification,
++        ],
++      };
++
++      expect(compute({ user }).availableMethods).toEqual([
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.PhoneVerificationCode,
++        VerificationType.WebAuthn,
++        VerificationType.TOTP,
++        VerificationType.MfaPhoneVerificationCode,
++        VerificationType.MfaEmailVerificationCode,
++        VerificationType.BackupCode,
++      ]);
++    });
++
++    it('drops the password for a password-less user', () => {
++      const user: User = {
++        ...passwordUser,
++        passwordEncrypted: null,
++        passwordEncryptionMethod: null,
++      };
++
++      expect(compute({ user }).availableMethods).toEqual([
++        VerificationType.EmailVerificationCode,
++        VerificationType.PhoneVerificationCode,
++        VerificationType.MfaPhoneVerificationCode,
++        VerificationType.MfaEmailVerificationCode,
++      ]);
++    });
++
++    it('drops the code methods of an identifier whose connector is not configured', () => {
++      const { availableMethods, maskedIdentifiers } = compute({
++        connectors: { email: true, sms: false },
++      });
++
++      expect(availableMethods).toEqual([
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.MfaEmailVerificationCode,
++      ]);
++      expect(maskedIdentifiers).toEqual({ email: '****@logto.io' });
++    });
++
++    it('drops every code method without connectors', () => {
++      const { availableMethods, maskedIdentifiers } = compute({ connectors: noConnectors });
++
++      expect(availableMethods).toEqual([VerificationType.Password]);
++      expect(maskedIdentifiers).toEqual({});
++    });
++
++    it('drops factors the tenant does not enable and exhausted backup codes', () => {
++      const user: User = {
++        ...passwordUser,
++        mfaVerifications: [
++          mockUserTotpMfaVerification,
++          mockUserWebAuthnMfaVerification,
++          {
++            ...mockUserBackupCodeMfaVerification,
++            codes: [{ code: 'used', usedAt: new Date().toISOString() }],
++          },
++        ],
++      };
++
++      expect(
++        compute({
++          user,
++          mfaSettings: { policy: MfaPolicy.UserControlled, factors: [MfaFactor.TOTP] },
++        }).availableMethods
++      ).toEqual([
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.PhoneVerificationCode,
++        VerificationType.TOTP,
++      ]);
++      expect(
++        compute({
++          user,
++          mfaSettings: {
++            policy: MfaPolicy.UserControlled,
++            factors: [MfaFactor.TOTP, MfaFactor.BackupCode],
++          },
++        }).availableMethods
++      ).not.toContain(VerificationType.BackupCode);
++    });
++
++    it('offers nothing to a social-only user', () => {
++      expect(compute({ user: socialOnlyUser })).toEqual({
++        availableMethods: [],
++        isReachable: false,
++        maskedIdentifiers: {},
++      });
++    });
++
++    it('exposes only masked identifiers', () => {
++      const { maskedIdentifiers } = compute();
++
++      expect(maskedIdentifiers).toEqual({ email: '****@logto.io', phone: '****1111' });
++      expect(JSON.stringify(maskedIdentifiers)).not.toContain(mockUser.primaryEmail);
++      expect(JSON.stringify(maskedIdentifiers)).not.toContain(mockUser.primaryPhone);
++    });
++  });
++
++  describe('reaching `mfa`', () => {
++    it('exposes only the MFA subset on a password session with an enrolled TOTP', () => {
++      const { availableMethods, isReachable } = compute({
++        user: withTotp(passwordUser),
++        selectedAcr: LogtoAcr.Mfa,
++        carried: passwordSession,
++      });
++
++      expect(availableMethods).toEqual([
++        VerificationType.TOTP,
++        VerificationType.MfaPhoneVerificationCode,
++        VerificationType.MfaEmailVerificationCode,
++      ]);
++      expect(isReachable).toBe(true);
++    });
++
++    it('exposes the `1fa` methods first on a social session, then the MFA subset', () => {
++      const user = withTotp({ ...socialOnlyUser, primaryEmail: mockUser.primaryEmail });
++      const before = compute({ user, selectedAcr: LogtoAcr.Mfa });
++
++      expect(before.availableMethods).toEqual([VerificationType.EmailVerificationCode]);
++      expect(before.isReachable).toBe(true);
++
++      const after = compute({ user, selectedAcr: LogtoAcr.Mfa, proofs: [emailCodeProof] });
++
++      // The email factor already supplies the `1fa` context, so its MFA code cannot pair with it.
++      expect(after.availableMethods).toEqual([VerificationType.TOTP]);
++    });
++
++    it('finds nothing eligible for a user with no enrolled factor', () => {
++      const totpOnly: Mfa = { policy: MfaPolicy.UserControlled, factors: [MfaFactor.TOTP] };
++
++      // No method pairs into `mfa`; enrolling a factor is a later milestone's candidate.
++      expect(
++        compute({ mfaSettings: totpOnly, selectedAcr: LogtoAcr.Mfa, carried: passwordSession })
++      ).toMatchObject({ availableMethods: [], isReachable: false });
++      expect(
++        compute({ mfaSettings: totpOnly, selectedAcr: LogtoAcr.Mfa, proofs: [passwordProof] })
++      ).toMatchObject({ availableMethods: [], isReachable: false });
++    });
++
++    it('never lets the carried context satisfy the class alone', () => {
++      // `prompt=login` on a satisfied session still asks for a fresh verification.
++      const { availableMethods, isReachable } = compute({
++        user: withTotp(passwordUser),
++        selectedAcr: LogtoAcr.FirstFactor,
++        carried: passwordSession,
++      });
++
++      expect(availableMethods).toEqual([
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.PhoneVerificationCode,
++        VerificationType.TOTP,
++        VerificationType.MfaPhoneVerificationCode,
++        VerificationType.MfaEmailVerificationCode,
++      ]);
++      expect(isReachable).toBe(true);
++    });
++
++    it('finds nothing eligible for a user whose only method is one MFA factor', () => {
++      const user = withTotp(socialOnlyUser);
++
++      expect(compute({ user, selectedAcr: LogtoAcr.Mfa })).toEqual({
++        availableMethods: [],
++        isReachable: false,
++        maskedIdentifiers: {},
++      });
++      // The same factor reaches `1fa` alone.
++      expect(compute({ user, selectedAcr: LogtoAcr.FirstFactor })).toMatchObject({
++        availableMethods: [VerificationType.TOTP],
++        isReachable: true,
++      });
++    });
++
++    it('cannot pair an MFA code with the primary code of the same identifier', () => {
++      const user: User = { ...socialOnlyUser, primaryEmail: mockUser.primaryEmail };
++
++      // Nothing pairs into `mfa`, so nothing is offered: no dead-end verification.
++      expect(compute({ user, selectedAcr: LogtoAcr.Mfa })).toMatchObject({
++        availableMethods: [],
++        isReachable: false,
++      });
++      // A password session provides the other side of the pair.
++      expect(compute({ user, selectedAcr: LogtoAcr.Mfa, carried: passwordSession })).toMatchObject({
++        availableMethods: [VerificationType.MfaEmailVerificationCode],
++        isReachable: true,
++      });
++      // A session whose `1fa` could only have come from that same email code does not: `otp`
++      // carries no factor identity, so nothing is carried and the pair never forms.
++      expect(
++        compute({
++          user,
++          selectedAcr: LogtoAcr.Mfa,
++          carried: deriveCarriedContributions([AuthenticationMethodReference.Otp]),
++        })
++      ).toMatchObject({
++        availableMethods: [],
++        isReachable: false,
++      });
++    });
++
++    it('reaches `mfa` with a user-verified WebAuthn factor alone', () => {
++      const user: User = {
++        ...socialOnlyUser,
++        mfaVerifications: [mockUserWebAuthnMfaVerification, mockUserTotpMfaVerification],
++      };
++
++      // TOTP needs a `1fa` context the social-only user cannot supply; WebAuthn does not.
++      expect(compute({ user, selectedAcr: LogtoAcr.Mfa })).toMatchObject({
++        availableMethods: [VerificationType.WebAuthn],
++        isReachable: true,
++      });
++      expect(
++        compute({ user: withTotp(passwordUser), selectedAcr: LogtoAcr.Mfa }).availableMethods
++      ).toEqual([
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.PhoneVerificationCode,
++      ]);
++    });
++
++    it('excludes the factor already verified in the `mfa` role from the `1fa` methods', () => {
++      const user = withTotp(passwordUser);
++
++      // An MFA email code verified first reaches only `1fa`; the primary email code of the same
++      // mailbox cannot be the other side of the pair.
++      expect(
++        compute({ user, selectedAcr: LogtoAcr.Mfa, proofs: [mfaEmailCodeProof] }).availableMethods
++      ).toEqual([VerificationType.Password, VerificationType.PhoneVerificationCode]);
++      expect(
++        compute({ user, selectedAcr: LogtoAcr.Mfa, proofs: [totpProof] }).availableMethods
++      ).toEqual([
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.PhoneVerificationCode,
++      ]);
++    });
++
++    it('carries nothing from a federated session', () => {
++      expect(
++        compute({
++          user: withTotp(passwordUser),
++          selectedAcr: LogtoAcr.Mfa,
++          carried: deriveCarriedContributions([AuthenticationMethodReference.Federated]),
++        }).availableMethods
++      ).toEqual([
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.PhoneVerificationCode,
++      ]);
++    });
++
++    it('offers only methods a submission would derive to the class', () => {
++      // Eligibility is a search over the aggregator, so every offered method, once verified on
++      // top of the carried context, reaches the class it was offered for.
++      const user = withTotp(passwordUser);
++      const { availableMethods } = compute({
++        user,
++        selectedAcr: LogtoAcr.Mfa,
++        carried: passwordSession,
++      });
++
++      expect(availableMethods.length).toBeGreaterThan(0);
++
++      for (const method of availableMethods) {
++        const proof = {
++          factor: getAuthenticationFactor(method),
++          class: getAuthenticationFactorClass(method),
++        };
++
++        expect(acrSatisfies(achieveAcr([proof], passwordSession), LogtoAcr.Mfa)).toBe(true);
++      }
++    });
++  });
++
++  describe('context achieved in this interaction', () => {
++    it('offers nothing once the selected class is reached', () => {
++      expect(compute({ proofs: [passwordProof] }).availableMethods).toEqual([]);
++      expect(compute({ proofs: [totpProof] }).availableMethods).toEqual([]);
++      expect(
++        compute({
++          user: withTotp(passwordUser),
++          selectedAcr: LogtoAcr.Mfa,
++          proofs: [passwordProof, totpProof],
++        }).availableMethods
++      ).toEqual([]);
++    });
++
++    it('counts the proofs of this interaction toward reachability', () => {
++      expect(compute({ proofs: [passwordProof] }).isReachable).toBe(true);
++      expect(compute({ user: socialOnlyUser, proofs: [passwordProof] })).toMatchObject({
++        availableMethods: [],
++        isReachable: true,
++      });
++      expect(
++        compute({ user: socialOnlyUser, selectedAcr: LogtoAcr.Mfa, proofs: [passwordProof] })
++      ).toMatchObject({ availableMethods: [], isReachable: false });
++    });
++  });
++});
+diff --git a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..17831e98a1cf8198c7e800655c4400410231dc21
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
+@@ -0,0 +1,229 @@
++/**
++ * @file Eligible-method computation for step-up: which of the subject's already-enrolled methods
++ * can still contribute to the selected ACR, and whether the subject can reach it at all.
++ *
++ * Everything here is evaluated on read and never persisted, so a factor the user unbinds during
++ * the interaction's lifetime disappears from the next read. Reachability is not restated here: it
++ * is a bounded search over `achieveAcr`, the one definition of what a set of contributions
++ * reaches, so the methods offered can never disagree with what a submission derives. The
++ * candidates are the subject's enrolled methods; later milestones add enrollable factors and
++ * establishable first factors as further candidate contributions.
++ */
++import {
++  AuthenticationFactorClass,
++  LogtoAcr,
++  MfaFactor,
++  VerificationType,
++  acrSatisfies,
++  getAuthenticationFactor,
++  getAuthenticationFactorClass,
++  type MaskedIdentifiers,
++  type Mfa,
++  type User,
++} from '@logto/schemas';
++import { maskEmail, maskPhone } from '@logto/shared';
++
++import { achieveAcr, type AuthenticationContribution } from './authentication-context.js';
++import { MfaValidator } from './mfa-validator.js';
++
++/** Whether an email / SMS connector is configured; gates every code-based method. */
++type MessageConnectorAvailability = {
++  email: boolean;
++  sms: boolean;
++};
++
++export type StepUpEligibilityInput = {
++  user: User;
++  mfaSettings: Mfa;
++  connectors: MessageConnectorAvailability;
++  /** The minimum class the interaction must reach. */
++  selectedAcr: LogtoAcr;
++  /**
++   * The context the OIDC session carries in, derived from its `amr`; see
++   * `deriveCarriedContributions`. Only pure step-up carries anything. It pairs with a proof of
++   * this interaction and never satisfies the class alone.
++   */
++  carried: readonly AuthenticationContribution[];
++  /** The proofs this interaction recorded so far. */
++  proofs: readonly AuthenticationContribution[];
++};
++
++export type StepUpEligibility = {
++  /**
++   * The methods that make progress toward {@link StepUpEligibilityInput.selectedAcr} from where the
++   * interaction stands: the next step of a shortest path to the class. Empty once the class is
++   * reached or when nothing helps.
++   */
++  availableMethods: VerificationType[];
++  /**
++   * Whether the subject can reach the selected class with the methods they have, combined with
++   * the carried context where it pairs. Decided before any verification, so creation can
++   * fast-fail instead of the UI.
++   */
++  isReachable: boolean;
++  maskedIdentifiers: MaskedIdentifiers;
++};
++
++const mfaFactorToVerificationType = Object.freeze({
++  [MfaFactor.TOTP]: VerificationType.TOTP,
++  [MfaFactor.WebAuthn]: VerificationType.WebAuthn,
++  [MfaFactor.BackupCode]: VerificationType.BackupCode,
++  [MfaFactor.EmailVerificationCode]: VerificationType.MfaEmailVerificationCode,
++  [MfaFactor.PhoneVerificationCode]: VerificationType.MfaPhoneVerificationCode,
++}) satisfies Record<MfaFactor, VerificationType>;
++
++/**
++ * The `1fa`-role methods of the eligibility table: password when the user has one, the primary
++ * email / phone code when the identifier is set and its connector is configured.
++ */
++const getFirstFactorMethods = (
++  { passwordEncrypted, primaryEmail, primaryPhone }: User,
++  connectors: MessageConnectorAvailability
++): VerificationType[] => [
++  ...(passwordEncrypted ? [VerificationType.Password] : []),
++  ...(primaryEmail && connectors.email ? [VerificationType.EmailVerificationCode] : []),
++  ...(primaryPhone && connectors.sms ? [VerificationType.PhoneVerificationCode] : []),
++];
++
++/**
++ * The `mfa`-role methods: the user's enrolled factors that the tenant enables, reusing
++ * `MfaValidator.availableUserMfaVerificationTypes` (which already drops exhausted backup codes
++ * and orders WebAuthn first and backup code last). `MfaValidator` does not check connector
++ * availability, so the connector gate for the code-based factors is added here.
++ */
++const getMfaMethods = (
++  user: User,
++  mfaSettings: Mfa,
++  connectors: MessageConnectorAvailability
++): VerificationType[] =>
++  new MfaValidator(mfaSettings, user).availableUserMfaVerificationTypes
++    .filter((factor) => {
++      switch (factor) {
++        case MfaFactor.EmailVerificationCode: {
++          return connectors.email;
++        }
++        case MfaFactor.PhoneVerificationCode: {
++          return connectors.sms;
++        }
++        default: {
++          return true;
++        }
++      }
++    })
++    .map((factor) => mfaFactorToVerificationType[factor]);
++
++/** What verifying a method would contribute; the same shape a recorded proof takes. */
++const toContribution = (method: VerificationType): AuthenticationContribution => ({
++  factor: getAuthenticationFactor(method),
++  class: getAuthenticationFactorClass(method),
++});
++
++const fillsFirstFactorRole = ({ class: factorClass }: AuthenticationContribution) =>
++  factorClass === AuthenticationFactorClass.FirstFactor ||
++  factorClass === AuthenticationFactorClass.Both;
++
++/** A class is reached with at most two verifications: a `1fa`-role one and an `mfa`-role one. */
++const maxSteps = 2;
++
++/**
++ * The number of further verifications needed to reach the target from the current proofs, on
++ * top of the carried context: `0` when reached, `Infinity` when no combination of the remaining
++ * candidates reaches it.
++ */
++const distanceTo = (
++  {
++    target,
++    carried,
++    proofs,
++    candidates,
++  }: {
++    target: LogtoAcr;
++    carried: readonly AuthenticationContribution[];
++    proofs: readonly AuthenticationContribution[];
++    candidates: readonly VerificationType[];
++  },
++  steps = maxSteps
++): number => {
++  if (acrSatisfies(achieveAcr(proofs, carried), target)) {
++    return 0;
++  }
++
++  if (steps === 0) {
++    return Number.POSITIVE_INFINITY;
++  }
++
++  return Math.min(
++    ...candidates.map(
++      (candidate, index) =>
++        1 +
++        distanceTo(
++          {
++            target,
++            carried,
++            proofs: [...proofs, toContribution(candidate)],
++            candidates: candidates.filter((_, otherIndex) => otherIndex !== index),
++          },
++          steps - 1
++        )
++    ),
++    Number.POSITIVE_INFINITY
++  );
++};
++
++/**
++ * Compute the step-up eligibility of the subject for the selected class; see the file overview
++ * and the eligibility table of the Experience step-up flow design.
++ *
++ * `availableMethods` is the next step of a shortest path to the class, so a password session with
++ * an enrolled TOTP requesting `mfa` is offered the TOTP only. When the class is `mfa` and no
++ * Logto-verifiable `1fa` context exists yet, in the carried context or in this interaction, the
++ * `1fa`-role methods are offered before the `mfa`-role ones: a social / SSO session establishes
++ * `1fa` before an MFA factor counts. The carried context never satisfies the class alone, so a
++ * forced step-up (`prompt=login`) always asks for a fresh verification.
++ */
++export const computeStepUpEligibility = ({
++  user,
++  mfaSettings,
++  connectors,
++  selectedAcr,
++  carried,
++  proofs,
++}: StepUpEligibilityInput): StepUpEligibility => {
++  const candidates = [
++    ...getFirstFactorMethods(user, connectors),
++    ...getMfaMethods(user, mfaSettings, connectors),
++  ];
++  const distance = distanceTo({ target: selectedAcr, carried, proofs, candidates });
++  const nextSteps = Number.isFinite(distance)
++    ? candidates.filter(
++        (candidate, index) =>
++          distanceTo({
++            target: selectedAcr,
++            carried,
++            proofs: [...proofs, toContribution(candidate)],
++            candidates: candidates.filter((_, otherIndex) => otherIndex !== index),
++          }) ===
++          distance - 1
++      )
++    : [];
++  const hasFirstFactorContext = [...carried, ...proofs].some((contribution) =>
++    fillsFirstFactorRole(contribution)
++  );
++  const firstFactorSteps = nextSteps.filter((method) =>
++    fillsFirstFactorRole(toContribution(method))
++  );
++  const { primaryEmail, primaryPhone } = user;
++
++  return {
++    availableMethods:
++      selectedAcr === LogtoAcr.Mfa && !hasFirstFactorContext && firstFactorSteps.length > 0
++        ? firstFactorSteps
++        : nextSteps,
++    isReachable: Number.isFinite(distance),
++    // Only identifiers a code method can be sent to are hinted, and only in masked form.
++    maskedIdentifiers: {
++      ...(primaryEmail && connectors.email ? { email: maskEmail(primaryEmail) } : {}),
++      ...(primaryPhone && connectors.sms ? { phone: maskPhone(primaryPhone) } : {}),
++    },
++  };
++};
+diff --git a/packages/core/src/routes/experience/experience.openapi.json b/packages/core/src/routes/experience/experience.openapi.json
+index 93659ce49f1a9d57449c06616b7bf218dafc0436..2e867016b93aa8e84e71e46aa76375574eb3b8ff 100644
+--- a/packages/core/src/routes/experience/experience.openapi.json
++++ b/packages/core/src/routes/experience/experience.openapi.json
+@@ -10,10 +10,19 @@
+       "put": {
+         "operationId": "InitInteraction",
+         "summary": "Init new interaction",
+-        "description": "Init a new experience interaction with the given interaction type. Any existing interaction data will be cleared.",
++        "description": "Init a new experience interaction with the given interaction type. Any existing interaction data will be cleared. When the login prompt carries a step-up authentication context (an authenticated session that does not satisfy the requested `acr_values`), the interaction pins the session subject; if the pinned user has no method that can reach the selected authentication context class, the interaction is finished with `unmet_authentication_requirements` and a redirect URL is returned instead.",
+         "responses": {
+           "204": {
+             "description": "A new experience interaction has been successfully initiated."
++          },
++          "200": {
++            "description": "The step-up interaction was finished with `unmet_authentication_requirements` because the pinned user has no method that can reach the requested authentication context; follow `redirectTo` to return to the application."
++          },
++          "400": {
++            "description": "A step-up interaction was requested with a non-sign-in event, or the session has no subject to pin."
++          },
++          "422": {
++            "description": "The captcha verification failed."
+           }
+         }
+       }
+@@ -123,7 +132,7 @@
+       "get": {
+         "operationId": "GetInteraction",
+         "summary": "Get public interaction data",
+-        "description": "Get the public interaction data.",
++        "description": "Get the public interaction data. When the interaction was created from a login prompt that carries requested `acr_values`, the response includes the `authenticationContext` with the methods that can still contribute to the selected class, evaluated on every read.",
+         "responses": {
+           "200": {
+             "description": "The public interaction data has been successfully retrieved."
+diff --git a/packages/core/src/routes/experience/index.test.ts b/packages/core/src/routes/experience/index.test.ts
+index bb9adfbd39c7880638ba5ea86086653e473c0e8f..7374de8d18a8febe41ede80b50d45f50564b19ea 100644
+--- a/packages/core/src/routes/experience/index.test.ts
++++ b/packages/core/src/routes/experience/index.test.ts
+@@ -2,7 +2,10 @@
+ import { appInsights } from '@logto/app-insights/node';
+ import { TemplateType } from '@logto/connector-kit';
+ import {
++  AuthenticationContextMode,
++  ConnectorType,
+   InteractionEvent,
++  LogtoAcr,
+   MfaFactor,
+   MfaPolicy,
+   SignInIdentifier,
+@@ -12,6 +15,7 @@ import {
+   type User,
+ } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
++import { conditional } from '@silverhand/essentials';
+ import type { Middleware } from 'koa';
+ import type { IRouterParamContext } from 'koa-router';
+ 
+@@ -120,6 +124,8 @@ const createRequesterWithMocks = ({
+   persistInteractionResult = false,
+   trustedDevicePolicy = { enabled: false, durationDays: 30 },
+   trustedDeviceOptedOut = false,
++  interactionDetailsOverrides = {},
++  connectors = [],
+ }: {
+   interactionEvent?: InteractionEvent;
+   adaptiveMfaEnabled?: boolean;
+@@ -131,6 +137,9 @@ const createRequesterWithMocks = ({
+   persistInteractionResult?: boolean;
+   trustedDevicePolicy?: { enabled: boolean; durationDays: number };
+   trustedDeviceOptedOut?: boolean;
++  /** Extra provider interaction fields, e.g. the login `prompt` and the `session`. */
++  interactionDetailsOverrides?: Record<string, unknown>;
++  connectors?: Array<{ type: ConnectorType }>;
+ } = {}) => {
+   const mockedInteractionDetails: {
+     params: { client_id: string };
+@@ -144,6 +153,7 @@ const createRequesterWithMocks = ({
+       userId: user.id,
+       ...interactionResult,
+     },
++    ...interactionDetailsOverrides,
+   };
+   const interactionDetails = jest.fn().mockImplementation(async () => mockedInteractionDetails);
+   const provider = createMockProvider(interactionDetails);
+@@ -205,7 +215,7 @@ const createRequesterWithMocks = ({
+       userGeoLocations,
+       userSignInCountries,
+     },
+-    undefined,
++    { getLogtoConnectors: jest.fn().mockResolvedValue(connectors) },
+     {
+       trustedDevicePolicy: {
+         getEffectivePolicy,
+@@ -259,6 +269,151 @@ const createMfaRequiredRequester = () => {
+   }).requester;
+ };
+ 
++describe('PUT /experience', () => {
++  const stepUpContext = {
++    requestedAcrValues: [LogtoAcr.Mfa],
++    selectedAcr: LogtoAcr.Mfa,
++    mode: AuthenticationContextMode.StepUp,
++  };
++  const totpUser = { ...mockUser, mfaVerifications: [mockUserTotpMfaVerification] };
++  const totpMfa: Mfa = { policy: MfaPolicy.UserControlled, factors: [MfaFactor.TOTP] };
++
++  const createStepUpRequester = ({
++    user = totpUser,
++    withoutSession = false,
++    details = { authenticationContext: stepUpContext },
++  }: {
++    user?: User;
++    /** Create the interaction without an authenticated session. */
++    withoutSession?: boolean;
++    details?: Record<string, unknown>;
++  } = {}) =>
++    createRequesterWithMocks({
++      user,
++      mfa: totpMfa,
++      persistInteractionResult: true,
++      // A fresh provider interaction: nothing has been stored yet.
++      interactionResult: { interactionEvent: undefined, userId: undefined },
++      interactionDetailsOverrides: {
++        prompt: { name: 'login', reasons: ['acr_unmet'], details },
++        ...conditional(
++          !withoutSession && {
++            session: { accountId: user.id, acr: LogtoAcr.FirstFactor, amr: ['pwd'] },
++          }
++        ),
++      },
++      connectors: [{ type: ConnectorType.Email }],
++    });
++
++  it('should create a plain sign-in interaction', async () => {
++    const { requester, provider } = createRequesterWithMocks({
++      persistInteractionResult: true,
++      interactionResult: { interactionEvent: undefined, userId: undefined },
++      interactionDetailsOverrides: {
++        prompt: { name: 'login', reasons: ['no_session'], details: {} },
++      },
++    });
++
++    const response = await requester
++      .put('/experience')
++      .send({ interactionEvent: InteractionEvent.SignIn });
++
++    expect(response.status).toBe(204);
++    expect(provider.interactionResult).toHaveBeenCalledWith(
++      expect.anything(),
++      expect.anything(),
++      expect.objectContaining({ interactionEvent: InteractionEvent.SignIn }),
++      { mergeWithLastSubmission: true }
++    );
++    expect(jest.mocked(provider.interactionResult).mock.calls[0]?.[2]).not.toHaveProperty(
++      'authenticationContext'
++    );
++
++    const interaction = await requester.get('/experience/interaction');
++
++    expect(interaction.status).toBe(200);
++    expect(interaction.body).not.toHaveProperty('userId');
++    expect(interaction.body).not.toHaveProperty('authenticationContext');
++  });
++
++  it('should pin the subject of a step-up and expose the context', async () => {
++    const { requester, provider } = createStepUpRequester();
++
++    const response = await requester
++      .put('/experience')
++      .send({ interactionEvent: InteractionEvent.SignIn });
++
++    expect(response.status).toBe(204);
++    expect(provider.interactionResult).toHaveBeenCalledWith(
++      expect.anything(),
++      expect.anything(),
++      expect.objectContaining({ authenticationContext: stepUpContext }),
++      { mergeWithLastSubmission: true }
++    );
++    // The subject is not written into storage: nothing has verified it yet.
++    expect(jest.mocked(provider.interactionResult).mock.calls[0]?.[2]).toMatchObject({
++      userId: undefined,
++    });
++
++    const interaction = await requester.get('/experience/interaction');
++
++    expect(interaction.status).toBe(200);
++    expect(interaction.body).not.toHaveProperty('userId');
++    expect(interaction.body).toMatchObject({
++      interactionEvent: InteractionEvent.SignIn,
++      authenticationContext: {
++        ...stepUpContext,
++        availableMethods: [VerificationType.TOTP],
++        establishableMethods: [],
++        enrollableFactors: [],
++        subjectProofConnectors: [],
++        maskedIdentifiers: { email: '****@logto.io' },
++      },
++    });
++  });
++
++  it('should finish a step-up the pinned user cannot reach with unmet_authentication_requirements', async () => {
++    const { requester, provider } = createStepUpRequester({ user: mockUser });
++
++    const response = await requester
++      .put('/experience')
++      .send({ interactionEvent: InteractionEvent.SignIn });
++
++    expect(response.status).toBe(200);
++    expect(response.body).toEqual({ redirectTo: 'redirectTo' });
++    expect(provider.interactionResult).toHaveBeenCalledTimes(1);
++    expect(provider.interactionResult).toHaveBeenCalledWith(
++      expect.anything(),
++      expect.anything(),
++      expect.objectContaining({ error: 'unmet_authentication_requirements' })
++    );
++  });
++
++  it('should reject a step-up with a non-sign-in event', async () => {
++    const { requester, provider } = createStepUpRequester();
++
++    const response = await requester
++      .put('/experience')
++      .send({ interactionEvent: InteractionEvent.Register });
++
++    expect(response.status).toBe(400);
++    expect(response.body).toMatchObject({ code: 'session.step_up.invalid_interaction_event' });
++    expect(provider.interactionResult).not.toHaveBeenCalled();
++  });
++
++  it('should reject a step-up without a session subject', async () => {
++    const { requester, provider } = createStepUpRequester({ withoutSession: true });
++
++    const response = await requester
++      .put('/experience')
++      .send({ interactionEvent: InteractionEvent.SignIn });
++
++    expect(response.status).toBe(400);
++    expect(response.body).toMatchObject({ code: 'session.step_up.subject_not_found' });
++    expect(provider.interactionResult).not.toHaveBeenCalled();
++  });
++});
++
+ describe('POST /experience/profile', () => {
+   it('should keep MFA guard for non-social profile updates during sign-in', async () => {
+     const requester = createMfaRequiredRequester();
+diff --git a/packages/core/src/routes/experience/index.ts b/packages/core/src/routes/experience/index.ts
+index d3ea316414f211ff610986dacacb43a2ee0422ea..5a2094bb54e62d9d2756e6c1bdca56ad3bab3571 100644
+--- a/packages/core/src/routes/experience/index.ts
++++ b/packages/core/src/routes/experience/index.ts
+@@ -66,15 +66,24 @@ export default function experienceApiRoutes<T extends AnonymousRouter>(
+         interactionEvent: z.nativeEnum(InteractionEvent),
+         captchaToken: z.string().optional(),
+       }),
++      response: z
++        .object({
++          redirectTo: z.string(),
++        })
++        .optional(),
++      // 200 is returned when a pure step-up cannot proceed and the interaction was finished with
++      // `unmet_authentication_requirements`; 400 is returned if a pure step-up cannot be created;
+       // 422 is returned if the captcha verification fails
+-      status: [204, 422],
++      status: [200, 204, 400, 422],
+     }),
+     async (ctx, next) => {
+       const { interactionEvent, captchaToken } = ctx.guard.body;
+       const { createLog } = ctx;
+ 
+-      createLog(`Interaction.${interactionEvent}.Create`);
++      const log = createLog(`Interaction.${interactionEvent}.Create`);
+ 
++      // Detects a pure step-up from the login prompt details and pins the subject from the
++      // session; the prompt details never change, so a retry re-derives the same mode.
+       const experienceInteraction = new ExperienceInteraction(ctx, tenant, interactionEvent);
+ 
+       // Verify the captcha if provided, this is optional,
+@@ -83,12 +92,30 @@ export default function experienceApiRoutes<T extends AnonymousRouter>(
+         await experienceInteraction.verifyCaptcha(captchaToken);
+       }
+ 
++      ctx.experienceInteraction = experienceInteraction;
++
++      // A pure step-up whose pinned user has no method that can reach the selected class is
++      // finished here, and the client is sent back to the application with the OIDC error.
++      const redirectTo = await experienceInteraction.finishUnreachableStepUp();
++
++      if (redirectTo) {
++        log.append({
++          interaction: experienceInteraction.toJson(),
++          // The subject is pinned but unverified, so `identifiedUserId` is unset here.
++          userId: experienceInteraction.subjectUserId,
++          error: 'unmet_authentication_requirements',
++        });
++
++        ctx.body = { redirectTo };
++        ctx.status = 200;
++
++        return next();
++      }
++
+       // Save new experience interaction instance.
+       // This will overwrite any existing interaction data in the storage.
+       await experienceInteraction.save();
+ 
+-      ctx.experienceInteraction = experienceInteraction;
+-
+       ctx.status = 204;
+ 
+       return next();
+@@ -201,7 +228,7 @@ export default function experienceApiRoutes<T extends AnonymousRouter>(
+     }),
+     async (ctx, next) => {
+       const { experienceInteraction } = ctx;
+-      ctx.body = experienceInteraction.toSanitizedJson();
++      ctx.body = await experienceInteraction.toSanitizedJson();
+       ctx.status = 200;
+       return next();
+     }
+diff --git a/packages/core/src/routes/experience/types.ts b/packages/core/src/routes/experience/types.ts
+index 70f42fc9f01bcdd4afcb18ed857cd6805217d0b7..2c0bf66a0b0c0ba3c89bdfd04fba8e3be355e940 100644
+--- a/packages/core/src/routes/experience/types.ts
++++ b/packages/core/src/routes/experience/types.ts
+@@ -5,6 +5,10 @@ import {
+   type CreateUser,
+   encryptedTokenSetGuard,
+   InteractionEvent,
++  type InteractionAuthenticationContext,
++  interactionAuthenticationContextGuard,
++  type RequestedAuthenticationContext,
++  requestedAuthenticationContextGuard,
+   secretEnterpriseSsoConnectorRelationPayloadGuard,
+   secretSocialConnectorRelationPayloadGuard,
+   type User,
+@@ -209,6 +213,13 @@ export type WithHooksAndLogsContext<ContextT extends WithLogContext = WithLogCon
+ export type InteractionStorage = {
+   interactionEvent: InteractionEvent;
+   userId?: string;
++  /**
++   * The authentication context the OIDC interaction policy wrote into the login prompt details
++   * when the authorization request carried supported `acr_values`. Copied verbatim at creation
++   * and never mutated; `mode: 'stepUp'` marks a pure step-up whose subject is pinned from the
++   * OIDC session. Optional so in-flight interactions created before it existed still parse.
++   */
++  authenticationContext?: RequestedAuthenticationContext;
+   /** The authentication proofs recorded so far; see `AuthenticationProofs`. */
+   authenticationProofs?: AuthenticationProof[];
+   trustedDeviceOptIn?:
+@@ -232,6 +243,7 @@ export type InteractionStorage = {
+ export const interactionStorageGuard = z.object({
+   interactionEvent: z.nativeEnum(InteractionEvent),
+   userId: z.string().optional(),
++  authenticationContext: requestedAuthenticationContextGuard.optional(),
+   authenticationProofs: authenticationProofGuard.array().optional(),
+   trustedDeviceOptIn: z
+     .discriminatedUnion('trusted', [
+@@ -257,6 +269,11 @@ export const interactionStorageGuard = z.object({
+ export type SanitizedInteractionStorageData = {
+   interactionEvent: InteractionEvent;
+   userId?: string;
++  /**
++   * Present when the interaction carries a requested authentication context; the computed lists
++   * are evaluated on every read. See `InteractionAuthenticationContext`.
++   */
++  authenticationContext?: InteractionAuthenticationContext;
+   profile?: SanitizedInteractionProfile;
+   verificationRecords?: SanitizedVerificationRecordData[];
+   mfa?: SanitizedMfaData;
+@@ -274,6 +291,7 @@ export type SanitizedInteractionStorageData = {
+ export const sanitizedInteractionStorageGuard = z.object({
+   interactionEvent: z.nativeEnum(InteractionEvent),
+   userId: z.string().optional(),
++  authenticationContext: interactionAuthenticationContextGuard.optional(),
+   profile: sanitizedInteractionProfileGuard,
+   verificationRecords: publicVerificationRecordDataGuard.array().optional(),
+   mfa: sanitizedMfaDataGuard.optional(),
+diff --git a/packages/core/src/routes/experience/verification-routes/backup-code-verification.ts b/packages/core/src/routes/experience/verification-routes/backup-code-verification.ts
+index 6f369b41a55567936d48919f8f5f7bf170e69d5f..c8036d85f02a62631fbaf011cdeed4fb59ef71d2 100644
+--- a/packages/core/src/routes/experience/verification-routes/backup-code-verification.ts
++++ b/packages/core/src/routes/experience/verification-routes/backup-code-verification.ts
+@@ -91,7 +91,7 @@ export default function backupCodeVerificationRoutes<T extends ExperienceInterac
+       });
+ 
+       assertThat(
+-        experienceInteraction.identifiedUserId,
++        experienceInteraction.subjectUserId,
+         new RequestError({
+           code: 'session.identifier_not_found',
+           status: 404,
+@@ -101,7 +101,7 @@ export default function backupCodeVerificationRoutes<T extends ExperienceInterac
+       const backupCodeVerificationRecord = BackupCodeVerification.create(
+         libraries,
+         queries,
+-        experienceInteraction.identifiedUserId
++        experienceInteraction.subjectUserId
+       );
+ 
+       await withSentinel(
+@@ -112,7 +112,7 @@ export default function backupCodeVerificationRoutes<T extends ExperienceInterac
+           action: SentinelActivityAction.MfaBackupCode,
+           identifier: {
+             type: AdditionalIdentifier.UserId,
+-            value: experienceInteraction.identifiedUserId,
++            value: experienceInteraction.subjectUserId,
+           },
+           payload: {
+             verificationId: backupCodeVerificationRecord.id,
+diff --git a/packages/core/src/routes/experience/verification-routes/mfa-sentinel-guard.test.ts b/packages/core/src/routes/experience/verification-routes/mfa-sentinel-guard.test.ts
+index 1e1cc94b82f6131211fce39d17971f1cbbd043e8..2eae5a3f0761a9a8e194e3baf08924a6d788889f 100644
+--- a/packages/core/src/routes/experience/verification-routes/mfa-sentinel-guard.test.ts
++++ b/packages/core/src/routes/experience/verification-routes/mfa-sentinel-guard.test.ts
+@@ -147,6 +147,7 @@ describe('MFA verification routes sentinel guard', () => {
+     const ctx = {
+       experienceInteraction: {
+         identifiedUserId: mockUser.id,
++        subjectUserId: mockUser.id,
+         setVerificationRecord: jest.fn(),
+         consumeForMfa: jest.fn(),
+         save: jest.fn().mockImplementation(resolveVoid),
+@@ -194,6 +195,7 @@ describe('MFA verification routes sentinel guard', () => {
+     const ctx = {
+       experienceInteraction: {
+         identifiedUserId: mockUser.id,
++        subjectUserId: mockUser.id,
+         setVerificationRecord: jest.fn(),
+         consumeForMfa: jest.fn(),
+         save: jest.fn().mockImplementation(resolveVoid),
+@@ -245,6 +247,7 @@ describe('MFA verification routes sentinel guard', () => {
+     const ctx = {
+       experienceInteraction: {
+         identifiedUserId: mockUser.id,
++        subjectUserId: mockUser.id,
+         getVerificationRecordByTypeAndId: jest.fn(() => webAuthnVerificationRecord),
+         consumeForMfa: jest.fn(),
+         save: jest.fn().mockImplementation(resolveVoid),
+diff --git a/packages/core/src/routes/experience/verification-routes/totp-verification.ts b/packages/core/src/routes/experience/verification-routes/totp-verification.ts
+index 443f01925236db03689ba0a26433d4507992b56d..ddd49baca9fe9a6b50cad35e7f6198cb60d3ed49 100644
+--- a/packages/core/src/routes/experience/verification-routes/totp-verification.ts
++++ b/packages/core/src/routes/experience/verification-routes/totp-verification.ts
+@@ -96,15 +96,20 @@ export default function totpVerificationRoutes<T extends ExperienceInteractionRo
+       });
+ 
+       assertThat(
+-        experienceInteraction.identifiedUserId,
++        experienceInteraction.subjectUserId,
+         new RequestError({
+           code: 'session.identifier_not_found',
+           status: 404,
+         })
+       );
+ 
+-      // Verify new generated secret
++      // Verify new generated secret; enrolling requires a verified identity, not just a subject
+       if (verificationId) {
++        assertThat(
++          experienceInteraction.identifiedUserId,
++          new RequestError({ code: 'session.identifier_not_found', status: 404 })
++        );
++
+         const totpVerificationRecord = experienceInteraction.getVerificationRecordByTypeAndId(
+           VerificationType.TOTP,
+           verificationId
+@@ -133,7 +138,7 @@ export default function totpVerificationRoutes<T extends ExperienceInteractionRo
+       const totpVerificationRecord = TotpVerification.create(
+         libraries,
+         queries,
+-        experienceInteraction.identifiedUserId
++        experienceInteraction.subjectUserId
+       );
+ 
+       await withSentinel(
+@@ -144,7 +149,7 @@ export default function totpVerificationRoutes<T extends ExperienceInteractionRo
+           action: SentinelActivityAction.MfaTotp,
+           identifier: {
+             type: AdditionalIdentifier.UserId,
+-            value: experienceInteraction.identifiedUserId,
++            value: experienceInteraction.subjectUserId,
+           },
+           payload: {
+             verificationId: totpVerificationRecord.id,
+diff --git a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts
+index 7cd7a5da3dd834b45eedef2c1bae6abd1b84f374..e2d3dc0a9fb230fa8fd6df6fc4bb6fb53e947a00 100644
+--- a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts
++++ b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts
+@@ -417,6 +417,7 @@ describe('getMfaIdentifier', () => {
+   const buildInteraction = (factors: MfaFactor[]) =>
+     ({
+       identifiedUserId: 'identified-user-id',
++      subjectUserId: 'identified-user-id',
+       signInExperienceValidator: { getMfaSettings: jest.fn().mockResolvedValue({ factors }) },
+     }) as unknown as Parameters<typeof getMfaIdentifier>[0]['experienceInteraction'];
+ 
+diff --git a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts
+index 56a26da76eeae219ba2e55e60ec046d274fc9223..423dd47eebb2cdbafe6d8b84ec8054f721f1a57d 100644
+--- a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts
++++ b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts
+@@ -298,7 +298,7 @@ export const getMfaIdentifier = async ({
+   experienceInteraction,
+   queries,
+ }: GetMfaIdentifierParams): Promise<VerificationCodeIdentifier> => {
+-  if (!experienceInteraction.identifiedUserId) {
++  if (!experienceInteraction.subjectUserId) {
+     throw new RequestError({
+       code: 'session.identifier_not_found',
+       status: 400,
+@@ -318,7 +318,7 @@ export const getMfaIdentifier = async ({
+     });
+   }
+ 
+-  const user = await queries.users.findUserById(experienceInteraction.identifiedUserId);
++  const user = await queries.users.findUserById(experienceInteraction.subjectUserId);
+   const identifierValue =
+     identifierType === SignInIdentifier.Email ? user.primaryEmail : user.primaryPhone;
+ 
+diff --git a/packages/core/src/routes/experience/verification-routes/web-authn-verification.ts b/packages/core/src/routes/experience/verification-routes/web-authn-verification.ts
+index c92b9ea425dab0bd28b9c6428bbd1d5b80252925..e328a2158fe5ed36e524ff61d0a0718155ffcb11 100644
+--- a/packages/core/src/routes/experience/verification-routes/web-authn-verification.ts
++++ b/packages/core/src/routes/experience/verification-routes/web-authn-verification.ts
+@@ -167,7 +167,7 @@ export default function webAuthnVerificationRoute<T extends ExperienceInteractio
+       const { experienceInteraction } = ctx;
+ 
+       assertThat(
+-        experienceInteraction.identifiedUserId,
++        experienceInteraction.subjectUserId,
+         new RequestError({
+           code: 'session.identifier_not_found',
+           status: 404,
+@@ -177,7 +177,7 @@ export default function webAuthnVerificationRoute<T extends ExperienceInteractio
+       const webAuthnVerification = WebAuthnVerification.create(
+         libraries,
+         queries,
+-        experienceInteraction.identifiedUserId
++        experienceInteraction.subjectUserId
+       );
+ 
+       const authenticationOptions =
+@@ -226,7 +226,7 @@ export default function webAuthnVerificationRoute<T extends ExperienceInteractio
+       });
+ 
+       assertThat(
+-        experienceInteraction.identifiedUserId,
++        experienceInteraction.subjectUserId,
+         new RequestError({
+           code: 'session.identifier_not_found',
+           status: 404,
+@@ -239,7 +239,7 @@ export default function webAuthnVerificationRoute<T extends ExperienceInteractio
+       );
+ 
+       assertThat(
+-        experienceInteraction.identifiedUserId === webAuthnVerification.userId,
++        experienceInteraction.subjectUserId === webAuthnVerification.userId,
+         new RequestError({
+           code: 'session.identity_conflict',
+           status: 404,
+@@ -254,7 +254,7 @@ export default function webAuthnVerificationRoute<T extends ExperienceInteractio
+           action: SentinelActivityAction.WebAuthn,
+           identifier: {
+             type: AdditionalIdentifier.UserId,
+-            value: experienceInteraction.identifiedUserId,
++            value: experienceInteraction.subjectUserId,
+           },
+           payload: {
+             verificationId: webAuthnVerification.id,
+diff --git a/packages/integration-tests/src/client/experience/index.ts b/packages/integration-tests/src/client/experience/index.ts
+index 0012975eddb978c0888b672229a38972a55ba5d6..debb2aad0e87d322135ad73ec4357b45c1c3ca12 100644
+--- a/packages/integration-tests/src/client/experience/index.ts
++++ b/packages/integration-tests/src/client/experience/index.ts
+@@ -47,13 +47,28 @@ export class ExperienceClient extends MockClient {
+       .json();
+   }
+ 
+-  public async initInteraction(payload: CreateExperienceApiPayload) {
++  /**
++   * Init the interaction. Resolves with the redirect response when a step-up interaction was
++   * finished at creation because the pinned user cannot reach the requested authentication
++   * context, and with `undefined` otherwise.
++   */
++  public async initInteraction(
++    payload: CreateExperienceApiPayload
++  ): Promise<RedirectResponse | undefined> {
+     const response = await this.api.put(experienceRoutes.prefix, {
+       headers: this.headers,
+       json: payload,
+     });
+ 
+     this.mergeRawCookies(response.headers.getSetCookie());
++
++    if (response.status === 204) {
++      return;
++    }
++
++    const data: unknown = await response.json();
++
++    return isRedirectResponse(data) ? data : undefined;
+   }
+ 
+   public override async submitInteraction(): Promise<RedirectResponse> {
+diff --git a/packages/integration-tests/src/client/experience/types.ts b/packages/integration-tests/src/client/experience/types.ts
+index 78864871f8082d55bd62be6429caa1e9a430ab94..e888e8a5f4c00ef5a08f03bd164c622df7e5f46a 100644
+--- a/packages/integration-tests/src/client/experience/types.ts
++++ b/packages/integration-tests/src/client/experience/types.ts
+@@ -1,5 +1,6 @@
+ import { type TemplateType, type SocialUserInfo } from '@logto/connector-kit';
+ import {
++  type InteractionAuthenticationContext,
+   type VerificationType,
+   type InteractionEvent,
+   type User,
+@@ -16,6 +17,7 @@ export type RedirectResponse = {
+ export type SanitizedInteractionStorageData = {
+   interactionEvent: InteractionEvent;
+   userId?: string;
++  authenticationContext?: InteractionAuthenticationContext;
+   profile?: Partial<
+     Pick<
+       User,
+diff --git a/packages/integration-tests/src/helpers/experience/authorization.ts b/packages/integration-tests/src/helpers/experience/authorization.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba1a518249a7b9ed5214d38393eadd51261acf2b
+--- /dev/null
++++ b/packages/integration-tests/src/helpers/experience/authorization.ts
+@@ -0,0 +1,48 @@
++import { type SignInOptions } from '@logto/node';
++import { demoAppApplicationId } from '@logto/schemas';
++import { assert } from '@silverhand/essentials';
++
++import { type ExperienceClient } from '#src/client/experience/index.js';
++import { demoAppRedirectUri } from '#src/constants.js';
++import { parseInteractionCookie } from '#src/utils.js';
++
++/**
++ * Start an authorization on the client's current cookie jar (so an existing OIDC session is
++ * presented) and merge the cookies it sets, so the client can continue with the interaction the
++ * authorization started.
++ */
++export const authorizeWithSession = async (
++  client: ExperienceClient,
++  options: Omit<SignInOptions, 'redirectUri'> = {}
++) => {
++  const response = await client.startAuthorization(
++    demoAppRedirectUri,
++    options,
++    client.getCookieHeader('/oidc/auth')
++  );
++  const setCookies = response.headers.getSetCookie();
++  client.mergeRawCookies(setCookies);
++
++  return { status: response.status, location: response.headers.get('location') ?? '', setCookies };
++};
++
++/** The id of the interaction the authorization response just started. */
++export const getInteractionId = (setCookies: string[]) => {
++  const interactionCookie = setCookies
++    .map((cookie) => cookie.split(';')[0]?.trim() ?? '')
++    .find((cookie) => cookie.startsWith('_interaction='));
++  assert(interactionCookie, new Error('No interaction cookie was set'));
++  const interactionId = parseInteractionCookie(interactionCookie.slice('_interaction='.length))[
++    demoAppApplicationId
++  ];
++  assert(interactionId, new Error('No interaction id for the demo app'));
++
++  return interactionId;
++};
++
++/** Expect the authorization response to have redirected to the client with the given OIDC error. */
++export const expectRedirectedError = (location: string, error: string) => {
++  expect(location.startsWith(demoAppRedirectUri)).toBe(true);
++  expect(new URL(location).searchParams.get('error')).toBe(error);
++  expect(new URL(location).searchParams.has('code')).toBe(false);
++};
+diff --git a/packages/integration-tests/src/tests/api/experience-api/step-up-interaction/creation.test.ts b/packages/integration-tests/src/tests/api/experience-api/step-up-interaction/creation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9254aff5c4a5df109a74ecaa65caf159eefa08bd
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/experience-api/step-up-interaction/creation.test.ts
+@@ -0,0 +1,208 @@
++import { Prompt } from '@logto/node';
++import { ConnectorType, InteractionEvent, MfaFactor, VerificationType } from '@logto/schemas';
++import { maskEmail } from '@logto/shared';
++import ky from 'ky';
++
++import { createUserMfaVerification, updateUserLogtoConfig } from '#src/api/admin-user.js';
++import { updateSignInExperience } from '#src/api/sign-in-experience.js';
++import { ExperienceClient } from '#src/client/experience/index.js';
++import { initExperienceClient, logoutClient, processSession } from '#src/helpers/client.js';
++import { clearConnectorsByTypes, setEmailConnector } from '#src/helpers/connector.js';
++import {
++  authorizeWithSession,
++  expectRedirectedError,
++} from '#src/helpers/experience/authorization.js';
++import { identifyUserWithUsernamePassword } from '#src/helpers/experience/index.js';
++import {
++  enableAllPasswordSignInMethods,
++  enableUserControlledMfaWithNoPrompt,
++  resetMfaSettings,
++} from '#src/helpers/sign-in-experience.js';
++import { generateNewUserProfile, UserApiTest } from '#src/helpers/user.js';
++import { devFeatureTest } from '#src/utils.js';
++
++const firstFactorAcr = 'urn:logto:acr:1fa';
++const mfaAcr = 'urn:logto:acr:mfa';
++
++/** Follow the redirect Experience returned for a finished interaction and read where it lands. */
++const followRedirect = async (client: ExperienceClient, redirectTo: string) => {
++  const response = await ky.get(redirectTo, {
++    headers: { cookie: client.getCookieHeader(new URL(redirectTo).pathname) },
++    redirect: 'manual',
++    throwHttpErrors: false,
++  });
++
++  return { status: response.status, location: response.headers.get('location') ?? '' };
++};
++
++/** Start a step-up authorization on the signed-in client and land on the step-up path. */
++const startStepUp = async (client: ExperienceClient, acrValues: string, prompt?: Prompt) => {
++  const { status, location } = await authorizeWithSession(client, {
++    ...(prompt ? { prompt } : {}),
++    extraParams: { acr_values: acrValues },
++  });
++
++  expect(status).toBe(303);
++  expect(location.startsWith('/step-up')).toBe(true);
++};
++
++devFeatureTest.describe('step-up interaction creation', () => {
++  const userApi = new UserApiTest();
++  /** A password user with a primary email and an enrolled TOTP factor. */
++  const totpUser = generateNewUserProfile({ username: true, password: true, primaryEmail: true });
++  /** A password user with no primary identifier and no enrolled factor. */
++  const passwordOnlyUser = generateNewUserProfile({ username: true, password: true });
++
++  /** Sign in with the password so the session carries `acr=urn:logto:acr:1fa`. */
++  const signInWithPassword = async ({ username, password }: typeof passwordOnlyUser) => {
++    const client = await initExperienceClient();
++    await identifyUserWithUsernamePassword(client, username, password);
++    const { redirectTo } = await client.submitInteraction();
++    await processSession(client, redirectTo);
++
++    return client;
++  };
++
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++    await updateSignInExperience({ adaptiveMfa: { enabled: false } });
++    // TOTP enabled without an enrollment prompt, so a user with no factor can sign in.
++    await enableUserControlledMfaWithNoPrompt();
++    await clearConnectorsByTypes([ConnectorType.Email]);
++    await setEmailConnector();
++
++    const [totpUserRecord] = await Promise.all([
++      userApi.create(totpUser),
++      userApi.create(passwordOnlyUser),
++    ]);
++    await createUserMfaVerification(totpUserRecord.id, MfaFactor.TOTP);
++    // Let the password sign-in establish the session without a TOTP challenge; a requested `mfa`
++    // ignores this preference, so the factor still has to be verified in the step-up.
++    await updateUserLogtoConfig(totpUserRecord.id, {
++      mfa: { skipMfaOnSignIn: true },
++      passkeySignIn: {},
++    });
++  });
++
++  afterAll(async () => {
++    await resetMfaSettings();
++    await clearConnectorsByTypes([ConnectorType.Email]);
++    await userApi.cleanUp();
++  });
++
++  it('pins the subject and exposes the eligible methods for a reachable step-up', async () => {
++    const client = await signInWithPassword(totpUser);
++    await startStepUp(client, mfaAcr);
++
++    await expect(
++      client.initInteraction({ interactionEvent: InteractionEvent.SignIn })
++    ).resolves.toBeUndefined();
++
++    const expectedContext = {
++      mode: 'stepUp',
++      requestedAcrValues: [mfaAcr],
++      selectedAcr: mfaAcr,
++      // The session's `1fa` skips the first-factor prompt for a user with an MFA factor.
++      availableMethods: [VerificationType.TOTP],
++      establishableMethods: [],
++      enrollableFactors: [],
++      subjectProofConnectors: [],
++      maskedIdentifiers: { email: maskEmail(totpUser.primaryEmail) },
++    };
++    const data = await client.getInteractionData();
++
++    expect(data.interactionEvent).toBe(InteractionEvent.SignIn);
++    // The subject is pinned but not yet verified, so it is not exposed as the identified user.
++    expect(data.userId).toBeUndefined();
++    expect(data.authenticationContext).toEqual(expectedContext);
++    expect(JSON.stringify(data)).not.toContain(totpUser.primaryEmail);
++
++    // A retry re-derives the same mode from the prompt details, and a refetch is stable.
++    await client.initInteraction({ interactionEvent: InteractionEvent.SignIn });
++    const refetched = await client.getInteractionData();
++
++    expect(refetched.authenticationContext).toEqual(expectedContext);
++
++    await logoutClient(client);
++  });
++
++  it('offers every method of the user when `1fa` is forced on a satisfied session', async () => {
++    const client = await signInWithPassword(totpUser);
++    await startStepUp(client, firstFactorAcr, Prompt.Login);
++    await client.initInteraction({ interactionEvent: InteractionEvent.SignIn });
++
++    const { authenticationContext } = await client.getInteractionData();
++
++    expect(authenticationContext).toMatchObject({
++      mode: 'stepUp',
++      selectedAcr: firstFactorAcr,
++      availableMethods: [
++        VerificationType.Password,
++        VerificationType.EmailVerificationCode,
++        VerificationType.TOTP,
++      ],
++      maskedIdentifiers: { email: maskEmail(totpUser.primaryEmail) },
++    });
++
++    await logoutClient(client);
++  });
++
++  it('finishes with unmet_authentication_requirements when the pinned user has no reachable method', async () => {
++    const client = await signInWithPassword(passwordOnlyUser);
++    await startStepUp(client, mfaAcr);
++
++    const result = await client.initInteraction({ interactionEvent: InteractionEvent.SignIn });
++
++    expect(result?.redirectTo).toEqual(expect.any(String));
++
++    const { status, location } = await followRedirect(client, result!.redirectTo);
++
++    expect(status).toBe(303);
++    expectRedirectedError(location, 'unmet_authentication_requirements');
++
++    await logoutClient(client);
++  });
++
++  it('rejects a pure step-up created with a non-sign-in event', async () => {
++    const client = await signInWithPassword(totpUser);
++    await startStepUp(client, mfaAcr);
++
++    await expect(
++      client.initInteraction({ interactionEvent: InteractionEvent.Register })
++    ).rejects.toMatchObject({ response: { status: 400 } });
++
++    await logoutClient(client);
++  });
++
++  it('stores a requested-only context without pinning a subject', async () => {
++    const client = new ExperienceClient();
++    const { status, location } = await authorizeWithSession(client, {
++      extraParams: { acr_values: `${mfaAcr} ${firstFactorAcr}` },
++    });
++
++    expect(status).toBe(303);
++    expect(location.startsWith('/sign-in')).toBe(true);
++
++    await client.initInteraction({ interactionEvent: InteractionEvent.SignIn });
++
++    const data = await client.getInteractionData();
++
++    expect(data.userId).toBeUndefined();
++    expect(data.authenticationContext).toEqual({
++      requestedAcrValues: [mfaAcr, firstFactorAcr],
++      availableMethods: [],
++      establishableMethods: [],
++      enrollableFactors: [],
++      subjectProofConnectors: [],
++      maskedIdentifiers: {},
++    });
++  });
++
++  it('leaves a plain interaction unchanged', async () => {
++    const client = await initExperienceClient();
++    const data = await client.getInteractionData();
++
++    expect(data.userId).toBeUndefined();
++    expect(data).not.toHaveProperty('authenticationContext');
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/oidc/acr-interaction-policy.test.ts b/packages/integration-tests/src/tests/api/oidc/acr-interaction-policy.test.ts
+index bfa86cec5490f1182a797100bdd2771a9381afcd..d864bf2921cb664380bd29afe396ffca5ebd45c9 100644
+--- a/packages/integration-tests/src/tests/api/oidc/acr-interaction-policy.test.ts
++++ b/packages/integration-tests/src/tests/api/oidc/acr-interaction-policy.test.ts
+@@ -1,22 +1,29 @@
+ import { Prompt, type SignInOptions } from '@logto/node';
+ import { InteractionEvent, MfaFactor, defaultTenantId, demoAppApplicationId } from '@logto/schemas';
+-import { assert, assertEnv } from '@silverhand/essentials';
++import { assertEnv } from '@silverhand/essentials';
+ import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
+ import ky from 'ky';
++import { authenticator } from 'otplib';
+ 
++import { createUserMfaVerification } from '#src/api/admin-user.js';
+ import { updateSignInExperience } from '#src/api/sign-in-experience.js';
+ import { ExperienceClient } from '#src/client/experience/index.js';
+ import { demoAppRedirectUri } from '#src/constants.js';
+ import { initExperienceClient, logoutClient, processSession } from '#src/helpers/client.js';
++import {
++  authorizeWithSession as authorize,
++  expectRedirectedError,
++  getInteractionId,
++} from '#src/helpers/experience/authorization.js';
+ import { identifyUserWithUsernamePassword } from '#src/helpers/experience/index.js';
+-import { successfullyCreateAndVerifyTotp } from '#src/helpers/experience/totp-verification.js';
++import { successfullyVerifyTotp } from '#src/helpers/experience/totp-verification.js';
+ import {
+   enableAllPasswordSignInMethods,
+   enableMandatoryMfaWithTotp,
+   resetMfaSettings,
+ } from '#src/helpers/sign-in-experience.js';
+ import { generateNewUserProfile, UserApiTest } from '#src/helpers/user.js';
+-import { devFeatureTest, parseInteractionCookie } from '#src/utils.js';
++import { devFeatureTest } from '#src/utils.js';
+ 
+ const firstFactorAcr = 'urn:logto:acr:1fa';
+ const mfaAcr = 'urn:logto:acr:mfa';
+@@ -34,42 +41,6 @@ type InteractionPayload = {
+   session?: { accountId?: string };
+ };
+ 
+-/** Start an authorization on the client's current cookie jar and merge the cookies it sets. */
+-const authorize = async (
+-  client: ExperienceClient,
+-  options: Omit<SignInOptions, 'redirectUri'> = {}
+-) => {
+-  const response = await client.startAuthorization(
+-    demoAppRedirectUri,
+-    options,
+-    client.getCookieHeader('/oidc/auth')
+-  );
+-  const setCookies = response.headers.getSetCookie();
+-  client.mergeRawCookies(setCookies);
+-
+-  return { status: response.status, location: response.headers.get('location') ?? '', setCookies };
+-};
+-
+-/** The id of the interaction the authorization response just started. */
+-const getInteractionId = (setCookies: string[]) => {
+-  const interactionCookie = setCookies
+-    .map((cookie) => cookie.split(';')[0]?.trim() ?? '')
+-    .find((cookie) => cookie.startsWith('_interaction='));
+-  assert(interactionCookie, new Error('No interaction cookie was set'));
+-  const interactionId = parseInteractionCookie(interactionCookie.slice('_interaction='.length))[
+-    demoAppApplicationId
+-  ];
+-  assert(interactionId, new Error('No interaction id for the demo app'));
+-
+-  return interactionId;
+-};
+-
+-const expectRedirectedError = (location: string, error: string) => {
+-  expect(location.startsWith(demoAppRedirectUri)).toBe(true);
+-  expect(new URL(location).searchParams.get('error')).toBe(error);
+-  expect(new URL(location).searchParams.has('code')).toBe(false);
+-};
+-
+ const expectAuthorizationCode = (location: string) => {
+   expect(location.startsWith(demoAppRedirectUri)).toBe(true);
+   expect(new URL(location).searchParams.get('code')).toEqual(expect.any(String));
+@@ -260,7 +231,13 @@ devFeatureTest.describe('acr_values and max_age interaction policy', () => {
+         amr: ['pwd'],
+       });
+ 
++      // Enroll the factor after the password sign-in so the step-up has an MFA method to verify;
++      // a user with no enrolled factor cannot reach `mfa` until enrollment lands in M5.
+       await enableMandatoryMfaWithTotp();
++      const totp = await createUserMfaVerification(user.id, MfaFactor.TOTP);
++      if (totp.type !== MfaFactor.TOTP) {
++        throw new Error('unexpected mfa type');
++      }
+       const { status, location, setCookies } = await authorize(client, {
+         extraParams: { acr_values: mfaAcr },
+       });
+@@ -277,11 +254,11 @@ devFeatureTest.describe('acr_values and max_age interaction policy', () => {
+       });
+       expect(session?.accountId).toBe(user.id);
+ 
+-      // Experience does not yet inherit the session subject or its first-factor proof.
++      // The step-up pins the session subject. Submission does not yet derive the context from the
++      // session, so the first factor is verified again in the interaction alongside the TOTP.
+       await client.initInteraction({ interactionEvent: InteractionEvent.SignIn });
+       await identifyUserWithUsernamePassword(client, profile.username, profile.password);
+-      const verificationId = await successfullyCreateAndVerifyTotp(client);
+-      await client.bindMfa(MfaFactor.TOTP, verificationId);
++      await successfullyVerifyTotp(client, { code: authenticator.generate(totp.secret) });
+       const { redirectTo } = await client.submitInteraction();
+ 
+       // Complete any consent prompt after login resumes, then exchange the authorization code.
+diff --git a/packages/phrases/src/locales/ar/errors/session.ts b/packages/phrases/src/locales/ar/errors/session.ts
+index cae333d75f2d89583e00b4015f55f8153d1273b7..e3a4e1409897e3b09c14b2c656e712581a28b7ce 100644
+--- a/packages/phrases/src/locales/ar/errors/session.ts
++++ b/packages/phrases/src/locales/ar/errors/session.ts
+@@ -40,6 +40,11 @@ const session = {
+       'للمزيد من الحماية، يُنصح بإضافة طريقة MFA أخرى. يمكنك تخطي هذه الخطوة والمتابعة.',
+   },
+   trusted_device_suggest_opt_in: 'اختر ما إذا كنت تريد الوثوق بهذا الجهاز.',
++  step_up: {
++    invalid_interaction_event: 'المصادقة المعززة متاحة فقط لتفاعلات تسجيل الدخول.',
++    subject_not_found:
++      'لم يتم العثور على جلسة مصادق عليها للمصادقة المعززة. يرجى تسجيل الدخول مرة أخرى.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'تعذّر العثور على معلومات تسجيل الدخول بمفتاح مرور قيد الانتظار. يرجى إعادة بدء تدفق تسجيل الدخول.',
+diff --git a/packages/phrases/src/locales/de/errors/session.ts b/packages/phrases/src/locales/de/errors/session.ts
+index 4028d0444e993356c4adb569c90175b464c84891..c6b6b47cb902ca0ae646f89b945d0ad864502cce 100644
+--- a/packages/phrases/src/locales/de/errors/session.ts
++++ b/packages/phrases/src/locales/de/errors/session.ts
+@@ -50,6 +50,12 @@ const session = {
+       'Für besseren Schutz füge eine weitere MFA-Methode hinzu. Du kannst diesen Schritt überspringen und fortfahren.',
+   },
+   trusted_device_suggest_opt_in: 'Wählen Sie, ob Sie diesem Gerät vertrauen möchten.',
++  step_up: {
++    invalid_interaction_event:
++      'Die Step-up-Authentifizierung ist nur für Anmeldeinteraktionen verfügbar.',
++    subject_not_found:
++      'Für die Step-up-Authentifizierung wurde keine authentifizierte Sitzung gefunden. Bitte melde dich erneut an.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Ausstehende Passkey-Anmeldeinformationen nicht gefunden. Bitte starten Sie den Anmeldeablauf erneut.',
+diff --git a/packages/phrases/src/locales/en/errors/session.ts b/packages/phrases/src/locales/en/errors/session.ts
+index d37de42658aa0ed676b94371d05d30e10087edcb..c80288877308a1eaec1944b2e88a8711682ea67e 100644
+--- a/packages/phrases/src/locales/en/errors/session.ts
++++ b/packages/phrases/src/locales/en/errors/session.ts
+@@ -46,6 +46,11 @@ const session = {
+       'For stronger protection, consider adding another MFA method. You can skip this step and continue.',
+   },
+   trusted_device_suggest_opt_in: 'Choose whether to trust this device.',
++  step_up: {
++    invalid_interaction_event: 'Step-up authentication is only available for sign-in interactions.',
++    subject_not_found:
++      'No authenticated session was found for step-up authentication. Please sign in again.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Pending passkey sign-in info not found. Please re-initiate the sign-in flow.',
+diff --git a/packages/phrases/src/locales/es/errors/session.ts b/packages/phrases/src/locales/es/errors/session.ts
+index f0cbbad4ef1da9c87707475ca3ca4514079814ad..3ddf692116e2bc187ce465b02df4f4242a9d10fa 100644
+--- a/packages/phrases/src/locales/es/errors/session.ts
++++ b/packages/phrases/src/locales/es/errors/session.ts
+@@ -51,6 +51,12 @@ const session = {
+       'Para mayor protección, considera agregar otro método de MFA. Puedes omitir este paso y continuar.',
+   },
+   trusted_device_suggest_opt_in: 'Elige si quieres confiar en este dispositivo.',
++  step_up: {
++    invalid_interaction_event:
++      'La autenticación reforzada solo está disponible para interacciones de inicio de sesión.',
++    subject_not_found:
++      'No se encontró una sesión autenticada para la autenticación reforzada. Inicia sesión de nuevo.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'No se encontró la información pendiente de inicio de sesión con passkey. Vuelve a iniciar el flujo de inicio de sesión.',
+diff --git a/packages/phrases/src/locales/fa-ir/errors/session.ts b/packages/phrases/src/locales/fa-ir/errors/session.ts
+index f6a44bed29445bc24f2b999b61def337f8a3a8d5..566962c53e71ac75d49765a7bbae448da2b3791b 100644
+--- a/packages/phrases/src/locales/fa-ir/errors/session.ts
++++ b/packages/phrases/src/locales/fa-ir/errors/session.ts
+@@ -43,6 +43,11 @@ const session = {
+       'برای محافظت قوی‌تر، افزودن روش MFA دیگر را در نظر بگیرید. می‌توانید این مرحله را رد کنید و ادامه دهید.',
+   },
+   trusted_device_suggest_opt_in: 'انتخاب کنید که آیا به این دستگاه اعتماد شود.',
++  step_up: {
++    invalid_interaction_event: 'احراز هویت تقویتی فقط برای تعامل‌های ورود در دسترس است.',
++    subject_not_found:
++      'هیچ نشست احراز هویت‌شده‌ای برای احراز هویت تقویتی یافت نشد. لطفاً دوباره وارد شوید.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'اطلاعات ورود passkey در انتظار یافت نشد. لطفاً جریان ورود را دوباره آغاز کنید.',
+diff --git a/packages/phrases/src/locales/fr/errors/session.ts b/packages/phrases/src/locales/fr/errors/session.ts
+index ce7327ea2b402758e86e83f8b20f50695514e47d..9d18d652a0bc249d7cdcd8bcc40868e4b9dad54e 100644
+--- a/packages/phrases/src/locales/fr/errors/session.ts
++++ b/packages/phrases/src/locales/fr/errors/session.ts
+@@ -52,6 +52,12 @@ const session = {
+       'Pour une meilleure protection, ajoutez une autre méthode MFA. Vous pouvez ignorer cette étape et continuer.',
+   },
+   trusted_device_suggest_opt_in: 'Choisissez si vous souhaitez faire confiance à cet appareil.',
++  step_up: {
++    invalid_interaction_event:
++      "L'authentification renforcée n'est disponible que pour les interactions de connexion.",
++    subject_not_found:
++      "Aucune session authentifiée n'a été trouvée pour l'authentification renforcée. Veuillez vous reconnecter.",
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Impossible de trouver les informations de connexion par passkey en attente. Veuillez relancer le flux de connexion.',
+diff --git a/packages/phrases/src/locales/it/errors/session.ts b/packages/phrases/src/locales/it/errors/session.ts
+index d85137d27e6a526bb43623d0a1cbf38972f33701..aa8dc5c110334f92d060a126bac66e7242ee656f 100644
+--- a/packages/phrases/src/locales/it/errors/session.ts
++++ b/packages/phrases/src/locales/it/errors/session.ts
+@@ -49,6 +49,12 @@ const session = {
+       'Per una protezione maggiore, considera di aggiungere un altro metodo MFA. Puoi saltare questo passaggio e continuare.',
+   },
+   trusted_device_suggest_opt_in: 'Scegli se considerare attendibile questo dispositivo.',
++  step_up: {
++    invalid_interaction_event:
++      "L'autenticazione step-up è disponibile solo per le interazioni di accesso.",
++    subject_not_found:
++      "Nessuna sessione autenticata trovata per l'autenticazione step-up. Effettua di nuovo l'accesso.",
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       "Impossibile trovare le informazioni in sospeso per l'accesso con passkey. Riavvia il flusso di accesso.",
+diff --git a/packages/phrases/src/locales/ja/errors/session.ts b/packages/phrases/src/locales/ja/errors/session.ts
+index e7c4446a929d76434f4a06cb7ed9937bed533ebf..826dc24506c1d4a0b6b8047e1c4b4b70d91db8c9 100644
+--- a/packages/phrases/src/locales/ja/errors/session.ts
++++ b/packages/phrases/src/locales/ja/errors/session.ts
+@@ -47,6 +47,12 @@ const session = {
+       'より強力な保護のため、別のMFA方法の追加を検討してください。この手順はスキップして続行できます。',
+   },
+   trusted_device_suggest_opt_in: 'このデバイスを信頼するか選択してください。',
++  step_up: {
++    invalid_interaction_event:
++      'ステップアップ認証はサインインのインタラクションでのみ利用できます。',
++    subject_not_found:
++      'ステップアップ認証のための認証済みセッションが見つかりません。もう一度サインインしてください。',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       '保留中のパスキーサインイン情報が見つかりません。サインインフローを再開始してください。',
+diff --git a/packages/phrases/src/locales/ko/errors/session.ts b/packages/phrases/src/locales/ko/errors/session.ts
+index 8c3b7c07101ecbe1e3d79e91a35b3c55c65288a1..0ef38c88d24724d1e05d19bd7b04e409103a4fd7 100644
+--- a/packages/phrases/src/locales/ko/errors/session.ts
++++ b/packages/phrases/src/locales/ko/errors/session.ts
+@@ -44,6 +44,10 @@ const session = {
+       '보안을 강화하기 위해 다른 MFA 방법을 추가하는 것을 권장합니다. 이 단계는 건너뛰고 계속할 수 있습니다.',
+   },
+   trusted_device_suggest_opt_in: '이 기기를 신뢰할지 선택하세요.',
++  step_up: {
++    invalid_interaction_event: '스텝업 인증은 로그인 상호작용에서만 사용할 수 있습니다.',
++    subject_not_found: '스텝업 인증을 위한 인증된 세션을 찾을 수 없습니다. 다시 로그인해 주세요.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       '대기 중인 패스키 로그인 정보를 찾을 수 없습니다. 로그인 흐름을 다시 시작해 주세요.',
+diff --git a/packages/phrases/src/locales/pl-pl/errors/session.ts b/packages/phrases/src/locales/pl-pl/errors/session.ts
+index be63b72d906cf7a2d0e358de6cf145ff28356a7f..139d35be3bdb0c0422d2ff04ace975bf51486dae 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/session.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/session.ts
+@@ -48,6 +48,12 @@ const session = {
+       'Dla lepszej ochrony rozważ dodanie kolejnej metody MFA. Możesz pominąć ten krok i kontynuować.',
+   },
+   trusted_device_suggest_opt_in: 'Wybierz, czy chcesz zaufać temu urządzeniu.',
++  step_up: {
++    invalid_interaction_event:
++      'Uwierzytelnianie step-up jest dostępne tylko dla interakcji logowania.',
++    subject_not_found:
++      'Nie znaleziono uwierzytelnionej sesji dla uwierzytelniania step-up. Zaloguj się ponownie.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Nie znaleziono oczekujących informacji logowania passkey. Uruchom ponownie proces logowania.',
+diff --git a/packages/phrases/src/locales/pt-br/errors/session.ts b/packages/phrases/src/locales/pt-br/errors/session.ts
+index 2d7930609743f0aac2370f8436a15d6819741436..3b2e7d5d5180b19a6e063157a0859da7bb182f5b 100644
+--- a/packages/phrases/src/locales/pt-br/errors/session.ts
++++ b/packages/phrases/src/locales/pt-br/errors/session.ts
+@@ -49,6 +49,12 @@ const session = {
+       'Para maior proteção, considere adicionar outro método de MFA. Você pode pular esta etapa e continuar.',
+   },
+   trusted_device_suggest_opt_in: 'Escolha se deseja confiar neste dispositivo.',
++  step_up: {
++    invalid_interaction_event:
++      'A autenticação step-up está disponível apenas para interações de login.',
++    subject_not_found:
++      'Nenhuma sessão autenticada foi encontrada para a autenticação step-up. Faça login novamente.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Não foi possível encontrar as informações pendentes de login com passkey. Inicie o fluxo de login novamente.',
+diff --git a/packages/phrases/src/locales/pt-pt/errors/session.ts b/packages/phrases/src/locales/pt-pt/errors/session.ts
+index 519fd7308dc775cf68ffce8086e3b6f7f05e9999..b176d79b5c5f0f7b994aadf861741dc7c4d0c223 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/session.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/session.ts
+@@ -51,6 +51,12 @@ const session = {
+       'Para maior proteção, considere adicionar outro método de MFA. Pode ignorar este passo e continuar.',
+   },
+   trusted_device_suggest_opt_in: 'Escolha se pretende confiar neste dispositivo.',
++  step_up: {
++    invalid_interaction_event:
++      'A autenticação step-up só está disponível para interações de início de sessão.',
++    subject_not_found:
++      'Não foi encontrada nenhuma sessão autenticada para a autenticação step-up. Inicie sessão novamente.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Não foi possível encontrar as informações pendentes de início de sessão com passkey. Volte a iniciar o fluxo de início de sessão.',
+diff --git a/packages/phrases/src/locales/ru/errors/session.ts b/packages/phrases/src/locales/ru/errors/session.ts
+index 107193dd6499c6e1c3018d8d251e8aa25d10cf8d..016d9bea976f79f0d0532b8dbca4f0fee29df6d7 100644
+--- a/packages/phrases/src/locales/ru/errors/session.ts
++++ b/packages/phrases/src/locales/ru/errors/session.ts
+@@ -48,6 +48,12 @@ const session = {
+       'Для лучшей защиты добавьте ещё один метод MFA. Вы можете пропустить этот шаг и продолжить.',
+   },
+   trusted_device_suggest_opt_in: 'Выберите, следует ли доверять этому устройству.',
++  step_up: {
++    invalid_interaction_event:
++      'Повышение уровня аутентификации доступно только для взаимодействий входа.',
++    subject_not_found:
++      'Аутентифицированная сессия для повышения уровня аутентификации не найдена. Пожалуйста, войдите снова.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Не найдены ожидающие данные для входа с passkey. Пожалуйста, заново запустите процесс входа.',
+diff --git a/packages/phrases/src/locales/th/errors/session.ts b/packages/phrases/src/locales/th/errors/session.ts
+index bce4c57ff1e257e7515c7fbdbfdad61ac8b02fb7..915199f6178fb4fbb2d603de7ec2df69d8da776f 100644
+--- a/packages/phrases/src/locales/th/errors/session.ts
++++ b/packages/phrases/src/locales/th/errors/session.ts
+@@ -41,6 +41,12 @@ const session = {
+       'เพื่อการป้องกันที่แข็งแกร่งยิ่งขึ้น พิจารณาเพิ่มวิธี MFA อื่น คุณสามารถข้ามขั้นตอนนี้และดำเนินการต่อได้',
+   },
+   trusted_device_suggest_opt_in: 'เลือกว่าจะเชื่อถืออุปกรณ์นี้หรือไม่',
++  step_up: {
++    invalid_interaction_event:
++      'การยืนยันตัวตนแบบยกระดับใช้ได้เฉพาะกับการโต้ตอบการลงชื่อเข้าใช้เท่านั้น',
++    subject_not_found:
++      'ไม่พบเซสชันที่ยืนยันตัวตนแล้วสำหรับการยืนยันตัวตนแบบยกระดับ กรุณาลงชื่อเข้าใช้อีกครั้ง',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'ไม่พบข้อมูลการลงชื่อเข้าใช้ด้วย passkey ที่กำลังรอดำเนินการ โปรดเริ่มขั้นตอนการลงชื่อเข้าใช้ใหม่อีกครั้ง',
+diff --git a/packages/phrases/src/locales/tr-tr/errors/session.ts b/packages/phrases/src/locales/tr-tr/errors/session.ts
+index 0d3940967a4677cf25f0bc2721cd08369b07c87a..4217d5423666445c7d47640a7ad9602b88c9e150 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/session.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/session.ts
+@@ -47,6 +47,12 @@ const session = {
+       'Daha güçlü koruma için başka bir MFA yöntemi eklemeyi düşünün. Bu adımı atlayıp devam edebilirsiniz.',
+   },
+   trusted_device_suggest_opt_in: 'Bu cihaza güvenip güvenmeyeceğinizi seçin.',
++  step_up: {
++    invalid_interaction_event:
++      'Yükseltilmiş kimlik doğrulama yalnızca oturum açma etkileşimleri için kullanılabilir.',
++    subject_not_found:
++      'Yükseltilmiş kimlik doğrulama için kimliği doğrulanmış bir oturum bulunamadı. Lütfen tekrar oturum açın.',
++  },
+   passkey_sign_in: {
+     pending_info_not_found:
+       'Bekleyen passkey oturum açma bilgisi bulunamadı. Lütfen oturum açma akışını yeniden başlatın.',
+diff --git a/packages/phrases/src/locales/zh-cn/errors/session.ts b/packages/phrases/src/locales/zh-cn/errors/session.ts
+index aad7a4353ad161d40146b34681ed93535a915fd1..731169d70e93e1514510790fc431f7eed340fa90 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/session.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/session.ts
+@@ -38,6 +38,10 @@ const session = {
+     suggest_additional_mfa: '为更强的安全性，建议添加另一种多因素认证方式。你可以跳过此步骤继续。',
+   },
+   trusted_device_suggest_opt_in: '请选择是否信任此设备。',
++  step_up: {
++    invalid_interaction_event: '升级认证仅适用于登录交互。',
++    subject_not_found: '未找到用于升级认证的已认证会话。请重新登录。',
++  },
+   passkey_sign_in: {
+     pending_info_not_found: '未找到待处理的 Passkey 登录信息。请重新发起登录流程。',
+     conflict_rp_id: 'Relying Party ID 不匹配。请使用正确的客户端登录。',
+diff --git a/packages/phrases/src/locales/zh-hk/errors/session.ts b/packages/phrases/src/locales/zh-hk/errors/session.ts
+index f047ab00b6496ad12ce92de14438f308ed89726d..3d1dd6708d316bb0e5f1d5d236ed702e13fa7829 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/session.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/session.ts
+@@ -38,6 +38,10 @@ const session = {
+     suggest_additional_mfa: '為更強的保護，建議新增另一種多重驗證方式。你可略過此步驟並繼續。',
+   },
+   trusted_device_suggest_opt_in: '請選擇是否信任此裝置。',
++  step_up: {
++    invalid_interaction_event: '升級認證僅適用於登入互動。',
++    subject_not_found: '找不到用於升級認證的已認證會話。請重新登入。',
++  },
+   passkey_sign_in: {
+     pending_info_not_found: '未找到待處理的 Passkey 登入資訊。請重新啟動登入流程。',
+     conflict_rp_id: 'Relying Party ID 不相符。請使用正確的用戶端登入。',
+diff --git a/packages/phrases/src/locales/zh-tw/errors/session.ts b/packages/phrases/src/locales/zh-tw/errors/session.ts
+index bf26b87feb542380975d56b228f998d85d5aa586..8622fc18f6b49e096843e05b67e34a551993f14f 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/session.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/session.ts
+@@ -38,6 +38,10 @@ const session = {
+     suggest_additional_mfa: '為了更強的保護，建議新增另一種多重驗證方式。你可以跳過此步驟並繼續。',
+   },
+   trusted_device_suggest_opt_in: '請選擇是否信任此裝置。',
++  step_up: {
++    invalid_interaction_event: '升級驗證僅適用於登入互動。',
++    subject_not_found: '找不到用於升級驗證的已驗證工作階段。請重新登入。',
++  },
+   passkey_sign_in: {
+     pending_info_not_found: '未找到待處理的 Passkey 登入資訊。請重新啟動登入流程。',
+     conflict_rp_id: 'Relying Party ID 不相符。請使用正確的用戶端登入。',
+diff --git a/packages/schemas/src/types/interactions.ts b/packages/schemas/src/types/interactions.ts
+index 71722165095b26d184fd8eb429ea9c1ae395d1fd..2ca5b9bece11ee8cc2a6de3428e4b3caa675b06a 100644
+--- a/packages/schemas/src/types/interactions.ts
++++ b/packages/schemas/src/types/interactions.ts
+@@ -11,6 +11,10 @@ import {
+ } from '../foundations/index.js';
+ import { type ToZodObject } from '../utils/zod.js';
+ 
++import {
++  requestedAuthenticationContextGuard,
++  type RequestedAuthenticationContext,
++} from './authentication-context.js';
+ import { InteractionEvent } from './interaction-event.js';
+ import type {
+   EmailVerificationCodePayload,
+@@ -20,6 +24,7 @@ import {
+   emailVerificationCodePayloadGuard,
+   phoneVerificationCodePayloadGuard,
+ } from './verification-code.js';
++import { VerificationType } from './verification-records/verification-type.js';
+ 
+ export { eventGuard, InteractionEvent } from './interaction-event.js';
+ 
+@@ -304,6 +309,50 @@ export enum MissingProfile {
+   extraProfile = 'extraProfile',
+ }
+ 
++/** A social or enterprise SSO connector linked to the pinned user that can serve as subject proof. */
++export type SubjectProofConnector = {
++  type: 'social' | 'sso';
++  connectorId: string;
++};
++
++/**
++ * The masked primary identifiers of the pinned user. Only the masked values ever leave the
++ * server: the step-up UI shows them as hints and never supplies a raw identifier.
++ */
++export type MaskedIdentifiers = {
++  email?: string;
++  phone?: string;
++};
++
++/**
++ * The authentication context `GET /api/experience/interaction` exposes when the interaction was
++ * created from a login prompt that carries requested `acr_values`. The requested part is copied
++ * verbatim from the prompt details at creation and never mutated; the lists are evaluated on
++ * every read from the pinned user's enrolled methods and the context the interaction achieved so
++ * far, and are never persisted, so a factor change during the interaction's lifetime is reflected.
++ */
++export type InteractionAuthenticationContext = RequestedAuthenticationContext & {
++  /** The methods that can still contribute to the selected class from where the interaction stands. */
++  availableMethods: VerificationType[];
++  /** The first factors the user may establish under a fresh subject proof; `[]` until enrollment lands. */
++  establishableMethods: MissingProfile[];
++  /** The MFA factors the user may enroll after a fresh first factor; `[]` until enrollment lands. */
++  enrollableFactors: MfaFactor[];
++  /** The linked connectors that can serve as subject proof in pure step-up; `[]` until enrollment lands. */
++  subjectProofConnectors: SubjectProofConnector[];
++  maskedIdentifiers: MaskedIdentifiers;
++};
++
++export const interactionAuthenticationContextGuard = requestedAuthenticationContextGuard.extend({
++  availableMethods: z.nativeEnum(VerificationType).array(),
++  establishableMethods: z.nativeEnum(MissingProfile).array(),
++  enrollableFactors: z.nativeEnum(MfaFactor).array(),
++  subjectProofConnectors: z
++    .object({ type: z.enum(['social', 'sso']), connectorId: z.string() })
++    .array(),
++  maskedIdentifiers: z.object({ email: z.string().optional(), phone: z.string().optional() }),
++}) satisfies ToZodObject<InteractionAuthenticationContext>;
++
+ export const bindTotpPayloadGuard = z.object({
+   // Unlike identifier payload which has indicator like "email",
+   // mfa payload must have an additional type field to indicate type

@@ -1,0 +1,814 @@
+diff --git a/packages/integration-tests/src/helpers/experience/sign-in-with-acr.ts b/packages/integration-tests/src/helpers/experience/sign-in-with-acr.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..05d22b9d1f5375f84a0af89551741ed74eaf33ef
+--- /dev/null
++++ b/packages/integration-tests/src/helpers/experience/sign-in-with-acr.ts
+@@ -0,0 +1,172 @@
++import { createHash, randomBytes } from 'node:crypto';
++
++import { type IdTokenClaims } from '@logto/js';
++import {
++  MfaFactor,
++  SignInIdentifier,
++  defaultTenantId,
++  type WebAuthnAuthenticationOptions,
++  type WebAuthnVerificationPayload,
++} from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assert } from '@silverhand/essentials';
++import { sql, type DatabasePool } from '@silverhand/slonik';
++
++import { createUserMfaVerification, postUserIdentity } from '#src/api/admin-user.js';
++import api from '#src/api/api.js';
++import { experienceRoutes } from '#src/client/experience/const.js';
++import { type ExperienceClient } from '#src/client/experience/index.js';
++import { initExperienceClient, processSession } from '#src/helpers/client.js';
++import {
++  successfullyCreateSocialVerification,
++  successfullyVerifySocialAuthorization,
++} from '#src/helpers/experience/social-verification.js';
++import { VirtualPasskey } from '#src/helpers/experience/webauthn.js';
++
++export const firstFactorAcr = 'urn:logto:acr:1fa';
++export const mfaAcr = 'urn:logto:acr:mfa';
++
++export const nowInSeconds = () => Math.floor(Date.now() / 1000);
++
++/** Start a sign-in without an OIDC session whose authorization request carries `acr_values`. */
++export const initSignInWithAcr = async (acrValues: string) =>
++  initExperienceClient({ options: { extraParams: { acr_values: acrValues } } });
++
++/** Submit, finish the authorization, and return the ID token claims it issued. */
++export const finishSignIn = async (client: ExperienceClient) => {
++  const { redirectTo } = await client.submitInteraction();
++  await processSession(client, redirectTo);
++
++  return client.getIdTokenClaims();
++};
++
++/** Expect the claims to carry the context, authenticated no earlier than `authenticatedAfter`. */
++export const expectAuthenticationContext = (
++  claims: IdTokenClaims,
++  expected: Partial<IdTokenClaims>,
++  authenticatedAfter: number
++) => {
++  expect(claims).toMatchObject(expected);
++  expect(claims.auth_time).toBeGreaterThanOrEqual(authenticatedAfter);
++  expect(claims.auth_time).toBeLessThanOrEqual(nowInSeconds());
++};
++
++export const createTotp = async (userId: string) => {
++  const totp = await createUserMfaVerification(userId, MfaFactor.TOTP);
++  assert(totp.type === MfaFactor.TOTP, new Error('unexpected MFA factor type'));
++
++  return totp.secret;
++};
++
++/**
++ * Enroll a software passkey for the user, stored the way a WebAuthn registration stores it. The
++ * Management API cannot add a WebAuthn factor, so it is appended to the user row directly.
++ */
++export const enrollPasskey = async (pool: DatabasePool, userId: string) => {
++  const passkey = new VirtualPasskey();
++  await pool.query(sql`
++    update users
++    set mfa_verifications = mfa_verifications || ${sql.jsonb([passkey.mfaVerification])}
++    where tenant_id = ${defaultTenantId} and id = ${userId}
++  `);
++
++  return passkey;
++};
++
++/** Link a mock social identity to the user, so a social sign-in resolves to them. */
++export const linkSocialIdentity = async (userId: string, connectorId: string) => {
++  const socialUserId = generateStandardId();
++  await postUserIdentity(userId, connectorId, {
++    code: 'fake_code',
++    userId: socialUserId,
++    redirectUri: 'http://localhost:3000',
++  });
++
++  return socialUserId;
++};
++
++/**
++ * Answer a WebAuthn challenge for the identified user with the passkey, the way the SPA does on
++ * the reused MFA verification page. Resolves with the verified record's ID.
++ */
++export const verifyWebAuthnAuthentication = async (
++  client: ExperienceClient,
++  answer: (challenge: string) => WebAuthnVerificationPayload
++) => {
++  const headers = { cookie: client.interactionCookie };
++  const { verificationId, authenticationOptions } = await api
++    .post(`${experienceRoutes.verification}/web-authn/authentication`, { headers })
++    .json<{ verificationId: string; authenticationOptions: WebAuthnAuthenticationOptions }>();
++
++  return api
++    .post(`${experienceRoutes.verification}/web-authn/authentication/verify`, {
++      headers,
++      json: { verificationId, payload: answer(authenticationOptions.challenge) },
++    })
++    .json<{ verificationId: string }>();
++};
++
++/**
++ * Sign in with the passkey through the identifier-first passkey ceremony, the way the SPA does,
++ * and identify the user. The request carries `type: WebAuthn`, which the server requires.
++ */
++export const identifyWithPasskey = async (
++  client: ExperienceClient,
++  username: string,
++  answer: (challenge: string) => WebAuthnVerificationPayload
++) => {
++  const { verificationId, authenticationOptions } = await client.createSignInPasskeyAuthentication({
++    identifier: { type: SignInIdentifier.Username, value: username },
++  });
++  await api.post(`${experienceRoutes.verification}/sign-in-passkey/authentication/verify`, {
++    headers: { cookie: client.interactionCookie },
++    json: { verificationId, payload: answer(authenticationOptions.challenge) },
++  });
++  await client.identifyUser({ verificationId });
++};
++
++/** Trust a device for the user, and hand its credential cookie to the client. */
++export const trustDevice = async (pool: DatabasePool, client: ExperienceClient, userId: string) => {
++  const id = generateStandardId();
++  const secret = randomBytes(32).toString('base64url');
++  const secretHash = createHash('sha256').update(Buffer.from(secret, 'base64url')).digest();
++  const cookieName = `logto-trusted-device-${createHash('sha256')
++    .update(`${defaultTenantId}:${userId}`)
++    .digest('base64url')}`;
++
++  await pool.query(sql`
++    insert into trusted_devices
++      (tenant_id, id, user_id, secret_hash, created_at, last_used_at, expires_at)
++    values (
++      ${defaultTenantId}, ${id}, ${userId}, ${sql.binary(secretHash)}, now(), now(),
++      now() + interval '1 day'
++    )
++  `);
++  client.mergeRawCookies([`${cookieName}=${id}.${secret}; path=/`]);
++};
++
++/** Answer the trusted-device opt-in the tenant's policy suggested. */
++export const setTrustedDeviceOptInDecision = async (client: ExperienceClient, trusted: boolean) =>
++  api.post(`${experienceRoutes.profile}/trusted-device`, {
++    headers: { cookie: client.interactionCookie },
++    json: { trusted },
++  });
++
++/** Verify the mock social identity and identify its user, without submitting. */
++export const identifyWithSocial = async (
++  client: ExperienceClient,
++  connectorId: string,
++  socialUserId: string
++) => {
++  const state = 'state';
++  const redirectUri = 'http://localhost:3000';
++  const { verificationId } = await successfullyCreateSocialVerification(client, connectorId, {
++    redirectUri,
++    state,
++  });
++  await successfullyVerifySocialAuthorization(client, connectorId, {
++    verificationId,
++    connectorData: { state, redirectUri, code: 'fake_code', userId: socialUserId },
++  });
++  await client.identifyUser({ verificationId });
++};
+diff --git a/packages/integration-tests/src/helpers/experience/webauthn.ts b/packages/integration-tests/src/helpers/experience/webauthn.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ee676ceb8badf37a355d5ecfdbe940c1aede0d4
+--- /dev/null
++++ b/packages/integration-tests/src/helpers/experience/webauthn.ts
+@@ -0,0 +1,90 @@
++import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
++
++import {
++  MfaFactor,
++  type MfaVerificationWebAuthn,
++  type WebAuthnVerificationPayload,
++} from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assert } from '@silverhand/essentials';
++
++import { logtoUrl } from '#src/constants.js';
++
++/** The flags of an assertion made with user presence (`UP`) and user verification (`UV`). */
++const userPresentAndVerifiedFlags = 0x05;
++
++/**
++ * CBOR-encode an ES256 (P-256) public key, given its base64url JWK coordinates, as the COSE_Key
++ * WebAuthn stores for a credential.
++ */
++const encodeCosePublicKey = (xCoordinate: string, yCoordinate: string) =>
++  Buffer.concat([
++    // Map of 5 entries: kty = EC2, alg = ES256, crv = P-256, then the 32-byte x and y
++    Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01]),
++    Buffer.from([0x21, 0x58, 0x20]),
++    Buffer.from(xCoordinate, 'base64url'),
++    Buffer.from([0x22, 0x58, 0x20]),
++    Buffer.from(yCoordinate, 'base64url'),
++  ]);
++
++/**
++ * A software authenticator holding one user-verifying ES256 passkey for the Logto instance under
++ * test, so the API tests can complete a real WebAuthn assertion without a browser. The relying
++ * party is the host the tests call, which is what Logto takes as the expected RP ID and origin.
++ */
++export class VirtualPasskey {
++  readonly credentialId = randomBytes(16).toString('base64url');
++  readonly #keyPair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
++  #signCount = 0;
++
++  /** The credential as Logto stores it in `users.mfa_verifications`. */
++  get mfaVerification(): MfaVerificationWebAuthn {
++    const { x: xCoordinate, y: yCoordinate } = this.#keyPair.publicKey.export({ format: 'jwk' });
++    assert(xCoordinate && yCoordinate, new Error('The generated key has no public coordinates'));
++
++    return {
++      id: generateStandardId(),
++      type: MfaFactor.WebAuthn,
++      createdAt: new Date().toISOString(),
++      rpId: new URL(logtoUrl).hostname,
++      credentialId: this.credentialId,
++      publicKey: encodeCosePublicKey(xCoordinate, yCoordinate).toString('base64url'),
++      transports: ['internal'],
++      counter: 0,
++      agent: 'integration-test',
++    };
++  }
++
++  /** Answer an authentication challenge with a user-verified assertion. */
++  assert(challenge: string): WebAuthnVerificationPayload {
++    const { origin, hostname } = new URL(logtoUrl);
++    const clientDataJSON = Buffer.from(
++      JSON.stringify({ type: 'webauthn.get', challenge, origin, crossOrigin: false })
++    );
++    const signCount = Buffer.alloc(4);
++    this.#signCount += 1;
++    signCount.writeUInt32BE(this.#signCount);
++    const authenticatorData = Buffer.concat([
++      createHash('sha256').update(hostname).digest(),
++      Buffer.from([userPresentAndVerifiedFlags]),
++      signCount,
++    ]);
++    const signature = sign(
++      'sha256',
++      Buffer.concat([authenticatorData, createHash('sha256').update(clientDataJSON).digest()]),
++      this.#keyPair.privateKey
++    );
++
++    return {
++      type: MfaFactor.WebAuthn,
++      id: this.credentialId,
++      rawId: this.credentialId,
++      response: {
++        clientDataJSON: clientDataJSON.toString('base64url'),
++        authenticatorData: authenticatorData.toString('base64url'),
++        signature: signature.toString('base64url'),
++      },
++      clientExtensionResults: {},
++    };
++  }
++}
+diff --git a/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.passkey.test.ts b/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.passkey.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..83cc0c606405b3c39e23489b8cf5471f0208ac28
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.passkey.test.ts
+@@ -0,0 +1,163 @@
++/**
++ * @fileoverview SignIn with requested ACR and passkeys: a user-verified passkey reaches `mfa`
++ * alone, and when the sign-in still needs a first factor, the pinned-user chooser offers the
++ * passkey first and the first-factor fallback behind it.
++ */
++import { ConnectorType } from '@logto/connector-kit';
++import { MfaFactor, MfaPolicy, VerificationType } from '@logto/schemas';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, type DatabasePool } from '@silverhand/slonik';
++import { authenticator } from 'otplib';
++
++import { updateUserLogtoConfig } from '#src/api/admin-user.js';
++import { updateSignInExperience } from '#src/api/sign-in-experience.js';
++import { logoutClient } from '#src/helpers/client.js';
++import { clearConnectorsByTypes, setSocialConnector } from '#src/helpers/connector.js';
++import {
++  createTotp,
++  enrollPasskey,
++  expectAuthenticationContext,
++  finishSignIn,
++  identifyWithPasskey,
++  identifyWithSocial,
++  initSignInWithAcr,
++  linkSocialIdentity,
++  mfaAcr,
++  nowInSeconds,
++  verifyWebAuthnAuthentication,
++} from '#src/helpers/experience/sign-in-with-acr.js';
++import { successfullyVerifyTotp } from '#src/helpers/experience/totp-verification.js';
++import { expectRejects } from '#src/helpers/index.js';
++import {
++  enableAllPasswordSignInMethods,
++  resetMfaSettings,
++  resetPasskeySignInSettings,
++} from '#src/helpers/sign-in-experience.js';
++import { generateNewUserProfile, UserApiTest } from '#src/helpers/user.js';
++import { devFeatureTest } from '#src/utils.js';
++
++devFeatureTest.describe('sign-in with requested ACR and passkeys', () => {
++  const userApi = new UserApiTest();
++  // eslint-disable-next-line @silverhand/fp/no-let -- Initialized in `beforeAll`.
++  let pool: DatabasePool;
++  // eslint-disable-next-line @silverhand/fp/no-let -- Initialized in `beforeAll`.
++  let connectorId = '';
++
++  /** A user with a password, an enrolled TOTP and a passkey, who skips the tenant's MFA prompt. */
++  const createUser = async () => {
++    const profile = generateNewUserProfile({ username: true, password: true });
++    const { id } = await userApi.create(profile);
++    const secret = await createTotp(id);
++    const passkey = await enrollPasskey(pool, id);
++    await updateUserLogtoConfig(id, { mfa: { skipMfaOnSignIn: true }, passkeySignIn: {} });
++
++    return { ...profile, id, secret, passkey };
++  };
++
++  /**
++   * A social sign-in identifies the user without a first factor, which sends a sign-in to the
++   * pinned-user chooser. The passkey, which reaches `mfa` alone, is offered first and the
++   * first-factor fallback behind it, both in the error and in the interaction the page reads.
++   */
++  const signInToChooser = async () => {
++    const user = await createUser();
++    const socialUserId = await linkSocialIdentity(user.id, connectorId);
++
++    const client = await initSignInWithAcr(mfaAcr);
++    await identifyWithSocial(client, connectorId, socialUserId);
++
++    const offered = [VerificationType.WebAuthn, VerificationType.Password];
++    await expectRejects(client.submitInteraction(), {
++      code: 'session.step_up.require_verification',
++      status: 403,
++      expectData: (data: { availableMethods: VerificationType[] }) => {
++        expect(data.availableMethods).toEqual(offered);
++      },
++    });
++    const { authenticationContext } = await client.getInteractionData();
++    expect(authenticationContext?.availableMethods).toEqual(offered);
++
++    return { client, user };
++  };
++
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++    await updateSignInExperience({
++      adaptiveMfa: { enabled: false },
++      mfa: { factors: [MfaFactor.TOTP, MfaFactor.WebAuthn], policy: MfaPolicy.NoPrompt },
++      passkeySignIn: { enabled: true, showPasskeyButton: true, allowAutofill: false },
++    });
++    await clearConnectorsByTypes([ConnectorType.Social]);
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    ({ id: connectorId } = await setSocialConnector());
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    pool = await createPool(assertEnv('DB_URL'), { interceptors: createInterceptorsPreset() });
++  });
++
++  afterAll(async () => {
++    await clearConnectorsByTypes([ConnectorType.Social]);
++    await resetPasskeySignInSettings();
++    await resetMfaSettings();
++    await userApi.cleanUp();
++    await pool.end();
++  });
++
++  it('satisfies mfa with a passkey sign-in without a second challenge', async () => {
++    const { id, username, passkey } = await createUser();
++    const issuedAt = nowInSeconds();
++
++    const client = await initSignInWithAcr(mfaAcr);
++    await identifyWithPasskey(client, username, (challenge) => passkey.assert(challenge));
++
++    // The enrolled TOTP is not asked for: the user-verified passkey reaches `mfa` alone.
++    expectAuthenticationContext(
++      await finishSignIn(client),
++      { sub: id, acr: mfaAcr, amr: ['pop', 'user', 'mfa'] },
++      issuedAt
++    );
++
++    await logoutClient(client);
++  });
++
++  describe('the pinned-user chooser after a social sign-in', () => {
++    it('finishes the sign-in with the passkey', async () => {
++      const { client, user } = await signInToChooser();
++
++      await verifyWebAuthnAuthentication(client, (challenge) => user.passkey.assert(challenge));
++
++      expect(await finishSignIn(client)).toMatchObject({
++        sub: user.id,
++        acr: mfaAcr,
++        amr: ['fed', 'pop', 'user', 'mfa'],
++      });
++
++      await logoutClient(client);
++    });
++
++    it('finishes the sign-in with the first-factor fallback and the TOTP', async () => {
++      const { client, user } = await signInToChooser();
++
++      // The pinned-user password variant: no identifier, the server resolves the subject.
++      const { verificationId } = await client.verifyPassword({ password: user.password });
++      await client.identifyUser({ verificationId });
++
++      // With the first factor proven, the existing MFA verification error finishes the pair.
++      await expectRejects(client.submitInteraction(), {
++        code: 'session.mfa.require_mfa_verification',
++        status: 403,
++        expectData: (data: { availableFactors: MfaFactor[] }) => {
++          expect(data.availableFactors).toEqual([MfaFactor.WebAuthn, MfaFactor.TOTP]);
++        },
++      });
++      await successfullyVerifyTotp(client, { code: authenticator.generate(user.secret) });
++
++      expect(await finishSignIn(client)).toMatchObject({
++        sub: user.id,
++        acr: mfaAcr,
++        amr: ['fed', 'pwd', 'otp', 'mfa'],
++      });
++
++      await logoutClient(client);
++    });
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.test.ts b/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..569d0317102ee4876f9b3e9e280b02f8d83975ee
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.test.ts
+@@ -0,0 +1,365 @@
++/**
++ * @fileoverview SignIn with requested ACR: a sign-in without an OIDC session whose authorization
++ * request carried `acr_values`. The requested class is one more completion requirement of the
++ * sign-in, enforced the same error-driven way as tenant MFA, and the resulting tokens carry the
++ * context the sign-in achieved. The passkey rows live in `sign-in-with-acr.passkey.test.ts`.
++ */
++import { ConnectorType } from '@logto/connector-kit';
++import {
++  InteractionEvent,
++  InteractionHookEvent,
++  MfaFactor,
++  MfaPolicy,
++  SignInIdentifier,
++  VerificationType,
++} from '@logto/schemas';
++import { assert, assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, type DatabasePool } from '@silverhand/slonik';
++import { authenticator } from 'otplib';
++
++import { getUser, updateUserLogtoConfig } from '#src/api/admin-user.js';
++import { getWebhookRecentLogs } from '#src/api/logs.js';
++import { updateSignInExperience } from '#src/api/sign-in-experience.js';
++import { ExperienceClient } from '#src/client/experience/index.js';
++import { initExperienceClient, logoutClient } from '#src/helpers/client.js';
++import {
++  clearConnectorsByTypes,
++  setEmailConnector,
++  setSocialConnector,
++} from '#src/helpers/connector.js';
++import { identifyUserWithUsernamePassword } from '#src/helpers/experience/index.js';
++import {
++  createTotp,
++  expectAuthenticationContext,
++  finishSignIn,
++  firstFactorAcr,
++  identifyWithSocial,
++  initSignInWithAcr,
++  linkSocialIdentity,
++  mfaAcr,
++  nowInSeconds,
++  setTrustedDeviceOptInDecision,
++  trustDevice,
++} from '#src/helpers/experience/sign-in-with-acr.js';
++import { successfullyVerifyTotp } from '#src/helpers/experience/totp-verification.js';
++import { WebHookApiTest } from '#src/helpers/hook.js';
++import { expectRejects, readConnectorMessage } from '#src/helpers/index.js';
++import {
++  enableAllPasswordSignInMethods,
++  resetMfaSettings,
++} from '#src/helpers/sign-in-experience.js';
++import { generateNewUserProfile, UserApiTest } from '#src/helpers/user.js';
++import { devFeatureTest, waitFor } from '#src/utils.js';
++
++import WebhookMockServer from '../hook/WebhookMockServer.js';
++
++/** TOTP enabled without a sign-in prompt, so only the requested class asks for the factor. */
++const userControlledMfa = {
++  factors: [MfaFactor.TOTP],
++  policy: MfaPolicy.NoPrompt,
++};
++
++const countPostSignInHooks = async (hookId: string, userId: string) => {
++  await waitFor(500);
++  const logs = await getWebhookRecentLogs(
++    hookId,
++    new URLSearchParams({
++      logKey: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++      page_size: '20',
++    })
++  );
++
++  return logs.filter(({ payload }) => JSON.stringify(payload).includes(userId)).length;
++};
++
++devFeatureTest.describe('sign-in with requested ACR', () => {
++  const userApi = new UserApiTest();
++  // eslint-disable-next-line @silverhand/fp/no-let -- Initialized in `beforeAll`.
++  let pool: DatabasePool;
++
++  /** A password user with an enrolled TOTP who skips the tenant's MFA prompt on sign-in. */
++  const createTotpUser = async () => {
++    const profile = generateNewUserProfile({ username: true, password: true });
++    const { id } = await userApi.create(profile);
++    const secret = await createTotp(id);
++    await updateUserLogtoConfig(id, { mfa: { skipMfaOnSignIn: true }, passkeySignIn: {} });
++
++    return { ...profile, id, secret };
++  };
++
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++    await updateSignInExperience({ adaptiveMfa: { enabled: false }, mfa: userControlledMfa });
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    pool = await createPool(assertEnv('DB_URL'), { interceptors: createInterceptorsPreset() });
++  });
++
++  afterAll(async () => {
++    await resetMfaSettings();
++    await userApi.cleanUp();
++    await pool.end();
++  });
++
++  describe('trusted device', () => {
++    beforeAll(async () => {
++      await updateSignInExperience({ trustedDevice: { enabled: true, durationDays: 30 } });
++    });
++
++    afterAll(async () => {
++      await updateSignInExperience({ trustedDevice: { enabled: false } });
++    });
++
++    it('asks a password sign-in for the enrolled TOTP when mfa is requested on a trusted device', async () => {
++      const user = await createTotpUser();
++      const issuedAt = nowInSeconds();
++
++      // The trusted device fulfills the tenant's policy: a plain sign-in skips MFA.
++      const plain = await initExperienceClient();
++      await trustDevice(pool, plain, user.id);
++      await identifyUserWithUsernamePassword(plain, user.username, user.password);
++      expect(await finishSignIn(plain)).toMatchObject({ acr: firstFactorAcr, amr: ['pwd'] });
++      await logoutClient(plain);
++
++      // A requested `mfa` ignores it; the existing MFA verification error drives the flow.
++      const client = await initSignInWithAcr(mfaAcr);
++      await trustDevice(pool, client, user.id);
++      await identifyUserWithUsernamePassword(client, user.username, user.password);
++      await expectRejects(client.submitInteraction(), {
++        code: 'session.mfa.require_mfa_verification',
++        status: 403,
++        expectData: (data: { availableFactors: MfaFactor[] }) => {
++          expect(data.availableFactors).toEqual([MfaFactor.TOTP]);
++        },
++      });
++      await successfullyVerifyTotp(client, { code: authenticator.generate(user.secret) });
++
++      // The fresh TOTP is an eligible trusted-device proof, so the tenant's policy offers to trust
++      // this device again; answering it is unrelated to the requested class.
++      await expectRejects(client.submitInteraction(), {
++        code: 'session.trusted_device_suggest_opt_in',
++        status: 422,
++      });
++      await setTrustedDeviceOptInDecision(client, false);
++
++      expectAuthenticationContext(
++        await finishSignIn(client),
++        { sub: user.id, acr: mfaAcr, amr: ['pwd', 'otp', 'mfa'] },
++        issuedAt
++      );
++
++      await logoutClient(client);
++    });
++  });
++
++  describe('social sign-in', () => {
++    // eslint-disable-next-line @silverhand/fp/no-let -- Initialized in `beforeAll`.
++    let connectorId = '';
++
++    beforeAll(async () => {
++      await clearConnectorsByTypes([ConnectorType.Social, ConnectorType.Email]);
++      await setEmailConnector();
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      ({ id: connectorId } = await setSocialConnector());
++    });
++
++    afterAll(async () => {
++      await clearConnectorsByTypes([ConnectorType.Social, ConnectorType.Email]);
++    });
++
++    it('asks for the primary email code on the pinned-user page when 1fa is requested', async () => {
++      const { primaryEmail } = generateNewUserProfile({ primaryEmail: true });
++      const { id: userId } = await userApi.create({ primaryEmail });
++      const socialUserId = await linkSocialIdentity(userId, connectorId);
++      const issuedAt = nowInSeconds();
++
++      const client = await initSignInWithAcr(firstFactorAcr);
++      await identifyWithSocial(client, connectorId, socialUserId);
++
++      // The social sign-in proves no Logto-verifiable first factor, so the submission asks for
++      // one. The error is only a navigation signal: it carries no raw identifier.
++      await expectRejects(client.submitInteraction(), {
++        code: 'session.step_up.require_verification',
++        status: 403,
++        expectData: (data: Record<string, unknown>) => {
++          expect(data).toEqual({
++            selectedAcr: firstFactorAcr,
++            availableMethods: [VerificationType.EmailVerificationCode],
++            maskedIdentifiers: { email: expect.stringContaining('****') as unknown },
++          });
++          expect(JSON.stringify(data)).not.toContain(primaryEmail);
++        },
++      });
++
++      // The pinned-user page reads the same state from the interaction.
++      const { authenticationContext } = await client.getInteractionData();
++      expect(authenticationContext).toMatchObject({
++        requestedAcrValues: [firstFactorAcr],
++        availableMethods: [VerificationType.EmailVerificationCode],
++      });
++
++      // The pinned-user variant sends only the identifier type; the server resolves the address.
++      const { verificationId } = await client.sendVerificationCode({
++        identifier: { type: SignInIdentifier.Email },
++        interactionEvent: InteractionEvent.SignIn,
++      });
++      const { code, address } = await readConnectorMessage('Email');
++      expect(address).toBe(primaryEmail);
++      await client.verifyVerificationCode({
++        identifier: { type: SignInIdentifier.Email },
++        verificationId,
++        code,
++      });
++      await client.identifyUser({ verificationId });
++
++      expectAuthenticationContext(
++        await finishSignIn(client),
++        { sub: userId, acr: firstFactorAcr, amr: ['fed', 'otp'] },
++        issuedAt
++      );
++
++      await logoutClient(client);
++    });
++  });
++
++  it('completes a password sign-in requesting [mfa, 1fa] immediately', async () => {
++    // The enrolled TOTP is never consulted to select the class: `1fa` is already satisfied.
++    const user = await createTotpUser();
++    const issuedAt = nowInSeconds();
++
++    const client = await initSignInWithAcr(`${mfaAcr} ${firstFactorAcr}`);
++    await identifyUserWithUsernamePassword(client, user.username, user.password);
++
++    expectAuthenticationContext(
++      await finishSignIn(client),
++      { sub: user.id, acr: firstFactorAcr, amr: ['pwd'] },
++      issuedAt
++    );
++
++    await logoutClient(client);
++  });
++
++  it('shares one TOTP verification between the tenant MFA policy and the requested mfa', async () => {
++    await updateSignInExperience({
++      mfa: { factors: [MfaFactor.TOTP], policy: MfaPolicy.Mandatory },
++    });
++
++    try {
++      const profile = generateNewUserProfile({ username: true, password: true });
++      const { id } = await userApi.create(profile);
++      const secret = await createTotp(id);
++
++      const client = await initSignInWithAcr(mfaAcr);
++      await identifyUserWithUsernamePassword(client, profile.username, profile.password);
++      await expectRejects(client.submitInteraction(), {
++        code: 'session.mfa.require_mfa_verification',
++        status: 403,
++      });
++      await successfullyVerifyTotp(client, { code: authenticator.generate(secret) });
++
++      // The single TOTP fulfills both: the next submission asks for nothing else.
++      expect(await finishSignIn(client)).toMatchObject({
++        sub: id,
++        acr: mfaAcr,
++        amr: ['pwd', 'otp', 'mfa'],
++      });
++
++      await logoutClient(client);
++    } finally {
++      await updateSignInExperience({ mfa: userControlledMfa });
++    }
++  });
++
++  it('restores the requested context after a refresh mid-assurance', async () => {
++    const user = await createTotpUser();
++
++    const client = await initSignInWithAcr(mfaAcr);
++    await identifyUserWithUsernamePassword(client, user.username, user.password);
++    await expectRejects(client.submitInteraction(), {
++      code: 'session.mfa.require_mfa_verification',
++      status: 403,
++    });
++
++    // A refresh keeps only the cookies: the state is read back from the interaction, not from the
++    // navigation state the error handler left behind.
++    const refreshed = new ExperienceClient();
++    refreshed.mergeRawCookies(client.rawCookies);
++    const { userId, authenticationContext } = await refreshed.getInteractionData();
++
++    expect(userId).toBe(user.id);
++    expect(authenticationContext).toMatchObject({
++      requestedAcrValues: [mfaAcr],
++      availableMethods: [VerificationType.TOTP],
++    });
++
++    // The page continues on the same interaction: the requirement is re-derived from scratch. The
++    // original client finishes, since it holds the relying party's authorization-request state.
++    await successfullyVerifyTotp(refreshed, { code: authenticator.generate(user.secret) });
++    expect(await finishSignIn(client)).toMatchObject({
++      sub: user.id,
++      acr: mfaAcr,
++      amr: ['pwd', 'otp', 'mfa'],
++    });
++
++    await logoutClient(client);
++  });
++
++  describe('sign-in side effects', () => {
++    const webHookMockServer = new WebhookMockServer(9997);
++    const webHookApi = new WebHookApiTest();
++    const hookName = 'signInWithAcrPostSignIn';
++
++    beforeAll(async () => {
++      await webHookMockServer.listen();
++      await webHookApi.create({
++        name: hookName,
++        events: [InteractionHookEvent.PostSignIn],
++        config: { url: webHookMockServer.endpoint },
++      });
++    });
++
++    afterAll(async () => {
++      await webHookApi.cleanUp();
++      await webHookMockServer.close();
++    });
++
++    it('run exactly once, after the submission that satisfies the requested class', async () => {
++      const hook = webHookApi.hooks.get(hookName);
++      assert(hook, new Error('The hook was not created'));
++      const user = await createTotpUser();
++      const { lastSignInAt: beforeSignIn } = await getUser(user.id);
++
++      const client = await initSignInWithAcr(mfaAcr);
++      await identifyUserWithUsernamePassword(client, user.username, user.password);
++
++      // Rejected submissions leave nothing behind, however often they are retried.
++      for (const _ of [1, 2]) {
++        // eslint-disable-next-line no-await-in-loop -- Submissions are sequential by design.
++        await expectRejects(client.submitInteraction(), {
++          code: 'session.mfa.require_mfa_verification',
++          status: 403,
++        });
++      }
++
++      const { lastSignInAt: afterRejections } = await getUser(user.id);
++      expect(afterRejections).toBe(beforeSignIn);
++      expect(await countPostSignInHooks(hook.id, user.id)).toBe(0);
++
++      await successfullyVerifyTotp(client, { code: authenticator.generate(user.secret) });
++      // Let the clock pass a second, so `auth_time` tells the final submission from the first.
++      await waitFor(1100);
++      const finalSubmissionAt = nowInSeconds();
++      const claims = await finishSignIn(client);
++
++      const { lastSignInAt } = await getUser(user.id);
++      expect(lastSignInAt).not.toBe(beforeSignIn);
++      expect(await countPostSignInHooks(hook.id, user.id)).toBe(1);
++      expectAuthenticationContext(
++        claims,
++        { sub: user.id, acr: mfaAcr, amr: ['pwd', 'otp', 'mfa'] },
++        finalSubmissionAt
++      );
++
++      await logoutClient(client);
++    });
++  });
++});

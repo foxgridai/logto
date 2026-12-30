@@ -1,0 +1,620 @@
+diff --git a/packages/core/src/middleware/koa-slonik-error-handler.ts b/packages/core/src/middleware/koa-slonik-error-handler.ts
+index df4eee6251c5a01d8daed5b1373ffdc379b1f884..91c814f14187f8a969577e42ee6b830a6552b557 100644
+--- a/packages/core/src/middleware/koa-slonik-error-handler.ts
++++ b/packages/core/src/middleware/koa-slonik-error-handler.ts
+@@ -8,20 +8,46 @@ import {
+   ForeignKeyIntegrityConstraintViolationError,
+ } from '@silverhand/slonik';
+ import type { Middleware } from 'koa';
++import { DatabaseError } from 'pg-protocol';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { DeletionError, InsertionError, UpdateError } from '#src/errors/SlonikError/index.js';
+ 
++/**
++ * @remarks
++ * We are now upgrading this error handler to simultaneously handle SlonikError and DatabaseError.
++ * This is because DatabaseError and SlonikError, due to their different sources of definition, are not unified.
++ * However, in practice, both are errors triggered by DB query failures.
++ */
+ /* eslint-disable complexity */
+ export default function koaSlonikErrorHandler<StateT, ContextT>(): Middleware<StateT, ContextT> {
+   return async (ctx, next) => {
+     try {
+       await next();
+     } catch (error: unknown) {
+-      if (!(error instanceof SlonikError)) {
++      if (!(error instanceof SlonikError) && !(error instanceof DatabaseError)) {
+         throw error;
+       }
+ 
++      if (error instanceof DatabaseError) {
++        // https://www.postgresql.org/docs/14/errcodes-appendix.html
++        // Can better infer SlonikError type.
++        // eslint-disable-next-line unicorn/no-lonely-if
++        if (error.code === '22001') {
++          throw new RequestError(
++            {
++              code: 'entity.value_too_long',
++              status: 422,
++            },
++            {
++              message: error.message,
++            }
++          );
++        }
++
++        // TODO: add more DatabaseError code handling if needed.
++      }
++
+       if (error instanceof InvalidInputError) {
+         throw new RequestError({
+           code: 'entity.invalid_input',
+diff --git a/packages/core/src/routes/saml-application/anonymous.ts b/packages/core/src/routes/saml-application/anonymous.ts
+index 299ac41680f5dbf73523b416120cf122f7e38c5a..af421e816e9bbca28501eb041f94398eef08c56d 100644
+--- a/packages/core/src/routes/saml-application/anonymous.ts
++++ b/packages/core/src/routes/saml-application/anonymous.ts
+@@ -1,6 +1,6 @@
+ /* eslint-disable max-lines */
+ // TODO: refactor this file to reduce LOC
+-import { authRequestInfoGuard } from '@logto/schemas';
++import { authRequestInfoGuard, SamlApplicationSessions } from '@logto/schemas';
+ import { generateStandardId, generateStandardShortId } from '@logto/shared';
+ import { cond, removeUndefinedKeys, trySafe } from '@silverhand/essentials';
+ import { addMinutes } from 'date-fns';
+@@ -28,17 +28,15 @@ const samlApplicationSignInCallbackQueryParametersGuard = z
+   })
+   .partial();
+ 
++const { rawAuthRequest: samlRequestGuard, relayState: relayStateGuard } =
++  SamlApplicationSessions.createGuard.shape;
++
+ export default function samlApplicationAnonymousRoutes<T extends AnonymousRouter>(
+   ...[router, { queries, envSet }]: RouterInitArgs<T>
+ ) {
+   const {
+     samlApplications: { getSamlApplicationDetailsById },
+-    samlApplicationSessions: {
+-      insertSession,
+-      findSessionById,
+-      removeSessionOidcStateById,
+-      deleteExpiredSessions,
+-    },
++    samlApplicationSessions: { insertSession, removeSessionOidcStateById, deleteExpiredSessions },
+   } = queries;
+ 
+   router.get(
+@@ -231,10 +229,10 @@ export default function samlApplicationAnonymousRoutes<T extends AnonymousRouter
+       params: z.object({ id: z.string() }),
+       query: z
+         .object({
+-          SAMLRequest: z.string().min(1),
++          SAMLRequest: samlRequestGuard,
+           Signature: z.string().optional(),
+           SigAlg: z.string().optional(),
+-          RelayState: z.string().optional(),
++          RelayState: relayStateGuard,
+         })
+         .catchall(z.string()),
+       status: [200, 302, 400, 404],
+@@ -262,81 +260,71 @@ export default function samlApplicationAnonymousRoutes<T extends AnonymousRouter
+       const { SAMLRequest, SigAlg } = rest;
+ 
+       // Parse login request
+-      try {
+-        const loginRequestResult = await samlApplication.parseLoginRequest('redirect', {
+-          query: removeUndefinedKeys({
+-            SAMLRequest,
+-            Signature,
+-            SigAlg,
+-          }),
+-          octetString,
+-        });
++      const loginRequestResult = await samlApplication.parseLoginRequest('redirect', {
++        query: removeUndefinedKeys({
++          SAMLRequest,
++          Signature,
++          SigAlg,
++        }),
++        octetString,
++      });
+ 
+-        log.append({ loginRequestResult });
+-        const extractResult = authRequestInfoGuard.safeParse(loginRequestResult.extract);
+-        log.append({ extractResult });
++      log.append({ loginRequestResult });
++      const extractResult = authRequestInfoGuard.safeParse(loginRequestResult.extract);
++      log.append({ extractResult });
+ 
+-        if (!extractResult.success) {
+-          throw new RequestError({
+-            code: 'application.saml.invalid_saml_request',
+-            error: extractResult.error.flatten(),
+-          });
+-        }
++      if (!extractResult.success) {
++        throw new RequestError({
++          code: 'application.saml.invalid_saml_request',
++          error: extractResult.error.flatten(),
++        });
++      }
+ 
+-        log.append({ extractResultData: extractResult.data });
++      log.append({ extractResultData: extractResult.data });
+ 
+-        assertThat(
+-          extractResult.data.issuer === samlApplication.config.spEntityId,
+-          'application.saml.auth_request_issuer_not_match'
+-        );
++      assertThat(
++        extractResult.data.issuer === samlApplication.config.spEntityId,
++        'application.saml.auth_request_issuer_not_match'
++      );
+ 
+-        const state = generateStandardId(32);
+-        const signInUrl = await samlApplication.getSignInUrl({
+-          state,
+-        });
+-        log.append({ signInUrl: signInUrl.toString() });
+-
+-        const currentDate = new Date();
+-        const expiresAt = addMinutes(currentDate, 60); // Lifetime of the session is 60 minutes.
+-        const createSession = {
+-          id: generateStandardId(32),
+-          applicationId: id,
+-          oidcState: state,
+-          samlRequestId: extractResult.data.request.id,
+-          rawAuthRequest: SAMLRequest,
+-          // Expire the session in 60 minutes.
+-          expiresAt: expiresAt.getTime(),
+-          ...cond(RelayState && { relayState: RelayState }),
+-        };
+-        log.append({ createSession });
+-
+-        const insertSamlAppSession = await insertSession(createSession);
+-        log.append({ insertSamlAppSession });
+-
+-        // Set the session ID to cookie for later use.
+-        ctx.cookies.set(spInitiatedSamlSsoSessionCookieName, insertSamlAppSession.id, {
+-          httpOnly: true,
+-          sameSite: 'strict',
+-          expires: expiresAt,
+-          overwrite: true,
+-        });
++      const state = generateStandardId(32);
++      const signInUrl = await samlApplication.getSignInUrl({
++        state,
++      });
++      log.append({ signInUrl: signInUrl.toString() });
+ 
+-        log.append({
+-          cookie: {
+-            spInitiatedSamlSsoSessionCookieName: insertSamlAppSession.id,
+-          },
+-        });
++      const currentDate = new Date();
++      const expiresAt = addMinutes(currentDate, 60); // Lifetime of the session is 60 minutes.
++      const createSession = {
++        id: generateStandardId(32),
++        applicationId: id,
++        oidcState: state,
++        samlRequestId: extractResult.data.request.id,
++        rawAuthRequest: SAMLRequest,
++        // Expire the session in 60 minutes.
++        expiresAt: expiresAt.getTime(),
++        ...cond(RelayState && { relayState: RelayState }),
++      };
++      log.append({ createSession });
++
++      const insertSamlAppSession = await insertSession(createSession);
++      log.append({ insertSamlAppSession });
++
++      // Set the session ID to cookie for later use.
++      ctx.cookies.set(spInitiatedSamlSsoSessionCookieName, insertSamlAppSession.id, {
++        httpOnly: true,
++        sameSite: 'strict',
++        expires: expiresAt,
++        overwrite: true,
++      });
+ 
+-        ctx.redirect(signInUrl.toString());
+-      } catch (error: unknown) {
+-        if (error instanceof RequestError) {
+-          throw error;
+-        }
++      log.append({
++        cookie: {
++          spInitiatedSamlSsoSessionCookieName: insertSamlAppSession.id,
++        },
++      });
+ 
+-        throw new RequestError({
+-          code: 'application.saml.invalid_saml_request',
+-        });
+-      }
++      ctx.redirect(signInUrl.toString());
+ 
+       return next();
+     }
+@@ -348,8 +336,8 @@ export default function samlApplicationAnonymousRoutes<T extends AnonymousRouter
+     koaGuard({
+       params: z.object({ id: z.string() }),
+       body: z.object({
+-        SAMLRequest: z.string().min(1),
+-        RelayState: z.string().optional(),
++        SAMLRequest: samlRequestGuard,
++        RelayState: relayStateGuard,
+       }),
+       status: [200, 302, 400, 404],
+     }),
+@@ -370,78 +358,68 @@ export default function samlApplicationAnonymousRoutes<T extends AnonymousRouter
+       const samlApplication = new SamlApplication(details, id, envSet);
+ 
+       // Parse login request
+-      try {
+-        const loginRequestResult = await samlApplication.parseLoginRequest('post', {
+-          body: {
+-            SAMLRequest,
+-          },
+-        });
++      const loginRequestResult = await samlApplication.parseLoginRequest('post', {
++        body: {
++          SAMLRequest,
++        },
++      });
+ 
+-        log.append({ loginRequestResult });
+-        const extractResult = authRequestInfoGuard.safeParse(loginRequestResult.extract);
+-        log.append({ extractResult });
++      log.append({ loginRequestResult });
++      const extractResult = authRequestInfoGuard.safeParse(loginRequestResult.extract);
++      log.append({ extractResult });
+ 
+-        if (!extractResult.success) {
+-          throw new RequestError({
+-            code: 'application.saml.invalid_saml_request',
+-            error: extractResult.error.flatten(),
+-          });
+-        }
+-        log.append({ extractResultData: extractResult.data });
++      if (!extractResult.success) {
++        throw new RequestError({
++          code: 'application.saml.invalid_saml_request',
++          error: extractResult.error.flatten(),
++        });
++      }
++      log.append({ extractResultData: extractResult.data });
+ 
+-        assertThat(
+-          extractResult.data.issuer === samlApplication.config.spEntityId,
+-          'application.saml.auth_request_issuer_not_match'
+-        );
++      assertThat(
++        extractResult.data.issuer === samlApplication.config.spEntityId,
++        'application.saml.auth_request_issuer_not_match'
++      );
+ 
+-        const state = generateStandardShortId();
+-        const signInUrl = await samlApplication.getSignInUrl({
+-          state,
+-        });
+-        log.append({ signInUrl: signInUrl.toString() });
+-
+-        const currentDate = new Date();
+-        const expiresAt = addMinutes(currentDate, 60); // Lifetime of the session is 60 minutes.
+-
+-        const createSession = {
+-          id: generateStandardId(),
+-          applicationId: id,
+-          oidcState: state,
+-          samlRequestId: extractResult.data.request.id,
+-          rawAuthRequest: SAMLRequest,
+-          // Expire the session in 60 minutes.
+-          expiresAt: expiresAt.getTime(),
+-          ...cond(RelayState && { relayState: RelayState }),
+-        };
+-        log.append({ createSession });
+-
+-        const insertSamlAppSession = await insertSession(createSession);
+-        log.append({ insertSamlAppSession });
+-
+-        // Set the session ID to cookie for later use.
+-        ctx.cookies.set(spInitiatedSamlSsoSessionCookieName, insertSamlAppSession.id, {
+-          httpOnly: true,
+-          sameSite: 'strict',
+-          expires: expiresAt,
+-          overwrite: true,
+-        });
++      const state = generateStandardShortId();
++      const signInUrl = await samlApplication.getSignInUrl({
++        state,
++      });
++      log.append({ signInUrl: signInUrl.toString() });
+ 
+-        log.append({
+-          cookie: {
+-            spInitiatedSamlSsoSessionCookieName: insertSamlAppSession.id,
+-          },
+-        });
++      const currentDate = new Date();
++      const expiresAt = addMinutes(currentDate, 60); // Lifetime of the session is 60 minutes.
+ 
+-        ctx.redirect(signInUrl.toString());
+-      } catch (error: unknown) {
+-        if (error instanceof RequestError) {
+-          throw error;
+-        }
++      const createSession = {
++        id: generateStandardId(),
++        applicationId: id,
++        oidcState: state,
++        samlRequestId: extractResult.data.request.id,
++        rawAuthRequest: SAMLRequest,
++        // Expire the session in 60 minutes.
++        expiresAt: expiresAt.getTime(),
++        ...cond(RelayState && { relayState: RelayState }),
++      };
++      log.append({ createSession });
++
++      const insertSamlAppSession = await insertSession(createSession);
++      log.append({ insertSamlAppSession });
++
++      // Set the session ID to cookie for later use.
++      ctx.cookies.set(spInitiatedSamlSsoSessionCookieName, insertSamlAppSession.id, {
++        httpOnly: true,
++        sameSite: 'strict',
++        expires: expiresAt,
++        overwrite: true,
++      });
+ 
+-        throw new RequestError({
+-          code: 'application.saml.invalid_saml_request',
+-        });
+-      }
++      log.append({
++        cookie: {
++          spInitiatedSamlSsoSessionCookieName: insertSamlAppSession.id,
++        },
++      });
++
++      ctx.redirect(signInUrl.toString());
+ 
+       return next();
+     }
+diff --git a/packages/phrases/src/locales/ar/errors/entity.ts b/packages/phrases/src/locales/ar/errors/entity.ts
+index 6d0b3aeff50a1406f08bc0e27035d568edc24cee..94baae2eee7f942815551a966cf3c4b8ed729db6 100644
+--- a/packages/phrases/src/locales/ar/errors/entity.ts
++++ b/packages/phrases/src/locales/ar/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'إدخال غير صالح. يجب ألا يكون قائمة القيم فارغة.',
++  value_too_long: 'طول القيمة طويل جداً ويتجاوز الحد.',
+   create_failed: 'فشل في إنشاء {{name}}.',
+   db_constraint_violated: 'انتهاك قيد قاعدة البيانات.',
+   not_exists: 'لا يوجد {{name}}.',
+diff --git a/packages/phrases/src/locales/de/errors/entity.ts b/packages/phrases/src/locales/de/errors/entity.ts
+index f17f1b3fcece6f033edd7194154494f214505ded..2bd6d9e822d4b3598fffe4a1af110765f47f6891 100644
+--- a/packages/phrases/src/locales/de/errors/entity.ts
++++ b/packages/phrases/src/locales/de/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Ungültige Eingabe. Wertliste darf nicht leer sein.',
++  value_too_long: 'Die Wertlänge ist zu lang und überschreitet das Limit.',
+   create_failed: 'Fehler beim Erstellen von {{name}}.',
+   db_constraint_violated: 'Datenbankbeschränkung verletzt.',
+   not_exists: '{{name}} existiert nicht.',
+diff --git a/packages/phrases/src/locales/en/errors/entity.ts b/packages/phrases/src/locales/en/errors/entity.ts
+index 756ae2508775e687db01ab967f495b011f5a26dd..21b757fd459902d28b5295407972fcdafc26ec75 100644
+--- a/packages/phrases/src/locales/en/errors/entity.ts
++++ b/packages/phrases/src/locales/en/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Invalid input. Value list must not be empty.',
++  value_too_long: 'The length of value is too long and exceeds the limit.',
+   create_failed: 'Failed to create {{name}}.',
+   db_constraint_violated: 'Database constraint violated.',
+   not_exists: 'The {{name}} does not exist.',
+diff --git a/packages/phrases/src/locales/es/errors/entity.ts b/packages/phrases/src/locales/es/errors/entity.ts
+index 1010a908b5e2962fd5a27110f8cfced56fbdfaa7..478e1e441a34d03d76d9095c48d2bbdc3d675888 100644
+--- a/packages/phrases/src/locales/es/errors/entity.ts
++++ b/packages/phrases/src/locales/es/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Entrada no válida. La lista de valores no debe estar vacía.',
++  value_too_long: 'La longitud del valor es demasiado larga y excede el límite.',
+   create_failed: 'Fallo al crear {{name}}.',
+   db_constraint_violated: 'Violación de restricción de base de datos.',
+   not_exists: 'El {{name}} no existe.',
+diff --git a/packages/phrases/src/locales/fr/errors/entity.ts b/packages/phrases/src/locales/fr/errors/entity.ts
+index 063cc4044ce891f72d65b99a07658b722d88fe7d..9b6d2d6553258ef89a727c21fbb1e74279c542d7 100644
+--- a/packages/phrases/src/locales/fr/errors/entity.ts
++++ b/packages/phrases/src/locales/fr/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Saisie invalide. La liste des valeurs ne doit pas être vide.',
++  value_too_long: 'La longueur de la valeur est trop longue et dépasse la limite.',
+   create_failed: 'Échec de la création de {{name}}.',
+   db_constraint_violated: 'Violations de contraintes de base de données.',
+   not_exists: "Le {{name}} n'existe pas.",
+diff --git a/packages/phrases/src/locales/it/errors/entity.ts b/packages/phrases/src/locales/it/errors/entity.ts
+index 1bf55ccb689ac0dd08d71696867241ef35b611b5..dac785bd3884b42aad35f044bc7e0f9f260b18b1 100644
+--- a/packages/phrases/src/locales/it/errors/entity.ts
++++ b/packages/phrases/src/locales/it/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Input non valido. La lista dei valori non deve essere vuota.',
++  value_too_long: 'La lunghezza del valore è troppo lunga e supera il limite.',
+   create_failed: 'Impossibile creare {{name}}.',
+   db_constraint_violated: 'Vincolo del database violato.',
+   not_exists: '{{name}} non esiste.',
+diff --git a/packages/phrases/src/locales/ja/errors/entity.ts b/packages/phrases/src/locales/ja/errors/entity.ts
+index 538e509360375d1a4b0d740dc7e50c3537af6177..864868bd8399bdf3b7db88244d942589653a4ee4 100644
+--- a/packages/phrases/src/locales/ja/errors/entity.ts
++++ b/packages/phrases/src/locales/ja/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: '入力が無効です。値のリストは空であってはなりません。',
++  value_too_long: '値の長さが長すぎて、制限を超えています。',
+   create_failed: '{{name}}の作成に失敗しました。',
+   db_constraint_violated: 'データベースの制約が違反しました。',
+   not_exists: '{{name}}は存在しません。',
+diff --git a/packages/phrases/src/locales/ko/errors/entity.ts b/packages/phrases/src/locales/ko/errors/entity.ts
+index 2790cf0f2bc2ed8547f5cc8c0100556025145444..37a30e30e30aed0e9a9246351b1a3d92592d2a59 100644
+--- a/packages/phrases/src/locales/ko/errors/entity.ts
++++ b/packages/phrases/src/locales/ko/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: '입력이 잘못되었습니다. 값 목록은 비어 있을 수 없습니다.',
++  value_too_long: '값의 길이가 너무 길어서 제한을 초과했어요.',
+   create_failed: '{{name}} 생성을 실패하였어요.',
+   db_constraint_violated: '데이터베이스 제약 조건 위반.',
+   not_exists: '{{name}}는 존재하지 않아요.',
+diff --git a/packages/phrases/src/locales/pl-pl/errors/entity.ts b/packages/phrases/src/locales/pl-pl/errors/entity.ts
+index 78358bc5019eb9aa2ddb642dbb7726f21ede4400..51fa98d411578cc0112cd97ea713d6acb9adbfec 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/entity.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Nieprawidłowe dane. Lista wartości nie może być pusta.',
++  value_too_long: 'Długość wartości jest zbyt długa i przekracza limit.',
+   create_failed: 'Nie udało się utworzyć {{name}}.',
+   db_constraint_violated: 'Constraint naruszenie bazy danych.',
+   not_exists: '{{name}} nie istnieje.',
+diff --git a/packages/phrases/src/locales/pt-br/errors/entity.ts b/packages/phrases/src/locales/pt-br/errors/entity.ts
+index abbd9254825f8ea5e510c5bbb9462fa8e0e518d8..59345c7e7f10b52f1f9ea7e89f8afd627461e594 100644
+--- a/packages/phrases/src/locales/pt-br/errors/entity.ts
++++ b/packages/phrases/src/locales/pt-br/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Entrada inválida. A lista de valores não deve estar vazia.',
++  value_too_long: 'O comprimento do valor é muito longo e excede o limite.',
+   create_failed: 'Falha ao criar {{name}}.',
+   db_constraint_violated: 'Violação de restrição do banco de dados.',
+   not_exists: 'O {{name}} não existe.',
+diff --git a/packages/phrases/src/locales/pt-pt/errors/entity.ts b/packages/phrases/src/locales/pt-pt/errors/entity.ts
+index e9baca80d21482763f4de43d0be99015c104b90d..7718bd9b62cb97d58c3e137951c8a0deb95dbea0 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/entity.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Entrada inválida. A lista de valores não deve estar vazia.',
++  value_too_long: 'O comprimento do valor é muito longo e excede o limite.',
+   create_failed: 'Falha ao criar {{name}}.',
+   db_constraint_violated: 'Restrição do banco de dados violada.',
+   not_exists: '{{name}} não existe.',
+diff --git a/packages/phrases/src/locales/ru/errors/entity.ts b/packages/phrases/src/locales/ru/errors/entity.ts
+index 9a43019ba6264978011aeabd62a1460d466d6bf9..840b0a75c31a8d0e3efc28542ee1d8e793cf233b 100644
+--- a/packages/phrases/src/locales/ru/errors/entity.ts
++++ b/packages/phrases/src/locales/ru/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Неверный ввод. Список значений не должен быть пустым.',
++  value_too_long: 'Длина значения слишком велика и превышает лимит.',
+   create_failed: 'Не удалось создать {{name}}.',
+   db_constraint_violated: 'Нарушено ограничение базы данных.',
+   not_exists: '{{name}} не существует.',
+diff --git a/packages/phrases/src/locales/th/errors/entity.ts b/packages/phrases/src/locales/th/errors/entity.ts
+index a3d99d3b7b7078b1a7f4f296d493f2d09fa2544e..6e50b37fad09a93673557ec74bd7b4aca9cf7eb7 100644
+--- a/packages/phrases/src/locales/th/errors/entity.ts
++++ b/packages/phrases/src/locales/th/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'ข้อมูลไม่ถูกต้อง รายการค่าต้องไม่ว่างเปล่า',
++  value_too_long: 'ความยาวของค่ายาวเกินไปและเกินขีดจำกัด',
+   create_failed: 'สร้าง {{name}} ไม่สำเร็จ',
+   db_constraint_violated: 'ละเมิดข้อจำกัดฐานข้อมูล',
+   not_exists: '{{name}} นี้ไม่มีอยู่',
+diff --git a/packages/phrases/src/locales/tr-tr/errors/entity.ts b/packages/phrases/src/locales/tr-tr/errors/entity.ts
+index f30cfb8ceb66761008a97ba66793ca4f21bfe15a..96fc20b7a8eed84f6b9b435345928550c45e3dd3 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/entity.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: 'Geçersiz giriş. Değer listesi boş olmamalıdır.',
++  value_too_long: 'Değer uzunluğu çok uzun ve sınırı aşıyor.',
+   create_failed: '{{name}} oluşturulamadı.',
+   db_constraint_violated: 'Veritabanı kısıtı ihlal edildi.',
+   not_exists: '{{name}} mevcut değil.',
+diff --git a/packages/phrases/src/locales/zh-cn/errors/entity.ts b/packages/phrases/src/locales/zh-cn/errors/entity.ts
+index 7ec0bf60ee94b6bb4fb8a877f85eed76f500afaf..c6accd402416da12f1890aa020f779dc5f078a2f 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/entity.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: '无效输入。值列表不能为空。',
++  value_too_long: '值长度过长，超过了限制。',
+   create_failed: '创建 {{name}} 失败。',
+   db_constraint_violated: '数据库约束被破坏。',
+   not_exists: '该 {{name}} 不存在。',
+diff --git a/packages/phrases/src/locales/zh-hk/errors/entity.ts b/packages/phrases/src/locales/zh-hk/errors/entity.ts
+index ff05b1772bedf5cc6b402003a7c5c940b3b9ad60..e4925fcafd6da956d6e5f262ea50b690e908ac5b 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/entity.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: '無效輸入。值列表不能為空。',
++  value_too_long: '值長度過長，超過了限制。',
+   create_failed: '創建 {{name}} 失敗。',
+   db_constraint_violated: '數據庫約束違反。',
+   not_exists: '該 {{name}} 不存在。',
+diff --git a/packages/phrases/src/locales/zh-tw/errors/entity.ts b/packages/phrases/src/locales/zh-tw/errors/entity.ts
+index ddb94bdf88c95c704bdaf7f8f2a82860414d82f1..fda4c3ca6a7f32c16eaa094f957c6d57f0a25a0b 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/entity.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/entity.ts
+@@ -1,5 +1,6 @@
+ const entity = {
+   invalid_input: '無效的輸入。值列表不能為空。',
++  value_too_long: '值長度過長，超過了限制。',
+   create_failed: '建立 {{name}} 失敗。',
+   db_constraint_violated: '數據庫限制違反。',
+   not_exists: '{{name}} 不存在。',
+diff --git a/packages/schemas/alterations/next-1765255453-update-saml-session-relay-state-to-varchar-512.ts b/packages/schemas/alterations/next-1765255453-update-saml-session-relay-state-to-varchar-512.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..49f065d00bace3efd5dbcf89aa9bdc06bffbfe30
+--- /dev/null
++++ b/packages/schemas/alterations/next-1765255453-update-saml-session-relay-state-to-varchar-512.ts
+@@ -0,0 +1,31 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++/**
++ * Update saml_application_sessions.relay_state column type from varchar(256) to text
++ * to support longer relay state values that may be used in SAML authentication flows.
++ *
++ * The relay state parameter in SAML can contain arbitrary data that needs to be
++ * preserved and returned to the service provider, and 256 characters may not be
++ * sufficient for all use cases.
++ */
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    await pool.query(sql`
++      alter table saml_application_sessions
++      alter column relay_state type varchar(512)
++    `);
++  },
++
++  down: async (pool) => {
++    // The down migration may fail or cause data loss if any existing relay_state values exceed 256 characters. Consider adding a USING clause to safely truncate values during rollback, this ensures the rollback operation won't fail due to data that's too long for the varchar(256) constraint.
++    await pool.query(sql`
++      alter table saml_application_sessions
++      alter column relay_state type varchar(256) using left(relay_state, 256)
++    `);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/tables/saml_application_sessions.sql b/packages/schemas/tables/saml_application_sessions.sql
+index e3f97dd382eed41e0b8a5303c6b83050ba6bd169..2aaa102d240bcfad71e648e0ff5562e28f3e4835 100644
+--- a/packages/schemas/tables/saml_application_sessions.sql
++++ b/packages/schemas/tables/saml_application_sessions.sql
+@@ -12,7 +12,7 @@ create table saml_application_sessions (
+   /** The identifier of the OIDC auth request state. */
+   oidc_state varchar(32),
+   /** The relay state of the SAML auth request. */
+-  relay_state varchar(256),
++  relay_state varchar(512),
+   /** The raw request of the SAML auth request. */
+   raw_auth_request text not null,
+   created_at timestamptz not null default(now()),

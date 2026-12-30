@@ -1,0 +1,296 @@
+diff --git a/packages/core/src/routes/account/grants.ts b/packages/core/src/routes/account/grants.ts
+index ca733047b06a685ac64d0ad6d8dba0a0864082f5..a897fa4f1c36f0fcd13fecf325a7396188e4be97 100644
+--- a/packages/core/src/routes/account/grants.ts
++++ b/packages/core/src/routes/account/grants.ts
+@@ -1,5 +1,6 @@
+ import { UserScope } from '@logto/core-kit';
+ import { AccountCenterControlValue, getUserApplicationGrantsResponseGuard } from '@logto/schemas';
++import { trySafe } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+@@ -12,7 +13,7 @@ import { type UserRouter, type RouterInitArgs } from '../types.js';
+ import { accountApiPrefix } from './constants.js';
+ 
+ export default function accountGrantRoutes<T extends UserRouter>(
+-  ...[router, { libraries }]: RouterInitArgs<T>
++  ...[router, { provider, libraries }]: RouterInitArgs<T>
+ ) {
+   if (!EnvSet.values.isDevFeaturesEnabled) {
+     return;
+@@ -59,4 +60,53 @@ export default function accountGrantRoutes<T extends UserRouter>(
+       return next();
+     }
+   );
++
++  router.delete(
++    `${accountApiPrefix}/grants/:grantId`,
++    koaGuard({
++      params: z.object({
++        grantId: z.string().min(1),
++      }),
++      status: [204, 400, 401, 404, 500],
++    }),
++    async (ctx, next) => {
++      const {
++        params: { grantId },
++      } = ctx.guard;
++      const { id: userId, scopes, identityVerified } = ctx.auth;
++      const { fields } = ctx.accountCenter;
++
++      assertThat(
++        identityVerified,
++        new RequestError({ code: 'verification_record.permission_denied', status: 401 })
++      );
++
++      assertThat(
++        fields.session === AccountCenterControlValue.Edit,
++        'account_center.field_not_editable'
++      );
++
++      assertThat(
++        scopes.has(UserScope.Sessions),
++        new RequestError({ code: 'auth.unauthorized', status: 401 })
++      );
++
++      await sessionLibrary.revokeUserGrantById(provider, userId, grantId);
++      await trySafe(
++        async () => {
++          await sessionLibrary.removeUserSessionAuthorizationByGrantId(provider, userId, grantId);
++        },
++        (error) => {
++          throw new RequestError(
++            { code: 'oidc.failed_to_cleanup_session_authorization', status: 500 },
++            { cause: error }
++          );
++        }
++      );
++
++      ctx.status = 204;
++
++      return next();
++    }
++  );
+ }
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index c646fe603fc1ee791853709c72ab1d15cbbe3f45..2b72dfd8af9b9f1c34c2fd1e727186efe4b9f995 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -618,6 +618,28 @@
+         }
+       }
+     },
++    "/api/my-account/grants/{grantId}": {
++      "delete": {
++        "tags": ["Dev feature"],
++        "operationId": "DeleteGrantById",
++        "summary": "Revoke a grant by ID",
++        "description": "Revoke a specific user application grant by grant ID and remove the related session authorization. A logto-verification-id in header is required for revoking grants.",
++        "responses": {
++          "204": {
++            "description": "The grant was revoked successfully."
++          },
++          "400": {
++            "description": "The field is not editable."
++          },
++          "404": {
++            "description": "The grant does not exist."
++          },
++          "401": {
++            "description": "Permission denied, the verification record is invalid or the session does not have the required scope to revoke grants."
++          }
++        }
++      }
++    },
+     "/api/my-account/sessions/{sessionId}": {
+       "delete": {
+         "operationId": "DeleteSessionById",
+diff --git a/packages/core/src/routes/swagger/utils/documents.ts b/packages/core/src/routes/swagger/utils/documents.ts
+index e78cd9aa0e3610eada4ce39560394cb828d4e629..9893de5affecaec7457f453eb3aceadb8192dbff 100644
+--- a/packages/core/src/routes/swagger/utils/documents.ts
++++ b/packages/core/src/routes/swagger/utils/documents.ts
+@@ -176,6 +176,7 @@ const userApiIdentifiableEntityNames = Object.freeze([
+   'verification',
+   'connector',
+   'session',
++  'grant',
+ ]);
+ 
+ export const buildUserApiBaseDocument = (
+diff --git a/packages/integration-tests/src/api/my-account.ts b/packages/integration-tests/src/api/my-account.ts
+index c0fc51f09cb5f824967341cde2364100bcd5db11..aa69d35444348e314bef40eb50619aa58b5beb38 100644
+--- a/packages/integration-tests/src/api/my-account.ts
++++ b/packages/integration-tests/src/api/my-account.ts
+@@ -184,6 +184,15 @@ export const getMyAccountGrants = async (
+     })
+     .json<GetUserApplicationGrantsResponse>();
+ 
++export const revokeMyAccountGrant = async (
++  api: KyInstance,
++  grantId: string,
++  verificationRecordId: string
++) =>
++  api.delete(`api/my-account/grants/${grantId}`, {
++    headers: { [verificationRecordIdHeader]: verificationRecordId },
++  });
++
+ export const deleteSession = async (
+   api: KyInstance,
+   sessionId: string,
+diff --git a/packages/integration-tests/src/tests/api/account/grants.test.ts b/packages/integration-tests/src/tests/api/account/grants.test.ts
+index 415974046f0533113d99b704f9e57a3103838017..02912949729f92c3833d9c14673241a291c90963 100644
+--- a/packages/integration-tests/src/tests/api/account/grants.test.ts
++++ b/packages/integration-tests/src/tests/api/account/grants.test.ts
+@@ -1,9 +1,12 @@
+ import { UserScope } from '@logto/core-kit';
++import { AccountCenterControlValue } from '@logto/schemas';
++import { assert } from '@silverhand/essentials';
+ 
+-import { enableAllAccountCenterFields } from '#src/api/account-center.js';
++import { enableAllAccountCenterFields, updateAccountCenter } from '#src/api/account-center.js';
++import { getUserApplicationGrants } from '#src/api/admin-user.js';
+ import { authedAdminApi } from '#src/api/api.js';
+ import { deleteApplication } from '#src/api/application.js';
+-import { getMyAccountGrants } from '#src/api/my-account.js';
++import { getMyAccountGrants, getSessions, revokeMyAccountGrant } from '#src/api/my-account.js';
+ import { createVerificationRecordByPassword } from '#src/api/verification-record.js';
+ import { expectRejects } from '#src/helpers/index.js';
+ import {
+@@ -11,7 +14,11 @@ import {
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
+ } from '#src/helpers/profile.js';
+-import { createAppAndSignInWithPassword } from '#src/helpers/session.js';
++import {
++  assertRefreshTokenInvalidGrant,
++  createAppAndSignInWithPassword,
++  findSessionByAppId,
++} from '#src/helpers/session.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { devFeatureTest } from '#src/utils.js';
+ 
+@@ -115,4 +122,124 @@ devFeatureTest.describe('account center grant management', () => {
+       await deleteDefaultTenantUser(user.id);
+     });
+   });
++
++  describe('DELETE /my-account/grants/:grantId', () => {
++    it('should fail if scope is missing', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++
++      const { app } = await createAppAndSignInWithPassword({
++        username,
++        password,
++        scopes: [UserScope.Profile],
++      });
++
++      const api = await signInAndGetUserApi(username, password);
++      const verificationRecordId = await createVerificationRecordByPassword(api, password);
++      const { grants } = await getUserApplicationGrants(user.id);
++      const grant = grants.find((item) => item.payload.clientId === app.id);
++      assert(grant, new Error('Grant not found for application'));
++
++      await expectRejects(revokeMyAccountGrant(api, grant.id, verificationRecordId), {
++        code: 'auth.unauthorized',
++        status: 401,
++      });
++
++      await deleteApplication(app.id);
++      await deleteDefaultTenantUser(user.id);
++    });
++
++    it('should fail if session field is not editable', async () => {
++      await updateAccountCenter({
++        enabled: true,
++        fields: {
++          session: AccountCenterControlValue.ReadOnly,
++        },
++      });
++
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const { app } = await createAppAndSignInWithPassword({
++        username,
++        password,
++        scopes: [UserScope.Profile],
++      });
++
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Sessions],
++      });
++      const verificationRecordId = await createVerificationRecordByPassword(api, password);
++      const { grants } = await getUserApplicationGrants(user.id);
++      const grant = grants.find((item) => item.payload.clientId === app.id);
++      assert(grant, new Error('Grant not found for application'));
++
++      await expectRejects(revokeMyAccountGrant(api, grant.id, verificationRecordId), {
++        code: 'account_center.field_not_editable',
++        status: 400,
++      });
++
++      await deleteApplication(app.id);
++      await deleteDefaultTenantUser(user.id);
++      await enableAllAccountCenterFields(authedAdminApi);
++    });
++
++    it('should fail if identity is not verified', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++
++      const { app } = await createAppAndSignInWithPassword({
++        username,
++        password,
++        scopes: [UserScope.Profile],
++      });
++
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Sessions],
++      });
++      const verifiedRecordId = await createVerificationRecordByPassword(api, password);
++      const { grants } = await getMyAccountGrants(api, verifiedRecordId);
++      const grant = grants.find((item) => item.payload.clientId === app.id);
++      assert(grant, new Error('Grant not found for application'));
++
++      await expectRejects(revokeMyAccountGrant(api, grant.id, ''), {
++        code: 'verification_record.permission_denied',
++        status: 401,
++      });
++
++      await deleteApplication(app.id);
++      await deleteDefaultTenantUser(user.id);
++    });
++
++    it('should revoke grant by grant id', async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++
++      const { app, refreshToken } = await createAppAndSignInWithPassword({
++        username,
++        password,
++        scopes: [UserScope.Profile],
++      });
++
++      assert(refreshToken, new Error('No refresh token found'));
++
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [UserScope.Sessions],
++      });
++      const verificationRecordId = await createVerificationRecordByPassword(api, password);
++
++      const { grants } = await getMyAccountGrants(api, verificationRecordId);
++      const grant = grants.find((item) => item.payload.clientId === app.id);
++      assert(grant, new Error('Grant not found for application'));
++
++      await revokeMyAccountGrant(api, grant.id, verificationRecordId);
++
++      await assertRefreshTokenInvalidGrant({
++        clientId: app.id,
++        refreshToken,
++      });
++
++      const { sessions } = await getSessions(api, verificationRecordId);
++      const appSession = findSessionByAppId(sessions, app.id);
++      expect(appSession).toBeUndefined();
++
++      await deleteApplication(app.id);
++      await deleteDefaultTenantUser(user.id);
++    });
++  });
+ });

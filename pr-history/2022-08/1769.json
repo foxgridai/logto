@@ -1,0 +1,794 @@
+{
+  "number": 1769,
+  "html_url": "https://github.com/logto-io/logto/pull/1769",
+  "title": "refactor(connector): add @logto/connector-schemas",
+  "body": "## 1. Problem Statement\n\nEnterprise customers running multiple environments (dev, qa, uat, production) want to fully automate Logto tenant provisioning. Their desired workflow:\n\n1. Automatically create a new tenant\n2. Automatically create an M2M application with Management API access in that tenant\n3. Use the M2M application to provision all tenant resources (apps, connectors, roles, sign-in experience, etc.)\n\n**Current state:** Steps 2-3 are already possible via the tenant's Management API. However, there are two bootstrap problems:\n\n- **Problem A:** The Cloud API (`POST /api/tenants`) requires a user JWT token obtained through interactive OIDC sign-in. There is no programmatic (non-interactive) way to create tenants.\n- **Problem B:** After creating a tenant, there is no programmatic way to obtain Management API credentials for the new tenant. The pre-configured \"Logto Management API access\" M2M role exists, but no M2M application is assigned to it.\n\n## 2. Proposed Solution\n\nTwo features that together enable end-to-end automation:\n\n### Feature 1: PAT-Based Cloud API Authentication\n\nAllow enterprise users to create Personal Access Tokens (PATs) that can be exchanged for Cloud API access tokens via standard token exchange (RFC 8693).\n\nPATs already exist in Logto with full infrastructure (DB schema, CRUD routes, token exchange grant). This approach requires zero auth middleware changes — the exchanged JWT's `sub` is the user's ID, so all existing route handlers work unmodified.\n\n### Feature 2: Initial M2M Application Bootstrap in Tenant Creation\n\nExtend `POST /api/tenants` to optionally create an M2M application with Management API access in the new tenant and return its credentials.\n\n## 3. Detailed Design\n\n### 3.1 Feature 1: PAT-Based Cloud API Access\n\n#### 3.1.1 Concept\n\nEnterprise users create a PAT in the admin tenant via Cloud Console. The automation service exchanges the PAT for a scoped JWT access token via the admin tenant's token exchange endpoint. The JWT's `sub` = user ID, so all existing Cloud API route handlers work without modification.\n\n#### 3.1.2 Existing Infrastructure (No Changes Needed)\n\n| Component | Location | Status |\n|-----------|----------|--------|\n| `personal_access_tokens` table | `packages/schemas/alterations/1.20.0-*` | All tenants including admin |\n| PAT CRUD routes | `packages/core/src/routes/admin-user/personal-access-token.ts` | Fully implemented |\n| PAT queries | `packages/core/src/queries/personal-access-tokens.ts` | `findByValue`, `insert`, `getTokensByUserId` |\n| Token exchange grant | `packages/core/src/oidc/grants/token-exchange/index.ts` | Handles PAT as subject token type |\n| PAT validation in exchange | `packages/core/src/oidc/grants/token-exchange/account.ts:134-143` | Validates PAT, returns userId |\n| Cloud API resource + scopes | `packages/schemas/src/seeds/cloud-api.ts` | `cloudApiIndicator`, `CloudScope` enum |\n| Auth middleware | `packages/cloud/src/middleware/with-auth.ts` | JWT validation, extracts `sub` + `scope` |\n\n#### 3.1.3 Authentication Flow\n\n```\n┌──────────────────┐          ┌──────────────────────────┐\n│ Automation Service│          │ Admin Tenant OIDC        │\n│                  │          │ (e.g. auth.logto.io)     │\n└───────┬──────────┘          └──────────┬───────────────┘\n        │                                │\n        │  POST /oidc/token              │\n        │  grant_type=urn:ietf:params:   │\n        │    oauth:grant-type:token-     │\n        │    exchange                    │\n        │  subject_token=pat_xxxxx       │\n        │  subject_token_type=urn:logto: │\n        │    token-type:personal_access_ │\n        │    token                       │\n        │  resource=https://cloud.logto. │\n        │    io/api                      │\n        │  scope=create:tenant           │\n        │    manage:tenant:self          │\n        │  client_id=admin-console       │\n        │────────────────────────────────>│\n        │                                │\n        │  { access_token, expires_in }  │\n        │<────────────────────────────────│\n        │                                │\n        │  POST /api/tenants             │\n        │  Authorization: Bearer <token> │\n        │────────────────────────────────>│ Cloud API\n        │                                │\n        │  { id, name, ... }             │\n        │<────────────────────────────────│\n```\n\nThe token exchange grant validates the PAT, resolves it to a userId, then issues a JWT scoped to the requested Cloud API resource and scopes. The Cloud API's `with-auth.ts` middleware validates the JWT as usual — no special handling needed.\n\n#### 3.1.4 What Needs to Be Built\n\n**1. Enable Token Exchange on Admin Console Application**\n\nToken exchange requires a `client_id` with `allowTokenExchange: true`. Instead of seeding a new application, reuse the existing `admin-console` application (ID: `admin-console`) which is already a public SPA client in the admin tenant.\n\nThe `admin-console` was previously excluded from the `allowTokenExchange` migration (`1.36.0-1767193412-allow-token-exchange.ts`) simply because it's a built-in application — not for any security reason. We just need a new alteration to enable it:\n\n```sql\nupdate applications\n  set custom_client_metadata = custom_client_metadata || '{\"allowTokenExchange\": true}'::jsonb\n  where id = 'admin-console';\n```\n\nThe PAT itself is the credential. The `client_id` (`admin-console`) is just the vehicle for the OIDC token exchange grant.\n\n**Files:**\n- New alteration script in logto repo to enable `allowTokenExchange` on admin-console\n\n**2. Console UI: API Credentials Page**\n\nNew page in Cloud Console: **Settings > API Credentials**\n\nUse \"API Credentials\" naming (not \"Personal Access Tokens\") to accommodate future credential types in the same interface.\n\n| UI Element | Purpose |\n|-----------|---------|\n| Create credential button | Creates a PAT via admin tenant Management API |\n| Credentials list | Name, type, created date, expires at, last 4 chars |\n| Token display | Show full value ONCE on creation (not retrievable after) |\n| Delete button | Revoke a credential |\n| Expiration picker | Optional expiry date |\n| Usage docs | Token exchange example with curl |\n\nThe page calls admin tenant Management API (`POST /users/:userId/personal-access-tokens`).\n\n**3. Enterprise Gating**\n\nPAT creation for Cloud API is enterprise-only:\n\n```typescript\nconst subscription = await getSubscription(organizationId);\nassertThat(subscription?.isEnterprisePlan, new RequestError('Enterprise plan required.', 403));\n```\n\n**4. Scope Assignment**\n\nUsers need `CreateTenant` and `ManageTenantSelf` Cloud API scopes via their admin tenant role. This already works — the token exchange resolves PAT → userId, then intersects requested scopes with the user's actual Cloud API role scopes. No code changes needed.\n\n#### 3.1.5 Why PAT Over M2M Application\n\n| Dimension | M2M Approach | PAT Approach |\n|-----------|-------------|-------------|\n| New code | Large: M2M CRUD routes, admin tenant role seeding, org-app relations, route handler branching | Minimal: infra fully exists, need Console UI + alteration |\n| Auth middleware | Must modify route handlers to distinguish M2M vs user tokens | Zero changes: JWT `sub` = userId, handlers work as-is |\n| Identity ambiguity | Routes need branching for two identity types | No ambiguity: `context.auth.id` is always a userId |\n| Tenant ownership | Complex: org-to-org mapping or `ownerId` parameter | Simple: PAT owner = tenant owner |\n\n#### 3.1.6 Known Limitations\n\n1. **PATs bind to individual users.** If the user is deactivated, PATs die. Mitigation: create a dedicated service account user.\n2. **Audit trail shows user, not service.** `context.auth.id` = userId for all PAT-originated actions.\n3. **No per-PAT scope restriction.** PAT inherits all user scopes; the token exchange `scope` parameter limits what's actually requested.\n4. **Two-step auth flow.** PAT → token exchange → JWT, whereas competitors allow direct Bearer auth with API keys.\n\nThese are accepted trade-offs. M2M Cloud API access can be layered on as a future enhancement to eliminate all of the above.\n\n### 3.2 Feature 2: Bootstrap M2M in Tenant Creation\n\n#### 3.2.1 API Change\n\n**Request body extension:**\n\n```typescript\nTenants.guard('create')\n  .pick({ name: true, tag: true, id: true })\n  .partial({ id: true })\n  .extend({\n    regionName: z.string().optional(),\n    createInitialM2mApp: z.boolean().optional().default(false),\n  })\n```\n\n**Response body extension:**\n\n```typescript\ntenantResponseGuard.extend({\n  initialM2mApp: z.object({\n    appId: z.string(),\n    appSecret: z.string(),\n  }).optional(),\n})\n```\n\n#### 3.2.2 Implementation\n\nIn `libraries/tenants.ts`, after the pre-configured Management API access role is created (line 471-473), add:\n\n```typescript\nlet initialM2mApp: { appId: string; appSecret: string } | undefined;\n\nif (createInitialM2mApp) {\n  const appId = generateStandardId();\n  const appSecret = generateStandardSecret();\n\n  // Create M2M application in the new tenant\n  await newTransaction.query(\n    insertInto(applications, {\n      tenantId,\n      id: appId,\n      name: 'Automation M2M',\n      description: 'Auto-created M2M application for Management API access.',\n      secret: appSecret,\n      type: ApplicationType.MachineToMachine,\n      oidcClientMetadata: { redirectUris: [], postLogoutRedirectUris: [] },\n    })\n  );\n\n  // Assign the pre-configured Management API access role\n  await newTransaction.query(\n    insertInto(applicationsRoles, {\n      id: generateStandardId(),\n      tenantId,\n      applicationId: appId,\n      roleId: role.id,\n    })\n  );\n\n  initialM2mApp = { appId, appSecret };\n}\n```\n\nThis follows the same pattern used for creating the cloud proxy M2M app (lines 432-439 in current code).\n\n#### 3.2.3 Security Considerations\n\n- The `appSecret` is returned **only once** in the creation response.\n- The M2M app has `all` scope on the Management API, same as the pre-configured role.\n- Rate limiting and quota checks apply as normal.\n\n### 3.3 Complete End-to-End Flow\n\n```\nEnterprise Admin (one-time setup):\n  1. Go to Cloud Console → Settings → API Credentials\n  2. Create a credential (name: \"CI/CD Automation\")\n  3. Copy the PAT value (pat_xxx...) to secrets manager\n  4. Note the client_id from docs: \"admin-console\"\n\nAutomation Service (per-environment):\n  1. POST <admin-tenant>/oidc/token\n     → token exchange with PAT\n     → Gets Cloud API access token (JWT)\n\n  2. POST /api/tenants\n     → { name: \"dev-env\", tag: \"Development\", createInitialM2mApp: true }\n     → Gets { id: \"t-abc\", ..., initialM2mApp: { appId: \"xxx\", appSecret: \"yyy\" } }\n\n  3. POST <new-tenant>/oidc/token\n     → client_credentials with initialM2mApp credentials\n     → Gets Management API access token\n\n  4. Call Management API to provision:\n     → POST /api/applications\n     → POST /api/sign-in-exp\n     → POST /api/connectors\n     → POST /api/roles\n     → etc.\n```\n\n## 4. Files to Modify\n\n### Feature 1: PAT-Based Cloud API Access\n\n| File | Change |\n|------|--------|\n| New alteration script (in logto repo) | Enable `allowTokenExchange` on `admin-console` application |\n| New: Console page for API Credentials | Create/list/delete PATs with enterprise gating |\n| Console navigation/routing | Add Settings > API Credentials |\n\n### Feature 2: Bootstrap M2M\n\n| File | Change |\n|------|--------|\n| `packages/cloud/src/routes/tenants/index.ts` | Extend POST body schema and response |\n| `packages/cloud/src/libraries/tenants.ts` | Add M2M app creation in `createNewTenant` flow |\n| `packages/cloud-models/src/models/tenants.ts` | Extend `tenantResponseGuard` |\n\n## 5. Migration / Rollout\n\n- Feature 2 is backward-compatible (new optional field, defaults to `false`)\n- Feature 1 requires admin tenant alteration to enable `allowTokenExchange` on admin-console\n- Console UI gated behind enterprise plan check\n- No database schema changes required (PAT table already exists)\n\n## 6. Open Questions\n\n1. **Rate limiting:** Should PAT-exchanged tokens have different rate limits than user sessions?\n2. **Audit logging:** Enterprise customers will want audit trails. Should we log PAT-originated actions separately?\n3. **Tenant deletion via PAT:** Should PAT-authenticated calls be allowed to delete tenants?\n",
+  "draft": false,
+  "created_at": "2022-08-12T02:59:11Z",
+  "updated_at": "2026-03-30T03:03:18Z",
+  "closed_at": "2022-08-22T10:03:23Z",
+  "merged_at": null,
+  "merge_commit_sha": "a05726771c6de823ce8d4a50f2137b562e58aaf9",
+  "labels": [
+    {
+      "id": 3098989088,
+      "node_id": "MDU6TGFiZWwzMDk4OTg5MDg4",
+      "url": "https://api.github.com/repos/logto-io/logto/labels/enhancement",
+      "name": "enhancement",
+      "description": "Make it better",
+      "color": "a2eeef",
+      "default": true,
+      "archived_at": null,
+      "archived_by": null
+    },
+    {
+      "id": 4035206188,
+      "node_id": "LA_kwDOFoyQPM7whFws",
+      "url": "https://api.github.com/repos/logto-io/logto/labels/size/m",
+      "name": "size/m",
+      "description": "",
+      "color": "B5EDC3",
+      "default": false,
+      "archived_at": null,
+      "archived_by": null
+    }
+  ],
+  "milestone": null,
+  "comments": [
+    {
+      "id": "IC_kwDOFoyQPM5ISA_G",
+      "databaseId": 1212682182,
+      "author": {
+        "login": "linear"
+      },
+      "body": "<p><a href=\"https://linear.app/silverhand/issue/LOG-3922/add-logtoconnector-schemas\">LOG-3922 Add @logto/connector-schemas</a></p>",
+      "createdAt": "2022-08-12T02:59:13Z",
+      "updatedAt": "2022-08-12T02:59:13Z",
+      "url": "https://github.com/logto-io/logto/pull/1769#issuecomment-1212682182"
+    },
+    {
+      "id": "IC_kwDOFoyQPM5ISBBU",
+      "databaseId": 1212682324,
+      "author": {
+        "login": "github-actions"
+      },
+      "body": "#### COMPARE TO `master`\n**Total Size Diff** :chart_with_upwards_trend: +4.26 KB\n\n<details>\n<summary><b>Diff by File</b></summary>\n\n|Name|Diff|\n|---|---|\n|packages/connector-schemas/package.json|:chart_with_upwards_trend: +949 Bytes|\n|packages/connector-schemas/src/error.ts|:chart_with_upwards_trend: +606 Bytes|\n|packages/connector-schemas/src/index.ts|:chart_with_upwards_trend: +50 Bytes|\n|packages/connector-schemas/src/types.ts|:chart_with_upwards_trend: +1.79 KB|\n|packages/connector-schemas/tsconfig.build.json|:chart_with_upwards_trend: +87 Bytes|\n|packages/connector-schemas/tsconfig.json|:chart_with_upwards_trend: +190 Bytes|\n|pnpm-lock.yaml|:chart_with_upwards_trend: +651 Bytes|</details>\n<!-- Sticky Pull Request Comment -->",
+      "createdAt": "2022-08-12T02:59:37Z",
+      "updatedAt": "2022-08-22T03:30:56Z",
+      "url": "https://github.com/logto-io/logto/pull/1769#issuecomment-1212682324"
+    },
+    {
+      "id": "IC_kwDOFoyQPM5I2ENg",
+      "databaseId": 1222132576,
+      "author": {
+        "login": "wangsijie"
+      },
+      "body": "Per offline discussion, we will introduce a new design, close this.",
+      "createdAt": "2022-08-22T10:03:23Z",
+      "updatedAt": "2022-08-22T10:03:23Z",
+      "url": "https://github.com/logto-io/logto/pull/1769#issuecomment-1222132576"
+    }
+  ],
+  "reviews": [
+    {
+      "id": "PRR_kwDOFoyQPM4_z3gz",
+      "databaseId": 1070561331,
+      "author": {
+        "login": "simeng-li"
+      },
+      "body": "",
+      "submittedAt": "2022-08-12T04:02:25Z",
+      "state": "COMMENTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1070561331",
+      "commit": {
+        "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM4_0a5L",
+      "databaseId": 1070706251,
+      "author": {
+        "login": "wangsijie"
+      },
+      "body": "Overall LGTM, but the filename `class.ts` looks a little confusing to me. What about just `types.ts`",
+      "submittedAt": "2022-08-12T07:37:36Z",
+      "state": "APPROVED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1070706251",
+      "commit": {
+        "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM4_00GT",
+      "databaseId": 1070809491,
+      "author": {
+        "login": "gao-sun"
+      },
+      "body": "",
+      "submittedAt": "2022-08-12T09:10:01Z",
+      "state": "CHANGES_REQUESTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1070809491",
+      "commit": {
+        "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM4_1e1P",
+      "databaseId": 1070984527,
+      "author": {
+        "login": "jomerventolero"
+      },
+      "body": "",
+      "submittedAt": "2022-08-12T11:56:38Z",
+      "state": "APPROVED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1070984527",
+      "commit": {
+        "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM4_5EKf",
+      "databaseId": 1071923871,
+      "author": {
+        "login": "jomerventolero"
+      },
+      "body": "",
+      "submittedAt": "2022-08-13T07:06:49Z",
+      "state": "APPROVED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1071923871",
+      "commit": {
+        "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM5AN76s",
+      "databaseId": 1077395116,
+      "author": {
+        "login": "wangsijie"
+      },
+      "body": "As disscussed offline, maybe 3 types of connector classes can be reduced into one class: LogtoConnector",
+      "submittedAt": "2022-08-18T13:52:56Z",
+      "state": "COMMENTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1077395116",
+      "commit": {
+        "oid": "13b090d1b07248bd88714fca599d48e20ece3b50"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM5AWou4",
+      "databaseId": 1079675832,
+      "author": {
+        "login": "gao-sun"
+      },
+      "body": "",
+      "submittedAt": "2022-08-21T13:54:47Z",
+      "state": "COMMENTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1079675832",
+      "commit": {
+        "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM5AXMEz",
+      "databaseId": 1079820595,
+      "author": {
+        "login": "darcyYe"
+      },
+      "body": "",
+      "submittedAt": "2022-08-22T03:19:06Z",
+      "state": "COMMENTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1079820595",
+      "commit": {
+        "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM5AXMJN",
+      "databaseId": 1079820877,
+      "author": {
+        "login": "darcyYe"
+      },
+      "body": "",
+      "submittedAt": "2022-08-22T03:19:47Z",
+      "state": "COMMENTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1079820877",
+      "commit": {
+        "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM5AXOql",
+      "databaseId": 1079831205,
+      "author": {
+        "login": "charIeszhao"
+      },
+      "body": "",
+      "submittedAt": "2022-08-22T03:45:15Z",
+      "state": "APPROVED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1079831205",
+      "commit": {
+        "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM5AXPU0",
+      "databaseId": 1079833908,
+      "author": {
+        "login": "wangsijie"
+      },
+      "body": "",
+      "submittedAt": "2022-08-22T03:51:56Z",
+      "state": "COMMENTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1079833908",
+      "commit": {
+        "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+      }
+    },
+    {
+      "id": "PRR_kwDOFoyQPM5AXPfo",
+      "databaseId": 1079834600,
+      "author": {
+        "login": "wangsijie"
+      },
+      "body": "",
+      "submittedAt": "2022-08-22T03:53:44Z",
+      "state": "COMMENTED",
+      "url": "https://github.com/logto-io/logto/pull/1769#pullrequestreview-1079834600",
+      "commit": {
+        "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+      }
+    }
+  ],
+  "reviewThreads": [
+    {
+      "id": "PRRT_kwDOFoyQPM4kAZun",
+      "path": "packages/connector-schemas/src/class.ts",
+      "isResolved": true,
+      "isOutdated": true,
+      "resolvedBy": {
+        "login": "simeng-li"
+      },
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44RaXn",
+          "databaseId": 944088551,
+          "author": {
+            "login": "simeng-li"
+          },
+          "body": "no need of this? \r\n\r\n`EmailSendMessageFunction` payload should be code: string\r\n`EmailSendTestMessageFunction` payload should be Record<string, unknown>?\r\n",
+          "createdAt": "2022-08-12T03:34:09Z",
+          "updatedAt": "2022-08-12T04:02:25Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r944088551",
+          "path": "packages/connector-schemas/src/class.ts",
+          "line": null,
+          "originalLine": 14,
+          "diffHunk": "@@ -0,0 +1,124 @@\n+import { ConnectorMetadata } from './types';\n+\n+export type EmailMessageTypes = {\n+  SignIn: {\n+    code: string;\n+  };\n+  Register: {\n+    code: string;\n+  };\n+  ForgotPassword: {\n+    code: string;\n+  };\n+  Test: Record<string, unknown>;\n+};",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM4_z3gz"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kAZva",
+      "path": "packages/connector-schemas/src/class.ts",
+      "isResolved": true,
+      "isOutdated": true,
+      "resolvedBy": {
+        "login": "darcyYe"
+      },
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44RaYu",
+          "databaseId": 944088622,
+          "author": {
+            "login": "simeng-li"
+          },
+          "body": "same here",
+          "createdAt": "2022-08-12T03:34:29Z",
+          "updatedAt": "2022-08-12T04:02:25Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r944088622",
+          "path": "packages/connector-schemas/src/class.ts",
+          "line": null,
+          "originalLine": 16,
+          "diffHunk": "@@ -0,0 +1,124 @@\n+import { ConnectorMetadata } from './types';\n+\n+export type EmailMessageTypes = {\n+  SignIn: {\n+    code: string;\n+  };\n+  Register: {\n+    code: string;\n+  };\n+  ForgotPassword: {\n+    code: string;\n+  };\n+  Test: Record<string, unknown>;\n+};\n+\n+export type SmsMessageTypes = EmailMessageTypes;",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM4_z3gz"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kAZ6z",
+      "path": "packages/connector-schemas/src/class.ts",
+      "isResolved": true,
+      "isOutdated": true,
+      "resolvedBy": {
+        "login": "simeng-li"
+      },
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44RaqX",
+          "databaseId": 944089751,
+          "author": {
+            "login": "simeng-li"
+          },
+          "body": "nit: Record<string, Optional<string>>",
+          "createdAt": "2022-08-12T03:38:32Z",
+          "updatedAt": "2022-08-12T04:02:25Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r944089751",
+          "path": "packages/connector-schemas/src/class.ts",
+          "line": null,
+          "originalLine": 67,
+          "diffHunk": "@@ -0,0 +1,124 @@\n+import { ConnectorMetadata } from './types';\n+\n+export type EmailMessageTypes = {\n+  SignIn: {\n+    code: string;\n+  };\n+  Register: {\n+    code: string;\n+  };\n+  ForgotPassword: {\n+    code: string;\n+  };\n+  Test: Record<string, unknown>;\n+};\n+\n+export type SmsMessageTypes = EmailMessageTypes;\n+\n+export type EmailSendMessageFunction<T = unknown> = (\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendMessageByFunction<T> = (\n+  config: T,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type SmsSendMessageFunction<T = unknown> = (\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendMessageByFunction<T> = (\n+  config: T,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type ValidateConfig<T> = (config: unknown) => asserts config is T;\n+\n+export type GetAuthorizationUri = (payload: {\n+  state: string;\n+  redirectUri: string;\n+}) => Promise<string>;\n+\n+export type GetUserInfo = (\n+  data: unknown\n+) => Promise<{ id: string } & Record<string, string | undefined>>;",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM4_z3gz"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kAaAP",
+      "path": "packages/connector-schemas/src/class.ts",
+      "isResolved": true,
+      "isOutdated": true,
+      "resolvedBy": {
+        "login": "simeng-li"
+      },
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44Rayu",
+          "databaseId": 944090286,
+          "author": {
+            "login": "simeng-li"
+          },
+          "body": "smsConnector use EmailSendMessageByFunction?",
+          "createdAt": "2022-08-12T03:40:18Z",
+          "updatedAt": "2022-08-12T04:02:25Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r944090286",
+          "path": "packages/connector-schemas/src/class.ts",
+          "line": null,
+          "originalLine": 85,
+          "diffHunk": "@@ -0,0 +1,124 @@\n+import { ConnectorMetadata } from './types';\n+\n+export type EmailMessageTypes = {\n+  SignIn: {\n+    code: string;\n+  };\n+  Register: {\n+    code: string;\n+  };\n+  ForgotPassword: {\n+    code: string;\n+  };\n+  Test: Record<string, unknown>;\n+};\n+\n+export type SmsMessageTypes = EmailMessageTypes;\n+\n+export type EmailSendMessageFunction<T = unknown> = (\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendMessageByFunction<T> = (\n+  config: T,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type SmsSendMessageFunction<T = unknown> = (\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendMessageByFunction<T> = (\n+  config: T,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type ValidateConfig<T> = (config: unknown) => asserts config is T;\n+\n+export type GetAuthorizationUri = (payload: {\n+  state: string;\n+  redirectUri: string;\n+}) => Promise<string>;\n+\n+export type GetUserInfo = (\n+  data: unknown\n+) => Promise<{ id: string } & Record<string, string | undefined>>;\n+\n+export type GetConnectorConfig = (id: string) => Promise<unknown>;\n+\n+export type AuthResponseParser<T = Record<string, unknown>> = (response: unknown) => Promise<T>;\n+\n+abstract class BaseConnector<T> {\n+  public getConfig: GetConnectorConfig;\n+  public metadata!: ConnectorMetadata;\n+\n+  constructor(getConnectorConfig: GetConnectorConfig) {\n+    this.getConfig = getConnectorConfig;\n+  }\n+\n+  public abstract validateConfig(config: unknown): asserts config is T;\n+}\n+\n+export abstract class SmsConnector<T> extends BaseConnector<T> {\n+  protected abstract readonly sendMessageBy: EmailSendMessageByFunction<T>;",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM4_z3gz"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kAaA7",
+      "path": "packages/connector-schemas/src/class.ts",
+      "isResolved": true,
+      "isOutdated": true,
+      "resolvedBy": {
+        "login": "simeng-li"
+      },
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44Razl",
+          "databaseId": 944090341,
+          "author": {
+            "login": "simeng-li"
+          },
+          "body": "ditto",
+          "createdAt": "2022-08-12T03:40:23Z",
+          "updatedAt": "2022-08-12T04:02:25Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r944090341",
+          "path": "packages/connector-schemas/src/class.ts",
+          "line": null,
+          "originalLine": 102,
+          "diffHunk": "@@ -0,0 +1,124 @@\n+import { ConnectorMetadata } from './types';\n+\n+export type EmailMessageTypes = {\n+  SignIn: {\n+    code: string;\n+  };\n+  Register: {\n+    code: string;\n+  };\n+  ForgotPassword: {\n+    code: string;\n+  };\n+  Test: Record<string, unknown>;\n+};\n+\n+export type SmsMessageTypes = EmailMessageTypes;\n+\n+export type EmailSendMessageFunction<T = unknown> = (\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendMessageByFunction<T> = (\n+  config: T,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type SmsSendMessageFunction<T = unknown> = (\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendMessageByFunction<T> = (\n+  config: T,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type ValidateConfig<T> = (config: unknown) => asserts config is T;\n+\n+export type GetAuthorizationUri = (payload: {\n+  state: string;\n+  redirectUri: string;\n+}) => Promise<string>;\n+\n+export type GetUserInfo = (\n+  data: unknown\n+) => Promise<{ id: string } & Record<string, string | undefined>>;\n+\n+export type GetConnectorConfig = (id: string) => Promise<unknown>;\n+\n+export type AuthResponseParser<T = Record<string, unknown>> = (response: unknown) => Promise<T>;\n+\n+abstract class BaseConnector<T> {\n+  public getConfig: GetConnectorConfig;\n+  public metadata!: ConnectorMetadata;\n+\n+  constructor(getConnectorConfig: GetConnectorConfig) {\n+    this.getConfig = getConnectorConfig;\n+  }\n+\n+  public abstract validateConfig(config: unknown): asserts config is T;\n+}\n+\n+export abstract class SmsConnector<T> extends BaseConnector<T> {\n+  protected abstract readonly sendMessageBy: EmailSendMessageByFunction<T>;\n+\n+  public sendMessage: EmailSendMessageFunction = async (address, type, data) => {\n+    const config = await this.getConfig(this.metadata.id);\n+    this.validateConfig(config);\n+\n+    return this.sendMessageBy(config, address, type, data);\n+  };\n+\n+  public sendTestMessage?: EmailSendTestMessageFunction = async (config, address, type, data) => {\n+    this.validateConfig(config);\n+\n+    return this.sendMessageBy(config, address, type, data);\n+  };\n+}\n+\n+export abstract class EmailConnector<T> extends BaseConnector<T> {\n+  protected abstract readonly sendMessageBy: SmsSendMessageByFunction<T>;",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM4_z3gz"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kAaSy",
+      "path": "packages/connector-schemas/src/class.ts",
+      "isResolved": true,
+      "isOutdated": true,
+      "resolvedBy": {
+        "login": "simeng-li"
+      },
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44RbO4",
+          "databaseId": 944092088,
+          "author": {
+            "login": "simeng-li"
+          },
+          "body": "what about the ValidateConfig<T> type defined above?",
+          "createdAt": "2022-08-12T03:46:18Z",
+          "updatedAt": "2022-08-12T04:02:25Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r944092088",
+          "path": "packages/connector-schemas/src/class.ts",
+          "line": null,
+          "originalLine": 81,
+          "diffHunk": "@@ -0,0 +1,124 @@\n+import { ConnectorMetadata } from './types';\n+\n+export type EmailMessageTypes = {\n+  SignIn: {\n+    code: string;\n+  };\n+  Register: {\n+    code: string;\n+  };\n+  ForgotPassword: {\n+    code: string;\n+  };\n+  Test: Record<string, unknown>;\n+};\n+\n+export type SmsMessageTypes = EmailMessageTypes;\n+\n+export type EmailSendMessageFunction<T = unknown> = (\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type EmailSendMessageByFunction<T> = (\n+  config: T,\n+  address: string,\n+  type: keyof EmailMessageTypes,\n+  payload: EmailMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type SmsSendMessageFunction<T = unknown> = (\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendTestMessageFunction<T = unknown> = (\n+  config: Record<string, unknown>,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<T>;\n+\n+export type SmsSendMessageByFunction<T> = (\n+  config: T,\n+  phone: string,\n+  type: keyof SmsMessageTypes,\n+  payload: SmsMessageTypes[typeof type]\n+) => Promise<unknown>;\n+\n+export type ValidateConfig<T> = (config: unknown) => asserts config is T;\n+\n+export type GetAuthorizationUri = (payload: {\n+  state: string;\n+  redirectUri: string;\n+}) => Promise<string>;\n+\n+export type GetUserInfo = (\n+  data: unknown\n+) => Promise<{ id: string } & Record<string, string | undefined>>;\n+\n+export type GetConnectorConfig = (id: string) => Promise<unknown>;\n+\n+export type AuthResponseParser<T = Record<string, unknown>> = (response: unknown) => Promise<T>;\n+\n+abstract class BaseConnector<T> {\n+  public getConfig: GetConnectorConfig;\n+  public metadata!: ConnectorMetadata;\n+\n+  constructor(getConnectorConfig: GetConnectorConfig) {\n+    this.getConfig = getConnectorConfig;\n+  }\n+\n+  public abstract validateConfig(config: unknown): asserts config is T;",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM4_z3gz"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kA2N0",
+      "path": "packages/connector-schemas/src/class.ts",
+      "isResolved": false,
+      "isOutdated": true,
+      "resolvedBy": null,
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44SGIZ",
+          "databaseId": 944267801,
+          "author": {
+            "login": "gao-sun"
+          },
+          "body": "hold until we have a clear conclusion",
+          "createdAt": "2022-08-12T09:09:58Z",
+          "updatedAt": "2022-08-12T09:10:01Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r944267801",
+          "path": "packages/connector-schemas/src/class.ts",
+          "line": null,
+          "originalLine": 18,
+          "diffHunk": "@@ -0,0 +1,124 @@\n+import { ConnectorMetadata } from './types';\n+\n+export type EmailMessageTypes = {\n+  SignIn: {\n+    code: string;\n+  };\n+  Register: {\n+    code: string;\n+  };\n+  ForgotPassword: {\n+    code: string;\n+  };\n+  Test: Record<string, unknown>;\n+};\n+\n+export type SmsMessageTypes = EmailMessageTypes;\n+\n+export type EmailSendMessageFunction<T = unknown> = (",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM4_00GT"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "137b67a11b079c59dba1c0f8789d365aca7f4282"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kQ8aI",
+      "path": "packages/connector-schemas/src/error.ts",
+      "isResolved": false,
+      "isOutdated": false,
+      "resolvedBy": null,
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44rM2G",
+          "databaseId": 950848902,
+          "author": {
+            "login": "gao-sun"
+          },
+          "body": "we prefer the same format as i18n keys for error codes since they are extendable.",
+          "createdAt": "2022-08-21T13:45:31Z",
+          "updatedAt": "2022-08-21T13:54:47Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950848902",
+          "path": "packages/connector-schemas/src/error.ts",
+          "line": 1,
+          "originalLine": 1,
+          "diffHunk": "@@ -0,0 +1,24 @@\n+export enum ConnectorErrorCodes {",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AWou4"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        },
+        {
+          "id": "PRRC_kwDOFoyQPM44rtIa",
+          "databaseId": 950981146,
+          "author": {
+            "login": "darcyYe"
+          },
+          "body": "These error codes will be handled by a connector error handler middleware (substitute by i18n keys).",
+          "createdAt": "2022-08-22T03:19:06Z",
+          "updatedAt": "2022-08-22T03:19:06Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950981146",
+          "path": "packages/connector-schemas/src/error.ts",
+          "line": 1,
+          "originalLine": 1,
+          "diffHunk": "@@ -0,0 +1,24 @@\n+export enum ConnectorErrorCodes {",
+          "replyTo": {
+            "id": "PRRC_kwDOFoyQPM44rM2G"
+          },
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AXMEz"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        },
+        {
+          "id": "PRRC_kwDOFoyQPM44rvoG",
+          "databaseId": 950991366,
+          "author": {
+            "login": "wangsijie"
+          },
+          "body": "Though is not the same as i18n, it can still be optimized, `enum` is not good for extend. Can do it later.",
+          "createdAt": "2022-08-22T03:51:56Z",
+          "updatedAt": "2022-08-22T03:51:57Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950991366",
+          "path": "packages/connector-schemas/src/error.ts",
+          "line": 1,
+          "originalLine": 1,
+          "diffHunk": "@@ -0,0 +1,24 @@\n+export enum ConnectorErrorCodes {",
+          "replyTo": {
+            "id": "PRRC_kwDOFoyQPM44rM2G"
+          },
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AXPU0"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kQ8cC",
+      "path": "packages/connector-schemas/src/error.ts",
+      "isResolved": false,
+      "isOutdated": true,
+      "resolvedBy": null,
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44rM4X",
+          "databaseId": 950849047,
+          "author": {
+            "login": "gao-sun"
+          },
+          "body": "I don't think we need this logic. You can just define a key-message mapping.",
+          "createdAt": "2022-08-21T13:46:28Z",
+          "updatedAt": "2022-08-21T13:54:47Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950849047",
+          "path": "packages/connector-schemas/src/error.ts",
+          "line": null,
+          "originalLine": 19,
+          "diffHunk": "@@ -0,0 +1,24 @@\n+export enum ConnectorErrorCodes {\n+  General,\n+  InsufficientRequestParameters,\n+  InvalidConfig,\n+  InvalidResponse,\n+  TemplateNotFound,\n+  NotImplemented,\n+  SocialAuthCodeInvalid,\n+  SocialAccessTokenInvalid,\n+  SocialIdTokenInvalid,\n+  AuthorizationFailed,\n+}\n+\n+export class ConnectorError extends Error {\n+  public code: ConnectorErrorCodes;\n+  public data: unknown;\n+\n+  constructor(code: ConnectorErrorCodes, data?: unknown) {\n+    const message = typeof data === 'string' ? data : 'Connector error occurred.';",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AWou4"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        },
+        {
+          "id": "PRRC_kwDOFoyQPM44rtL8",
+          "databaseId": 950981372,
+          "author": {
+            "login": "darcyYe"
+          },
+          "body": "updated.",
+          "createdAt": "2022-08-22T03:19:47Z",
+          "updatedAt": "2022-08-22T03:19:47Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950981372",
+          "path": "packages/connector-schemas/src/error.ts",
+          "line": null,
+          "originalLine": 19,
+          "diffHunk": "@@ -0,0 +1,24 @@\n+export enum ConnectorErrorCodes {\n+  General,\n+  InsufficientRequestParameters,\n+  InvalidConfig,\n+  InvalidResponse,\n+  TemplateNotFound,\n+  NotImplemented,\n+  SocialAuthCodeInvalid,\n+  SocialAccessTokenInvalid,\n+  SocialIdTokenInvalid,\n+  AuthorizationFailed,\n+}\n+\n+export class ConnectorError extends Error {\n+  public code: ConnectorErrorCodes;\n+  public data: unknown;\n+\n+  constructor(code: ConnectorErrorCodes, data?: unknown) {\n+    const message = typeof data === 'string' ? data : 'Connector error occurred.';",
+          "replyTo": {
+            "id": "PRRC_kwDOFoyQPM44rM4X"
+          },
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AXMJN"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kQ8j2",
+      "path": "packages/connector-schemas/src/types.ts",
+      "isResolved": false,
+      "isOutdated": true,
+      "resolvedBy": null,
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44rNCQ",
+          "databaseId": 950849680,
+          "author": {
+            "login": "gao-sun"
+          },
+          "body": "```suggestion\r\ntype I18nPhrases = { [Language.English]: string } & {\r\n```",
+          "createdAt": "2022-08-21T13:50:59Z",
+          "updatedAt": "2022-08-21T13:54:47Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950849680",
+          "path": "packages/connector-schemas/src/types.ts",
+          "line": null,
+          "originalLine": 18,
+          "diffHunk": "@@ -0,0 +1,84 @@\n+import type { Language } from '@logto/phrases';\n+import { Nullable, Optional } from '@silverhand/essentials';\n+\n+import { ConnectorError, ConnectorErrorCodes } from './error';\n+\n+export enum ConnectorType {\n+  Email = 'Email',\n+  SMS = 'SMS',\n+  Social = 'Social',\n+}\n+\n+export enum ConnectorPlatform {\n+  Native = 'Native',\n+  Universal = 'Universal',\n+  Web = 'Web',\n+}\n+\n+type i18nPhrases = { [Language.English]: string } & {",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AWou4"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kQ8k3",
+      "path": "packages/connector-schemas/src/types.ts",
+      "isResolved": false,
+      "isOutdated": true,
+      "resolvedBy": null,
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44rND0",
+          "databaseId": 950849780,
+          "author": {
+            "login": "gao-sun"
+          },
+          "body": "We'd better to use a same expression for those literals, either this way or enum.",
+          "createdAt": "2022-08-21T13:51:54Z",
+          "updatedAt": "2022-08-21T13:54:47Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950849780",
+          "path": "packages/connector-schemas/src/types.ts",
+          "line": null,
+          "originalLine": 35,
+          "diffHunk": "@@ -0,0 +1,84 @@\n+import type { Language } from '@logto/phrases';\n+import { Nullable, Optional } from '@silverhand/essentials';\n+\n+import { ConnectorError, ConnectorErrorCodes } from './error';\n+\n+export enum ConnectorType {\n+  Email = 'Email',\n+  SMS = 'SMS',\n+  Social = 'Social',\n+}\n+\n+export enum ConnectorPlatform {\n+  Native = 'Native',\n+  Universal = 'Universal',\n+  Web = 'Web',\n+}\n+\n+type i18nPhrases = { [Language.English]: string } & {\n+  [key in Exclude<Language, Language.English>]?: string;\n+};\n+\n+export type ConnectorMetadata = {\n+  id: string;\n+  target: string;\n+  type: ConnectorType;\n+  platform: Nullable<ConnectorPlatform>;\n+  name: i18nPhrases;\n+  logo: string;\n+  logoDark: Nullable<string>;\n+  description: i18nPhrases;\n+  readme: string;\n+  configTemplate: string;\n+};\n+\n+type MessageTypes = 'SignIn' | 'Register' | 'ForgotPassword' | 'Test';",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AWou4"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kQ8pN",
+      "path": "packages/connector-schemas/src/types.ts",
+      "isResolved": false,
+      "isOutdated": true,
+      "resolvedBy": null,
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44rNJ2",
+          "databaseId": 950850166,
+          "author": {
+            "login": "gao-sun"
+          },
+          "body": "we don't need all functions in a base class right?",
+          "createdAt": "2022-08-21T13:54:43Z",
+          "updatedAt": "2022-08-21T13:54:47Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950850166",
+          "path": "packages/connector-schemas/src/types.ts",
+          "line": null,
+          "originalLine": 71,
+          "diffHunk": "@@ -0,0 +1,84 @@\n+import type { Language } from '@logto/phrases';\n+import { Nullable, Optional } from '@silverhand/essentials';\n+\n+import { ConnectorError, ConnectorErrorCodes } from './error';\n+\n+export enum ConnectorType {\n+  Email = 'Email',\n+  SMS = 'SMS',\n+  Social = 'Social',\n+}\n+\n+export enum ConnectorPlatform {\n+  Native = 'Native',\n+  Universal = 'Universal',\n+  Web = 'Web',\n+}\n+\n+type i18nPhrases = { [Language.English]: string } & {\n+  [key in Exclude<Language, Language.English>]?: string;\n+};\n+\n+export type ConnectorMetadata = {\n+  id: string;\n+  target: string;\n+  type: ConnectorType;\n+  platform: Nullable<ConnectorPlatform>;\n+  name: i18nPhrases;\n+  logo: string;\n+  logoDark: Nullable<string>;\n+  description: i18nPhrases;\n+  readme: string;\n+  configTemplate: string;\n+};\n+\n+type MessageTypes = 'SignIn' | 'Register' | 'ForgotPassword' | 'Test';\n+\n+export type SendMessageFunction = (\n+  data: { to: string; type: MessageTypes; payload: { code: string } },\n+  config?: unknown\n+) => Promise<unknown>;\n+\n+export type ValidateConfig<T> = (config: unknown) => asserts config is T;\n+\n+export type GetAuthorizationUri = (payload: {\n+  state: string;\n+  redirectUri: string;\n+}) => Promise<string>;\n+\n+export type GetUserInfo = (\n+  data: unknown\n+) => Promise<{ id: string } & Record<string, Optional<string>>>;\n+\n+export type GetConnectorConfig = (id: string) => Promise<unknown>;\n+\n+export type AuthResponseParser<T = Record<string, unknown>> = (response: unknown) => Promise<T>;\n+\n+export class LogtoConnector<T> {\n+  public getConfig!: GetConnectorConfig;\n+  public metadata!: ConnectorMetadata;\n+\n+  constructor(getConnectorConfig: GetConnectorConfig) {\n+    this.getConfig = getConnectorConfig;\n+  }\n+\n+  public validateConfig: ValidateConfig<T> = () => {\n+    throw new ConnectorError(ConnectorErrorCodes.NotImplemented);\n+  };\n+\n+  public getAuthorizationUri: GetAuthorizationUri = async () => {\n+    throw new ConnectorError(ConnectorErrorCodes.NotImplemented);\n+  };",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AWou4"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "a7dc82edbe9265fc7494618261ca60bc39d3c607"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PRRT_kwDOFoyQPM4kRVsl",
+      "path": "packages/connector-schemas/src/types.ts",
+      "isResolved": false,
+      "isOutdated": false,
+      "resolvedBy": null,
+      "comments": [
+        {
+          "id": "PRRC_kwDOFoyQPM44rvwq",
+          "databaseId": 950991914,
+          "author": {
+            "login": "wangsijie"
+          },
+          "body": "It should have methods like `getAuthorizationUri`, `sendMessage`?",
+          "createdAt": "2022-08-22T03:53:44Z",
+          "updatedAt": "2022-08-22T03:53:44Z",
+          "url": "https://github.com/logto-io/logto/pull/1769#discussion_r950991914",
+          "path": "packages/connector-schemas/src/types.ts",
+          "line": 62,
+          "originalLine": 62,
+          "diffHunk": "@@ -0,0 +1,73 @@\n+import type { Language } from '@logto/phrases';\n+import { Nullable, Optional } from '@silverhand/essentials';\n+\n+import { ConnectorError, ConnectorErrorCodes } from './error';\n+\n+export enum ConnectorType {\n+  Email = 'Email',\n+  SMS = 'SMS',\n+  Social = 'Social',\n+}\n+\n+export enum ConnectorPlatform {\n+  Native = 'Native',\n+  Universal = 'Universal',\n+  Web = 'Web',\n+}\n+\n+type I18nPhrases = { [Language.English]: string } & {\n+  [key in Exclude<Language, Language.English>]?: string;\n+};\n+\n+export type ConnectorMetadata = {\n+  id: string;\n+  target: string;\n+  type: ConnectorType;\n+  platform: Nullable<ConnectorPlatform>;\n+  name: I18nPhrases;\n+  logo: string;\n+  logoDark: Nullable<string>;\n+  description: I18nPhrases;\n+  readme: string;\n+  configTemplate: string;\n+};\n+\n+export enum MessageTypes {\n+  SignIn = 'SignIn',\n+  Register = 'Register',\n+  ForgotPassword = 'ForgotPassword',\n+  Test = 'Test',\n+}\n+\n+export type SendMessageFunction = (\n+  data: { to: string; type: MessageTypes; payload: { code: string } },\n+  config?: unknown\n+) => Promise<unknown>;\n+\n+export type ValidateConfig<T> = (config: unknown) => asserts config is T;\n+\n+export type GetAuthorizationUri = (payload: {\n+  state: string;\n+  redirectUri: string;\n+}) => Promise<string>;\n+\n+export type GetUserInfo = (\n+  data: unknown\n+) => Promise<{ id: string } & Record<string, Optional<string>>>;\n+\n+export type GetConnectorConfig = (id: string) => Promise<unknown>;\n+\n+export type AuthResponseParser<T = Record<string, unknown>> = (response: unknown) => Promise<T>;\n+\n+export class LogtoConnector<T> {",
+          "replyTo": null,
+          "pullRequestReview": {
+            "id": "PRR_kwDOFoyQPM5AXPfo"
+          },
+          "commit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          },
+          "originalCommit": {
+            "oid": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+          }
+        }
+      ]
+    }
+  ],
+  "state": "closed",
+  "author": "darcyYe",
+  "assignees": [
+    "darcyYe"
+  ],
+  "head": {
+    "label": "logto-io:yemq-log-3922-add-connector-schemas",
+    "ref": "yemq-log-3922-add-connector-schemas",
+    "sha": "b41ee2488419be2e62941b78dad9515662e9a2bd"
+  },
+  "base": {
+    "label": "logto-io:master",
+    "ref": "master",
+    "sha": "6c423a8207d7ca4be9a1ca2a3b7e004fc8db7f03"
+  }
+}

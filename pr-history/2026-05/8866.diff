@@ -1,0 +1,618 @@
+diff --git a/.changeset/oss-read-admin-tenant-jwks-from-database.md b/.changeset/oss-read-admin-tenant-jwks-from-database.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..40ab3285985e4b92b925e8510c1056646f2df0ca
+--- /dev/null
++++ b/.changeset/oss-read-admin-tenant-jwks-from-database.md
+@@ -0,0 +1,11 @@
++---
++"@logto/core": patch
++---
++
++read admin tenant public JWKs from the database in single-tenant (OSS) deployments
++
++When validating Management API tokens, a user tenant needs the admin tenant's public signing keys. Since v1.17 these were fetched over HTTP from `<admin>/oidc/.well-known/openid-configuration` and `<admin>/oidc/jwks`. In containerized OSS setups behind a reverse proxy this self-call frequently fails — the admin endpoint resolves to `127.0.0.1` inside the Logto container and never reaches the proxy — causing every Management API request to return `401 Unauthorized` (see #6048).
++
++OSS deployments now read `oidc.privateKeys` directly from `logto_configs` (the pre-v1.17 behavior) and derive public JWKs locally, removing the self-HTTP dependency entirely. The keys exposed are the canonical Current + Next + Previous set, so this stays compatible with the staged signing key rotation introduced in #8702; rotations also propagate immediately rather than waiting up to one hour for the in-process JWKS cache to expire.
++
++Multi-tenant (Cloud) deployments are unchanged and keep using the OIDC discovery endpoint.
+diff --git a/packages/core/src/env-set/index.ts b/packages/core/src/env-set/index.ts
+index 9fdf476234782f3b14273b293e036811c66b7382..68db9e66aefbf459440138306774e082c69299d3 100644
+--- a/packages/core/src/env-set/index.ts
++++ b/packages/core/src/env-set/index.ts
+@@ -98,6 +98,8 @@ export class EnvSet {
+       logtoConfigs: logtoConfigQueries,
+       pool,
+       wellKnownCache,
++      adminSharedPool: EnvSet.sharedPool,
++      envValues: EnvSet.values,
+     });
+ 
+     await promoteScheduledSigningKeyRotation();
+diff --git a/packages/core/src/libraries/logto-config.ts b/packages/core/src/libraries/logto-config.ts
+index 06cbd4947bd01f35f0e38f14e609bf96fd9badec..525c10a0fa010e8a2a6fa077fb60a8203e911f62 100644
+--- a/packages/core/src/libraries/logto-config.ts
++++ b/packages/core/src/libraries/logto-config.ts
+@@ -14,8 +14,10 @@ import {
+   LogtoJwtTokenKey,
+   LogtoOidcConfigKey,
+   OidcSigningKeyStatus,
++  adminTenantId,
+   cloudApiIndicator,
+   cloudConnectionDataGuard,
++  getOidcProviderPrivateKeys,
+   normalizeOidcPrivateKeys,
+   oidcConfigKeysResponseGuard,
+   rotateOidcPrivateKeyStatuses,
+@@ -23,17 +25,38 @@ import {
+   jwtCustomizerConfigGuard,
+   logtoOidcConfigGuard,
+ } from '@logto/schemas';
+-import { type ConsoleLog } from '@logto/shared';
++import { type ConsoleLog, type GlobalValues, TtlCache } from '@logto/shared';
++import { appendPath, isKeyInObject } from '@silverhand/essentials';
++import { type DatabasePool } from '@silverhand/slonik';
+ import chalk from 'chalk';
++import { type JWK } from 'jose';
++import ky from 'ky';
+ import { ZodError, z } from 'zod';
+ 
++import { getTenantEndpoint } from '#src/env-set/utils.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+-import { createLogtoConfigQueries } from '#src/queries/logto-config.js';
++import {
++  createLogtoConfigQueries,
++  getAdminTenantPrivateSigningKeys,
++} from '#src/queries/logto-config.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import { exportJWK } from '#src/utils/jwks.js';
+ 
++const adminTenantJwksCache = new TtlCache<string, JWK[]>(60 * 60 * 1000); // 1 hour
++
+ export type LogtoConfigLibrary = ReturnType<typeof createLogtoConfigLibrary>;
+ 
++type CreateLogtoConfigLibraryArgs = Pick<Queries, 'logtoConfigs' | 'pool' | 'wellKnownCache'> & {
++  /**
++   * Process-wide shared pool used for cross-tenant reads (currently: the admin tenant's
++   * OIDC keys). Injected here so this library doesn't statically depend on `EnvSet`,
++   * which would create an `env-set <-> libraries/logto-config` import cycle.
++   */
++  adminSharedPool: Promise<DatabasePool>;
++  /** Snapshot of global env values; used to decide deployment mode and resolve URLs. */
++  envValues: GlobalValues;
++};
++
+ export const createLogtoConfigLibrary = ({
+   logtoConfigs: {
+     getRowsByKeys,
+@@ -44,7 +67,9 @@ export const createLogtoConfigLibrary = ({
+   },
+   pool,
+   wellKnownCache,
+-}: Pick<Queries, 'logtoConfigs' | 'pool' | 'wellKnownCache'>) => {
++  adminSharedPool,
++  envValues,
++}: CreateLogtoConfigLibraryArgs) => {
+   const getOidcConfigs = async (consoleLog: ConsoleLog): Promise<LogtoOidcConfigType> => {
+     try {
+       const { rows } = await getRowsByKeys(Object.values(LogtoOidcConfigKey));
+@@ -228,6 +253,75 @@ export const createLogtoConfigLibrary = ({
+     });
+   };
+ 
++  /**
++   * Resolve the admin tenant's public signing keys and issuer so user tenants can validate
++   * access tokens issued by the admin tenant.
++   *
++   * - In single-tenant (OSS) deployments, read `oidc.privateKeys` from `logto_configs`
++   *   directly and derive public JWKs locally. This avoids a self-HTTP request to
++   *   `<admin>/oidc/.well-known/openid-configuration`, which breaks behind reverse proxies
++   *   that don't resolve the admin endpoint from inside the container (#6048), and
++   *   propagates signing key rotations to user tenants without waiting for the HTTP cache.
++   * - In multi-tenant deployments, fall back to OIDC discovery + the public JWKS endpoint
++   *   (cached per-process for one hour), since user tenants may not share a database
++   *   connection with the admin tenant.
++   *
++   * The DB-read path returns the canonical `[Current, Next, Previous]` key set, matching
++   * what the admin tenant's `/oidc/jwks` endpoint exposes during staged rotation.
++   */
++  const getAdminTenantTokenValidationSet = async (): Promise<{
++    keys: JWK[];
++    issuer: string[];
++  }> => {
++    const { isMultiTenancy, adminUrlSet } = envValues;
++
++    if (!isMultiTenancy && adminUrlSet.deduplicated().length === 0) {
++      return { keys: [], issuer: [] };
++    }
++
++    const issuer = appendPath(
++      isMultiTenancy ? getTenantEndpoint(adminTenantId, envValues) : adminUrlSet.endpoint,
++      '/oidc'
++    );
++
++    if (!isMultiTenancy) {
++      const adminPool = await adminSharedPool;
++      const privateKeys = getOidcProviderPrivateKeys(
++        await getAdminTenantPrivateSigningKeys(adminPool)
++      ).map(({ value }) => crypto.createPrivateKey(value));
++      const publicKeys = privateKeys.map((key) => crypto.createPublicKey(key));
++
++      return {
++        keys: await Promise.all(publicKeys.map(async (key) => exportJWK(key))),
++        issuer: [issuer.href],
++      };
++    }
++
++    const cached = adminTenantJwksCache.get(issuer.href);
++
++    if (cached) {
++      return { keys: cached, issuer: [issuer.href] };
++    }
++
++    const configuration = await ky
++      .get(appendPath(issuer, '/.well-known/openid-configuration'))
++      .json();
++
++    if (!isKeyInObject(configuration, 'jwks_uri')) {
++      return { keys: [], issuer: [] };
++    }
++
++    const jwks = await ky.get(String(configuration.jwks_uri)).json<{ keys: JWK[] }>();
++
++    if (!isKeyInObject(jwks, 'keys') || !Array.isArray(jwks.keys)) {
++      return { keys: [], issuer: [] };
++    }
++
++    adminTenantJwksCache.set(issuer.href, jwks.keys);
++
++    return { keys: jwks.keys, issuer: [issuer.href] };
++  };
++
+   return {
+     getOidcConfigs,
+     getCloudConnectionData,
+@@ -238,5 +332,6 @@ export const createLogtoConfigLibrary = ({
+     upsertIdTokenConfig,
+     getRedactedOidcKeyResponse,
+     promoteScheduledSigningKeyRotation,
++    getAdminTenantTokenValidationSet,
+   };
+ };
+diff --git a/packages/core/src/middleware/koa-auth/index.test.ts b/packages/core/src/middleware/koa-auth/index.test.ts
+index 0d110ae390ee4f13b72bbb5a7bc14f4fa5b31836..ec86948026561ebf2d2b19480140ef97e190d929 100644
+--- a/packages/core/src/middleware/koa-auth/index.test.ts
++++ b/packages/core/src/middleware/koa-auth/index.test.ts
+@@ -6,17 +6,14 @@ import Sinon from 'sinon';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { type LogtoConfigLibrary } from '#src/libraries/logto-config.js';
+ import { mockEnvSet } from '#src/test-utils/env-set.js';
+ import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
+ 
+ import type { WithAuthContext } from './index.js';
+ 
+ const { jest } = import.meta;
+-const { mockEsmWithActual, mockEsm } = createMockUtils(jest);
+-
+-await mockEsmWithActual('./utils.js', () => ({
+-  getAdminTenantTokenValidationSet: jest.fn().mockResolvedValue({ keys: [], issuer: [] }),
+-}));
++const { mockEsm } = createMockUtils(jest);
+ 
+ const { jwtVerify } = mockEsm('jose', () => ({
+   createLocalJWKSet: jest.fn(),
+@@ -28,6 +25,10 @@ const { jwtVerify } = mockEsm('jose', () => ({
+   }),
+ }));
+ 
++const mockLogtoConfigs = {
++  getAdminTenantTokenValidationSet: jest.fn().mockResolvedValue({ keys: [], issuer: [] }),
++} as unknown as LogtoConfigLibrary;
++
+ const audience = defaultManagementApi.resource.indicator;
+ const koaAuth = await pickDefault(import('./index.js'));
+ 
+@@ -75,7 +76,7 @@ describe('koaAuth middleware', () => {
+       developmentUserId: 'foo',
+     });
+ 
+-    await koaAuth(mockEnvSet, audience)(ctx, next);
++    await koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next);
+     expect(ctx.auth).toEqual({ type: 'user', id: 'foo', scopes: new Set(['all']) });
+ 
+     stub.restore();
+@@ -90,7 +91,7 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await koaAuth(mockEnvSet, audience)(mockCtx, next);
++    await koaAuth(mockEnvSet, audience, mockLogtoConfigs)(mockCtx, next);
+     expect(mockCtx.auth).toEqual({ type: 'user', id: 'foo', scopes: new Set(['all']) });
+   });
+ 
+@@ -102,7 +103,7 @@ describe('koaAuth middleware', () => {
+       isIntegrationTest: true,
+     });
+ 
+-    await koaAuth(mockEnvSet, audience)(ctx, next);
++    await koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next);
+     expect(ctx.auth).toEqual({ type: 'user', id: 'foo', scopes: new Set(['all']) });
+ 
+     stub.restore();
+@@ -123,7 +124,7 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await koaAuth(mockEnvSet, audience)(mockCtx, next);
++    await koaAuth(mockEnvSet, audience, mockLogtoConfigs)(mockCtx, next);
+     expect(mockCtx.auth).toEqual({ type: 'user', id: 'foo', scopes: new Set(['all']) });
+ 
+     stub.restore();
+@@ -136,12 +137,12 @@ describe('koaAuth middleware', () => {
+         authorization: 'Bearer access_token',
+       },
+     };
+-    await koaAuth(mockEnvSet, audience)(ctx, next);
++    await koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next);
+     expect(ctx.auth).toEqual({ type: 'user', id: 'fooUser', scopes: new Set(['all']) });
+   });
+ 
+   it('expect to throw if authorization header is missing', async () => {
+-    await expect(koaAuth(mockEnvSet, audience)(ctx, next)).rejects.toMatchError(
++    await expect(koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next)).rejects.toMatchError(
+       authHeaderMissingError
+     );
+   });
+@@ -154,7 +155,7 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await expect(koaAuth(mockEnvSet, audience)(ctx, next)).rejects.toMatchError(
++    await expect(koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next)).rejects.toMatchError(
+       tokenNotSupportedError
+     );
+   });
+@@ -169,7 +170,9 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await expect(koaAuth(mockEnvSet, audience)(ctx, next)).rejects.toMatchError(jwtSubMissingError);
++    await expect(koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next)).rejects.toMatchError(
++      jwtSubMissingError
++    );
+   });
+ 
+   it('expect to have `client` type per jwt verify result', async () => {
+@@ -184,7 +187,7 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await koaAuth(mockEnvSet, audience)(ctx, next);
++    await koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next);
+     expect(ctx.auth).toEqual({ type: 'app', id: 'bar', scopes: new Set(['all']) });
+   });
+ 
+@@ -198,7 +201,9 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await expect(koaAuth(mockEnvSet, audience)(ctx, next)).rejects.toMatchError(forbiddenError);
++    await expect(koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next)).rejects.toMatchError(
++      forbiddenError
++    );
+   });
+ 
+   it('expect to throw if jwt scope does not include management resource scope', async () => {
+@@ -213,7 +218,9 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await expect(koaAuth(mockEnvSet, audience)(ctx, next)).rejects.toMatchError(forbiddenError);
++    await expect(koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next)).rejects.toMatchError(
++      forbiddenError
++    );
+   });
+ 
+   it('expect to throw unauthorized error if unknown error occurs', async () => {
+@@ -227,7 +234,7 @@ describe('koaAuth middleware', () => {
+       },
+     };
+ 
+-    await expect(koaAuth(mockEnvSet, audience)(ctx, next)).rejects.toMatchError(
++    await expect(koaAuth(mockEnvSet, audience, mockLogtoConfigs)(ctx, next)).rejects.toMatchError(
+       new RequestError({ code: 'auth.unauthorized', status: 401 }, new Error('unknown error'))
+     );
+   });
+diff --git a/packages/core/src/middleware/koa-auth/index.ts b/packages/core/src/middleware/koa-auth/index.ts
+index 98e1f42ff67d8ddaeb325c195ff14c49f5b7406a..60ba6300223ec2c43a85f543a041db50f37d9e47 100644
+--- a/packages/core/src/middleware/koa-auth/index.ts
++++ b/packages/core/src/middleware/koa-auth/index.ts
+@@ -9,11 +9,12 @@ import { z } from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { type LogtoConfigLibrary } from '#src/libraries/logto-config.js';
+ import assertThat from '#src/utils/assert-that.js';
+ import { devConsole } from '#src/utils/console.js';
+ 
+ import { type WithAuthContext, type TokenInfo } from './types.js';
+-import { extractBearerTokenFromHeaders, getAdminTenantTokenValidationSet } from './utils.js';
++import { extractBearerTokenFromHeaders } from './utils.js';
+ 
+ export * from './types.js';
+ export * from './constants.js';
+@@ -21,7 +22,8 @@ export * from './constants.js';
+ export const verifyBearerTokenFromRequest = async (
+   envSet: EnvSet,
+   request: Request,
+-  audience: Optional<string>
++  audience: Optional<string>,
++  logtoConfigs: LogtoConfigLibrary
+ ): Promise<TokenInfo> => {
+   const { isProduction, isIntegrationTest, developmentUserId } = EnvSet.values;
+   const userId = request.headers['development-user-id']?.toString() ?? developmentUserId;
+@@ -46,7 +48,7 @@ export const verifyBearerTokenFromRequest = async (
+       return [publicJwks, [issuer]];
+     }
+ 
+-    const adminSet = await getAdminTenantTokenValidationSet();
++    const adminSet = await logtoConfigs.getAdminTenantTokenValidationSet();
+ 
+     return [
+       [...publicJwks, ...adminSet.keys],
+@@ -94,7 +96,8 @@ export const isKoaAuthMiddleware = <Type extends IMiddleware>(function_: Type) =
+ 
+ export default function koaAuth<StateT, ContextT extends IRouterParamContext, ResponseBodyT>(
+   envSet: EnvSet,
+-  audience: string
++  audience: string,
++  logtoConfigs: LogtoConfigLibrary
+ ): MiddlewareType<StateT, WithAuthContext<ContextT>, ResponseBodyT> {
+   const authMiddleware: MiddlewareType<StateT, WithAuthContext<ContextT>, ResponseBodyT> = async (
+     ctx,
+@@ -103,7 +106,8 @@ export default function koaAuth<StateT, ContextT extends IRouterParamContext, Re
+     const { sub, clientId, scopes } = await verifyBearerTokenFromRequest(
+       envSet,
+       ctx.request,
+-      audience
++      audience,
++      logtoConfigs
+     );
+ 
+     assertThat(
+diff --git a/packages/core/src/middleware/koa-auth/utils.ts b/packages/core/src/middleware/koa-auth/utils.ts
+index faad959f58e7b2cba0c48bf0a3ba07e5290bdee7..8451f0f87896686cb0b9bcaa53e5547a4cedca77 100644
+--- a/packages/core/src/middleware/koa-auth/utils.ts
++++ b/packages/core/src/middleware/koa-auth/utils.ts
+@@ -1,69 +1,8 @@
+ import { type IncomingHttpHeaders } from 'node:http';
+ 
+-import { adminTenantId } from '@logto/schemas';
+-import { TtlCache } from '@logto/shared';
+-import { appendPath, isKeyInObject } from '@silverhand/essentials';
+-import { type JWK } from 'jose';
+-import ky from 'ky';
+-
+-import { EnvSet, getTenantEndpoint } from '#src/env-set/index.js';
+-
+ import RequestError from '../../errors/RequestError/index.js';
+ import assertThat from '../../utils/assert-that.js';
+ 
+-const jwksCache = new TtlCache<string, JWK[]>(60 * 60 * 1000); // 1 hour
+-
+-/**
+- * This function is to fetch OIDC public signing keys and the issuer from the admin tenant
+- * in order to let user tenants recognize Access Tokens issued by the admin tenant.
+- *
+- * Usually you don't mean to call this function.
+- */
+-export const getAdminTenantTokenValidationSet = async (): Promise<{
+-  keys: JWK[];
+-  issuer: string[];
+-}> => {
+-  const { isMultiTenancy, adminUrlSet } = EnvSet.values;
+-
+-  if (!isMultiTenancy && adminUrlSet.deduplicated().length === 0) {
+-    return { keys: [], issuer: [] };
+-  }
+-
+-  const issuer = appendPath(
+-    isMultiTenancy ? getTenantEndpoint(adminTenantId, EnvSet.values) : adminUrlSet.endpoint,
+-    '/oidc'
+-  );
+-  const cached = jwksCache.get(issuer.href);
+-
+-  if (cached) {
+-    return {
+-      keys: cached,
+-      issuer: [issuer.href],
+-    };
+-  }
+-
+-  const configuration = await ky
+-    .get(appendPath(issuer, '/.well-known/openid-configuration'))
+-    .json();
+-
+-  if (!isKeyInObject(configuration, 'jwks_uri')) {
+-    return { keys: [], issuer: [] };
+-  }
+-
+-  const jwks = await ky.get(String(configuration.jwks_uri)).json<{ keys: JWK[] }>();
+-
+-  if (!isKeyInObject(jwks, 'keys') || !Array.isArray(jwks.keys)) {
+-    return { keys: [], issuer: [] };
+-  }
+-
+-  jwksCache.set(issuer.href, jwks.keys);
+-
+-  return {
+-    keys: jwks.keys,
+-    issuer: [issuer.href],
+-  };
+-};
+-
+ const bearerTokenIdentifier = 'Bearer';
+ 
+ export const extractBearerTokenFromHeaders = ({ authorization }: IncomingHttpHeaders) => {
+diff --git a/packages/core/src/queries/logto-config.ts b/packages/core/src/queries/logto-config.ts
+index 1bf1c1c9611d0118fe3aab7ae214ddb91af93f84..8a6b24178cfad346653e832a283d021eb4943595 100644
+--- a/packages/core/src/queries/logto-config.ts
++++ b/packages/core/src/queries/logto-config.ts
+@@ -2,6 +2,7 @@ import {
+   type jwtCustomizerConfigGuard,
+   LogtoConfigs,
+   LogtoTenantConfigKey,
++  adminTenantId,
+   type AdminConsoleData,
+   type IdTokenConfig,
+   type LogtoConfig,
+@@ -26,6 +27,25 @@ import { convertToIdentifiers } from '#src/utils/sql.js';
+ const { table, fields } = convertToIdentifiers(LogtoConfigs);
+ const qualifiedValueField = sql.identifier([LogtoConfigs.table, LogtoConfigs.fields.value]);
+ 
++/**
++ * Read the admin tenant's private signing keys with an explicit tenant filter.
++ *
++ * Unlike the per-tenant `getPrivateSigningKeys` returned by `createLogtoConfigQueries`,
++ * this query is cross-tenant by nature: callers pass the shared pool so user tenants can
++ * resolve the admin tenant's keys when validating Management API tokens.
++ */
++export const getAdminTenantPrivateSigningKeys = async (
++  pool: CommonQueryMethods
++): Promise<OidcPrivateKey[]> => {
++  const { rows } = await pool.query<LogtoConfig>(sql`
++    select ${sql.join([fields.key, fields.value], sql`,`)} from ${table}
++      where ${fields.tenantId} = ${adminTenantId}
++      and ${fields.key} = ${LogtoOidcConfigKey.PrivateKeys}
++  `);
++
++  return oidcPrivateKeyGuard.array().parse(rows[0]?.value);
++};
++
+ export const createLogtoConfigQueries = (
+   pool: CommonQueryMethods,
+   wellKnownCache: WellKnownCache
+diff --git a/packages/core/src/routes-me/init.ts b/packages/core/src/routes-me/init.ts
+index d67525d700ae7fc2e86d95464102088f8eacc4db..f8d91e2f4048640dc760a3b359e7513741e8b51f 100644
+--- a/packages/core/src/routes-me/init.ts
++++ b/packages/core/src/routes-me/init.ts
+@@ -24,7 +24,11 @@ export default function initMeApis(tenant: TenantContext): Koa {
+   const meRouter = new Router<unknown, WithAuthContext & WithI18nContext>();
+ 
+   meRouter.use(
+-    koaAuth(tenant.envSet, getManagementApiResourceIndicator(adminTenantId, 'me')),
++    koaAuth(
++      tenant.envSet,
++      getManagementApiResourceIndicator(adminTenantId, 'me'),
++      tenant.logtoConfigs
++    ),
+     async (ctx, next) => {
+       assertThat(
+         ctx.auth.type === 'user',
+diff --git a/packages/core/src/routes/authn.ts b/packages/core/src/routes/authn.ts
+index a847b740a1b0ba5d5f03606d19a7fbee3a1ee0a8..8e284684185ad3942955e0620f2a5e53ff0f062a 100644
+--- a/packages/core/src/routes/authn.ts
++++ b/packages/core/src/routes/authn.ts
+@@ -27,7 +27,10 @@ import type { AnonymousRouter, RouterInitArgs } from './types.js';
+  * This router will have a route `/authn` to authenticate tokens with a general manner.
+  */
+ export default function authnRoutes<T extends AnonymousRouter>(
+-  ...[router, { envSet, provider, libraries, id: tenantId, queries }]: RouterInitArgs<T>
++  ...[
++    router,
++    { envSet, provider, libraries, id: tenantId, queries, logtoConfigs },
++  ]: RouterInitArgs<T>
+ ) {
+   const {
+     users: { findUserRoles },
+@@ -55,7 +58,12 @@ export default function authnRoutes<T extends AnonymousRouter>(
+ 
+       const verifyToken = async (expectedResource?: string) => {
+         try {
+-          return await verifyBearerTokenFromRequest(envSet, ctx.request, expectedResource);
++          return await verifyBearerTokenFromRequest(
++            envSet,
++            ctx.request,
++            expectedResource,
++            logtoConfigs
++          );
+         } catch {
+           return {
+             sub: undefined,
+diff --git a/packages/core/src/routes/init.ts b/packages/core/src/routes/init.ts
+index 1255210023a9b8615e061ee8811e1bef9d48a684..14e77f86925889a2f8806eb7f1a7a9c13f03c635 100644
+--- a/packages/core/src/routes/init.ts
++++ b/packages/core/src/routes/init.ts
+@@ -74,7 +74,9 @@ const createRouters = (tenant: TenantContext) => {
+   experienceApiRoutes(experienceRouter, tenant);
+ 
+   const managementRouter: ManagementApiRouter = new Router();
+-  managementRouter.use(koaAuth(tenant.envSet, getManagementApiResourceIndicator(tenant.id)));
++  managementRouter.use(
++    koaAuth(tenant.envSet, getManagementApiResourceIndicator(tenant.id), tenant.logtoConfigs)
++  );
+   managementRouter.use(koaTenantGuard(tenant.id, tenant.queries));
+   managementRouter.use(koaManagementApiHooks(tenant.libraries.hooks));
+ 
+diff --git a/packages/core/src/tenants/Tenant.ts b/packages/core/src/tenants/Tenant.ts
+index 44bd2b288b8d9c8bb00b9e019bae95ac304fc9e7..13b4de7304de9ac5ae29efddf410d1d5fbffc6a4 100644
+--- a/packages/core/src/tenants/Tenant.ts
++++ b/packages/core/src/tenants/Tenant.ts
+@@ -91,7 +91,13 @@ export default class Tenant implements TenantContext {
+     public readonly id: string,
+     public readonly wellKnownCache: WellKnownCache,
+     public readonly queries = new Queries(envSet.pool, wellKnownCache),
+-    public readonly logtoConfigs = createLogtoConfigLibrary(queries),
++    public readonly logtoConfigs = createLogtoConfigLibrary({
++      logtoConfigs: queries.logtoConfigs,
++      pool: queries.pool,
++      wellKnownCache: queries.wellKnownCache,
++      adminSharedPool: EnvSet.sharedPool,
++      envValues: EnvSet.values,
++    }),
+     public readonly cloudConnection = createCloudConnectionLibrary(logtoConfigs),
+     public readonly connectors = createConnectorLibrary(queries, cloudConnection),
+     public readonly subscription = new SubscriptionLibrary(
+diff --git a/packages/core/src/test-utils/mock-libraries.ts b/packages/core/src/test-utils/mock-libraries.ts
+index 7f007d3a2f6c3a48f089cd62bb1238ac23ecb0f9..d56f2332998236723fcd87952d95b511e73ee713 100644
+--- a/packages/core/src/test-utils/mock-libraries.ts
++++ b/packages/core/src/test-utils/mock-libraries.ts
+@@ -17,6 +17,7 @@ export const mockLogtoConfigsLibrary: jest.Mocked<LogtoConfigLibrary> = {
+   getJwtCustomizers: jest.fn(),
+   updateJwtCustomizer: jest.fn(),
+   upsertIdTokenConfig: jest.fn(),
++  getAdminTenantTokenValidationSet: jest.fn(),
+ };
+ 
+ export const mockCloudClient = new Client<typeof router>({ baseUrl: 'http://localhost:3001' });
+diff --git a/packages/core/src/test-utils/tenant.ts b/packages/core/src/test-utils/tenant.ts
+index bcb74bfc9f5cb7a9800ad8498468afe2bb9d241f..f71095e6c0de889cf954e1b45eda147524063faf 100644
+--- a/packages/core/src/test-utils/tenant.ts
++++ b/packages/core/src/test-utils/tenant.ts
+@@ -3,6 +3,7 @@ import { TtlCache } from '@logto/shared';
+ import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
+ 
+ import { WellKnownCache } from '#src/caches/well-known.js';
++import { EnvSet } from '#src/env-set/index.js';
+ import type { CloudConnectionLibrary } from '#src/libraries/cloud-connection.js';
+ import { createCloudConnectionLibrary } from '#src/libraries/cloud-connection.js';
+ import type { ConnectorLibrary } from '#src/libraries/connector.js';
+@@ -83,7 +84,16 @@ export class MockTenant implements TenantContext {
+     this.wellKnownCache = new MockWellKnownCache();
+     this.queries = new MockQueries(queriesOverride, this.wellKnownCache);
+ 
+-    this.logtoConfigs = { ...createLogtoConfigLibrary(this.queries), ...logtoConfigsOverride };
++    this.logtoConfigs = {
++      ...createLogtoConfigLibrary({
++        logtoConfigs: this.queries.logtoConfigs,
++        pool: this.queries.pool,
++        wellKnownCache: this.queries.wellKnownCache,
++        adminSharedPool: EnvSet.sharedPool,
++        envValues: EnvSet.values,
++      }),
++      ...logtoConfigsOverride,
++    };
+     this.cloudConnection = createCloudConnectionLibrary(this.logtoConfigs);
+     this.connectors = {
+       ...createConnectorLibrary(this.queries, this.cloudConnection),

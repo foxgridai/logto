@@ -1,0 +1,501 @@
+diff --git a/.changeset/webhook-5xx-retry.md b/.changeset/webhook-5xx-retry.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..89cb681188d224299c3dd23b317e5ae060073db1
+--- /dev/null
++++ b/.changeset/webhook-5xx-retry.md
+@@ -0,0 +1,9 @@
++---
++"@logto/core": patch
++---
++
++retry webhook deliveries on HTTP 5xx responses
++
++Webhook POST requests now retry up to 3 times when the endpoint returns any 5xx status, matching the documented delivery contract.
++
++Since retries may deliver the same webhook more than once, webhook receivers should process events idempotently.
+diff --git a/packages/core/src/libraries/hook/utils.retry.test.ts b/packages/core/src/libraries/hook/utils.retry.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e98e9343d38c2069639691408c917dc6364258fa
+--- /dev/null
++++ b/packages/core/src/libraries/hook/utils.retry.test.ts
+@@ -0,0 +1,168 @@
++/* eslint-disable @silverhand/fp/no-mutation -- local HTTP fixture counters increment per request */
++import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
++import { type AddressInfo } from 'node:net';
++
++import { InteractionHookEvent } from '@logto/schemas';
++
++import { generateHookTestPayload, sendWebhookRequest } from './utils.js';
++
++type MockReply =
++  | {
++      status: number;
++      headers?: Record<string, string>;
++      body?: string;
++    }
++  | { reset: true };
++
++type RetryServerFixture = {
++  endpoint: string;
++  getAttempts: () => number;
++};
++
++const listen = async (server: Server) =>
++  new Promise<number>((resolve) => {
++    server.listen(0, '127.0.0.1', () => {
++      resolve((server.address() as AddressInfo).port);
++    });
++  });
++
++const close = async (server: Server) =>
++  new Promise<void>((resolve, reject) => {
++    server.close((error) => {
++      if (error) {
++        reject(error);
++        return;
++      }
++      resolve();
++    });
++  });
++
++const sendToServer = async (endpoint: string, retries?: number) =>
++  sendWebhookRequest({
++    hookConfig: {
++      url: endpoint,
++      retries,
++    },
++    payload: generateHookTestPayload('hook-id', InteractionHookEvent.PostSignIn),
++    signingKey: 'signing-key',
++  });
++
++const withRetryServer = async (
++  replyForAttempt: (attempt: number) => MockReply,
++  run: (fixture: RetryServerFixture) => Promise<void>
++) => {
++  const state = { attempts: 0 };
++
++  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
++    state.attempts += 1;
++    const reply = replyForAttempt(state.attempts);
++
++    if ('reset' in reply) {
++      request.socket.destroy();
++      return;
++    }
++
++    response.writeHead(reply.status, reply.headers);
++    response.end(reply.body);
++  });
++
++  const port = await listen(server);
++
++  try {
++    await run({
++      endpoint: `http://127.0.0.1:${port}`,
++      getAttempts: () => state.attempts,
++    });
++  } finally {
++    await close(server);
++  }
++};
++
++describe('sendWebhookRequest HTTP retries', () => {
++  it.each([500, 501, 599])(
++    'retries POST %s responses three times for a total of four attempts',
++    async (status) => {
++      await withRetryServer(
++        () => ({ status }),
++        async ({ endpoint, getAttempts }) => {
++          await expect(sendToServer(endpoint)).rejects.toThrow();
++          expect(getAttempts()).toBe(4);
++        }
++      );
++    },
++    20_000
++  );
++
++  it('stops retrying after a successful attempt', async () => {
++    await withRetryServer(
++      (attempt) =>
++        attempt < 3
++          ? { status: 500 }
++          : {
++              status: 200,
++              headers: { 'Content-Type': 'application/json' },
++              body: '{"ok":true}',
++            },
++      async ({ endpoint, getAttempts }) => {
++        await expect(sendToServer(endpoint)).resolves.toHaveProperty('status', 200);
++        expect(getAttempts()).toBe(3);
++      }
++    );
++  }, 20_000);
++
++  it('does not retry 4xx responses', async () => {
++    await withRetryServer(
++      () => ({ status: 400 }),
++      async ({ endpoint, getAttempts }) => {
++        await expect(sendToServer(endpoint)).rejects.toThrow();
++        expect(getAttempts()).toBe(1);
++      }
++    );
++  });
++
++  it('does not retry when the connection is reset', async () => {
++    await withRetryServer(
++      () => ({ reset: true }),
++      async ({ endpoint, getAttempts }) => {
++        await expect(sendToServer(endpoint)).rejects.toThrow();
++        expect(getAttempts()).toBe(1);
++      }
++    );
++  });
++
++  it('does not retry when hook config retries is 0', async () => {
++    await withRetryServer(
++      () => ({ status: 500 }),
++      async ({ endpoint, getAttempts }) => {
++        await expect(sendToServer(endpoint, 0)).rejects.toThrow();
++        expect(getAttempts()).toBe(1);
++      }
++    );
++  });
++
++  it('honors hook config retries when set below the default', async () => {
++    await withRetryServer(
++      () => ({ status: 500 }),
++      async ({ endpoint, getAttempts }) => {
++        await expect(sendToServer(endpoint, 1)).rejects.toThrow();
++        expect(getAttempts()).toBe(2);
++      }
++    );
++  }, 20_000);
++
++  it.each(['0', '86400'])(
++    'retries 503 even when Retry-After is %s',
++    async (retryAfter) => {
++      await withRetryServer(
++        () => ({ status: 503, headers: { 'Retry-After': retryAfter } }),
++        async ({ endpoint, getAttempts }) => {
++          await expect(sendToServer(endpoint)).rejects.toThrow();
++          expect(getAttempts()).toBe(4);
++        }
++      );
++    },
++    20_000
++  );
++});
++
++/* eslint-enable @silverhand/fp/no-mutation */
+diff --git a/packages/core/src/libraries/hook/utils.test.ts b/packages/core/src/libraries/hook/utils.test.ts
+index 051ee730114793122939c67143f1dde31ec13287..e91db77d1fbdafb9cd1f4aaa13661de93abff19c 100644
+--- a/packages/core/src/libraries/hook/utils.test.ts
++++ b/packages/core/src/libraries/hook/utils.test.ts
+@@ -4,7 +4,7 @@ import ky from 'ky';
+ 
+ const { jest } = import.meta;
+ 
+-const { mockEsm, mockEsmWithActual } = createMockUtils(jest);
++const { mockEsm } = createMockUtils(jest);
+ 
+ const post = jest
+   .spyOn(ky, 'post')
+@@ -24,7 +24,7 @@ const {
+ } = await import('./utils.js');
+ 
+ describe('sendWebhookRequest', () => {
+-  it('should call got.post with correct values', async () => {
++  it('sends a signed webhook request with the default retry limit', async () => {
+     const mockHookId = 'mockHookId';
+     const mockEvent: HookEvent = InteractionHookEvent.PostSignIn;
+     const testPayload = generateHookTestPayload(mockHookId, mockEvent);
+@@ -41,16 +41,65 @@ describe('sendWebhookRequest', () => {
+       signingKey: mockSigningKey,
+     });
+ 
+-    expect(post).toBeCalledWith(mockUrl, {
++    expect(post.mock.calls[0]?.[0]).toBe(mockUrl);
++    expect(post.mock.calls[0]?.[1]).toMatchObject({
+       headers: {
+         'user-agent': 'Logto (https://logto.io/)',
+         foo: 'bar',
+         'logto-signature-sha-256': mockSignature,
+       },
+       json: testPayload,
+-      retry: { limit: 3 },
++      retry: {
++        limit: 3,
++        methods: ['post'],
++      },
++      timeout: 10_000,
++    });
++    expect(post.mock.calls[0]?.[1]).toEqual(
++      expect.objectContaining({
++        hooks: {
++          afterResponse: [expect.any(Function)],
++          beforeRetry: [expect.any(Function)],
++        },
++      })
++    );
++  });
++
++  it('passes hook config retries through to ky', async () => {
++    const mockHookId = 'mockHookId';
++    const mockEvent: HookEvent = InteractionHookEvent.PostSignIn;
++    const testPayload = generateHookTestPayload(mockHookId, mockEvent);
++
++    await sendWebhookRequest({
++      hookConfig: {
++        url: 'https://logto.gg',
++        retries: 1,
++      },
++      payload: testPayload,
++      signingKey: 'mockSigningKey',
++    });
++
++    expect(post.mock.lastCall?.[0]).toBe('https://logto.gg');
++    expect(post.mock.lastCall?.[1]).toMatchObject({
++      headers: {
++        'user-agent': 'Logto (https://logto.io/)',
++        'logto-signature-sha-256': mockSignature,
++      },
++      json: testPayload,
++      retry: {
++        limit: 1,
++        methods: ['post'],
++      },
+       timeout: 10_000,
+     });
++    expect(post.mock.lastCall?.[1]).toEqual(
++      expect.objectContaining({
++        hooks: {
++          afterResponse: [expect.any(Function)],
++          beforeRetry: [expect.any(Function)],
++        },
++      })
++    );
+   });
+ });
+ 
+diff --git a/packages/core/src/libraries/hook/utils.ts b/packages/core/src/libraries/hook/utils.ts
+index b97eacfaf3d44833e13652ecd5b5eb90da67a3f3..4d64c5b286b818d24bb68faf4747805bca81646c 100644
+--- a/packages/core/src/libraries/hook/utils.ts
++++ b/packages/core/src/libraries/hook/utils.ts
+@@ -11,7 +11,7 @@ import {
+ import { conditional, trySafe } from '@silverhand/essentials';
+ import { type Context } from 'koa';
+ import { type IRouterParamContext } from 'koa-router';
+-import ky, { type KyResponse } from 'ky';
++import ky, { HTTPError, type KyResponse } from 'ky';
+ 
+ import { sign } from '#src/utils/sign.js';
+ 
+@@ -30,6 +30,58 @@ type SendWebhookRequest = {
+   signingKey: string;
+ };
+ 
++const rangeInclusive = (start: number, end: number) =>
++  Array.from({ length: end - start + 1 }, (_, index) => start + index);
++
++const webhookRetryLimit = 3;
++/** Ky only accepts `statusCodes` as a number list; HTTP 5xx class is 500–599. */
++const webhookRetryStatusCodes = rangeInclusive(500, 599);
++
++/**
++ * Ky 1.2.3 always honors `Retry-After` on 503: `afterStatusCodes` is hardcoded to
++ * `[413, 429, 503]` and cannot be overridden.
++ * See https://github.com/sindresorhus/ky/issues/473
++ * `timeout` / `backoffLimit` do not cap that delay, and `Retry-After: 0` skips
++ * further attempts (fixed in ky 1.5.0: https://github.com/sindresorhus/ky/pull/604).
++ * Drop the header so webhook 5xx stays on the short in-process backoff.
++ *
++ * Preferred fix after upgrading to ky >= 1.5.0: set `retry.afterStatusCodes: []`
++ * instead of mutating the response.
++ * https://github.com/sindresorhus/ky/releases/tag/v1.5.0
++ * https://github.com/sindresorhus/ky/pull/598
++ * https://github.com/sindresorhus/ky#retry
++ */
++const dropRetryAfterHeader = async (
++  _request: Request,
++  _options: unknown,
++  response: Response
++): Promise<Response> => {
++  if (response.status !== 503 || !response.headers.has('retry-after')) {
++    return response;
++  }
++
++  const headers = new Headers(response.headers);
++  headers.delete('retry-after');
++
++  return new Response(response.body, {
++    status: response.status,
++    statusText: response.statusText,
++    headers,
++  });
++};
++
++/**
++ * Webhook retry contract is HTTP 5xx only. Ky 1.2.3 retries any non-timeout
++ * error once POST is in `methods`; `statusCodes` only filters HTTPError.
++ * Rethrow network failures so they stay at one attempt. Do not return
++ * `ky.stop` — that resolves the request as success.
++ */
++const abortRetryOnNonHttpError = ({ error }: { error: Error }) => {
++  if (!(error instanceof HTTPError)) {
++    throw error;
++  }
++};
++
+ export const sendWebhookRequest = async ({
+   hookConfig,
+   payload,
+@@ -44,8 +96,19 @@ export const sendWebhookRequest = async ({
+       ...conditional(signingKey && { 'logto-signature-sha-256': sign(signingKey, payload) }),
+     },
+     json: payload,
+-    retry: { limit: retries ?? 3 },
++    // Public webhook delivery contract: retry POST requests on HTTP 5xx only.
++    // 408 and 429 are intentionally excluded so receivers cannot control this short retry window.
++    retry: {
++      limit: retries ?? webhookRetryLimit,
++      methods: ['post'],
++      statusCodes: webhookRetryStatusCodes,
++      // `afterStatusCodes: []` is ignored on ky 1.2.3; see dropRetryAfterHeader.
++    },
+     timeout: 10_000,
++    hooks: {
++      afterResponse: [dropRetryAfterHeader],
++      beforeRetry: [abortRetryOnNonHttpError],
++    },
+   });
+ };
+ 
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.retry.test.ts b/packages/integration-tests/src/tests/api/hook/hook.retry.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..17b8238b861fc3b52bb1dfae4ca9e3f0b2bb8ba3
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/hook/hook.retry.test.ts
+@@ -0,0 +1,123 @@
++/* eslint-disable @silverhand/fp/no-mutation -- mock webhook fixture state is updated per request */
++import { LogResult } from '@logto/schemas';
++
++import { getWebhookRecentLogs } from '#src/api/logs.js';
++import { createRole, deleteRole } from '#src/api/role.js';
++import { WebHookApiTest } from '#src/helpers/hook.js';
++
++import WebhookMockServer from './WebhookMockServer.js';
++import { assertHookLogResult } from './utils.js';
++
++const retryPort = 9980;
++const hookName = 'webhookRetryHook';
++const hookEvent = 'Role.Created';
++
++const state = {
++  requestCount: 0,
++  statusCode: 200,
++  succeedOnAttempt: Number.POSITIVE_INFINITY,
++};
++
++describe('webhook delivery retries', () => {
++  const webHookApi = new WebHookApiTest();
++  const webhookServer = new WebhookMockServer(retryPort, (_body, _request, response) => {
++    state.requestCount += 1;
++
++    const status = state.requestCount >= state.succeedOnAttempt ? 200 : state.statusCode;
++
++    if (status >= 400) {
++      response.statusCode = status;
++      response.end();
++    }
++  });
++
++  const triggerRoleCreated = async ({
++    description,
++    expectedLog,
++  }: {
++    description: string;
++    expectedLog: {
++      errorMessage?: string;
++      hookPayload?: Record<string, unknown>;
++    };
++  }) => {
++    const hook = webHookApi.hooks.get(hookName)!;
++    const role = await createRole({ description });
++
++    try {
++      await assertHookLogResult(hook, hookEvent, expectedLog);
++
++      const logs = await getWebhookRecentLogs(
++        hook.id,
++        new URLSearchParams({ logKey: `TriggerHook.${hookEvent}`, page_size: '10' })
++      );
++
++      return { logs };
++    } finally {
++      await deleteRole(role.id);
++    }
++  };
++
++  beforeAll(async () => {
++    await webhookServer.listen();
++  });
++
++  afterAll(async () => {
++    await webhookServer.close();
++  });
++
++  beforeEach(async () => {
++    state.requestCount = 0;
++    state.statusCode = 200;
++    state.succeedOnAttempt = Number.POSITIVE_INFINITY;
++
++    await webHookApi.create({
++      name: hookName,
++      events: [hookEvent],
++      config: { url: webhookServer.endpoint },
++    });
++  });
++
++  afterEach(async () => {
++    await webHookApi.cleanUp();
++  });
++
++  it('retries POST 500 responses three times and records a single error log', async () => {
++    state.statusCode = 500;
++
++    const { logs } = await triggerRoleCreated({
++      description: 'webhook-retry-500',
++      expectedLog: { errorMessage: '500' },
++    });
++
++    expect(state.requestCount).toBe(4);
++    expect(logs).toHaveLength(1);
++    expect(logs[0]?.payload.result).toBe(LogResult.Error);
++  });
++
++  it('stops retrying after a successful attempt and records a single success log', async () => {
++    state.statusCode = 500;
++    state.succeedOnAttempt = 3;
++
++    const { logs } = await triggerRoleCreated({
++      description: 'webhook-retry-eventual-success',
++      expectedLog: { hookPayload: { event: hookEvent } },
++    });
++
++    expect(state.requestCount).toBe(3);
++    expect(logs).toHaveLength(1);
++  });
++
++  it('does not retry 4xx responses', async () => {
++    state.statusCode = 400;
++
++    await triggerRoleCreated({
++      description: 'webhook-retry-4xx',
++      expectedLog: { errorMessage: '400' },
++    });
++
++    expect(state.requestCount).toBe(1);
++  });
++});
++
++/* eslint-enable @silverhand/fp/no-mutation */

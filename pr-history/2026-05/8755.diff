@@ -1,0 +1,827 @@
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index fab4089916ee170015c6f3a577ef18362bfdd29f..61d60cbdbecc7725a94c7c36ba2f72005353acbf 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -749,6 +749,44 @@
+           }
+         }
+       }
++    },
++    "/api/my-account/user-assets/avatar": {
++      "post": {
++        "tags": ["Dev feature"],
++        "operationId": "UploadAccountAvatar",
++        "summary": "Upload account avatar",
++        "description": "Upload a single avatar image to the configured storage provider and return the public URL of the uploaded asset. Requires the `profile` scope and the `avatar` field to be editable in the account center configuration. The returned URL can then be used as the value for the avatar field via `PATCH /api/my-account`.",
++        "requestBody": {
++          "content": {
++            "multipart/form-data": {
++              "schema": {
++                "properties": {
++                  "file": {
++                    "description": "The avatar image file to upload. Must be an allowed image type and not exceed the maximum upload file size."
++                  }
++                }
++              }
++            }
++          }
++        },
++        "responses": {
++          "200": {
++            "description": "The asset was uploaded successfully."
++          },
++          "400": {
++            "description": "The request is invalid (e.g. file too large, image type not allowed, storage is not configured, or the avatar field is not editable)."
++          },
++          "401": {
++            "description": "Permission denied, the access token does not include the `profile` scope."
++          },
++          "403": {
++            "description": "Permission denied for the current account center state."
++          },
++          "500": {
++            "description": "Failed to upload the file to the storage provider."
++          }
++        }
++      }
+     }
+   }
+ }
+diff --git a/packages/core/src/routes/account/index.ts b/packages/core/src/routes/account/index.ts
+index 43c17e72e798490e475b07f399d8e181c4957dfa..ea6a5d9f019d76d04dd9960c497d7842a815583a 100644
+--- a/packages/core/src/routes/account/index.ts
++++ b/packages/core/src/routes/account/index.ts
+@@ -30,6 +30,7 @@ import mfaVerificationsRoutes from './mfa-verifications.js';
+ import koaAccountCenter from './middlewares/koa-account-center.js';
+ import accountSessionRoutes from './sessions.js';
+ import thirdPartyTokensRoutes from './third-party-tokens.js';
++import accountUserAssetsRoutes from './user-assets.js';
+ import { getAccountCenterFilteredProfile, getScopedProfile } from './utils/get-scoped-profile.js';
+ 
+ const hasSecurityVerificationMethod = ({
+@@ -305,4 +306,5 @@ export default function accountRoutes<T extends UserRouter>(...args: RouterInitA
+   mfaVerificationsRoutes(...args);
+   accountSessionRoutes(...args);
+   accountGrantRoutes(...args);
++  accountUserAssetsRoutes(...args);
+ }
+diff --git a/packages/core/src/routes/account/user-assets.ts b/packages/core/src/routes/account/user-assets.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c809a59fcab7b4d8efbfb3a7825e9434f1679d9c
+--- /dev/null
++++ b/packages/core/src/routes/account/user-assets.ts
+@@ -0,0 +1,63 @@
++import { UserScope } from '@logto/core-kit';
++import { AccountCenterControlValue, uploadFileGuard, userAssetsGuard } from '@logto/schemas';
++import { object } from 'zod';
++
++import { EnvSet } from '#src/env-set/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import koaGuard from '#src/middleware/koa-guard.js';
++import SystemContext from '#src/tenants/SystemContext.js';
++import assertThat from '#src/utils/assert-that.js';
++import { getConsoleLogFromContext } from '#src/utils/console.js';
++
++import { uploadAvatar } from '../avatar-upload.js';
++import type { UserRouter, RouterInitArgs } from '../types.js';
++
++import { accountApiPrefix } from './constants.js';
++
++export default function accountUserAssetsRoutes<T extends UserRouter>(
++  ...[router, { id: tenantId }]: RouterInitArgs<T>
++) {
++  // TODO: Remove this dev feature gate when avatar upload is ready for production.
++  if (EnvSet.values.isDevFeaturesEnabled) {
++    router.post(
++      `${accountApiPrefix}/user-assets/avatar`,
++      koaGuard({
++        files: object({
++          file: uploadFileGuard.array().min(1),
++        }),
++        response: userAssetsGuard,
++        status: [200, 400, 401, 403, 500],
++      }),
++      async (ctx, next) => {
++        const { id: userId, scopes } = ctx.auth;
++        const { fields } = ctx.accountCenter;
++
++        assertThat(
++          scopes.has(UserScope.Profile),
++          new RequestError({ code: 'auth.unauthorized', status: 401 })
++        );
++        assertThat(
++          fields.avatar === AccountCenterControlValue.Edit,
++          'account_center.field_not_editable'
++        );
++
++        const [file] = ctx.guard.files.file;
++
++        assertThat(file, 'guard.invalid_input');
++
++        const { storageProviderConfig } = SystemContext.shared;
++
++        ctx.body = await uploadAvatar({
++          file,
++          storageProviderConfig,
++          objectKeyPrefix: `${tenantId}/${userId}`,
++          logError: (error) => {
++            getConsoleLogFromContext(ctx).error(error);
++          },
++        });
++
++        return next();
++      }
++    );
++  }
++}
+diff --git a/packages/core/src/routes/avatar-upload.test.ts b/packages/core/src/routes/avatar-upload.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4152c409525f9e2ceb4afeb785e53f540f148f3
+--- /dev/null
++++ b/packages/core/src/routes/avatar-upload.test.ts
+@@ -0,0 +1,123 @@
++import { mkdtemp, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++
++import { maxUploadFileSize } from '@logto/schemas';
++
++import {
++  detectAvatarMimeType,
++  isAllowedAvatarMimeType,
++  sanitizeFilename,
++  uploadAvatar,
++} from './avatar-upload.js';
++
++const validPng = Buffer.from(
++  '89504E470D0A1A0A0000000D49484452000000010000000108060000001F15C4890000000D4944415478DA63FCFFFFFF1F00040501FE6F1B5F570000000049454E44AE426082',
++  'hex'
++);
++
++const noopLogError = (_error: unknown) => {
++  void _error;
++};
++
++const validJpeg = Buffer.from(
++  'FFD8FFE000104A46494600010100000100010000FFDB004300080606070605080707070909080A0C140D0C0B0B0C1912130F141D1A1F1E1D1A1C1C20242E2720222C231C1C2837292C30313434341F27393D38323C2E333432FFDB0043010909090C0B0C180D0D1832211C213232323232323232323232323232323232323232323232323232323232323232323232FFC00011080001000103011100021100031100FFC4001500010100000000000000000000000000000000FFC40014100100000000000000000000000000000000FFDA000C03010002110311003F00FFD9',
++  'hex'
++);
++
++describe('avatar-upload validation', () => {
++  it('detects allowed raster mime types', () => {
++    expect(detectAvatarMimeType(validPng)).toBe('image/png');
++    expect(detectAvatarMimeType(validJpeg)).toBe('image/jpeg');
++  });
++
++  it('rejects svg content', () => {
++    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
++    expect(detectAvatarMimeType(svg)).toBe('image/svg+xml');
++    expect(isAllowedAvatarMimeType(detectAvatarMimeType(svg))).toBe(false);
++  });
++
++  it('rejects tiff and ico content', () => {
++    const tiff = Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]);
++    const ico = Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
++
++    expect(detectAvatarMimeType(tiff)).toBeUndefined();
++    expect(detectAvatarMimeType(ico)).toBeUndefined();
++    expect(isAllowedAvatarMimeType(detectAvatarMimeType(tiff))).toBe(false);
++    expect(isAllowedAvatarMimeType(detectAvatarMimeType(ico))).toBe(false);
++  });
++
++  it('sanitizes unsafe filenames and falls back when empty', () => {
++    expect(sanitizeFilename('../../evil.png', 'image/png')).toBe('evil.png');
++    expect(sanitizeFilename('!!!', 'image/png')).toBe('---');
++    expect(sanitizeFilename('', 'image/png')).toMatch(/^[\da-z]+\.png$/i);
++  });
++});
++
++describe('uploadAvatar', () => {
++  it('validates mime type before checking storage configuration', async () => {
++    const directory = await mkdtemp(path.join(tmpdir(), 'avatar-upload-'));
++    const filepath = path.join(directory, 'avatar.png');
++    await writeFile(filepath, Buffer.from('not-an-image', 'utf8'));
++
++    await expect(
++      uploadAvatar({
++        file: {
++          filepath,
++          mimetype: 'image/png',
++          originalFilename: 'avatar.png',
++          size: 12,
++        },
++        storageProviderConfig: undefined,
++        objectKeyPrefix: 'tenant/user',
++        logError: noopLogError,
++      })
++    ).rejects.toMatchObject({
++      code: 'guard.mime_type_not_allowed',
++    });
++  });
++
++  it('rejects appended payloads after a valid png header', async () => {
++    const directory = await mkdtemp(path.join(tmpdir(), 'avatar-upload-'));
++    const filepath = path.join(directory, 'avatar.png');
++    await writeFile(filepath, Buffer.concat([validPng, Buffer.from('extra', 'utf8')]));
++
++    await expect(
++      uploadAvatar({
++        file: {
++          filepath,
++          mimetype: 'image/png',
++          originalFilename: 'avatar.png',
++          size: validPng.length + 5,
++        },
++        storageProviderConfig: undefined,
++        objectKeyPrefix: 'tenant/user',
++        logError: noopLogError,
++      })
++    ).rejects.toMatchObject({
++      code: 'guard.mime_type_not_allowed',
++    });
++  });
++
++  it('rejects oversize files before reading content', async () => {
++    const directory = await mkdtemp(path.join(tmpdir(), 'avatar-upload-'));
++    const filepath = path.join(directory, 'avatar.png');
++    await writeFile(filepath, validPng);
++
++    await expect(
++      uploadAvatar({
++        file: {
++          filepath,
++          mimetype: 'image/png',
++          originalFilename: 'avatar.png',
++          size: maxUploadFileSize + 1,
++        },
++        storageProviderConfig: undefined,
++        objectKeyPrefix: 'tenant/user',
++        logError: noopLogError,
++      })
++    ).rejects.toMatchObject({
++      code: 'guard.file_size_exceeded',
++    });
++  });
++});
+diff --git a/packages/core/src/routes/avatar-upload.ts b/packages/core/src/routes/avatar-upload.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..baca9d0f86e3fa34e61e4ca19233a4f804514f91
+--- /dev/null
++++ b/packages/core/src/routes/avatar-upload.ts
+@@ -0,0 +1,166 @@
++import { readFile } from 'node:fs/promises';
++import path from 'node:path';
++
++import {
++  maxUploadFileSize,
++  mimeTypeToFileExtensionMappings,
++  type uploadFileGuard,
++  type UserAssets,
++  type StorageProviderData,
++} from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { format } from 'date-fns';
++import { type z } from 'zod';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import assertThat from '#src/utils/assert-that.js';
++import { buildUploadFile } from '#src/utils/storage/index.js';
++
++type UploadedFile = z.infer<typeof uploadFileGuard>;
++
++type AllowedAvatarMimeType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp' | 'image/bmp';
++
++const allowedAvatarMimeTypes = new Set<AllowedAvatarMimeType>([
++  'image/jpeg',
++  'image/png',
++  'image/gif',
++  'image/webp',
++  'image/bmp',
++]);
++
++const maxSafeFilenameLength = 128;
++
++const startsWith = (buffer: Uint8Array, bytes: number[]) =>
++  bytes.every((byte, index) => buffer[index] === byte);
++
++const includesAt = (buffer: Uint8Array, offset: number, bytes: number[]) =>
++  bytes.every((byte, index) => buffer[offset + index] === byte);
++
++const readUint32Le = (buffer: Uint8Array, offset: number) =>
++  new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength).getUint32(offset, true);
++
++const binaryAvatarMimeTypeDetectors: ReadonlyArray<{
++  mimeType: AllowedAvatarMimeType;
++  matches: (buffer: Uint8Array) => boolean;
++}> = [
++  { mimeType: 'image/jpeg', matches: (buffer) => startsWith(buffer, [0xff, 0xd8, 0xff]) },
++  {
++    mimeType: 'image/png',
++    matches: (buffer) => startsWith(buffer, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
++  },
++  { mimeType: 'image/gif', matches: (buffer) => startsWith(buffer, [0x47, 0x49, 0x46, 0x38]) },
++  { mimeType: 'image/bmp', matches: (buffer) => startsWith(buffer, [0x42, 0x4d]) },
++  {
++    mimeType: 'image/webp',
++    matches: (buffer) =>
++      startsWith(buffer, [0x52, 0x49, 0x46, 0x46]) &&
++      includesAt(buffer, 8, [0x57, 0x45, 0x42, 0x50]),
++  },
++];
++
++export const detectAvatarMimeType = (
++  buffer: Uint8Array
++): AllowedAvatarMimeType | 'image/svg+xml' | undefined => {
++  const detector = binaryAvatarMimeTypeDetectors.find(({ matches }) => matches(buffer));
++
++  if (detector) {
++    return detector.mimeType;
++  }
++
++  const text = Buffer.from(buffer.subarray(0, 512)).toString('utf8').trimStart().toLowerCase();
++
++  if (text.startsWith('<svg') || (text.startsWith('<?xml') && text.includes('<svg'))) {
++    return 'image/svg+xml';
++  }
++};
++
++const hasValidJpegEndMarker = (buffer: Uint8Array) =>
++  buffer.at(-2) === 0xff && buffer.at(-1) === 0xd9;
++
++const hasValidPngEndMarker = (buffer: Uint8Array) =>
++  buffer.length >= 8 &&
++  includesAt(buffer, buffer.length - 8, [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
++
++const hasValidGifEndMarker = (buffer: Uint8Array) => buffer.at(-1) === 0x3b;
++
++const hasValidWebpEndMarker = (buffer: Uint8Array) =>
++  buffer.length >= 12 && buffer.length === readUint32Le(buffer, 4) + 8;
++
++const hasValidBmpEndMarker = (buffer: Uint8Array) =>
++  buffer.length >= 6 && buffer.length === readUint32Le(buffer, 2);
++
++const avatarEndMarkerValidators: Record<AllowedAvatarMimeType, (buffer: Uint8Array) => boolean> = {
++  'image/jpeg': hasValidJpegEndMarker,
++  'image/png': hasValidPngEndMarker,
++  'image/gif': hasValidGifEndMarker,
++  'image/webp': hasValidWebpEndMarker,
++  'image/bmp': hasValidBmpEndMarker,
++};
++
++const hasValidAvatarEndMarker = (buffer: Uint8Array, mimeType: AllowedAvatarMimeType) =>
++  buffer.length > 0 && avatarEndMarkerValidators[mimeType](buffer);
++
++export const isAllowedAvatarMimeType = (
++  mimeType: AllowedAvatarMimeType | 'image/svg+xml' | undefined
++): mimeType is AllowedAvatarMimeType => {
++  if (mimeType === undefined) {
++    return false;
++  }
++
++  for (const allowed of allowedAvatarMimeTypes) {
++    if (allowed === mimeType) {
++      return true;
++    }
++  }
++
++  return false;
++};
++
++export const sanitizeFilename = (filename: string, mimeType: AllowedAvatarMimeType) => {
++  const [extension] = mimeTypeToFileExtensionMappings[mimeType];
++  const fallbackFilename = `${generateStandardId(8)}.${extension}`;
++  const basename = path.basename(filename).replaceAll(/[^\w.-]/g, '-');
++  const safeFilename = basename.slice(0, maxSafeFilenameLength);
++
++  return safeFilename || fallbackFilename;
++};
++
++export const uploadAvatar = async ({
++  file,
++  storageProviderConfig,
++  objectKeyPrefix,
++  logError,
++}: {
++  file: UploadedFile;
++  storageProviderConfig?: StorageProviderData;
++  objectKeyPrefix: string;
++  logError: (error: unknown) => void;
++}): Promise<UserAssets> => {
++  assertThat(file.size <= maxUploadFileSize, 'guard.file_size_exceeded');
++
++  const fileContent = await readFile(file.filepath);
++  const contentType = detectAvatarMimeType(fileContent);
++  const avatarMimeType = isAllowedAvatarMimeType(contentType) ? contentType : undefined;
++
++  assertThat(avatarMimeType, 'guard.mime_type_not_allowed');
++  assertThat(hasValidAvatarEndMarker(fileContent, avatarMimeType), 'guard.mime_type_not_allowed');
++  assertThat(storageProviderConfig, 'storage.not_configured');
++
++  const uploadFile = buildUploadFile(storageProviderConfig);
++  const objectKey = `${objectKeyPrefix}/${format(new Date(), 'yyyy/MM/dd')}/${generateStandardId(
++    8
++  )}-${sanitizeFilename(file.originalFilename, avatarMimeType)}`;
++
++  try {
++    return await uploadFile(fileContent, objectKey, {
++      contentType: avatarMimeType,
++      publicUrl: storageProviderConfig.publicUrl,
++    });
++  } catch (error: unknown) {
++    logError(error);
++    throw new RequestError({
++      code: 'storage.upload_error',
++      status: 500,
++    });
++  }
++};
+diff --git a/packages/core/src/routes/experience/profile-routes.openapi.json b/packages/core/src/routes/experience/profile-routes.openapi.json
+index ae020eb2e4edd40f0548886d9e9a8e04ebed9728..d079b6f041d94a24f9bf57cfc764a04285fee91f 100644
+--- a/packages/core/src/routes/experience/profile-routes.openapi.json
++++ b/packages/core/src/routes/experience/profile-routes.openapi.json
+@@ -46,6 +46,44 @@
+         }
+       }
+     },
++    "/api/experience/user-assets/avatar": {
++      "post": {
++        "tags": ["Dev feature"],
++        "operationId": "UploadExperienceAvatar",
++        "summary": "Upload avatar during register interaction",
++        "description": "Upload an image (e.g. avatar) during the `Register` experience interaction and return the public URL of the uploaded asset. The user account may not have been created yet at this point; the upload is scoped to the current interaction session. The returned URL can then be submitted as a profile field value via `POST /api/experience/profile`.",
++        "requestBody": {
++          "content": {
++            "multipart/form-data": {
++              "schema": {
++                "properties": {
++                  "file": {
++                    "description": "The avatar image file to upload. Must be an allowed image type and not exceed the maximum upload file size."
++                  }
++                }
++              }
++            }
++          }
++        },
++        "responses": {
++          "200": {
++            "description": "The asset was uploaded successfully."
++          },
++          "400": {
++            "description": "Invalid request. <br/>- The current interaction event is not `Register`. <br/>- The file is invalid, exceeds the maximum size, has a disallowed image type, or storage is not configured."
++          },
++          "403": {
++            "description": "Permission denied for the current interaction state."
++          },
++          "404": {
++            "description": "Entity not found related to the current interaction."
++          },
++          "500": {
++            "description": "Failed to upload the file to the storage provider."
++          }
++        }
++      }
++    },
+     "/api/experience/profile/password": {
+       "put": {
+         "operationId": "ResetUserPassword",
+diff --git a/packages/core/src/routes/experience/profile-routes.ts b/packages/core/src/routes/experience/profile-routes.ts
+index d9f22decb4a7b3d33158aea36a56104c4906c79d..a1007a331def45d331334c9569d5d91215919698 100644
+--- a/packages/core/src/routes/experience/profile-routes.ts
++++ b/packages/core/src/routes/experience/profile-routes.ts
+@@ -1,23 +1,40 @@
++/* eslint-disable max-lines */
+ import {
+   InteractionEvent,
+   MfaFactor,
+   SignInIdentifier,
+   updateProfileApiPayloadGuard,
++  uploadFileGuard,
++  userAssetsGuard,
+ } from '@logto/schemas';
++import { addDays, format } from 'date-fns';
+ import { type MiddlewareType } from 'koa';
+ import type Router from 'koa-router';
+-import { z } from 'zod';
++import { object, z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { type WithLogContext } from '#src/middleware/koa-audit-log.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
++import SystemContext from '#src/tenants/SystemContext.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
+ import assertThat from '#src/utils/assert-that.js';
++import { getConsoleLogFromContext } from '#src/utils/console.js';
++
++import { uploadAvatar } from '../avatar-upload.js';
+ 
+ import { createNewMfaCodeVerificationRecord } from './classes/verifications/code-verification.js';
+ import { experienceRoutes } from './const.js';
+ import { type ExperienceInteractionRouterContext } from './types.js';
+ 
++const pendingAvatarUploadExpiresInDays = 1;
++
++const buildPendingAvatarUploadObjectKeyPrefix = (tenantId: string, jti: string) => {
++  const expiresAt = format(addDays(new Date(), pendingAvatarUploadExpiresInDays), 'yyyy-MM-dd');
++
++  return `${tenantId}/_pending/${expiresAt}/avatar/${jti}`;
++};
++
+ /**
+  * This middleware is guards the current interaction status is MFA verified (if MFA is enabled)
+  *
+@@ -52,7 +69,7 @@ function verifiedInteractionGuard<
+ 
+ export default function interactionProfileRoutes<T extends ExperienceInteractionRouterContext>(
+   router: Router<unknown, T>,
+-  { libraries, queries }: TenantContext
++  { id: tenantId, libraries, queries }: TenantContext
+ ) {
+   router.post(
+     `${experienceRoutes.profile}`,
+@@ -138,6 +155,54 @@ export default function interactionProfileRoutes<T extends ExperienceInteraction
+     }
+   );
+ 
++  // TODO: Remove this dev feature gate when avatar upload is ready for production.
++  if (EnvSet.values.isDevFeaturesEnabled) {
++    router.post(
++      `${experienceRoutes.prefix}/user-assets/avatar`,
++      koaGuard({
++        files: object({
++          file: uploadFileGuard.array().min(1),
++        }),
++        response: userAssetsGuard,
++        status: [200, 400, 403, 404, 500],
++      }),
++      async (ctx, next) => {
++        const { experienceInteraction } = ctx;
++        const { interactionEvent } = experienceInteraction;
++
++        assertThat(
++          interactionEvent !== InteractionEvent.ForgotPassword,
++          new RequestError({ code: 'session.not_supported_for_forgot_password', status: 400 })
++        );
++        assertThat(
++          interactionEvent === InteractionEvent.Register,
++          new RequestError({ code: 'session.invalid_interaction_type', status: 400 })
++        );
++
++        const { storageProviderConfig } = SystemContext.shared;
++
++        const objectKeyPrefix = experienceInteraction.identifiedUserId
++          ? `${tenantId}/${experienceInteraction.identifiedUserId}`
++          : buildPendingAvatarUploadObjectKeyPrefix(tenantId, ctx.interactionDetails.jti);
++
++        const [file] = ctx.guard.files.file;
++
++        assertThat(file, 'guard.invalid_input');
++
++        ctx.body = await uploadAvatar({
++          file,
++          storageProviderConfig,
++          objectKeyPrefix,
++          logError: (error) => {
++            getConsoleLogFromContext(ctx).error(error);
++          },
++        });
++
++        return next();
++      }
++    );
++  }
++
+   router.put(
+     `${experienceRoutes.profile}/password`,
+     koaGuard({
+@@ -367,3 +432,4 @@ export default function interactionProfileRoutes<T extends ExperienceInteraction
+     }
+   );
+ }
++/* eslint-enable max-lines */
+diff --git a/packages/integration-tests/src/client/experience/index.ts b/packages/integration-tests/src/client/experience/index.ts
+index 34b704ca392bc9c6414d947a71fc5ba5b0a609b1..c9bd680d998b3a3275dd500a4c87da18adea6af8 100644
+--- a/packages/integration-tests/src/client/experience/index.ts
++++ b/packages/integration-tests/src/client/experience/index.ts
+@@ -241,6 +241,13 @@ export class ExperienceClient extends MockClient {
+     });
+   }
+ 
++  public async uploadAvatar(formData: FormData) {
++    return this.api.post(`${experienceRoutes.prefix}/user-assets/avatar`, {
++      headers: this.headers,
++      body: formData,
++    });
++  }
++
+   public async skipMfaBinding() {
+     return this.api.post(`${experienceRoutes.mfa}/mfa-skipped`, {
+       headers: this.headers,
+diff --git a/packages/integration-tests/src/tests/api/account/avatar-upload.test.ts b/packages/integration-tests/src/tests/api/account/avatar-upload.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ad776271ae1e2d76b0e39b129bec42b22baff34
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/account/avatar-upload.test.ts
+@@ -0,0 +1,106 @@
++import { UserScope } from '@logto/core-kit';
++import { AccountCenterControlValue } from '@logto/schemas';
++
++import { updateAccountCenter } from '#src/api/account-center.js';
++import { expectRejects } from '#src/helpers/index.js';
++import {
++  createDefaultTenantUserWithPassword,
++  deleteDefaultTenantUser,
++  signInAndGetUserApi,
++} from '#src/helpers/profile.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { devFeatureTest } from '#src/utils.js';
++
++const buildPngFormData = () => {
++  const formData = new FormData();
++  // 1x1 transparent PNG
++  const png = Buffer.from(
++    '89504E470D0A1A0A0000000D49484452000000010000000108060000001F15C4890000000D4944415478DA63FCFFFFFF1F00040501FE6F1B5F570000000049454E44AE426082',
++    'hex'
++  );
++  formData.append('file', new Blob([png], { type: 'image/png' }), 'avatar.png');
++  return formData;
++};
++
++const buildFakePngFormData = () => {
++  const formData = new FormData();
++  formData.append('file', new Blob(['hello'], { type: 'image/png' }), 'avatar.png');
++  return formData;
++};
++
++devFeatureTest.describe('POST /my-account/user-assets/avatar', () => {
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++    await updateAccountCenter({
++      enabled: true,
++      fields: {
++        avatar: AccountCenterControlValue.Edit,
++      },
++    });
++  });
++
++  it('should fail when avatar field is not editable', async () => {
++    await updateAccountCenter({
++      enabled: true,
++      fields: {
++        avatar: AccountCenterControlValue.ReadOnly,
++      },
++    });
++
++    const { user, username, password } = await createDefaultTenantUserWithPassword();
++    const api = await signInAndGetUserApi(username, password, {
++      scopes: [UserScope.Profile],
++    });
++
++    await expectRejects(
++      api.post('api/my-account/user-assets/avatar', { body: buildPngFormData() }),
++      {
++        code: 'account_center.field_not_editable',
++        status: 400,
++      }
++    );
++
++    await deleteDefaultTenantUser(user.id);
++
++    await updateAccountCenter({
++      enabled: true,
++      fields: {
++        avatar: AccountCenterControlValue.Edit,
++      },
++    });
++  });
++
++  it('should fail when storage is not configured', async () => {
++    const { user, username, password } = await createDefaultTenantUserWithPassword();
++    const api = await signInAndGetUserApi(username, password, {
++      scopes: [UserScope.Profile],
++    });
++
++    await expectRejects(
++      api.post('api/my-account/user-assets/avatar', { body: buildPngFormData() }),
++      {
++        code: 'storage.not_configured',
++        status: 400,
++      }
++    );
++
++    await deleteDefaultTenantUser(user.id);
++  });
++
++  it('should reject files whose content is not a supported image', async () => {
++    const { user, username, password } = await createDefaultTenantUserWithPassword();
++    const api = await signInAndGetUserApi(username, password, {
++      scopes: [UserScope.Profile],
++    });
++
++    await expectRejects(
++      api.post('api/my-account/user-assets/avatar', { body: buildFakePngFormData() }),
++      {
++        code: 'guard.mime_type_not_allowed',
++        status: 400,
++      }
++    );
++
++    await deleteDefaultTenantUser(user.id);
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/experience-api/profile/upload-avatar.test.ts b/packages/integration-tests/src/tests/api/experience-api/profile/upload-avatar.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..77e2ecf486606325cadf577101a77cf24f037592
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/experience-api/profile/upload-avatar.test.ts
+@@ -0,0 +1,77 @@
++import { InteractionEvent } from '@logto/schemas';
++
++import { initExperienceClient } from '#src/helpers/client.js';
++import { expectRejects } from '#src/helpers/index.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { devFeatureTest } from '#src/utils.js';
++
++const buildPngFormData = () => {
++  const formData = new FormData();
++  // 1x1 transparent PNG
++  const png = Buffer.from(
++    '89504E470D0A1A0A0000000D49484452000000010000000108060000001F15C4890000000D4944415478DA63FCFFFFFF1F00040501FE6F1B5F570000000049454E44AE426082',
++    'hex'
++  );
++  formData.append('file', new Blob([png], { type: 'image/png' }), 'avatar.png');
++  return formData;
++};
++
++const buildTextFormData = () => {
++  const formData = new FormData();
++  formData.append('file', new Blob(['hello'], { type: 'image/png' }), 'avatar.png');
++  return formData;
++};
++
++devFeatureTest.describe('POST /experience/user-assets/avatar', () => {
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++  });
++
++  it('should reject when interaction event is ForgotPassword', async () => {
++    const client = await initExperienceClient({
++      interactionEvent: InteractionEvent.ForgotPassword,
++    });
++
++    await expectRejects(client.uploadAvatar(buildPngFormData()), {
++      status: 400,
++      code: 'session.not_supported_for_forgot_password',
++    });
++  });
++
++  it('should reject files whose content is not a supported image under Register', async () => {
++    const client = await initExperienceClient({
++      interactionEvent: InteractionEvent.Register,
++    });
++
++    await expectRejects(client.uploadAvatar(buildTextFormData()), {
++      status: 400,
++      code: 'guard.mime_type_not_allowed',
++    });
++  });
++
++  it('should pass guards and reach the storage layer under Register', async () => {
++    // CI typically does not configure a storage provider, so the storage.not_configured
++    // assertion is the deepest reachable layer here. This test confirms that all earlier
++    // guards (interaction event, mime type, file presence, file size, tenant id) have
++    // passed before the storage check.
++    const client = await initExperienceClient({
++      interactionEvent: InteractionEvent.Register,
++    });
++
++    await expectRejects(client.uploadAvatar(buildPngFormData()), {
++      code: 'storage.not_configured',
++      status: 400,
++    });
++  });
++
++  it('should reject when interaction event is SignIn', async () => {
++    const client = await initExperienceClient({
++      interactionEvent: InteractionEvent.SignIn,
++    });
++
++    await expectRejects(client.uploadAvatar(buildPngFormData()), {
++      status: 400,
++      code: 'session.invalid_interaction_type',
++    });
++  });
++});
+diff --git a/packages/schemas/src/types/user-assets.ts b/packages/schemas/src/types/user-assets.ts
+index dbd83849eccd646cf925b1d1fe109af67a8593f2..ce06c6770126abf036700597add56fde36ff1616 100644
+--- a/packages/schemas/src/types/user-assets.ts
++++ b/packages/schemas/src/types/user-assets.ts
+@@ -42,7 +42,7 @@ export const uploadFileGuard = z.object({
+ });
+ 
+ type MimeTypeToFileExtensionMappings = {
+-  [key in AllowedUploadMimeType]: readonly string[];
++  [key in AllowedUploadMimeType]: readonly [string, ...string[]];
+ };
+ 
+ export const mimeTypeToFileExtensionMappings: MimeTypeToFileExtensionMappings = Object.freeze({

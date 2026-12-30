@@ -1,0 +1,1035 @@
+diff --git a/packages/core/src/libraries/session/grant.ts b/packages/core/src/libraries/session/grant.ts
+index 77c3e4dae9cb0a0755e754da9c7ab693f6ef6df1..6f135514bb56ca642757016cfa157b8ae2b22269 100644
+--- a/packages/core/src/libraries/session/grant.ts
++++ b/packages/core/src/libraries/session/grant.ts
+@@ -140,17 +140,36 @@ export const createRevokeUserApplication =
+       };
+     };
+ 
+-    const [grants, sessions, consents] = await Promise.allSettled([
++    const [grantRevocationResult, sessions, consents] = await Promise.allSettled([
+       revokeGrants(),
+       removeSessionAuthorizations(),
+       applications.userConsentOrganizations.deleteAllByApplicationAndUser(applicationId, userId),
+     ]);
+ 
+     // Report lookup failures separately: there are no item IDs to report in that case.
+-    const failedSteps = Object.entries({ grants, sessions, consents }).flatMap(([name, result]) =>
++    const failedSteps = Object.entries({
++      grants: grantRevocationResult,
++      sessions,
++      consents,
++    }).flatMap(([name, result]) =>
+       result.status === 'rejected' ? [{ name, cause: serializeErrorCause(result.reason) }] : []
+     );
+-    const failedGrants = grants.status === 'fulfilled' ? grants.value.failedTasks : [];
++
++    const grantSummary =
++      grantRevocationResult.status === 'fulfilled' ? grantRevocationResult.value : undefined;
++    const allGrantsRevoked = grantSummary?.failedTasks.length === 0;
++
++    // A surviving Grant without a user consent record would be mistaken for a legacy Grant.
++    if (allGrantsRevoked) {
++      try {
++        await applications.userConsentUsers.deleteConsent(applicationId, userId);
++      } catch (error: unknown) {
++        // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- Append to this request's local failure list.
++        failedSteps.push({ name: 'userConsent', cause: serializeErrorCause(error) });
++      }
++    }
++
++    const failedGrants = grantSummary?.failedTasks ?? [];
+     const failedSessions = sessions.status === 'fulfilled' ? sessions.value.failedTasks : [];
+ 
+     if (failedSteps.length > 0 || failedGrants.length > 0 || failedSessions.length > 0) {
+@@ -158,7 +177,7 @@ export const createRevokeUserApplication =
+         { code: 'oidc.failed_to_revoke_grant', status: 500 },
+         {
+           details: {
+-            revokedGrantIds: grants.status === 'fulfilled' ? grants.value.succeededNames : [],
++            revokedGrantIds: grantSummary?.succeededNames ?? [],
+             failedRevokeGrants: failedGrants.map(({ name: grantId }) => ({ grantId })),
+             failedSessionAuthorizationRemovalGrants:
+               sessions.status === 'fulfilled' ? sessions.value.failedAuthorizations : [],
+diff --git a/packages/core/src/oidc/organization-consent-scopes.ts b/packages/core/src/oidc/organization-consent-scopes.ts
+index 1344e22262b0ea48df5d9f3a70dbcdc94c063d8b..33f2ffd9c98aa6a0726df1d96fca5e9c66b841bf 100644
+--- a/packages/core/src/oidc/organization-consent-scopes.ts
++++ b/packages/core/src/oidc/organization-consent-scopes.ts
+@@ -148,19 +148,29 @@ export const getApprovedUserResourceScopes = (
+   });
+ };
+ 
+-/** Convert an organization consent scope configuration into the persisted JSONB column payload. */
+-export const toConsentedOrganizationScopePayload = (
+-  config: EnabledOrganizationConsentConfig
+-): ApplicationUserConsentOrganizationScopes => ({
+-  organizationScopes: deduplicate(config.organizationScopes.map(({ name }) => name)),
+-  resourceScopes: Object.fromEntries(
+-    config.organizationResourceScopes
++/** The reserved organization resource belongs in `organization_scopes`, never in `resource_scopes`. */
++export const toConsentedResourceScopes = (
++  resources: ReadonlyArray<{
++    resource: { indicator: string };
++    scopes: ReadonlyArray<{ name: string }>;
++  }>
++): ConsentedResourceScopes =>
++  Object.fromEntries(
++    resources
++      .filter(({ resource }) => resource.indicator !== ReservedResource.Organization)
+       .map(
+         ({ resource, scopes }) =>
+           [resource.indicator, deduplicate(scopes.map(({ name }) => name))] as const
+       )
+       .filter(([, scopes]) => scopes.length > 0)
+-  ),
++  );
++
++/** Convert an organization consent scope configuration into the persisted JSONB column payload. */
++export const toConsentedOrganizationScopePayload = (
++  config: EnabledOrganizationConsentConfig
++): ApplicationUserConsentOrganizationScopes => ({
++  organizationScopes: deduplicate(config.organizationScopes.map(({ name }) => name)),
++  resourceScopes: toConsentedResourceScopes(config.organizationResourceScopes),
+ });
+ 
+ const toMissingResourceScopesList = ({
+diff --git a/packages/core/src/queries/application-user-consent-organizations.ts b/packages/core/src/queries/application-user-consent-organizations.ts
+index ed25f2f8784274fa6dd8468bd1d43ecde1df2ce6..0292c408593d83e71112d184d905671944c8602f 100644
+--- a/packages/core/src/queries/application-user-consent-organizations.ts
++++ b/packages/core/src/queries/application-user-consent-organizations.ts
+@@ -14,15 +14,9 @@ import { sql, type CommonQueryMethods } from '@silverhand/slonik';
+ import RelationQueries from '#src/utils/RelationQueries.js';
+ import { conditionalSql, convertToIdentifiers } from '#src/utils/sql.js';
+ 
+-const { table, fields } = convertToIdentifiers(ApplicationUserConsentOrganizations);
+-const users = convertToIdentifiers(Users);
++import { lockUserQuery, mergeConsentedResourceScopes } from './application-user-consent-utils.js';
+ 
+-const lockUserQuery = (userId: string) => sql`
+-  select id
+-  from ${users.table}
+-  where ${users.fields.id} = ${userId}
+-  for update
+-`;
++const { table, fields } = convertToIdentifiers(ApplicationUserConsentOrganizations);
+ 
+ export type ApplicationUserConsentOrganizationScopes = {
+   resourceScopes: ConsentedResourceScopes;
+@@ -57,26 +51,10 @@ const mergeConsentedScopes = (
+     ...incoming.organizationScopes,
+   ]).toSorted();
+ 
+-  const resourceIndicators = deduplicate([
+-    ...Object.keys(baseResourceScopes),
+-    ...Object.keys(incoming.resourceScopes),
+-  ]);
+-  const resourceScopes = Object.fromEntries(
+-    resourceIndicators
+-      .map(
+-        (indicator) =>
+-          [
+-            indicator,
+-            deduplicate([
+-              ...(baseResourceScopes[indicator] ?? []),
+-              ...(incoming.resourceScopes[indicator] ?? []),
+-            ]).toSorted(),
+-          ] as const
+-      )
+-      .filter(([, scopes]) => scopes.length > 0)
+-  );
+-
+-  return { organizationScopes, resourceScopes };
++  return {
++    organizationScopes,
++    resourceScopes: mergeConsentedResourceScopes(baseResourceScopes, incoming.resourceScopes),
++  };
+ };
+ 
+ class ApplicationUserConsentOrganizationsQuery extends RelationQueries<
+diff --git a/packages/core/src/queries/application-user-consent-users.test.ts b/packages/core/src/queries/application-user-consent-users.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..16956c5ebf325ba69fd2816900bf309f6979b0ba
+--- /dev/null
++++ b/packages/core/src/queries/application-user-consent-users.test.ts
+@@ -0,0 +1,59 @@
++import { createMockPool, createMockQueryResult, type QueryResultRow } from '@silverhand/slonik';
++
++import { type QueryType } from '#src/utils/test-utils.js';
++
++import { createApplicationUserConsentUserQueries } from './application-user-consent-users.js';
++
++const { jest } = import.meta;
++const query: jest.MockedFunction<QueryType> = jest.fn();
++const { findConsent, upsertConsentedScopes } = createApplicationUserConsentUserQueries(
++  createMockPool({ query: async (statement, values) => query(statement, values) })
++);
++const applicationId = 'taskboard';
++const userId = 'alice';
++const indicator = 'https://tasks.example.com';
++const firstApproval: Record<string, unknown> = {
++  applicationId,
++  userId,
++  createdAt: 1_700_000_000_900,
++  resourceScopes: { [indicator]: ['read'] },
++};
++const existing = createMockQueryResult([firstApproval as QueryResultRow]);
++
++afterEach(() => {
++  query.mockReset();
++  jest.restoreAllMocks();
++});
++
++it('keeps older Grants on legacy rules and applies consent from the same second onward', async () => {
++  query.mockResolvedValueOnce(createMockQueryResult([])).mockResolvedValue(existing);
++
++  await expect(findConsent(applicationId, userId, 1_700_000_000)).resolves.toBeNull();
++  await expect(findConsent(applicationId, userId, 1_699_999_999)).resolves.toBeNull();
++  await expect(findConsent(applicationId, userId, 1_700_000_000)).resolves.toEqual(firstApproval);
++  await expect(findConsent(applicationId, userId, 1_700_000_001)).resolves.toEqual(firstApproval);
++});
++
++it('merges API scopes per resource without changing the first approval time', async () => {
++  jest.spyOn(Date, 'now').mockReturnValue(1_700_000_123_999);
++  query
++    .mockResolvedValueOnce(createMockQueryResult([{ id: userId }]))
++    .mockResolvedValueOnce(existing)
++    .mockResolvedValueOnce(createMockQueryResult([]));
++
++  await upsertConsentedScopes({
++    applicationId,
++    userId,
++    resourceScopes: { [indicator]: ['write', 'write'], 'https://billing.example.com': ['pay'] },
++  });
++
++  expect(query).toHaveBeenLastCalledWith(
++    expect.stringMatching(/do update set "resource_scopes" = excluded\."resource_scopes"\s*$/),
++    [
++      applicationId,
++      userId,
++      JSON.stringify({ [indicator]: ['read', 'write'], 'https://billing.example.com': ['pay'] }),
++      1_700_000_123,
++    ]
++  );
++});
+diff --git a/packages/core/src/queries/application-user-consent-users.ts b/packages/core/src/queries/application-user-consent-users.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..45663441a3eb0d0105c764697195212a63348cb2
+--- /dev/null
++++ b/packages/core/src/queries/application-user-consent-users.ts
+@@ -0,0 +1,62 @@
++import { ApplicationUserConsentUsers, type ApplicationUserConsentUser } from '@logto/schemas';
++import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++
++import { convertToIdentifiers } from '#src/utils/sql.js';
++
++import { lockUserQuery, mergeConsentedResourceScopes } from './application-user-consent-utils.js';
++
++const { table, fields } = convertToIdentifiers(ApplicationUserConsentUsers);
++
++const findConsentQuery = (applicationId: string, userId: string) => sql`
++  select ${sql.join(Object.values(fields), sql`, `)}
++  from ${table}
++  where ${fields.applicationId} = ${applicationId} and ${fields.userId} = ${userId}
++`;
++
++export const createApplicationUserConsentUserQueries = (pool: CommonQueryMethods) => {
++  /** An older session's Grant stays on the legacy rules even after another session consents. */
++  const findConsent = async (applicationId: string, userId: string, grantIssuedAt?: number) => {
++    const consent = await pool.maybeOne<ApplicationUserConsentUser>(
++      findConsentQuery(applicationId, userId)
++    );
++
++    return consent &&
++      grantIssuedAt !== undefined &&
++      grantIssuedAt < Math.floor(consent.createdAt / 1000)
++      ? null
++      : consent;
++  };
++
++  const upsertConsentedScopes = async ({
++    applicationId,
++    userId,
++    resourceScopes,
++  }: Pick<ApplicationUserConsentUser, 'applicationId' | 'userId' | 'resourceScopes'>) =>
++    pool.transaction(async (transaction) => {
++      await transaction.query(lockUserQuery(userId));
++      const existing = await transaction.maybeOne<ApplicationUserConsentUser>(sql`
++        ${findConsentQuery(applicationId, userId)} for update
++      `);
++      const merged = mergeConsentedResourceScopes(existing?.resourceScopes ?? {}, resourceScopes);
++
++      // Match oidc-provider's clock and second precision. The first approval is the cutoff forever.
++      await transaction.query(sql`
++        insert into ${table} (
++          ${fields.applicationId}, ${fields.userId}, ${fields.resourceScopes}, ${fields.createdAt}
++        ) values (
++          ${applicationId}, ${userId}, ${sql.jsonb(merged)}, to_timestamp(${Math.floor(Date.now() / 1000)})
++        )
++        on conflict (${fields.tenantId}, ${fields.applicationId}, ${fields.userId})
++        do update set ${fields.resourceScopes} = excluded.${fields.resourceScopes}
++      `);
++    });
++
++  const deleteConsent = async (applicationId: string, userId: string) => {
++    await pool.query(sql`
++      delete from ${table}
++      where ${fields.applicationId} = ${applicationId} and ${fields.userId} = ${userId}
++    `);
++  };
++
++  return { findConsent, upsertConsentedScopes, deleteConsent };
++};
+diff --git a/packages/core/src/queries/application-user-consent-utils.ts b/packages/core/src/queries/application-user-consent-utils.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a22e65f204aaaa1cb644a8253529bf5f218b0094
+--- /dev/null
++++ b/packages/core/src/queries/application-user-consent-utils.ts
+@@ -0,0 +1,29 @@
++import { type ConsentedResourceScopes, Users } from '@logto/schemas';
++import { deduplicate } from '@silverhand/essentials';
++import { sql } from '@silverhand/slonik';
++
++import { convertToIdentifiers } from '#src/utils/sql.js';
++
++const users = convertToIdentifiers(Users);
++
++/** Serialize consent changes even when two sessions are creating the first row. */
++export const lockUserQuery = (userId: string) => sql`
++  select id
++  from ${users.table}
++  where ${users.fields.id} = ${userId}
++  for update
++`;
++
++export const mergeConsentedResourceScopes = (
++  existing: ConsentedResourceScopes,
++  incoming: ConsentedResourceScopes
++): ConsentedResourceScopes =>
++  Object.fromEntries(
++    deduplicate([...Object.keys(existing), ...Object.keys(incoming)]).flatMap((indicator) => {
++      const scopes = deduplicate([
++        ...(existing[indicator] ?? []),
++        ...(incoming[indicator] ?? []),
++      ]).toSorted();
++      return scopes.length > 0 ? [[indicator, scopes]] : [];
++    })
++  );
+diff --git a/packages/core/src/queries/application.ts b/packages/core/src/queries/application.ts
+index ef0cf6ceb54171b232afaaf7cadf8a97de74eece..79721cd4372c7e0e170e4d392bb40162d6d3b4cd 100644
+--- a/packages/core/src/queries/application.ts
++++ b/packages/core/src/queries/application.ts
+@@ -26,6 +26,7 @@ import {
+   ApplicationUserConsentResourceScopeQueries,
+   createApplicationUserConsentUserScopeQueries,
+ } from './application-user-consent-scopes.js';
++import { createApplicationUserConsentUserQueries } from './application-user-consent-users.js';
+ 
+ const { table, fields } = convertToIdentifiers(Applications);
+ const organizationApplicationRelations = convertToIdentifiers(OrganizationApplicationRelations);
+@@ -265,5 +266,6 @@ export const createApplicationQueries = (pool: CommonQueryMethods) => {
+       new ApplicationUserConsentOrganizationResourceScopeQueries(pool),
+     userConsentUserScopes: createApplicationUserConsentUserScopeQueries(pool),
+     userConsentOrganizations: new ApplicationUserConsentOrganizationsQuery(pool),
++    userConsentUsers: createApplicationUserConsentUserQueries(pool),
+   };
+ };
+diff --git a/packages/core/src/routes/account/grants.test.ts b/packages/core/src/routes/account/grants.test.ts
+index b7d9c48f0a8dbb20e26b4df9e6bbd8b0d153dd76..2186f6273766de2819e4f614f5a9833f9186f334 100644
+--- a/packages/core/src/routes/account/grants.test.ts
++++ b/packages/core/src/routes/account/grants.test.ts
+@@ -42,6 +42,9 @@ const deleteConsent = jest
+ const deleteAllConsents = jest
+   .spyOn(applications.userConsentOrganizations, 'deleteAllByApplicationAndUser')
+   .mockResolvedValue();
++const deleteUserConsent = jest
++  .spyOn(applications.userConsentUsers, 'deleteConsent')
++  .mockResolvedValue();
+ const findGrants = jest.spyOn(oidcModelInstances, 'findUserGrantsByClientId').mockResolvedValue([]);
+ const findAuthorizations = jest
+   .spyOn(oidcModelInstances, 'findUserActiveSessionAuthorizations')
+@@ -153,6 +156,7 @@ it('disconnects only Engineering without looking up grants or sessions', async (
+     organizationId: 'org-engineering',
+   });
+   expect(deleteAllConsents).not.toHaveBeenCalled();
++  expect(deleteUserConsent).not.toHaveBeenCalled();
+   expect(findGrants).not.toHaveBeenCalled();
+   expect(findAuthorizations).not.toHaveBeenCalled();
+ });
+@@ -198,6 +202,7 @@ it('reports failed grants, sessions and consent cleanup while attempting every i
+   expect(findGrants).toHaveBeenCalledWith(alice, taskBoard);
+   expect(findAuthorizations).toHaveBeenCalledWith(alice, taskBoard);
+   expect(deleteAllConsents).toHaveBeenCalledWith(taskBoard, alice);
++  expect(deleteUserConsent).not.toHaveBeenCalled();
+   for (const { grantId, sessionUid } of [laptop, phone]) {
+     expect(destroyGrant).toHaveBeenCalledWith(grantId);
+     expect(removeAuthorization).toHaveBeenCalledWith(alice, sessionUid, taskBoard);
+@@ -242,6 +247,7 @@ it('retries failed token cleanup before reporting that TaskBoard was removed', a
+   expect(response.body).toHaveProperty('data.details.failedRevokeGrants', [{ grantId: grant.id }]);
+   expect(consumeGrant).toHaveBeenCalledWith(grant.id);
+   expect(destroyGrant).not.toHaveBeenCalled();
++  expect(deleteUserConsent).not.toHaveBeenCalled();
+   expect(pendingTokens.has(grant.id)).toBe(true);
+ 
+   await request.delete(applicationPath).expect(204);
+@@ -249,6 +255,19 @@ it('retries failed token cleanup before reporting that TaskBoard was removed', a
+   expect(revokeAccessTokens).toHaveBeenCalledTimes(2);
+   expect(pendingTokens.size).toBe(0);
+   expect(destroyGrant).toHaveBeenCalledWith(grant.id);
++  expect(deleteUserConsent).toHaveBeenCalledWith(taskBoard, alice);
++  expect(destroyGrant.mock.invocationCallOrder[0]).toBeLessThan(
++    deleteUserConsent.mock.invocationCallOrder[0] ?? 0
++  );
++});
++
++it('retries a failed user consent deletion even with no grants left', async () => {
++  deleteUserConsent.mockRejectedValueOnce(new Error('Consent storage unavailable'));
++  const request = buildRequester();
++  const response = await request.delete(applicationPath).expect(500);
++  expect(response.body).toHaveProperty('data.details.failedSteps', ['userConsent']);
++  await request.delete(applicationPath).expect(204);
++  expect(deleteUserConsent).toHaveBeenCalledTimes(2);
+ });
+ 
+ it('rescans sessions after a failed write even when the last grant is gone', async () => {
+@@ -273,10 +292,11 @@ it('rescans sessions after a failed write even when the last grant is gone', asy
+   expect(deleteAllConsents).toHaveBeenCalledTimes(2);
+ });
+ 
+-it('still clears consent if grant and session lookups fail', async () => {
++it('keeps user consent but clears organization consent if grant and session lookups fail', async () => {
+   findGrants.mockRejectedValueOnce(new Error('Grant lookup failed'));
+   findAuthorizations.mockRejectedValueOnce(new Error('Session lookup failed'));
+   const response = await buildRequester().delete(applicationPath).expect(500);
+   expect(response.body).toHaveProperty('data.details.failedSteps', ['grants', 'sessions']);
+   expect(deleteAllConsents).toHaveBeenCalledTimes(1);
++  expect(deleteUserConsent).not.toHaveBeenCalled();
+ });
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index 40ebdfc99b2c41a9a0cff89c570bea243ce5621f..9933364e5295c1d917b9c39139c42522a40f6fe6 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -938,7 +938,7 @@
+         "tags": ["Dev feature"],
+         "operationId": "RevokeApplicationOrganizationConsent",
+         "summary": "Disconnect an organization from an authorized application",
+-        "description": "Remove the current user's consent for one organization from a registered third-party application, even if no active grant remains. Other organizations, grants, refresh tokens, sessions and organization membership are unchanged. Requires recent user authentication and the `sessions` scope.",
++        "description": "Remove the current user's consent for one organization from a registered third-party application, even if no active grant remains. User-level API consent, other organizations, grants, refresh tokens, sessions and organization membership are unchanged. Requires recent user authentication and the `sessions` scope.",
+         "responses": {
+           "204": { "description": "The organization was disconnected." },
+           "400": { "description": "The session field is not editable." },
+@@ -954,7 +954,7 @@
+         "tags": ["Dev feature"],
+         "operationId": "RevokeApplicationConsent",
+         "summary": "Revoke all access for an authorized application",
+-        "description": "Revoke the current user's unexpired grants and associated credentials for a registered third-party application, including grants pending cleanup after a failed revocation. Remove the application's authorizations from all active sessions and delete all its organization consents, even if no grants remain. The user stays signed in to Logto. Requires recent user authentication and the `sessions` scope.",
++        "description": "Revoke the current user's unexpired grants and associated credentials for a registered third-party application, including grants pending cleanup after a failed revocation. Remove the application's authorizations from all active sessions and delete all its organization consents. Delete user-level API consent only once no grants remain. The user stays signed in to Logto. Requires recent user authentication and the `sessions` scope.",
+         "responses": {
+           "204": {
+             "description": "The application has no remaining authorization, including on repeated requests."
+diff --git a/packages/core/src/routes/interaction/consent/index.post.test.ts b/packages/core/src/routes/interaction/consent/index.post.test.ts
+index 2f10cc94e3c910a0aa59fdb478002908177ef724..cc006b59bd223a4237d944350d6eae196463f2e7 100644
+--- a/packages/core/src/routes/interaction/consent/index.post.test.ts
++++ b/packages/core/src/routes/interaction/consent/index.post.test.ts
+@@ -48,6 +48,7 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+         missingOIDCScope: [UserScope.Profile],
+         missingResourceScopes: {
+           [apiResource.indicator]: [personalScope.name, orgApiReadScope.name],
++          [ReservedResource.Organization]: [orgReadScope.name],
+         },
+       },
+     });
+@@ -59,6 +60,14 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+ 
+     expect(response.status).toBe(200);
+     expect(response.body).toEqual({ redirectTo: 'https://client.example.com/resume' });
++    expect(spies.upsertUserConsentedScopes).toHaveBeenCalledWith({
++      applicationId: thirdPartyApp.id,
++      userId: mockUser.id,
++      resourceScopes: { [apiResource.indicator]: [personalScope.name] },
++    });
++    expect(spies.upsertUserConsentedScopes.mock.invocationCallOrder[0]).toBeLessThan(
++      consentMock.mock.invocationCallOrder[0] ?? 0
++    );
+     expect(spies.upsertConsentedScopes).toHaveBeenCalledWith(
+       {
+         applicationId: thirdPartyApp.id,
+@@ -95,7 +104,7 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+   });
+ 
+   it('limits each section to requested, still enabled scopes listed there', async () => {
+-    const { requester, spies } = setupConsentRouteTest({
++    const { requester, spies, libraries } = setupConsentRouteTest({
+       interactionParams: {
+         scope: [
+           UserScope.Organizations,
+@@ -115,6 +124,10 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+         },
+       },
+     });
++    // The same API scope is enabled in both sections but approved only for the organization.
++    jest
++      .spyOn(libraries.applications, 'getApplicationUserConsentResourceScopes')
++      .mockResolvedValue([{ resource: apiResource, scopes: [personalScope, orgApiReadScope] }]);
+ 
+     const response = await requester.post('/interaction/consent').send({
+       organizationConsent: true,
+@@ -133,6 +146,11 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+     });
+ 
+     expect(response.status).toBe(200);
++    expect(spies.upsertUserConsentedScopes).toHaveBeenCalledWith({
++      applicationId: thirdPartyApp.id,
++      userId: mockUser.id,
++      resourceScopes: { [apiResource.indicator]: [personalScope.name] },
++    });
+     expect(spies.upsertConsentedScopes).toHaveBeenCalledWith(
+       expect.objectContaining({
+         organizationId: orgA.id,
+@@ -175,6 +193,7 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+       organizations: [{ id: orgA.id, missingResourceScopes: [], consentedResourceScopes: [] }],
+     });
+     expect(spies.upsertConsentedScopes).not.toHaveBeenCalled();
++    expect(spies.upsertUserConsentedScopes).not.toHaveBeenCalled();
+ 
+     const response = await requester.post('/interaction/consent').send({
+       organizationConsent: true,
+@@ -183,6 +202,11 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+     });
+ 
+     expect(response.status).toBe(200);
++    expect(spies.upsertUserConsentedScopes).toHaveBeenCalledWith({
++      applicationId: thirdPartyApp.id,
++      userId: mockUser.id,
++      resourceScopes: {},
++    });
+     expect(spies.upsertConsentedScopes).toHaveBeenCalledWith(
+       expect.objectContaining({ organizationScopes: [], resourceScopes: {} }),
+       expect.anything()
+@@ -278,6 +302,7 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+     expect(response.status).toBe(403);
+     expect(response.body).toMatchObject({ code: 'organization.require_membership' });
+     expect(spies.upsertConsentedScopes).not.toHaveBeenCalled();
++    expect(spies.upsertUserConsentedScopes).not.toHaveBeenCalled();
+   });
+ 
+   it('leaves organization consent unwritten when a requested resource was deleted before submission', async () => {
+@@ -345,6 +370,11 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+     });
+ 
+     expect(legacyResponse.status).toBe(200);
++    expect(omitted.spies.upsertUserConsentedScopes).toHaveBeenCalledWith({
++      applicationId: thirdPartyApp.id,
++      userId: mockUser.id,
++      resourceScopes: {},
++    });
+     expect(omitted.spies.upsertConsentedScopes).not.toHaveBeenCalled();
+     expect(omitted.spies.insertConsentOrganizations).toHaveBeenCalled();
+     expect(consentMock).toHaveBeenCalledWith(
+@@ -374,6 +404,7 @@ describe('POST /interaction/consent (incremental organization consent)', () => {
+ 
+     expect(flagOffResponse.status).toBe(200);
+     expect(flagOff.spies.upsertConsentedScopes).not.toHaveBeenCalled();
++    expect(flagOff.spies.upsertUserConsentedScopes).not.toHaveBeenCalled();
+     expect(flagOff.spies.insertConsentOrganizations).toHaveBeenCalled();
+   });
+ 
+diff --git a/packages/core/src/routes/interaction/consent/index.test-utils.ts b/packages/core/src/routes/interaction/consent/index.test-utils.ts
+index 87f9a7a4c1b7f53c04a14c9833e4d1454ca842ac..b404b108b650ff00a0ea7f12171e332ae6ffb392 100644
+--- a/packages/core/src/routes/interaction/consent/index.test-utils.ts
++++ b/packages/core/src/routes/interaction/consent/index.test-utils.ts
+@@ -137,10 +137,7 @@ export const createConsentRouteTestSetup =
+     cimdClientId,
+     interactionParams = {},
+     promptDetails = {},
+-    userOrganizations = [
+-      { id: orgA.id, name: orgA.name },
+-      { id: orgB.id, name: orgB.name },
+-    ],
++    userOrganizations = [orgA, orgB].map(({ id, name }) => ({ id, name })),
+     consentRows = {},
+     memberOrgIds = userOrganizations.map(({ id }) => id),
+     grantRejectedResources,
+@@ -263,7 +260,7 @@ export const createConsentRouteTestSetup =
+         relations: { users: orgUsers, usersRoles: orgUsersRoles },
+         scopes: orgScopes,
+       },
+-      applications: { userConsentOrganizations },
++      applications: { userConsentOrganizations, userConsentUsers },
+     } = tenant.queries;
+     jest.spyOn(orgScopes, 'findAll').mockResolvedValue([2, [orgReadScope, orgWriteScope]]);
+     jest.spyOn(userConsentOrganizations, 'getEntities').mockImplementation(async () => [1, [orgA]]);
+@@ -306,6 +303,9 @@ export const createConsentRouteTestSetup =
+       upsertConsentedScopes: jest
+         .spyOn(userConsentOrganizations, 'upsertConsentedScopes')
+         .mockResolvedValue(),
++      upsertUserConsentedScopes: jest
++        .spyOn(userConsentUsers, 'upsertConsentedScopes')
++        .mockResolvedValue(),
+       insertConsentOrganizations: jest
+         .spyOn(userConsentOrganizations, 'insert')
+         .mockResolvedValue(emptyQueryResult),
+diff --git a/packages/core/src/routes/interaction/consent/index.ts b/packages/core/src/routes/interaction/consent/index.ts
+index 56fe5400a103bbd090e96fe2b1d936d074e6fb56..340edc881726266d0a7d5f800416ce521c85b4be 100644
+--- a/packages/core/src/routes/interaction/consent/index.ts
++++ b/packages/core/src/routes/interaction/consent/index.ts
+@@ -19,7 +19,7 @@ import koaGuard from '#src/middleware/koa-guard.js';
+ import type { WithInteractionDetailsContext } from '#src/middleware/koa-interaction-details.js';
+ import { shouldTreatAsCimdClient } from '#src/oidc/cimd/index.js';
+ import { mergeResourceScopeRecords } from '#src/oidc/legacy-grant-rejection.js';
+-import { isThirdPartyApplication } from '#src/oidc/resource.js';
++import { resolveIsThirdPartyApplication } from '#src/oidc/resource.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+@@ -31,6 +31,7 @@ import {
+   findLegacyRejectedResourceScopes,
+   resolveOrganizationConsentInfo,
+ } from './organization-consent.js';
++import { saveUserConsent } from './user-consent.js';
+ import {
+   buildResourceScopesToGrant,
+   buildResourceScopesToReject,
+@@ -76,7 +77,7 @@ export default function consentRoutes<T extends IRouterParamContext>(
+ 
+       const {
+         session,
+-        params: { client_id: applicationId, redirect_uri: redirectUri, scope },
++        params: { client_id: applicationId, redirect_uri: redirectUri, scope, resource },
+         prompt,
+       } = interactionDetails;
+ 
+@@ -105,12 +106,12 @@ export default function consentRoutes<T extends IRouterParamContext>(
+       });
+ 
+       // DEV: Incremental organization consent
+-      if (
++      const isIncrementalConsentEnabled =
+         EnvSet.values.isDevFeaturesEnabled &&
+-        organizationConsent === true &&
+         !treatAsCimdClient &&
+-        (await isThirdPartyApplication(queries, applicationId))
+-      ) {
++        (await resolveIsThirdPartyApplication(queries, applicationId));
++
++      if (isIncrementalConsentEnabled && organizationConsent === true) {
+         ctx.body = {
+           redirectTo: await submitIncrementalOrganizationConsent({
+             ctx,
+@@ -197,6 +198,10 @@ export default function consentRoutes<T extends IRouterParamContext>(
+         treatAsCimdClient
+       );
+ 
++      if (isIncrementalConsentEnabled) {
++        await saveUserConsent(tenant, applicationId, userId, { scope, resource });
++      }
++
+       const redirectTo = await consent({
+         ctx,
+         provider,
+diff --git a/packages/core/src/routes/interaction/consent/index.user-consent.test.ts b/packages/core/src/routes/interaction/consent/index.user-consent.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d764de5b278c73dd98da462d718813dee3255ee2
+--- /dev/null
++++ b/packages/core/src/routes/interaction/consent/index.user-consent.test.ts
+@@ -0,0 +1,76 @@
++import { UserScope } from '@logto/core-kit';
++import { deviceDemoAppApplicationId } from '@logto/schemas';
++
++import { mockUser } from '#src/__mocks__/index.js';
++import { resetDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++
++import consentRoutes from './index.js';
++import {
++  apiResource,
++  createConsentRouteTestSetup,
++  extraApiResource,
++  extraBillingScope,
++  firstPartyApp,
++  orgApiReadScope,
++  orgApiWriteScope,
++  personalScope,
++  type SetupConsentRouteOptions,
++  thirdPartyApp,
++} from './index.test-utils.js';
++
++const { jest } = import.meta;
++const setupConsentRouteTest = createConsentRouteTestSetup(consentRoutes);
++
++afterEach(() => {
++  resetDevFeaturesEnabled();
++});
++
++it('records an empty approval for an OIDC-only legacy POST', async () => {
++  const { requester, spies } = setupConsentRouteTest({
++    interactionParams: { scope: 'openid profile', resource: undefined },
++    promptDetails: { missingOIDCScope: [UserScope.Profile] },
++  });
++
++  await requester.post('/interaction/consent').send({}).expect(200);
++  expect(spies.upsertUserConsentedScopes).toHaveBeenCalledWith({
++    applicationId: thirdPartyApp.id,
++    userId: mockUser.id,
++    resourceScopes: {},
++  });
++});
++
++it('records requested, enabled user scopes already in the Grant on a legacy POST', async () => {
++  const { requester, spies, libraries } = setupConsentRouteTest({
++    interactionParams: {
++      scope: `openid profile ${personalScope.name} ${orgApiReadScope.name} ${extraBillingScope.name}`,
++      resource: apiResource.indicator,
++    },
++    promptDetails: { missingOIDCScope: [UserScope.Profile], missingResourceScopes: {} },
++  });
++  jest.spyOn(libraries.applications, 'getApplicationUserConsentResourceScopes').mockResolvedValue([
++    { resource: apiResource, scopes: [personalScope, orgApiWriteScope] },
++    { resource: extraApiResource, scopes: [extraBillingScope] },
++  ]);
++
++  await requester.post('/interaction/consent').send({}).expect(200);
++  expect(spies.upsertUserConsentedScopes).toHaveBeenCalledWith({
++    applicationId: thirdPartyApp.id,
++    userId: mockUser.id,
++    resourceScopes: { [apiResource.indicator]: [personalScope.name] },
++  });
++});
++
++it.each<[string, SetupConsentRouteOptions]>([
++  ['first-party app', { app: firstPartyApp }],
++  ['CIMD client', { cimdClientId: 'https://client.example.com/metadata.json' }],
++  ['built-in device demo', { app: { ...thirdPartyApp, id: deviceDemoAppApplicationId } }],
++])('does not store user consent for a %s', async (_label, options) => {
++  const { requester, spies } = setupConsentRouteTest({
++    ...options,
++    interactionParams: { scope: 'openid profile' },
++  });
++
++  await requester.post('/interaction/consent').send({}).expect(200);
++  await requester.post('/interaction/consent').send({ organizationConsent: true }).expect(200);
++  expect(spies.upsertUserConsentedScopes).not.toHaveBeenCalled();
++});
+diff --git a/packages/core/src/routes/interaction/consent/organization-consent-submit.ts b/packages/core/src/routes/interaction/consent/organization-consent-submit.ts
+index b540d18b26399c0d5ec67a7b69083314b0f39cee..f2b2c0634b9e15f850da4e8c4b143d8a133769f3 100644
+--- a/packages/core/src/routes/interaction/consent/organization-consent-submit.ts
++++ b/packages/core/src/routes/interaction/consent/organization-consent-submit.ts
+@@ -25,6 +25,7 @@ import type TenantContext from '#src/tenants/TenantContext.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+ import { findLegacyRejectedResourceScopes } from './organization-consent.js';
++import { saveUserConsent } from './user-consent.js';
+ import { filterAndParseMissingResourceScopes } from './utils.js';
+ 
+ const { InvalidRequest } = errors;
+@@ -153,7 +154,7 @@ const validateAndPersistOrganizationConsent = async ({
+  */
+ export const submitIncrementalOrganizationConsent = async <T extends IRouterParamContext>({
+   ctx,
+-  tenant: { provider, envSet, queries, libraries },
++  tenant,
+   applicationId,
+   userId,
+   organizationIds,
+@@ -170,6 +171,7 @@ export const submitIncrementalOrganizationConsent = async <T extends IRouterPara
+   missingOIDCScope: string[];
+   allMissingResourceScopes: Record<string, string[]>;
+ }): Promise<string> => {
++  const { provider, envSet, queries, libraries } = tenant;
+   const {
+     interactionDetails,
+     interactionDetails: {
+@@ -210,11 +212,14 @@ export const submitIncrementalOrganizationConsent = async <T extends IRouterPara
+     boundOrganizationIdParam: boundOrganizationId,
+   });
+ 
++  const userResourceScopes = getApprovedUserResourceScopes(
++    missingUserResourceScopes,
++    approvedScopes?.user
++  );
++  await saveUserConsent(tenant, applicationId, userId, { userResourceScopes });
++
+   const resourceScopesToGrant = buildIncrementalConsentResourceScopesToGrant({
+-    userResourceScopes: getApprovedUserResourceScopes(
+-      missingUserResourceScopes,
+-      approvedScopes?.user
+-    ),
++    userResourceScopes,
+     requestedOrgScopes,
+   });
+ 
+diff --git a/packages/core/src/routes/interaction/consent/user-consent.ts b/packages/core/src/routes/interaction/consent/user-consent.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc3c59a0abea47d38a7882324b42b448ad87cbd9
+--- /dev/null
++++ b/packages/core/src/routes/interaction/consent/user-consent.ts
+@@ -0,0 +1,60 @@
++import { isBuiltInApplicationId, type MissingResourceScopes } from '@logto/schemas';
++
++import {
++  getRequestedResourceIndicators,
++  parseRequestedScopes,
++  toConsentedResourceScopes,
++} from '#src/oidc/organization-consent-scopes.js';
++import type Libraries from '#src/tenants/Libraries.js';
++import type TenantContext from '#src/tenants/TenantContext.js';
++
++type LegacyRequest = { scope: unknown; resource: unknown };
++
++// Older pages send no section lists. A scope already in the Grant via an organization
++// is absent from missingResourceScopes, so use the full request and current user config.
++const getLegacyUserScopes = async (
++  libraries: Libraries,
++  applicationId: string,
++  { scope, resource }: LegacyRequest
++) => {
++  const indicators = getRequestedResourceIndicators(resource);
++
++  if (indicators.size === 0) {
++    return [];
++  }
++
++  const requested = new Set(parseRequestedScopes(scope));
++  const enabled =
++    await libraries.applications.getApplicationUserConsentResourceScopes(applicationId);
++
++  return enabled
++    .filter(({ resource }) => indicators.has(resource.indicator))
++    .map(({ resource, scopes }) => ({
++      resource,
++      scopes: scopes.filter(({ name }) => requested.has(name)),
++    }));
++};
++
++/** Save the user section before its scopes are combined with organization scopes in the Grant. */
++export const saveUserConsent = async (
++  { queries, libraries }: TenantContext,
++  applicationId: string,
++  userId: string,
++  approval: { userResourceScopes: readonly MissingResourceScopes[] } | LegacyRequest
++) => {
++  // The built-in device demo also prompts for consent but has no applications row.
++  if (isBuiltInApplicationId(applicationId)) {
++    return;
++  }
++
++  const scopes =
++    'userResourceScopes' in approval
++      ? approval.userResourceScopes
++      : await getLegacyUserScopes(libraries, applicationId, approval);
++
++  await queries.applications.userConsentUsers.upsertConsentedScopes({
++    applicationId,
++    userId,
++    resourceScopes: toConsentedResourceScopes(scopes),
++  });
++};
+diff --git a/packages/core/src/routes/interaction/index.openapi.json b/packages/core/src/routes/interaction/index.openapi.json
+index db40b19e3ff999f194f73991e409d0f81f1a4be1..d84b71a553192e461e3bf09968b18eae1c95354c 100644
+--- a/packages/core/src/routes/interaction/index.openapi.json
++++ b/packages/core/src/routes/interaction/index.openapi.json
+@@ -18,7 +18,7 @@
+                     "description": "When organizationConsent is true, limit approvals to the scopes shown in each section. If omitted, all requested scopes that the application still allows remain eligible. An empty map approves no scopes for that section.",
+                     "properties": {
+                       "user": {
+-                        "description": "User-level API scope names by resource indicator. Exclude OIDC and organization scopes."
++                        "description": "User-level API scope names by resource indicator. For registered third-party applications, Logto saves these approvals across sessions separately from organization consent. Exclude OIDC and organization scopes."
+                       },
+                       "organization": {
+                         "description": "New and previously approved scope names for the selected organization by resource indicator. Use urn:logto:resource:organizations for organization permissions. Send an empty map if the user has no organizations; requested organization scopes still go into the session grant only."
+diff --git a/packages/integration-tests/src/helpers/session.ts b/packages/integration-tests/src/helpers/session.ts
+index fb7ce13ba221c7f79e3fe9262a02a4f35eba2baf..78d080f0505f184ead4b36459ebb96bc51adcdc8 100644
+--- a/packages/integration-tests/src/helpers/session.ts
++++ b/packages/integration-tests/src/helpers/session.ts
+@@ -2,11 +2,14 @@ import { ReservedScope, UserScope } from '@logto/core-kit';
+ import { fetchTokenByRefreshToken } from '@logto/js';
+ import {
+   ApplicationType,
++  defaultTenantId,
+   SignInIdentifier,
++  type ApplicationUserConsentUser,
+   type CustomClientMetadata,
+   type GetUserSessionsResponse,
+ } from '@logto/schemas';
+ import { assert } from '@silverhand/essentials';
++import { type DatabasePool, sql } from '@silverhand/slonik';
+ 
+ import { assignUserConsentScopes } from '#src/api/application-user-consent-scope.js';
+ import { createApplication, createApplicationWithSecret } from '#src/api/application.js';
+@@ -39,6 +42,13 @@ type UserSession = GetUserSessionsResponse['sessions'][number];
+ export const findSessionByAppId = <T extends UserSession>(sessions: T[], appId: string) =>
+   sessions.find((session) => session.payload.authorizations?.[appId]);
+ 
++export const findUserConsent = async (pool: DatabasePool, applicationId: string, userId: string) =>
++  pool.maybeOne<Pick<ApplicationUserConsentUser, 'resourceScopes' | 'createdAt'>>(sql`
++    select resource_scopes, created_at
++    from application_user_consent_users
++    where tenant_id = ${defaultTenantId} and application_id = ${applicationId} and user_id = ${userId}
++  `);
++
+ const tokenEndpoint = `${defaultConfig.endpoint}/oidc/token`;
+ 
+ export const assertRefreshTokenInvalidGrant = async (options: {
+diff --git a/packages/integration-tests/src/tests/api/account/application-consent.test.ts b/packages/integration-tests/src/tests/api/account/application-consent.test.ts
+index e61f70d63765f8a4e86155cc65928cd9fa33f9c8..dc38dc4a10191fc20df5d19dc38cb34f43aefa6a 100644
+--- a/packages/integration-tests/src/tests/api/account/application-consent.test.ts
++++ b/packages/integration-tests/src/tests/api/account/application-consent.test.ts
+@@ -1,6 +1,7 @@
+ import { UserScope, buildOrganizationUrn } from '@logto/core-kit';
+ import { SessionGrantRevokeTarget } from '@logto/schemas';
+-import { assert } from '@silverhand/essentials';
++import { assert, assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool } from '@silverhand/slonik';
+ 
+ import { enableAllAccountCenterFields } from '#src/api/account-center.js';
+ import { authedAdminApi } from '#src/api/api.js';
+@@ -22,6 +23,7 @@ import {
+   assertRefreshTokenInvalidGrant,
+   createAppAndSignInWithPassword,
+   findSessionByAppId,
++  findUserConsent,
+ } from '#src/helpers/session.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { devFeatureTest } from '#src/utils.js';
+@@ -55,6 +57,7 @@ const authorizeApplication = async (appName: string) => {
+ 
+   return {
+     app,
++    userId: alice.id,
+     client,
+     signIn,
+     engineering,
+@@ -86,6 +89,9 @@ devFeatureTest.describe('Account Center application consent revocation', () => {
+   it('disconnects Engineering on both devices and removes TaskBoard without signing Alice out', async () => {
+     const taskBoard = await authorizeApplication('TaskBoard');
+     const { app, engineering, marketing, client: laptop } = taskBoard;
++    const pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
+     try {
+       const { client: phone } = await taskBoard.signIn();
+       const devices = [laptop, phone];
+@@ -101,7 +107,10 @@ devFeatureTest.describe('Account Center application consent revocation', () => {
+         })
+       );
+ 
++      const userConsent = await findUserConsent(pool, app.id, taskBoard.userId);
++      expect(userConsent?.resourceScopes).toEqual({});
+       await expect(taskBoard.disconnectEngineering()).resolves.toHaveProperty('status', 204);
++      await expect(findUserConsent(pool, app.id, taskBoard.userId)).resolves.toEqual(userConsent);
+       await expectRejects(taskBoard.disconnectEngineering(), {
+         status: 404,
+         code: 'entity.not_found',
+@@ -127,6 +136,7 @@ devFeatureTest.describe('Account Center application consent revocation', () => {
+       expect(grants).toHaveLength(2);
+ 
+       await expect(taskBoard.removeApplication()).resolves.toHaveProperty('status', 204);
++      await expect(findUserConsent(pool, app.id, taskBoard.userId)).resolves.toBeNull();
+       await Promise.all(
+         refreshTokens.map(async (refreshToken) =>
+           assertRefreshTokenInvalidGrant({ clientId: app.id, refreshToken })
+@@ -146,7 +156,7 @@ devFeatureTest.describe('Account Center application consent revocation', () => {
+       });
+       await expect(taskBoard.removeApplication()).resolves.toHaveProperty('status', 204);
+     } finally {
+-      await taskBoard.cleanUp();
++      await Promise.all([pool.end(), taskBoard.cleanUp()]);
+     }
+   });
+ 
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-personal-scopes.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-personal-scopes.test.ts
+index 28621e63649bc2b72097053748dd92df032e8cf5..b6bfe28d019e64c41827835531f609866074f670 100644
+--- a/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-personal-scopes.test.ts
++++ b/packages/integration-tests/src/tests/api/interaction/consent/incremental-org-consent-personal-scopes.test.ts
+@@ -1,15 +1,23 @@
+ import { UserScope } from '@logto/core-kit';
++import { assert, assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool } from '@silverhand/slonik';
+ 
++import { getUserApplicationGrants } from '#src/api/admin-user.js';
+ import { assignUserConsentScopes } from '#src/api/application-user-consent-scope.js';
+ import { consent, getConsentInfo } from '#src/api/interaction.js';
+ import { assignUsersToRole, createRole, deleteRole } from '#src/api/role.js';
+ import { createScope } from '#src/api/scope.js';
++import { findUserConsent } from '#src/helpers/session.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { devFeatureTest, getAccessTokenPayload, randomString } from '#src/utils.js';
+ 
+ import {
++  authorize,
+   createIncrementalOrgConsentFixture,
++  expectCode,
++  expectConsentPage,
+   extractScopeNames,
++  followRedirect,
+ } from './incremental-org-consent.helpers.js';
+ 
+ beforeAll(async () => {
+@@ -17,6 +25,69 @@ beforeAll(async () => {
+ });
+ 
+ devFeatureTest.describe('incremental organization consent personal scopes', () => {
++  it('keeps organization approval separate and merges legacy and incremental user approvals across sessions', async () => {
++    const fixture = await createIncrementalOrgConsentFixture('TaskBoard');
++    const { user, resource1, scope1Read, scope1Write, app, organizationApi } = fixture;
++    const resources = [resource1.indicator];
++    const pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    const readConsent = async () => findUserConsent(pool, app.id, user.id);
++
++    try {
++      const engineering = await organizationApi.create({ name: `Engineering:${randomString()}` });
++      await organizationApi.addUsers(engineering.id, [user.id]);
++      const laptop = await fixture.signInToConsent({
++        resources,
++        scopes: [UserScope.Organizations, scope1Read.name],
++      });
++      await expect(readConsent()).resolves.toBeNull();
++      const initial = await laptop.send(consent, {
++        organizationConsent: true,
++        organizationIds: [engineering.id],
++        approvedScopes: { user: {}, organization: { [resource1.indicator]: [scope1Read.name] } },
++      });
++      await laptop.resumeAuthorization(initial.redirectTo);
++
++      const first = await readConsent();
++      const { grants } = await getUserApplicationGrants(user.id, 'thirdParty');
++      const grant = grants.find(({ payload }) => payload.clientId === app.id);
++      assert(first && grant, new Error('Expected both the user consent and the session Grant'));
++      expect(first.resourceScopes).toEqual({});
++      expect(first.createdAt).toBeLessThanOrEqual(grant.payload.iat * 1000);
++
++      // A custom page sends no section lists. The shared Grant already covers read via Engineering.
++      await assignUserConsentScopes(app.id, { resourceScopes: [scope1Read.id, scope1Write.id] });
++      expectConsentPage(
++        await authorize(laptop, app.id, {
++          resources,
++          scopes: [scope1Read.name],
++          prompt: 'consent',
++        }),
++        app.id
++      );
++      const legacy = await laptop.send(consent, {});
++      expectCode(await followRedirect(laptop, legacy.redirectTo));
++      await expect(readConsent()).resolves.toEqual({
++        createdAt: first.createdAt,
++        resourceScopes: { [resource1.indicator]: [scope1Read.name] },
++      });
++
++      const phone = await fixture.signInToConsent({ resources, scopes: [scope1Write.name] });
++      const incremental = await phone.send(consent, {
++        organizationConsent: true,
++        approvedScopes: { user: { [resource1.indicator]: [scope1Write.name] }, organization: {} },
++      });
++      expectCode(await followRedirect(phone, incremental.redirectTo));
++      await expect(readConsent()).resolves.toEqual({
++        createdAt: first.createdAt,
++        resourceScopes: { [resource1.indicator]: [scope1Read.name, scope1Write.name] },
++      });
++    } finally {
++      await Promise.all([pool.end(), fixture.cleanUp()]);
++    }
++  });
++
+   it('shows app-enabled personal scopes without a global role so an organization approval never stands in for a personal one', async () => {
+     const fixture = await createIncrementalOrgConsentFixture('incremental-org-personal');
+     const { user, resource1, app, organizationApi } = fixture;

@@ -1,0 +1,2281 @@
+diff --git a/docker-compose.integration.yml b/docker-compose.integration.yml
+index e8aeb835b0cf1281c94f998cfa195201cdb684da..f8fc1d40b5fac3cc19fa7da765e74d7bc0ec12a0 100644
+--- a/docker-compose.integration.yml
++++ b/docker-compose.integration.yml
+@@ -62,6 +62,9 @@ services:
+       # the instance trusts the licenses those tests install. See
+       # `packages/integration-tests/src/helpers/license.ts`.
+       SELF_HOSTED_LICENSE_PUBLIC_KEY: '{"kty":"EC","crv":"P-256","x":"r79NM6kQhcFX7GZwo6gh0qGMYapn3XkwwkcdW-EWXC4","y":"XElMflsuc4fEc3iUJc-LLuVpaAWfqm-vZEb_JzZEOi8"}'
++      # The license refresh targets the Cloud endpoint during integration tests, where the mock
++      # license service of `system-license-usage.test.ts` listens on the host.
++      CLOUD_ENDPOINT: http://host.docker.internal:3003
+       # Webhook deliveries target the host through `host.docker.internal`, which resolves to the
+       # private bridge gateway. Allow the Docker bridge ranges rather than disabling the SSRF
+       # protection. CIMD cannot be enabled while an allowlist is set.
+diff --git a/packages/core/src/license/LicenseReader.refresh.test.ts b/packages/core/src/license/LicenseReader.refresh.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..24ddb03b251526e1d28d93db540ccc96569bd13b
+--- /dev/null
++++ b/packages/core/src/license/LicenseReader.refresh.test.ts
+@@ -0,0 +1,432 @@
++import { LicenseKey, LicenseUsageMetric, licenseRefreshStateGuard } from '@logto/schemas';
++import { noop } from '@silverhand/essentials';
++import nock from 'nock';
++
++import { EnvSet } from '#src/env-set/index.js';
++import { buildLicensePayload, signLicenseKey } from '#src/test-utils/license.js';
++
++import {
++  collectLicenseUsage,
++  findRefusal,
++  findSystemByKey,
++  installedAt,
++  keyPair,
++  licenseRefreshTimeout,
++  pool,
++  selfHostedLicenseServiceUrl,
++  setUpReader,
++  upsertSystem,
++  usage,
++  waitFor,
++} from './LicenseReader.test-utils.js';
++import { licenseConsoleLog } from './console.js';
++
++const { jest } = import.meta;
++
++describe('LicenseReader refresh', () => {
++  const reader = setUpReader();
++
++  it('should refresh an installed key asynchronously on the first read', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt, exp: issuedAt - 1 });
++    const refreshedPayload = buildLicensePayload();
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const refreshedJwt = await signLicenseKey(refreshedPayload, keyPair.privateKey);
++    const refreshState = {
++      lastRefreshedAt: new Date(issuedAt * 1000).toISOString(),
++      lastAttemptAt: new Date(issuedAt * 1000).toISOString(),
++    };
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: refreshState };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const { endpoint } = EnvSet.values.cloudUrlSet;
++    const request = nock(endpoint.origin)
++      .post(
++        `/api/self-hosted-licenses/${payload.licenseId}/refresh`,
++        (body: { license: string; deploymentId: string; logtoVersion: string; usage?: unknown }) =>
++          body.license === jwt &&
++          body.deploymentId === 'deployment_1' &&
++          body.logtoVersion.length > 0 &&
++          JSON.stringify(body.usage) === JSON.stringify(usage)
++      )
++      .reply(200, {
++        license: refreshedJwt,
++        notices: [
++          { metric: LicenseUsageMetric.ProductionDeployments, limit: 1, value: 2 },
++          // A malformed notice is dropped rather than failing the refresh.
++          { metric: LicenseUsageMetric.Mau, limit: 'many' },
++        ],
++      });
++
++    const [firstResult, secondResult] = await Promise.all([reader.read(pool), reader.read(pool)]);
++
++    expect(firstResult?.payload).toEqual(payload);
++    expect(secondResult?.payload).toEqual(payload);
++
++    const findRefreshedState = () =>
++      upsertSystem.mock.calls.find(
++        ([key, value]) =>
++          key === LicenseKey.LicenseRefreshState &&
++          typeof value === 'object' &&
++          value !== null &&
++          'cloudNotices' in value
++      );
++
++    await waitFor(() => request.isDone());
++    await waitFor(() => findRefreshedState() !== undefined);
++
++    expect(request.isDone()).toBe(true);
++    const parsedRefreshState = licenseRefreshStateGuard.parse(findRefreshedState()?.[1]);
++    expect(typeof parsedRefreshState.lastAttemptAt).toBe('string');
++    expect(parsedRefreshState.cloudNotices).toEqual([
++      { metric: LicenseUsageMetric.ProductionDeployments, limit: 1, value: 2 },
++    ]);
++    expect(upsertSystem).toHaveBeenCalledWith(LicenseKey.License, {
++      jwt: refreshedJwt,
++      installedAt,
++    });
++  });
++
++  it.each([
++    { isIntegrationTest: false, serviceUrl: () => selfHostedLicenseServiceUrl },
++    { isIntegrationTest: true, serviceUrl: () => EnvSet.values.cloudUrlSet.endpoint },
++  ])(
++    'should refresh against the right service in production (integration test: $isIntegrationTest)',
++    async ({ isIntegrationTest, serviceUrl }) => {
++      const payload = buildLicensePayload();
++      const jwt = await signLicenseKey(payload, keyPair.privateKey);
++
++      findSystemByKey.mockImplementation(async (key) => {
++        if (key === LicenseKey.License) {
++          return { value: { jwt, installedAt } };
++        }
++        if (key === LicenseKey.LicenseDeploymentId) {
++          return { value: 'deployment_1' };
++        }
++        return null;
++      });
++      Reflect.set(EnvSet.values, 'isProduction', true);
++      Reflect.set(EnvSet.values, 'isIntegrationTest', isIntegrationTest);
++
++      const request = nock(serviceUrl().origin)
++        .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++        .reply(403, { reason: 'expired' });
++
++      await reader.read(pool);
++      await waitFor(() => request.isDone());
++      // Let the refresh record the refusal and release the reader's refresh slot, which the next
++      // test's reader would otherwise find taken and skip its refresh.
++      await waitFor(() =>
++        upsertSystem.mock.calls.some(
++          ([key, value]) =>
++            key === LicenseKey.LicenseRefreshState &&
++            typeof value === 'object' &&
++            value !== null &&
++            'refusalReason' in value
++        )
++      );
++
++      expect(request.isDone()).toBe(true);
++    }
++  );
++
++  it('should keep the last successful refresh when the service refuses a refresh', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt, exp: issuedAt - 1 });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++    const cloudNotices = [{ metric: LicenseUsageMetric.ProductionDeployments, limit: 1, value: 2 }];
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt, cloudNotices } };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    // A refusal carries no notices, so the ones of the last refresh are kept.
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++      .reply(403, { reason: 'canceled' });
++
++    await reader.read(pool);
++    await waitFor(() => request.isDone());
++    await waitFor(() =>
++      upsertSystem.mock.calls.some(
++        ([key, value]) =>
++          key === LicenseKey.LicenseRefreshState &&
++          typeof value === 'object' &&
++          value !== null &&
++          'refusalReason' in value
++      )
++    );
++
++    expect(request.isDone()).toBe(true);
++    const refreshStateWrite = upsertSystem.mock.calls.find(
++      ([key, value]) =>
++        key === LicenseKey.LicenseRefreshState &&
++        typeof value === 'object' &&
++        value !== null &&
++        'refusalReason' in value
++    );
++    expect(refreshStateWrite).toBeDefined();
++    const parsedRefreshState = licenseRefreshStateGuard.parse(refreshStateWrite?.[1]);
++    expect(parsedRefreshState).toMatchObject({
++      lastRefreshedAt,
++      refusalReason: 'canceled',
++      cloudNotices,
++    });
++    expect(typeof parsedRefreshState.lastAttemptAt).toBe('string');
++    expect(upsertSystem).not.toHaveBeenCalledWith(LicenseKey.License, expect.anything());
++  });
++
++  it('should store the notices a refusal carries', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++    const notices = [{ metric: LicenseUsageMetric.Mau, limit: 50_000, value: 60_000 }];
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return {
++          value: {
++            lastRefreshedAt,
++            lastAttemptAt: lastRefreshedAt,
++            cloudNotices: [
++              { metric: LicenseUsageMetric.ProductionDeployments, limit: 1, value: 2 },
++            ],
++          },
++        };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++      .reply(403, { reason: 'canceled', notices });
++
++    await reader.read(pool);
++    await waitFor(() => request.isDone());
++    await waitFor(() => findRefusal() !== undefined);
++
++    expect(licenseRefreshStateGuard.parse(findRefusal()?.[1])).toMatchObject({
++      refusalReason: 'canceled',
++      cloudNotices: notices,
++    });
++  });
++
++  it('should refresh without usage when reporting is disabled', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const refreshedJwt = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++    Reflect.set(EnvSet.values, 'isLicenseUsageReportingDisabled', true);
++
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(
++        `/api/self-hosted-licenses/${payload.licenseId}/refresh`,
++        (body: Record<string, unknown>) => body.license === jwt && !('usage' in body)
++      )
++      .reply(200, { license: refreshedJwt, notices: [] });
++
++    await reader.read(pool);
++    await waitFor(() => request.isDone());
++    await waitFor(() => upsertSystem.mock.calls.some(([key]) => key === LicenseKey.License));
++
++    expect(collectLicenseUsage).not.toHaveBeenCalled();
++  });
++
++  it('should read the notices of the last refresh', async () => {
++    const payload = buildLicensePayload();
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(payload.iat * 1000).toISOString();
++    const cloudNotices = [{ metric: LicenseUsageMetric.ProductionDeployments, limit: 1, value: 2 }];
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt, cloudNotices } };
++      }
++      return null;
++    });
++
++    await expect(reader.read(pool)).resolves.toMatchObject({ cloudNotices });
++  });
++
++  it('should drop a refresh response once the installed key has been replaced', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const replacementJwt = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    const refreshedJwt = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++    const installed = { jwt };
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt: installed.jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++      .reply(() => {
++        // An admin installs another key while the refresh is in flight.
++        // eslint-disable-next-line @silverhand/fp/no-mutation -- simulates a concurrent install
++        installed.jwt = replacementJwt;
++        return [200, { license: refreshedJwt }];
++      });
++
++    await reader.read(pool);
++    await waitFor(() => request.isDone());
++    // Let the refresh settle after the response.
++    await new Promise((resolve) => {
++      setTimeout(resolve, 50);
++    });
++
++    expect(upsertSystem).toHaveBeenCalledTimes(1);
++    expect(upsertSystem).not.toHaveBeenCalledWith(LicenseKey.License, expect.anything());
++  });
++
++  it('should skip a refresh another instance has already claimed', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++    const refreshStateReads = { count: 0 };
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        // Another instance records its attempt after this instance cached the refresh state.
++        // eslint-disable-next-line @silverhand/fp/no-mutation -- counts reads to simulate it
++        const isCachedRead = refreshStateReads.count++ === 0;
++        return {
++          value: {
++            lastRefreshedAt,
++            lastAttemptAt: isCachedRead ? lastRefreshedAt : new Date().toISOString(),
++          },
++        };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++      .reply(200, {});
++
++    await reader.read(pool);
++    await waitFor(() => refreshStateReads.count > 1);
++    await new Promise((resolve) => {
++      setTimeout(resolve, 50);
++    });
++
++    expect(request.isDone()).toBe(false);
++    expect(upsertSystem).not.toHaveBeenCalled();
++  });
++
++  it('should time out a hung refresh so a later read can try again', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const warn = jest.spyOn(licenseConsoleLog, 'warn').mockImplementation(noop);
++    const path = `/api/self-hosted-licenses/${payload.licenseId}/refresh`;
++    const { origin } = EnvSet.values.cloudUrlSet.endpoint;
++    const hung = nock(origin)
++      .post(path)
++      .delay(licenseRefreshTimeout * 2)
++      .reply(200, {});
++
++    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
++
++    try {
++      await reader.read(pool);
++      // Step the clock while letting the request's I/O callbacks run in between.
++      for (const _ of Array.from({ length: (licenseRefreshTimeout + 1000) / 500 })) {
++        jest.advanceTimersByTime(500);
++        // eslint-disable-next-line no-await-in-loop -- each step must settle before the next
++        await new Promise((resolve) => {
++          setImmediate(resolve);
++        });
++      }
++      expect(hung.isDone()).toBe(true);
++      expect(warn).toHaveBeenCalled();
++    } finally {
++      jest.useRealTimers();
++      // Drop nock's delayed reply timer for the hung request.
++      nock.abortPendingRequests();
++    }
++
++    const retried = nock(origin).post(path).reply(200, {});
++    reader.invalidate();
++    await reader.read(pool);
++    await waitFor(() => retried.isDone());
++  });
++});
+diff --git a/packages/core/src/license/LicenseReader.test-utils.ts b/packages/core/src/license/LicenseReader.test-utils.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..57624bb60328b1728348d184697bdef459f518f8
+--- /dev/null
++++ b/packages/core/src/license/LicenseReader.test-utils.ts
+@@ -0,0 +1,124 @@
++/**
++ * The mocked `systems` table, license public key and usage collection the `LicenseReader` tests
++ * share. Import it before anything that loads `./LicenseReader.js`, so the mocks are in place.
++ */
++import { LicenseKey, type LicenseUsage } from '@logto/schemas';
++import { createMockUtils, pickDefault } from '@logto/shared/esm';
++import { noop } from '@silverhand/essentials';
++import { createMockPool } from '@silverhand/slonik';
++import { type CryptoKey, importJWK } from 'jose';
++import nock from 'nock';
++import { z } from 'zod';
++
++import { EnvSet } from '#src/env-set/index.js';
++import { createLicenseKeyPair } from '#src/test-utils/license.js';
++
++import { licenseConsoleLog } from './console.js';
++
++const { jest } = import.meta;
++const { mockEsm } = createMockUtils(jest);
++
++export const pool = createMockPool({ query: jest.fn() });
++
++// `maybeOne` resolves to `null` when the row is absent.
++export const findSystemByKey = jest.fn(async (_key: string): Promise<unknown> => null);
++export const upsertSystem = jest.fn(async (key: string, value: unknown) => ({ key, value }));
++mockEsm('#src/queries/system.js', () => ({
++  createSystemsQuery: () => ({
++    findSystemByKey,
++    findSystemByKeyForUpdate: findSystemByKey,
++    upsertSystem,
++  }),
++}));
++
++export const error = jest.spyOn(licenseConsoleLog, 'error').mockImplementation(noop);
++
++export const keyPair = await createLicenseKeyPair();
++
++const es256PublicKeyGuard = z.object({
++  kty: z.literal('EC'),
++  crv: z.literal('P-256'),
++  x: z.string(),
++  y: z.string(),
++});
++
++/** The public key the mocked build trusts, so a test can sign licenses this instance accepts. */
++const trustedKey = await importJWK(
++  es256PublicKeyGuard.parse(JSON.parse(keyPair.publicKey)),
++  'ES256'
++);
++const getLicensePublicKey: () => Promise<CryptoKey | Uint8Array> = async () => trustedKey;
++mockEsm('./public-key.js', () => ({ getLicensePublicKey }));
++
++export const usage = {
++  month: '2026-10',
++  mau: { lastMonth: 120, monthToDate: 40 },
++  monthlyAccessTokens: { lastMonth: 9000, monthToDate: 3000 },
++  tenants: 2,
++} satisfies LicenseUsage;
++export const collectLicenseUsage = jest.fn(async (): Promise<LicenseUsage | undefined> => usage);
++mockEsm('./usage.js', () => ({ collectLicenseUsage }));
++
++export const LicenseReader = await pickDefault(import('./LicenseReader.js'));
++export const { licenseRefreshTimeout, selfHostedLicenseServiceUrl } = await import(
++  './LicenseReader.js'
++);
++
++export const installedAt = '2026-09-14T00:00:00.000Z';
++
++export const waitFor = async (condition: () => boolean, attempts = 100): Promise<void> => {
++  if (condition()) {
++    return;
++  }
++
++  if (attempts === 0) {
++    throw new Error('Timed out waiting for the license refresh.');
++  }
++
++  await new Promise((resolve) => {
++    setTimeout(resolve, 5);
++  });
++  return waitFor(condition, attempts - 1);
++};
++
++/** The refresh state a refused refresh wrote, if any. */
++export const findRefusal = () =>
++  upsertSystem.mock.calls.find(
++    ([key, value]) =>
++      key === LicenseKey.LicenseRefreshState &&
++      typeof value === 'object' &&
++      value !== null &&
++      'refusalReason' in value
++  );
++
++/** Put a license key into the `systems` table, as `PUT /api/systems/license` does. */
++export const install = (jwt: string) => {
++  findSystemByKey.mockImplementation(async (key) =>
++    key === LicenseKey.License ? { value: { jwt, installedAt } } : null
++  );
++};
++
++/**
++ * Create a reader for a test suite, and reset it, the mocks and the environment values the tests
++ * change after each test.
++ */
++export const setUpReader = () => {
++  const reader = new LicenseReader();
++  const { isDevFeaturesEnabled, isProduction, isIntegrationTest, isLicenseUsageReportingDisabled } =
++    EnvSet.values;
++
++  afterEach(() => {
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', isDevFeaturesEnabled);
++    Reflect.set(EnvSet.values, 'isLicenseUsageReportingDisabled', isLicenseUsageReportingDisabled);
++    Reflect.set(EnvSet.values, 'isProduction', isProduction);
++    Reflect.set(EnvSet.values, 'isIntegrationTest', isIntegrationTest);
++    jest.clearAllMocks();
++    nock.cleanAll();
++    findSystemByKey.mockReset();
++    findSystemByKey.mockResolvedValue(null);
++    upsertSystem.mockReset();
++    reader.invalidate();
++  });
++
++  return reader;
++};
+diff --git a/packages/core/src/license/LicenseReader.test.ts b/packages/core/src/license/LicenseReader.test.ts
+index 65a1d7df0774dd9039a8f0901ef712c25e626ccb..ecebdd9be389305600a643dc1fb33995cd87c305 100644
+--- a/packages/core/src/license/LicenseReader.test.ts
++++ b/packages/core/src/license/LicenseReader.test.ts
+@@ -1,86 +1,23 @@
+-import { LicenseKey, licenseRefreshStateGuard, ossDefaultQuota } from '@logto/schemas';
+-import { createMockUtils, pickDefault } from '@logto/shared/esm';
+-import { noop } from '@silverhand/essentials';
+-import { createMockPool } from '@silverhand/slonik';
+-import { type CryptoKey, type JWK, importJWK } from 'jose';
+-import nock from 'nock';
++import { ossDefaultQuota } from '@logto/schemas';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+-import {
+-  buildLicensePayload,
+-  createLicenseKeyPair,
+-  signLicenseKey,
+-} from '#src/test-utils/license.js';
++import { buildLicensePayload, signLicenseKey } from '#src/test-utils/license.js';
+ 
+-import { licenseConsoleLog } from './console.js';
++import {
++  LicenseReader,
++  error,
++  findSystemByKey,
++  install,
++  installedAt,
++  keyPair,
++  pool,
++  setUpReader,
++} from './LicenseReader.test-utils.js';
+ 
+ const { jest } = import.meta;
+-const { mockEsm } = createMockUtils(jest);
+-
+-const pool = createMockPool({ query: jest.fn() });
+-
+-// `maybeOne` resolves to `null` when the row is absent.
+-const findSystemByKey = jest.fn(async (_key: string): Promise<unknown> => null);
+-const upsertSystem = jest.fn(async (key: string, value: unknown) => ({ key, value }));
+-mockEsm('#src/queries/system.js', () => ({
+-  createSystemsQuery: () => ({
+-    findSystemByKey,
+-    findSystemByKeyForUpdate: findSystemByKey,
+-    upsertSystem,
+-  }),
+-}));
+-
+-const error = jest.spyOn(licenseConsoleLog, 'error').mockImplementation(noop);
+-
+-const keyPair = await createLicenseKeyPair();
+-
+-/** The public key the mocked build trusts, so a test can sign licenses this instance accepts. */
+-const trustedKey = await importJWK(JSON.parse(keyPair.publicKey) as JWK, 'ES256');
+-const getLicensePublicKey: () => Promise<CryptoKey | Uint8Array> = async () => trustedKey;
+-mockEsm('./public-key.js', () => ({ getLicensePublicKey }));
+-
+-const LicenseReader = await pickDefault(import('./LicenseReader.js'));
+-const { licenseRefreshTimeout, selfHostedLicenseServiceUrl } = await import('./LicenseReader.js');
+-
+-const installedAt = '2026-09-14T00:00:00.000Z';
+-
+-const waitFor = async (condition: () => boolean, attempts = 100): Promise<void> => {
+-  if (condition()) {
+-    return;
+-  }
+-
+-  if (attempts === 0) {
+-    throw new Error('Timed out waiting for the license refresh.');
+-  }
+-
+-  await new Promise((resolve) => {
+-    setTimeout(resolve, 5);
+-  });
+-  return waitFor(condition, attempts - 1);
+-};
+-
+-/** Put a license key into the `systems` table, as `PUT /api/systems/license` does. */
+-const install = (jwt: string) => {
+-  findSystemByKey.mockImplementation(async (key) =>
+-    key === LicenseKey.License ? { value: { jwt, installedAt } } : null
+-  );
+-};
+ 
+ describe('LicenseReader', () => {
+-  const reader = new LicenseReader();
+-  const { isDevFeaturesEnabled, isProduction, isIntegrationTest } = EnvSet.values;
+-
+-  afterEach(() => {
+-    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', isDevFeaturesEnabled);
+-    Reflect.set(EnvSet.values, 'isProduction', isProduction);
+-    Reflect.set(EnvSet.values, 'isIntegrationTest', isIntegrationTest);
+-    jest.clearAllMocks();
+-    nock.cleanAll();
+-    findSystemByKey.mockReset();
+-    findSystemByKey.mockResolvedValue(null);
+-    upsertSystem.mockReset();
+-    reader.invalidate();
+-  });
++  const reader = setUpReader();
+ 
+   it('should share one reader across the process', () => {
+     expect(LicenseReader.shared).toBeInstanceOf(LicenseReader);
+@@ -135,292 +72,6 @@ describe('LicenseReader', () => {
+     expect(findSystemByKey).toHaveBeenCalledTimes(6);
+   });
+ 
+-  it('should refresh an installed key asynchronously on the first read', async () => {
+-    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
+-    const payload = buildLicensePayload({ iat: issuedAt, exp: issuedAt - 1 });
+-    const refreshedPayload = buildLicensePayload();
+-    const jwt = await signLicenseKey(payload, keyPair.privateKey);
+-    const refreshedJwt = await signLicenseKey(refreshedPayload, keyPair.privateKey);
+-    const refreshState = {
+-      lastRefreshedAt: new Date(issuedAt * 1000).toISOString(),
+-      lastAttemptAt: new Date(issuedAt * 1000).toISOString(),
+-    };
+-
+-    findSystemByKey.mockImplementation(async (key) => {
+-      if (key === LicenseKey.License) {
+-        return { value: { jwt, installedAt } };
+-      }
+-      if (key === LicenseKey.LicenseRefreshState) {
+-        return { value: refreshState };
+-      }
+-      if (key === LicenseKey.LicenseDeploymentId) {
+-        return { value: 'deployment_1' };
+-      }
+-      return null;
+-    });
+-
+-    const { endpoint } = EnvSet.values.cloudUrlSet;
+-    const request = nock(endpoint.origin)
+-      .post(
+-        `/api/self-hosted-licenses/${payload.licenseId}/refresh`,
+-        (body: { license: string; deploymentId: string; logtoVersion: string }) =>
+-          body.license === jwt &&
+-          body.deploymentId === 'deployment_1' &&
+-          body.logtoVersion.length > 0
+-      )
+-      .reply(200, { license: refreshedJwt });
+-
+-    const [firstResult, secondResult] = await Promise.all([reader.read(pool), reader.read(pool)]);
+-
+-    expect(firstResult?.payload).toEqual(payload);
+-    expect(secondResult?.payload).toEqual(payload);
+-
+-    await waitFor(() => request.isDone());
+-    await waitFor(() => upsertSystem.mock.calls.some(([key]) => key === LicenseKey.License));
+-
+-    expect(request.isDone()).toBe(true);
+-    const refreshStateWrite = upsertSystem.mock.calls.find(
+-      ([key]) => key === LicenseKey.LicenseRefreshState
+-    );
+-    expect(refreshStateWrite).toBeDefined();
+-    const parsedRefreshState = licenseRefreshStateGuard.parse(refreshStateWrite?.[1]);
+-    expect(typeof parsedRefreshState.lastAttemptAt).toBe('string');
+-    expect(upsertSystem).toHaveBeenCalledWith(LicenseKey.License, {
+-      jwt: refreshedJwt,
+-      installedAt,
+-    });
+-  });
+-
+-  it.each([
+-    { isIntegrationTest: false, serviceUrl: () => selfHostedLicenseServiceUrl },
+-    { isIntegrationTest: true, serviceUrl: () => EnvSet.values.cloudUrlSet.endpoint },
+-  ])(
+-    'should refresh against the right service in production (integration test: $isIntegrationTest)',
+-    async ({ isIntegrationTest, serviceUrl }) => {
+-      const payload = buildLicensePayload();
+-      const jwt = await signLicenseKey(payload, keyPair.privateKey);
+-
+-      findSystemByKey.mockImplementation(async (key) => {
+-        if (key === LicenseKey.License) {
+-          return { value: { jwt, installedAt } };
+-        }
+-        if (key === LicenseKey.LicenseDeploymentId) {
+-          return { value: 'deployment_1' };
+-        }
+-        return null;
+-      });
+-      Reflect.set(EnvSet.values, 'isProduction', true);
+-      Reflect.set(EnvSet.values, 'isIntegrationTest', isIntegrationTest);
+-
+-      const request = nock(serviceUrl().origin)
+-        .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
+-        .reply(403, { reason: 'expired' });
+-
+-      await reader.read(pool);
+-      await waitFor(() => request.isDone());
+-      // Let the refresh record the refusal and release the reader's refresh slot, which the next
+-      // test's reader would otherwise find taken and skip its refresh.
+-      await waitFor(() =>
+-        upsertSystem.mock.calls.some(
+-          ([key, value]) =>
+-            key === LicenseKey.LicenseRefreshState &&
+-            typeof value === 'object' &&
+-            value !== null &&
+-            'refusalReason' in value
+-        )
+-      );
+-
+-      expect(request.isDone()).toBe(true);
+-    }
+-  );
+-
+-  it('should keep the last successful refresh when the service refuses a refresh', async () => {
+-    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
+-    const payload = buildLicensePayload({ iat: issuedAt, exp: issuedAt - 1 });
+-    const jwt = await signLicenseKey(payload, keyPair.privateKey);
+-    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
+-
+-    findSystemByKey.mockImplementation(async (key) => {
+-      if (key === LicenseKey.License) {
+-        return { value: { jwt, installedAt } };
+-      }
+-      if (key === LicenseKey.LicenseRefreshState) {
+-        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
+-      }
+-      if (key === LicenseKey.LicenseDeploymentId) {
+-        return { value: 'deployment_1' };
+-      }
+-      return null;
+-    });
+-
+-    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
+-      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
+-      .reply(403, { reason: 'canceled' });
+-
+-    await reader.read(pool);
+-    await waitFor(() => request.isDone());
+-    await waitFor(() =>
+-      upsertSystem.mock.calls.some(
+-        ([key, value]) =>
+-          key === LicenseKey.LicenseRefreshState &&
+-          typeof value === 'object' &&
+-          value !== null &&
+-          'refusalReason' in value
+-      )
+-    );
+-
+-    expect(request.isDone()).toBe(true);
+-    const refreshStateWrite = upsertSystem.mock.calls.find(
+-      ([key, value]) =>
+-        key === LicenseKey.LicenseRefreshState &&
+-        typeof value === 'object' &&
+-        value !== null &&
+-        'refusalReason' in value
+-    );
+-    expect(refreshStateWrite).toBeDefined();
+-    const parsedRefreshState = licenseRefreshStateGuard.parse(refreshStateWrite?.[1]);
+-    expect(parsedRefreshState).toMatchObject({ lastRefreshedAt, refusalReason: 'canceled' });
+-    expect(typeof parsedRefreshState.lastAttemptAt).toBe('string');
+-    expect(upsertSystem).not.toHaveBeenCalledWith(LicenseKey.License, expect.anything());
+-  });
+-
+-  it('should drop a refresh response once the installed key has been replaced', async () => {
+-    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
+-    const payload = buildLicensePayload({ iat: issuedAt });
+-    const jwt = await signLicenseKey(payload, keyPair.privateKey);
+-    const replacementJwt = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
+-    const refreshedJwt = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
+-    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
+-    const installed = { jwt };
+-
+-    findSystemByKey.mockImplementation(async (key) => {
+-      if (key === LicenseKey.License) {
+-        return { value: { jwt: installed.jwt, installedAt } };
+-      }
+-      if (key === LicenseKey.LicenseRefreshState) {
+-        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
+-      }
+-      if (key === LicenseKey.LicenseDeploymentId) {
+-        return { value: 'deployment_1' };
+-      }
+-      return null;
+-    });
+-
+-    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
+-      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
+-      .reply(() => {
+-        // An admin installs another key while the refresh is in flight.
+-        // eslint-disable-next-line @silverhand/fp/no-mutation -- simulates a concurrent install
+-        installed.jwt = replacementJwt;
+-        return [200, { license: refreshedJwt }];
+-      });
+-
+-    await reader.read(pool);
+-    await waitFor(() => request.isDone());
+-    // Let the refresh settle after the response.
+-    await new Promise((resolve) => {
+-      setTimeout(resolve, 50);
+-    });
+-
+-    expect(upsertSystem).toHaveBeenCalledTimes(1);
+-    expect(upsertSystem).not.toHaveBeenCalledWith(LicenseKey.License, expect.anything());
+-  });
+-
+-  it('should skip a refresh another instance has already claimed', async () => {
+-    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
+-    const payload = buildLicensePayload({ iat: issuedAt });
+-    const jwt = await signLicenseKey(payload, keyPair.privateKey);
+-    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
+-    const refreshStateReads = { count: 0 };
+-
+-    findSystemByKey.mockImplementation(async (key) => {
+-      if (key === LicenseKey.License) {
+-        return { value: { jwt, installedAt } };
+-      }
+-      if (key === LicenseKey.LicenseRefreshState) {
+-        // Another instance records its attempt after this instance cached the refresh state.
+-        // eslint-disable-next-line @silverhand/fp/no-mutation -- counts reads to simulate it
+-        const isCachedRead = refreshStateReads.count++ === 0;
+-        return {
+-          value: {
+-            lastRefreshedAt,
+-            lastAttemptAt: isCachedRead ? lastRefreshedAt : new Date().toISOString(),
+-          },
+-        };
+-      }
+-      if (key === LicenseKey.LicenseDeploymentId) {
+-        return { value: 'deployment_1' };
+-      }
+-      return null;
+-    });
+-
+-    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
+-      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
+-      .reply(200, {});
+-
+-    await reader.read(pool);
+-    await waitFor(() => refreshStateReads.count > 1);
+-    await new Promise((resolve) => {
+-      setTimeout(resolve, 50);
+-    });
+-
+-    expect(request.isDone()).toBe(false);
+-    expect(upsertSystem).not.toHaveBeenCalled();
+-  });
+-
+-  it('should time out a hung refresh so a later read can try again', async () => {
+-    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
+-    const payload = buildLicensePayload({ iat: issuedAt });
+-    const jwt = await signLicenseKey(payload, keyPair.privateKey);
+-    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
+-
+-    findSystemByKey.mockImplementation(async (key) => {
+-      if (key === LicenseKey.License) {
+-        return { value: { jwt, installedAt } };
+-      }
+-      if (key === LicenseKey.LicenseRefreshState) {
+-        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
+-      }
+-      if (key === LicenseKey.LicenseDeploymentId) {
+-        return { value: 'deployment_1' };
+-      }
+-      return null;
+-    });
+-
+-    const warn = jest.spyOn(licenseConsoleLog, 'warn').mockImplementation(noop);
+-    const path = `/api/self-hosted-licenses/${payload.licenseId}/refresh`;
+-    const { origin } = EnvSet.values.cloudUrlSet.endpoint;
+-    const hung = nock(origin)
+-      .post(path)
+-      .delay(licenseRefreshTimeout * 2)
+-      .reply(200, {});
+-
+-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+-
+-    try {
+-      await reader.read(pool);
+-      // Step the clock while letting the request's I/O callbacks run in between.
+-      for (const _ of Array.from({ length: (licenseRefreshTimeout + 1000) / 500 })) {
+-        jest.advanceTimersByTime(500);
+-        // eslint-disable-next-line no-await-in-loop -- each step must settle before the next
+-        await new Promise((resolve) => {
+-          setImmediate(resolve);
+-        });
+-      }
+-      expect(hung.isDone()).toBe(true);
+-      expect(warn).toHaveBeenCalled();
+-    } finally {
+-      jest.useRealTimers();
+-      // Drop nock's delayed reply timer for the hung request.
+-      nock.abortPendingRequests();
+-    }
+-
+-    const retried = nock(origin).post(path).reply(200, {});
+-    reader.invalidate();
+-    await reader.read(pool);
+-    await waitFor(() => retried.isDone());
+-  });
+-
+   it('should not cache a failed database read', async () => {
+     findSystemByKey.mockRejectedValueOnce(new Error('Connection terminated'));
+ 
+diff --git a/packages/core/src/license/LicenseReader.ts b/packages/core/src/license/LicenseReader.ts
+index 8cb1a601fc70e3f68a60e6af32d9d93f6d4da3e7..cd365a1e8896b21078ac2446a8eefd07dffe651b 100644
+--- a/packages/core/src/license/LicenseReader.ts
++++ b/packages/core/src/license/LicenseReader.ts
+@@ -1,8 +1,10 @@
+ import {
+   LicenseKey,
+   licenseRefreshStateGuard,
++  licenseUsageWarningGuard,
+   type LicensePayload,
+   type LicenseQuota,
++  type LicenseUsageWarning,
+   type InstalledLicense,
+   installedLicenseGuard,
+   resolveLicenseQuota,
+@@ -19,6 +21,7 @@ import { createSystemsQuery } from '#src/queries/system.js';
+ import packageJson from '../../package.json' with { type: 'json' };
+ 
+ import { licenseConsoleLog } from './console.js';
++import { collectLicenseUsage } from './usage.js';
+ import { LicenseVerificationError, verifyLicenseKey } from './verify.js';
+ 
+ /** The license installed on this deployment, once its signature has been verified. */
+@@ -38,6 +41,8 @@ export type VerifiedLicense = {
+   graceEndsAt: string;
+   /** The last refusal reason returned by the license service, if any. */
+   refusalReason?: string;
++  /** The usage notices the license service returned with the last refresh, if any. */
++  cloudNotices?: LicenseUsageWarning[];
+ };
+ 
+ /**
+@@ -68,6 +73,35 @@ export const selfHostedLicenseServiceUrl = new URL('https://cloud.logto.io');
+ 
+ const refreshResponseGuard = z.object({ license: z.string().min(1) });
+ const refreshRefusalGuard = z.object({ reason: z.string().min(1) });
++const refreshNoticesGuard = z.object({ notices: z.array(z.unknown()) });
++
++/**
++ * Read the usage notices of a refresh response, or `undefined` when it carries none, as a refusal
++ * or an older license service does.
++ *
++ * A notice that does not parse is dropped rather than failing the refresh: notices are advisory,
++ * and a failed refresh eventually costs the deployment its license.
++ */
++const parseRefreshNotices = (body: unknown): Optional<LicenseUsageWarning[]> => {
++  const result = refreshNoticesGuard.safeParse(body);
++
++  if (!result.success) {
++    return;
++  }
++
++  return result.data.notices.flatMap((notice) => {
++    const parsed = licenseUsageWarningGuard.safeParse(notice);
++    return parsed.success ? [parsed.data] : [];
++  });
++};
++
++/**
++ * Whether the license refresh carries the usage of this deployment. Operators opt out with
++ * `SELF_HOSTED_LICENSE_USAGE_REPORTING_DISABLED`; the refresh itself runs either way.
++ */
++export const isLicenseUsageReportingEnabled = () =>
++  // Self-hosted license usage reporting is still in development.
++  EnvSet.values.isDevFeaturesEnabled && !EnvSet.values.isLicenseUsageReportingDisabled;
+ 
+ /**
+  * Integration tests run a production build that trusts a fixture public key (see
+@@ -210,6 +244,7 @@ export default class LicenseReader {
+         lastRefreshedAt,
+         graceEndsAt: getGraceEndsAt(lastRefreshedAt),
+         ...(refreshState.refusalReason && { refusalReason: refreshState.refusalReason }),
++        ...(refreshState.cloudNotices && { cloudNotices: refreshState.cloudNotices }),
+       };
+ 
+       // A newly installed key has no attempt timestamp, so the first read registers it immediately.
+@@ -311,6 +346,10 @@ export default class LicenseReader {
+         return;
+       }
+ 
++      // Collected only by the instance that claimed the attempt. A failed collection is logged
++      // and the refresh goes on without usage.
++      const usage = isLicenseUsageReportingEnabled() ? await collectLicenseUsage(pool) : undefined;
++
+       const response = await got.post(
+         new URL(
+           `/api/self-hosted-licenses/${encodeURIComponent(license.payload.licenseId)}/refresh`,
+@@ -321,6 +360,7 @@ export default class LicenseReader {
+             license: installedJwt,
+             deploymentId,
+             logtoVersion: packageJson.version,
++            ...(usage && { usage }),
+           },
+           responseType: 'json',
+           throwHttpErrors: false,
+@@ -331,12 +371,15 @@ export default class LicenseReader {
+       if (response.statusCode === 403) {
+         const refusal = refreshRefusalGuard.safeParse(response.body);
+         const refusalReason = refusal.success ? refusal.data.reason : 'unknown';
++        // A refusal that carries no notices keeps the ones of the last refresh.
++        const cloudNotices = parseRefreshNotices(response.body);
+ 
+         await this.#writeIfInstalled(pool, installedJwt, async ({ upsertSystem }) =>
+           upsertSystem(LicenseKey.LicenseRefreshState, {
+             ...refreshState,
+             lastAttemptAt,
+             refusalReason,
++            ...(cloudNotices && { cloudNotices }),
+           })
+         );
+         this.invalidate();
+@@ -348,6 +391,7 @@ export default class LicenseReader {
+       }
+ 
+       const refreshed = refreshResponseGuard.parse(response.body);
++      const cloudNotices = parseRefreshNotices(response.body);
+       const refreshedPayload = await verifyLicenseKey(refreshed.license);
+       const lastRefreshedAt = new Date(refreshedPayload.iat * 1000).toISOString();
+ 
+@@ -360,6 +404,7 @@ export default class LicenseReader {
+         await upsertSystem(LicenseKey.LicenseRefreshState, {
+           lastRefreshedAt,
+           lastAttemptAt,
++          ...(cloudNotices && { cloudNotices }),
+         });
+       });
+       this.invalidate();
+diff --git a/packages/core/src/license/usage.test.ts b/packages/core/src/license/usage.test.ts
+index 61edae92586169e692f9f254b9021b846240ef0c..ba8312b8887b74ffc52682d67a4b5a931f0721c3 100644
+--- a/packages/core/src/license/usage.test.ts
++++ b/packages/core/src/license/usage.test.ts
+@@ -7,7 +7,9 @@ import {
+   clearLicenseUsageCache,
+   collectLicenseUsage,
+   evaluateUsage,
++  getLicenseUsageStatement,
+   getUsageMonths,
++  mergeUsageWarnings,
+ } from './usage.js';
+ 
+ const { jest } = import.meta;
+@@ -189,3 +191,93 @@ describe('evaluateUsage', () => {
+     expect(evaluateUsage({ productionDeployments: 0 }, usage)).toEqual([]);
+   });
+ });
++
++describe('mergeUsageWarnings', () => {
++  const localMau = { metric: LicenseUsageMetric.Mau, limit: 50_000, value: 50_001 };
++
++  it('keeps the notices about metrics only Logto Cloud evaluates', () => {
++    const deployments = { metric: LicenseUsageMetric.ProductionDeployments, limit: 1, value: 2 };
++
++    expect(mergeUsageWarnings([localMau], [deployments])).toEqual([localMau, deployments]);
++  });
++
++  it('prefers the local warning over a notice about the same metric', () => {
++    expect(
++      mergeUsageWarnings([localMau], [{ metric: LicenseUsageMetric.Mau, limit: 50_000, value: 1 }])
++    ).toEqual([localMau]);
++  });
++
++  it('keeps a notice about a metric this deployment does not warn about', () => {
++    const tokens = { metric: LicenseUsageMetric.MonthlyAccessTokens, limit: 50_000, value: 60_000 };
++
++    expect(mergeUsageWarnings([], [tokens])).toEqual([tokens]);
++    expect(mergeUsageWarnings([localMau])).toEqual([localMau]);
++  });
++});
++
++describe('getLicenseUsageStatement', () => {
++  beforeEach(() => {
++    clearLicenseUsageCache();
++    query.mockReset();
++  });
++
++  it('reports the last 12 full months, oldest first, with zero for a month without usage', async () => {
++    query.mockImplementation(async (sql) => {
++      if (sql.includes('daily_active_users')) {
++        return createMockQueryResult([
++          { month: '2025-01', count: '7' },
++          { month: '2025-12', count: '120' },
++        ]);
++      }
++
++      if (sql.includes('daily_token_usage')) {
++        return createMockQueryResult([{ month: '2025-12', usage: '9000' }]);
++      }
++
++      return createMockQueryResult([]);
++    });
++
++    const { months } = await getLicenseUsageStatement(pool, new Date('2026-01-05T08:00:00.000Z'));
++
++    expect(months).toHaveLength(12);
++    expect(months[0]).toEqual({ month: '2025-01', mau: 7, monthlyAccessTokens: 0 });
++    expect(months[1]).toEqual({ month: '2025-02', mau: 0, monthlyAccessTokens: 0 });
++    expect(months[11]).toEqual({ month: '2025-12', mau: 120, monthlyAccessTokens: 9000 });
++
++    for (const table of ['daily_active_users', 'daily_token_usage']) {
++      const call = query.mock.calls.find(([sql]) => sql.includes(table));
++
++      // From the first full month up to, not including, the current month.
++      expect(call?.[1]).toEqual(
++        expect.arrayContaining([
++          toEpochSeconds('2025-01-01T00:00:00.000Z') * 1000,
++          toEpochSeconds('2026-01-01T00:00:00.000Z') * 1000,
++          adminTenantId,
++        ])
++      );
++    }
++  });
++
++  it('reads the statement once a month', async () => {
++    query.mockResolvedValue(createMockQueryResult([]));
++    const countReads = () =>
++      query.mock.calls.filter(([sql]) => sql.includes('daily_active_users')).length;
++
++    await getLicenseUsageStatement(pool, new Date('2026-01-05T08:00:00.000Z'));
++    await getLicenseUsageStatement(pool, new Date('2026-01-31T23:59:59.999Z'));
++    expect(countReads()).toBe(1);
++
++    const { months } = await getLicenseUsageStatement(pool, new Date('2026-02-01T00:00:00.000Z'));
++    expect(countReads()).toBe(2);
++    expect(months.at(-1)?.month).toBe('2026-01');
++  });
++
++  it('throws when the database fails, and reads again on the next call', async () => {
++    query.mockRejectedValueOnce(new Error('canceling statement due to statement timeout'));
++
++    await expect(getLicenseUsageStatement(pool)).rejects.toThrow('statement timeout');
++
++    query.mockResolvedValue(createMockQueryResult([]));
++    await expect(getLicenseUsageStatement(pool)).resolves.toHaveProperty('months');
++  });
++});
+diff --git a/packages/core/src/license/usage.ts b/packages/core/src/license/usage.ts
+index 4ee88acd4e2bf34d8c62fd80980c64b30de4d7b3..5a39ff5d176a4562ff3b65a7c7a792f9642a3802 100644
+--- a/packages/core/src/license/usage.ts
++++ b/packages/core/src/license/usage.ts
+@@ -3,6 +3,7 @@ import {
+   adminTenantId,
+   type LicenseUsage,
+   type LicenseUsageLimits,
++  type LicenseUsageStatement,
+   type LicenseUsageWarning,
+ } from '@logto/schemas';
+ import { TtlCache } from '@logto/shared';
+@@ -27,15 +28,32 @@ const failedCollectionCacheTtl = 60 * 1000;
+  * rather than holding a connection of the shared pool.
+  */
+ const licenseUsageTimeout = 5000;
++/**
++ * The statement timeout of the usage statement queries. A statement is exported on demand and
++ * scans a year of usage, so it may take longer than the collection the refresh and Console use.
++ */
++const licenseUsageStatementTimeout = 30_000;
++/** How many full calendar months a usage statement covers. */
++const usageStatementMonths = 12;
+ 
+ const cacheKey = 'usage';
+ const cache = new TtlCache<string, Promise<Optional<LicenseUsage>>>(licenseUsageCacheTtl);
++/**
++ * The usage statement of the current UTC month, keyed by that month. A statement only covers full
++ * months, which no longer change, so it is read once a month.
++ */
++const statementCache = new Map<string, Promise<LicenseUsageStatement>>();
+ 
+-/** Drop the cached usage so the next call collects it again. */
++/** Drop the cached usage and usage statement so the next call reads them again. */
+ export const clearLicenseUsageCache = () => {
+   cache.clear();
++  statementCache.clear();
+ };
+ 
++/** The UTC calendar month of `date` as `YYYY-MM`. */
++const formatUsageMonth = (date: Date) =>
++  `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
++
+ /**
+  * The UTC calendar months usage is counted in: the current month so far, and the last full month
+  * before it.
+@@ -46,7 +64,7 @@ export const getUsageMonths = (now: Date) => {
+ 
+   return {
+     /** The current month as `YYYY-MM`. */
+-    month: `${year}-${String(month + 1).padStart(2, '0')}`,
++    month: formatUsageMonth(now),
+     /** The first instant of the last full month. */
+     lastMonthStart: new Date(Date.UTC(year, month - 1, 1)),
+     /** The first instant of the current month, which ends the last full month. */
+@@ -140,3 +158,99 @@ export const evaluateUsage = (
+ 
+     return typeof limit === 'number' && value > limit ? [{ metric, limit, value }] : [];
+   });
++
++/**
++ * Merge the usage warnings evaluated locally with the notices the license service returned with
++ * the last refresh.
++ *
++ * A local warning wins for its metric, since it comes from the current usage of this deployment
++ * while a notice is as old as the last refresh. A notice about any other metric, such as too many
++ * production deployments, which only Logto Cloud can count, is kept.
++ */
++export const mergeUsageWarnings = (
++  localWarnings: LicenseUsageWarning[],
++  notices: LicenseUsageWarning[] = []
++): LicenseUsageWarning[] => [
++  ...localWarnings,
++  ...notices.filter(({ metric }) => !localWarnings.some((warning) => warning.metric === metric)),
++];
++
++const readUsageStatement = async (
++  pool: CommonQueryMethods,
++  now: Date
++): Promise<LicenseUsageStatement> => {
++  const year = now.getUTCFullYear();
++  const month = now.getUTCMonth();
++  const monthStarts = Array.from(
++    { length: usageStatementMonths },
++    (_, index) => new Date(Date.UTC(year, month - usageStatementMonths + index, 1))
++  );
++  const options = {
++    from: new Date(Date.UTC(year, month - usageStatementMonths, 1)),
++    to: new Date(Date.UTC(year, month, 1)),
++    excludedTenantId: adminTenantId,
++  };
++
++  const [activeUsers, tokenUsage] = await pool.transaction(async (connection) => {
++    await connection.query(
++      sql`set local statement_timeout = ${sql.literalValue(String(licenseUsageStatementTimeout))}`
++    );
++
++    return [
++      await createDailyActiveUsersQueries(connection).countActiveUsersByMonthExcludingTenant(
++        options
++      ),
++      await createDailyTokenUsageQueries(connection).countTokenUsageByMonthExcludingTenant(options),
++    ] as const;
++  });
++
++  return {
++    months: monthStarts.map((monthStart) => {
++      const key = formatUsageMonth(monthStart);
++
++      return {
++        month: key,
++        mau: activeUsers.get(key) ?? 0,
++        monthlyAccessTokens: tokenUsage.get(key) ?? 0,
++      };
++    }),
++  };
++};
++
++/**
++ * Read the monthly usage of this deployment over the last {@link usageStatementMonths} full UTC
++ * calendar months, across all tenants except the admin tenant, for the usage statement the
++ * self-hosted terms ask a customer to provide.
++ *
++ * Unlike {@link collectLicenseUsage}, a statement is requested explicitly, so a failure is thrown to
++ * the caller. Full months no longer change, so the statement is cached per process until the
++ * current month ends, and concurrent callers share one read. A failed read is not cached.
++ *
++ * @param pool A pool that can read every tenant's usage, i.e. `EnvSet.sharedPool`.
++ */
++export const getLicenseUsageStatement = async (
++  pool: CommonQueryMethods,
++  now = new Date()
++): Promise<LicenseUsageStatement> => {
++  const month = formatUsageMonth(now);
++  const cached = statementCache.get(month);
++
++  if (cached) {
++    return cached;
++  }
++
++  const reading = readUsageStatement(pool, now);
++  // Only the statement of the current month is kept.
++  statementCache.clear();
++  statementCache.set(month, reading);
++
++  try {
++    return await reading;
++  } catch (error: unknown) {
++    if (statementCache.get(month) === reading) {
++      statementCache.delete(month);
++    }
++
++    throw error;
++  }
++};
+diff --git a/packages/core/src/queries/daily-active-user.ts b/packages/core/src/queries/daily-active-user.ts
+index d1a343b9fe82bae917f9c71fe1d94f38431cd7f7..5267f270685357f35fdb87d5c9483aa31737d4e7 100644
+--- a/packages/core/src/queries/daily-active-user.ts
++++ b/packages/core/src/queries/daily-active-user.ts
+@@ -78,10 +78,57 @@ export const createDailyActiveUsersQueries = (pool: CommonQueryMethods) => {
+     return { lastMonth: Number(lastMonth), monthToDate: Number(monthToDate) };
+   };
+ 
++  /**
++   * Count the distinct active users of every UTC calendar month from `from` until `to`, across
++   * every tenant except `excludedTenantId`. Both bounds are the first instant of a UTC month.
++   *
++   * Each month is counted on its own: its rows are found through the date index and grouped by user
++   * in memory. Grouping the whole range by month and user at once sorts every row of the range,
++   * which measured about ten times slower on a year of a large deployment's usage.
++   *
++   * Only a pool that is not restricted to one tenant, i.e. `EnvSet.sharedPool`, sees every tenant.
++   */
++  const countActiveUsersByMonthExcludingTenant = async ({
++    from,
++    to,
++    excludedTenantId,
++  }: {
++    from: Date;
++    to: Date;
++    excludedTenantId: string;
++  }): Promise<Map<string, number>> => {
++    // The month starts are UTC `timestamp`s, so adding a month does not depend on the time zone of
++    // the session.
++    const rows = await pool.any<{ month: string; count: string }>(sql`
++      select to_char(months.start, 'YYYY-MM') as month, users.count
++      from generate_series(
++        to_timestamp(${from.getTime()}::double precision / 1000) at time zone 'UTC',
++        to_timestamp(${to.getTime()}::double precision / 1000) at time zone 'UTC'
++          - interval '1 month',
++        interval '1 month'
++      ) as months(start)
++      cross join lateral (
++        select count(*)
++        from (
++          select ${fields.userId}
++          from ${table}
++          where ${fields.date} >= months.start at time zone 'UTC'
++            and ${fields.date} < (months.start + interval '1 month') at time zone 'UTC'
++            and ${fields.tenantId} <> ${excludedTenantId}
++          group by ${fields.userId}
++        ) as month_users
++      ) as users
++    `);
++
++    // `count` is a `bigint`, which comes back as a string.
++    return new Map(rows.map(({ month, count }) => [month, Number(count)]));
++  };
++
+   return {
+     insertActiveUser,
+     countActiveUsersByTimeInterval,
+     getDailyActiveUserCountsByTimeInterval,
+     countMonthlyActiveUsersExcludingTenant,
++    countActiveUsersByMonthExcludingTenant,
+   };
+ };
+diff --git a/packages/core/src/queries/daily-token-usage.ts b/packages/core/src/queries/daily-token-usage.ts
+index 37677828a06c94d99b4ed7d7e54ddcea61a0c706..477477aff91cdf112334323a684eceb4a4f3653d 100644
+--- a/packages/core/src/queries/daily-token-usage.ts
++++ b/packages/core/src/queries/daily-token-usage.ts
+@@ -126,9 +126,40 @@ export const createDailyTokenUsageQueries = (pool: CommonQueryMethods) => {
+     return { lastMonth: Number(lastMonth), monthToDate: Number(monthToDate) };
+   };
+ 
++  /**
++   * Sum the token usage of every UTC calendar month from `from` until `to`, across every tenant
++   * except `excludedTenantId`. A month without token usage has no row.
++   *
++   * Only a pool that is not restricted to one tenant, i.e. `EnvSet.sharedPool`, sees every tenant.
++   */
++  const countTokenUsageByMonthExcludingTenant = async ({
++    from,
++    to,
++    excludedTenantId,
++  }: {
++    from: Date;
++    to: Date;
++    excludedTenantId: string;
++  }): Promise<Map<string, number>> => {
++    const rows = await pool.any<{ month: string; usage: string }>(sql`
++      select
++        to_char(${fields.date} at time zone 'UTC', 'YYYY-MM') as month,
++        sum(${fields.usage}) as usage
++      from ${table}
++      where ${fields.date} >= to_timestamp(${from.getTime()}::double precision / 1000)
++        and ${fields.date} < to_timestamp(${to.getTime()}::double precision / 1000)
++        and ${fields.tenantId} <> ${excludedTenantId}
++      group by 1
++    `);
++
++    // The sum of a `bigint` column is a `numeric`, which comes back as a string.
++    return new Map(rows.map(({ month, usage }) => [month, Number(usage)]));
++  };
++
+   return {
+     recordTokenUsage,
+     countTokenUsage,
+     countMonthlyTokenUsageExcludingTenant,
++    countTokenUsageByMonthExcludingTenant,
+   };
+ };
+diff --git a/packages/core/src/routes/swagger/utils/operation-id.ts b/packages/core/src/routes/swagger/utils/operation-id.ts
+index d03bdf890ea475c8ee4f372bfdf6535f7c5ac23c..90f331e166708b263d311cf96a2bc992757c323e 100644
+--- a/packages/core/src/routes/swagger/utils/operation-id.ts
++++ b/packages/core/src/routes/swagger/utils/operation-id.ts
+@@ -57,6 +57,11 @@ export const customRoutes: Readonly<RouteDictionary> = Object.freeze({
+   'get /systems/application': 'GetSystemApplicationConfig',
+   'get /systems/license': 'GetSystemLicense',
+   'put /systems/license': 'InstallSystemLicense',
++  // Self-hosted license usage reporting is still in development, and its route is only built with
++  // dev features, which `throwByDifference` requires of every entry here.
++  ...(EnvSet.values.isDevFeaturesEnabled && {
++    'get /systems/license/usage-statement': 'GetSystemLicenseUsageStatement',
++  }),
+   // Applications
+   'post /applications/:applicationId/roles': 'AssignApplicationRoles',
+   'get /applications/:id/protected-app-metadata/custom-domains':
+diff --git a/packages/core/src/routes/system.openapi.json b/packages/core/src/routes/system.openapi.json
+index 005d827997746c2ed66c14d5775bbb3b8fa72e76..9b62a27bc67ef82a618a9a39451fb5936bd09fa3 100644
+--- a/packages/core/src/routes/system.openapi.json
++++ b/packages/core/src/routes/system.openapi.json
+@@ -23,7 +23,31 @@
+         "description": "Get the license installed on this self-hosted deployment, i.e. the plan it grants, the entitlements it unlocks, its expiration, and its refresh/grace status. The license key itself is never returned. Returns 404 when no license is installed, and 501 on Logto Cloud.",
+         "responses": {
+           "200": {
+-            "description": "The installed license."
++            "description": "The installed license.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "properties": {
++                    "usageLimits": {
++                      "x-logto-dev-feature": true,
++                      "description": "The advisory usage limits signed into the license key. Exceeding one only raises a usage warning and never blocks anything. An absent or `null` limit means the metric is only reported."
++                    },
++                    "usage": {
++                      "x-logto-dev-feature": true,
++                      "description": "The usage of this deployment across all tenants except the admin tenant, in UTC calendar months: the last full month and the current month so far. Absent when the usage could not be collected."
++                    },
++                    "usageWarnings": {
++                      "x-logto-dev-feature": true,
++                      "description": "The usage metrics above their limits. MAU and access tokens are evaluated locally from the larger of the last full month and the month to date, so they also work offline and with usage reporting disabled. Notices returned by the license service with the last refresh, such as too many production deployments, are included for the other metrics."
++                    },
++                    "usageReportingEnabled": {
++                      "x-logto-dev-feature": true,
++                      "description": "Whether the license refresh sends the usage of this deployment to Logto. Read-only: set the `SELF_HOSTED_LICENSE_USAGE_REPORTING_DISABLED` environment variable on every instance to disable it."
++                    }
++                  }
++                }
++              }
++            }
+           },
+           "404": {
+             "description": "No license is installed on this deployment."
+@@ -61,6 +85,24 @@
+           }
+         }
+       }
++    },
++    "/api/systems/license/usage-statement": {
++      "get": {
++        "tags": ["Dev feature"],
++        "summary": "Get the license usage statement.",
++        "description": "Get the monthly active users and access tokens of this self-hosted deployment for each of the last 12 full UTC calendar months, oldest first, across all tenants except the admin tenant. It is read from the deployment's own records and can be provided as the usage statement the self-hosted terms ask for. Returns 404 when no license is installed, and 501 on Logto Cloud.",
++        "responses": {
++          "200": {
++            "description": "The usage statement of this deployment."
++          },
++          "404": {
++            "description": "No license is installed on this deployment."
++          },
++          "501": {
++            "description": "Licenses are only available on self-hosted deployments."
++          }
++        }
++      }
+     }
+   }
+ }
+diff --git a/packages/core/src/routes/system.test.ts b/packages/core/src/routes/system.test.ts
+index 2e1a7253870f29f9ebf518fe443c5c5f964b6793..38511902ddb68440ed50b042608d5fbcaf62f2c9 100644
+--- a/packages/core/src/routes/system.test.ts
++++ b/packages/core/src/routes/system.test.ts
+@@ -1,4 +1,12 @@
+-import { LicenseEnv, LicenseKey, ossDefaultQuota, ReservedPlanId } from '@logto/schemas';
++import {
++  LicenseEnv,
++  LicenseKey,
++  LicenseUsageMetric,
++  ossDefaultQuota,
++  ReservedPlanId,
++  type LicenseUsage,
++  type LicenseUsageStatement,
++} from '@logto/schemas';
+ import { createMockUtils, pickDefault } from '@logto/shared/esm';
+ import { type JWK, importJWK } from 'jose';
+ 
+@@ -35,6 +43,28 @@ mockEsm('#src/queries/system.js', () => ({
+   createSystemsQuery: () => ({ findSystemByKey, upsertSystem }),
+ }));
+ 
++/**
++ * Usage is collected from the shared pool, which unit tests cannot reach. Imported before it is
++ * mocked, so the evaluation keeps its real implementation.
++ */
++const actualUsage = await import('#src/license/usage.js');
++const usage = {
++  month: '2026-10',
++  mau: { lastMonth: 60_000, monthToDate: 1000 },
++  monthlyAccessTokens: { lastMonth: 9000, monthToDate: 3000 },
++  tenants: 2,
++} satisfies LicenseUsage;
++const statement = {
++  months: [{ month: '2026-09', mau: 60_000, monthlyAccessTokens: 9000 }],
++} satisfies LicenseUsageStatement;
++const collectLicenseUsage = jest.fn(async (): Promise<LicenseUsage | undefined> => usage);
++const getLicenseUsageStatement = jest.fn(async () => statement);
++mockEsm('#src/license/usage.js', () => ({
++  ...actualUsage,
++  collectLicenseUsage,
++  getLicenseUsageStatement,
++}));
++
+ /**
+  * Imported after the mocks: `mockEsm` only affects modules imported afterwards, and the tenant
+  * builds a `SubscriptionLibrary` whose self-hosted accessor reads the installed license, so it
+@@ -242,3 +272,141 @@ describe('system license route', () => {
+     expect(upsertSystem).not.toHaveBeenCalled();
+   });
+ });
++
++describe('system license usage', () => {
++  const { isLicenseUsageReportingDisabled } = EnvSet.values;
++
++  // The usage fields and the statement route are still in development.
++  Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', true);
++  const systemRequest = createRequester(requesterOptions);
++  Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++  const releasedSystemRequest = createRequester(requesterOptions);
++
++  const productionDeploymentsNotice = {
++    metric: LicenseUsageMetric.ProductionDeployments,
++    limit: 1,
++    value: 2,
++  };
++
++  /** Install a key and the notices of its last refresh into the mocked `systems` rows. */
++  const installWithNotices = async () => {
++    const payload = buildLicensePayload({
++      usageLimits: { mau: 50_000, productionDeployments: 1 },
++    });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date().toISOString();
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return {
++          value: {
++            lastRefreshedAt,
++            lastAttemptAt: lastRefreshedAt,
++            cloudNotices: [productionDeploymentsNotice],
++          },
++        };
++      }
++      return null;
++    });
++    LicenseReader.shared.invalidate();
++  };
++
++  beforeEach(() => {
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', true);
++  });
++
++  afterEach(() => {
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++    Reflect.set(EnvSet.values, 'isLicenseUsageReportingDisabled', isLicenseUsageReportingDisabled);
++    jest.clearAllMocks();
++    findSystemByKey.mockReset();
++    findSystemByKey.mockResolvedValue(null);
++    LicenseReader.shared.invalidate();
++  });
++
++  it('GET /systems/license should return the usage, its limits and the warnings', async () => {
++    await installWithNotices();
++
++    const response = await systemRequest.get('/systems/license');
++
++    expect(response.status).toEqual(200);
++    expect(response.body).toMatchObject({
++      usageLimits: { mau: 50_000, productionDeployments: 1 },
++      usage,
++      usageWarnings: [
++        { metric: LicenseUsageMetric.Mau, limit: 50_000, value: 60_000 },
++        productionDeploymentsNotice,
++      ],
++      usageReportingEnabled: true,
++    });
++  });
++
++  it('GET /systems/license should still warn when reporting is disabled', async () => {
++    await installWithNotices();
++    Reflect.set(EnvSet.values, 'isLicenseUsageReportingDisabled', true);
++
++    const response = await systemRequest.get('/systems/license');
++
++    expect(response.body).toMatchObject({
++      usageWarnings: [
++        { metric: LicenseUsageMetric.Mau, limit: 50_000, value: 60_000 },
++        productionDeploymentsNotice,
++      ],
++      usageReportingEnabled: false,
++    });
++  });
++
++  it('GET /systems/license should keep the notices when usage cannot be collected', async () => {
++    await installWithNotices();
++    // eslint-disable-next-line unicorn/no-useless-undefined -- a failed collection answers `undefined`
++    collectLicenseUsage.mockResolvedValueOnce(undefined);
++
++    const response = await systemRequest.get('/systems/license');
++
++    expect(response.status).toEqual(200);
++    expect(response.body).not.toHaveProperty('usage');
++    expect(response.body.usageWarnings).toEqual([productionDeploymentsNotice]);
++  });
++
++  it('GET /systems/license should leave the usage out without dev features', async () => {
++    await installWithNotices();
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++
++    const response = await releasedSystemRequest.get('/systems/license');
++
++    expect(response.status).toEqual(200);
++    for (const field of ['usageLimits', 'usage', 'usageWarnings', 'usageReportingEnabled']) {
++      expect(response.body).not.toHaveProperty(field);
++    }
++  });
++
++  it('GET /systems/license/usage-statement should return the statement', async () => {
++    await installWithNotices();
++
++    const response = await systemRequest.get('/systems/license/usage-statement');
++
++    expect(response.status).toEqual(200);
++    expect(response.body).toEqual(statement);
++  });
++
++  it('GET /systems/license/usage-statement should require an installed license', async () => {
++    const response = await systemRequest.get('/systems/license/usage-statement');
++
++    expect(response.status).toEqual(404);
++    expect(response.body).toMatchObject({ code: 'license.not_installed' });
++    expect(getLicenseUsageStatement).not.toHaveBeenCalled();
++  });
++
++  it('GET /systems/license/usage-statement should not exist without dev features', async () => {
++    await installWithNotices();
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++
++    const response = await releasedSystemRequest.get('/systems/license/usage-statement');
++
++    expect(response.status).toEqual(404);
++    expect(getLicenseUsageStatement).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/core/src/routes/system.ts b/packages/core/src/routes/system.ts
+index e6513ae0d473b94a5f6f6dec9c7fc8de07fa82cf..c9a375a560619fef37249b2dc113fea41bf02b60 100644
+--- a/packages/core/src/routes/system.ts
++++ b/packages/core/src/routes/system.ts
+@@ -3,14 +3,28 @@ import {
+   LicenseKey,
+   licenseDeploymentIdGuard,
+   licenseQuotaGuard,
++  licenseUsageGuard,
++  licenseUsageLimitsGuard,
++  licenseUsageStatementGuard,
++  licenseUsageWarningGuard,
+   selfHostedPlanIds,
+ } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
++import { type CommonQueryMethods } from '@silverhand/slonik';
+ import { z } from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+-import LicenseReader from '#src/license/LicenseReader.js';
++import LicenseReader, {
++  isLicenseUsageReportingEnabled,
++  type VerifiedLicense,
++} from '#src/license/LicenseReader.js';
++import {
++  collectLicenseUsage,
++  evaluateUsage,
++  getLicenseUsageStatement,
++  mergeUsageWarnings,
++} from '#src/license/usage.js';
+ import {
+   LicenseVerificationError,
+   LicenseVerificationErrorCode,
+@@ -37,8 +51,35 @@ const licenseResponseGuard = z.object({
+   lastRefreshedAt: z.string(),
+   graceEndsAt: z.string(),
+   refusalReason: z.string().optional(),
++  /** The advisory usage limits of the key. An absent limit means the metric is only reported. */
++  usageLimits: licenseUsageLimitsGuard.optional(),
++  /** The usage of this deployment. Absent when it could not be collected. */
++  usage: licenseUsageGuard.optional(),
++  /** The usage over the limits, evaluated locally and merged with the license service notices. */
++  usageWarnings: licenseUsageWarningGuard.array().optional(),
++  /** Whether the license refresh reports usage. Only an environment variable changes it. */
++  usageReportingEnabled: z.boolean().optional(),
+ });
+ 
++/**
++ * The usage of the deployment next to the limits of its license, with the warnings it raises.
++ * Usage is evaluated locally, so warnings show offline and with reporting disabled too.
++ */
++const readLicenseUsage = async (license: VerifiedLicense, pool: CommonQueryMethods) => {
++  const usageLimits = license.payload.usageLimits ?? {};
++  const usage = await collectLicenseUsage(pool);
++
++  return {
++    usageLimits,
++    ...(usage && { usage }),
++    usageWarnings: mergeUsageWarnings(
++      usage ? evaluateUsage(usageLimits, usage) : [],
++      license.cloudNotices
++    ),
++    usageReportingEnabled: isLicenseUsageReportingEnabled(),
++  };
++};
++
+ /**
+  * A license belongs to a self-hosted deployment: on Cloud the subscription is the entitlement
+  * source, and there is nothing for a tenant to install.
+@@ -109,7 +150,8 @@ export default function systemRoutes<T extends ManagementApiRouter>(
+     async (ctx, next) => {
+       assertNotCloud();
+ 
+-      const license = await LicenseReader.shared.read(await EnvSet.sharedPool);
++      const pool = await EnvSet.sharedPool;
++      const license = await LicenseReader.shared.read(pool);
+ 
+       assertThat(license, new RequestError({ code: 'license.not_installed', status: 404 }));
+ 
+@@ -122,12 +164,37 @@ export default function systemRoutes<T extends ManagementApiRouter>(
+         lastRefreshedAt: license.lastRefreshedAt,
+         graceEndsAt: license.graceEndsAt,
+         ...(license.refusalReason && { refusalReason: license.refusalReason }),
++        // Self-hosted license usage reporting is still in development.
++        ...(EnvSet.values.isDevFeaturesEnabled && (await readLicenseUsage(license, pool))),
+       };
+ 
+       return next();
+     }
+   );
+ 
++  // Self-hosted license usage reporting is still in development.
++  if (EnvSet.values.isDevFeaturesEnabled) {
++    router.get(
++      '/systems/license/usage-statement',
++      koaGuard({
++        response: licenseUsageStatementGuard,
++        status: [200, 404, 501],
++      }),
++      async (ctx, next) => {
++        assertNotCloud();
++
++        const pool = await EnvSet.sharedPool;
++        const license = await LicenseReader.shared.read(pool);
++
++        assertThat(license, new RequestError({ code: 'license.not_installed', status: 404 }));
++
++        ctx.body = await getLicenseUsageStatement(pool);
++
++        return next();
++      }
++    );
++  }
++
+   router.put(
+     '/systems/license',
+     koaGuard({
+diff --git a/packages/integration-tests/src/api/system.ts b/packages/integration-tests/src/api/system.ts
+index 43220867322a90f2aef5f528c01a166a6056e668..7d2da407e7f3ce93ec831014fd626380e1c6fbb0 100644
+--- a/packages/integration-tests/src/api/system.ts
++++ b/packages/integration-tests/src/api/system.ts
+@@ -1,4 +1,12 @@
+-import { type LicenseEnv, type LicenseQuota, type SelfHostedPlanId } from '@logto/schemas';
++import {
++  type LicenseEnv,
++  type LicenseQuota,
++  type LicenseUsage,
++  type LicenseUsageLimits,
++  type LicenseUsageStatement,
++  type LicenseUsageWarning,
++  type SelfHostedPlanId,
++} from '@logto/schemas';
+ 
+ import { authedAdminApi } from './api.js';
+ 
+@@ -17,6 +25,10 @@ export type SystemLicenseResponse = {
+   lastRefreshedAt: string;
+   graceEndsAt: string;
+   refusalReason?: string;
++  usageLimits?: LicenseUsageLimits;
++  usage?: LicenseUsage;
++  usageWarnings?: LicenseUsageWarning[];
++  usageReportingEnabled?: boolean;
+ };
+ 
+ export const getSystemLicense = async () =>
+@@ -24,3 +36,6 @@ export const getSystemLicense = async () =>
+ 
+ export const putSystemLicense = async (license: string) =>
+   authedAdminApi.put('systems/license', { json: { license } });
++
++export const getSystemLicenseUsageStatement = async () =>
++  authedAdminApi.get('systems/license/usage-statement').json<LicenseUsageStatement>();
+diff --git a/packages/integration-tests/src/tests/api/system-license-usage.test.ts b/packages/integration-tests/src/tests/api/system-license-usage.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8966f4d12f3d7e21af5e484271bd58508fa700e
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/system-license-usage.test.ts
+@@ -0,0 +1,233 @@
++import { createServer, type Server } from 'node:http';
++
++import {
++  LicenseUsageMetric,
++  adminTenantId,
++  defaultTenantId,
++  licenseUsageGuard,
++  type LicenseUsage,
++  type LicenseUsageWarning,
++} from '@logto/schemas';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++import { z } from 'zod';
++
++import {
++  getSystemLicense,
++  getSystemLicenseUsageStatement,
++  putSystemLicense,
++} from '#src/api/system.js';
++import { buildTestLicensePayload, signTestLicenseKey } from '#src/helpers/license.js';
++import { devFeatureTest, waitFor } from '#src/utils.js';
++
++/**
++ * Core refreshes against `CLOUD_ENDPOINT` in integration tests, which defaults to this port. The
++ * Docker Compose setup points it at the host, where this server listens.
++ */
++const licenseServicePort = 3003;
++
++const refreshRequestGuard = z.object({
++  license: z.string(),
++  deploymentId: z.string(),
++  logtoVersion: z.string(),
++  usage: z.unknown().optional(),
++});
++
++const productionDeploymentsNotice: LicenseUsageWarning = {
++  metric: LicenseUsageMetric.ProductionDeployments,
++  limit: 1,
++  value: 2,
++};
++
++const licenseId = 'integration-test-usage-license';
++const usageLimits = { mau: 0, productionDeployments: 1 };
++
++const refreshes: Array<z.infer<typeof refreshRequestGuard>> = [];
++
++/**
++ * A stand-in for the Logto Cloud license service: it records every refresh and answers with a
++ * newly signed key and a production deployment notice, as Cloud does for a license with too many
++ * production deployments.
++ */
++const licenseService: Server = createServer((request, response) => {
++  const chunks: Uint8Array[] = [];
++
++  request.on('data', (chunk: Uint8Array) => {
++    // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collects the request body
++    chunks.push(chunk);
++  });
++
++  request.on('end', async () => {
++    if (request.url !== `/api/self-hosted-licenses/${licenseId}/refresh`) {
++      response.writeHead(404).end();
++      return;
++    }
++
++    // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- records the refresh
++    refreshes.push(refreshRequestGuard.parse(JSON.parse(Buffer.concat(chunks).toString())));
++
++    const license = await signTestLicenseKey(buildTestLicensePayload({ licenseId, usageLimits }));
++    response
++      .writeHead(200, { 'Content-Type': 'application/json' })
++      .end(JSON.stringify({ license, notices: [productionDeploymentsNotice] }));
++  });
++});
++
++const waitUntil = async (condition: () => Promise<boolean> | boolean, attempts = 50) => {
++  for (const _ of Array.from({ length: attempts })) {
++    // eslint-disable-next-line no-await-in-loop -- polls until the background refresh lands
++    if (await condition()) {
++      return;
++    }
++
++    // eslint-disable-next-line no-await-in-loop -- polls until the background refresh lands
++    await waitFor(200);
++  }
++
++  throw new Error('Timed out waiting for the license refresh.');
++};
++
++/** The first instant of the UTC calendar month `offset` months from now. */
++const getUtcMonthStart = (offset = 0) => {
++  const now = new Date();
++
++  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1));
++};
++
++/** The UTC calendar month `offset` months from now, as `YYYY-MM`. */
++const getUtcMonth = (offset = 0) => getUtcMonthStart(offset).toISOString().slice(0, 7);
++
++/** A second before `date`. */
++const justBefore = (date: Date) => new Date(date.getTime() - 1000);
++
++/**
++ * Backdated usage for the usage statement. A fresh database has usage in the current month only,
++ * so every full month of the statement only counts these rows.
++ */
++const seededActiveUsers = [
++  // The first instant of the statement, and a second before it.
++  { userId: 'statement-first', date: getUtcMonthStart(-12) },
++  { userId: 'statement-before', date: justBefore(getUtcMonthStart(-12)) },
++  // Both sides of the boundary between the last two full months.
++  { userId: 'statement-boundary-a', date: justBefore(getUtcMonthStart(-1)) },
++  { userId: 'statement-boundary-b', date: getUtcMonthStart(-1) },
++  // The same user twice in a month counts once.
++  { userId: 'statement-boundary-b', date: new Date(getUtcMonthStart(-1).getTime() + 86_400_000) },
++  // The admin tenant is excluded.
++  { userId: 'statement-admin', date: getUtcMonthStart(-1), tenantId: adminTenantId },
++];
++const seededTokenUsage = [
++  { usage: 3, date: getUtcMonthStart(-12) },
++  { usage: 5, date: justBefore(getUtcMonthStart(-12)) },
++  { usage: 7, date: justBefore(getUtcMonthStart(-1)) },
++  { usage: 11, date: getUtcMonthStart(-1) },
++  { usage: 1000, date: getUtcMonthStart(-1), tenantId: adminTenantId },
++];
++const seededIdPrefix = 'usage-statement-';
++const toTimestamp = (date: Date) => sql`to_timestamp(${date.getTime()}::double precision / 1000)`;
++
++/** The warnings Core is expected to evaluate locally from the usage it returned. */
++const expectLocalWarnings = (usage: LicenseUsage) => {
++  const value = Math.max(usage.mau.lastMonth, usage.mau.monthToDate);
++
++  return value > usageLimits.mau
++    ? [{ metric: LicenseUsageMetric.Mau, limit: usageLimits.mau, value }]
++    : [];
++};
++
++devFeatureTest.describe('self-hosted license usage', () => {
++  /* eslint-disable @silverhand/fp/no-let */
++  let pool: DatabasePool;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation */
++    pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    /* eslint-enable @silverhand/fp/no-mutation */
++
++    await Promise.all([
++      ...seededActiveUsers.map(async ({ userId, date, tenantId = defaultTenantId }, index) =>
++        pool.query(sql`
++          insert into daily_active_users (id, tenant_id, user_id, date)
++          values (${`${seededIdPrefix}${index}`}, ${tenantId}, ${userId}, ${toTimestamp(date)})
++        `)
++      ),
++      ...seededTokenUsage.map(async ({ usage, date, tenantId = defaultTenantId }, index) =>
++        pool.query(sql`
++          insert into daily_token_usage (id, tenant_id, usage, date)
++          values (${`${seededIdPrefix}${index}`}, ${tenantId}, ${usage}, ${toTimestamp(date)})
++        `)
++      ),
++    ]);
++
++    await new Promise<void>((resolve) => {
++      licenseService.listen(licenseServicePort, resolve);
++    });
++
++    const license = await signTestLicenseKey(buildTestLicensePayload({ licenseId, usageLimits }));
++    const response = await putSystemLicense(license);
++    expect(response.status).toEqual(204);
++  });
++
++  afterAll(async () => {
++    await new Promise((resolve) => {
++      licenseService.close(resolve);
++    });
++
++    const seededIds = sql.join(
++      [...seededActiveUsers, ...seededTokenUsage].map((_, index) => `${seededIdPrefix}${index}`),
++      sql`, `
++    );
++    await pool.query(sql`delete from daily_active_users where id in (${seededIds})`);
++    await pool.query(sql`delete from daily_token_usage where id in (${seededIds})`);
++    await pool.end();
++  });
++
++  it('should report usage on refresh and show the returned notices', async () => {
++    // The first read of a newly installed key starts its refresh in the background.
++    const installed = await getSystemLicense();
++
++    expect(installed).toMatchObject({ usageLimits, usageReportingEnabled: true });
++    expect(installed.usageWarnings).not.toContainEqual(productionDeploymentsNotice);
++
++    await waitUntil(() => refreshes.length > 0);
++
++    const [refresh] = refreshes;
++    const reportedUsage = licenseUsageGuard.parse(refresh?.usage);
++
++    expect(reportedUsage.month).toEqual(getUtcMonth());
++
++    await waitUntil(async () => {
++      const { usageWarnings } = await getSystemLicense();
++      return Boolean(usageWarnings?.some(({ metric }) => metric === 'productionDeployments'));
++    });
++
++    const { usage, usageWarnings } = await getSystemLicense();
++    const parsedUsage = licenseUsageGuard.parse(usage);
++
++    // Local warnings come first, and Cloud only adds the metrics it alone can count.
++    expect(usageWarnings).toEqual([
++      ...expectLocalWarnings(parsedUsage),
++      productionDeploymentsNotice,
++    ]);
++  });
++
++  it('should return the usage statement of the last 12 full months', async () => {
++    const { months } = await getSystemLicenseUsageStatement();
++    const seededMonths = new Map([
++      [getUtcMonth(-12), { mau: 1, monthlyAccessTokens: 3 }],
++      [getUtcMonth(-2), { mau: 1, monthlyAccessTokens: 7 }],
++      [getUtcMonth(-1), { mau: 1, monthlyAccessTokens: 11 }],
++    ]);
++
++    expect(months).toEqual(
++      Array.from({ length: 12 }, (_, index) => {
++        const month = getUtcMonth(index - 12);
++
++        return { month, ...(seededMonths.get(month) ?? { mau: 0, monthlyAccessTokens: 0 }) };
++      })
++    );
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/system-license.test.ts b/packages/integration-tests/src/tests/api/system-license.test.ts
+index 7ff3f0e00b0fce65be24cbe6322f4cabf44f7fc3..ec54c5622fbe8b3de4353cefd6a73cd4b3ceef34 100644
+--- a/packages/integration-tests/src/tests/api/system-license.test.ts
++++ b/packages/integration-tests/src/tests/api/system-license.test.ts
+@@ -1,6 +1,7 @@
+ import { LicenseEnv, ReservedPlanId, ossDefaultQuota } from '@logto/schemas';
+ 
+ import { getSystemLicense, putSystemLicense } from '#src/api/system.js';
++import { isDevFeaturesEnabled } from '#src/constants.js';
+ import { expectRejects } from '#src/helpers/index.js';
+ import { buildTestLicensePayload, signTestLicenseKey } from '#src/helpers/license.js';
+ 
+@@ -36,7 +37,17 @@ describe('self-hosted license', () => {
+   });
+ 
+   it('should return the entitlements of the installed license', async () => {
+-    const { installedAt, lastRefreshedAt, graceEndsAt, ...entitlements } = await getSystemLicense();
++    const {
++      installedAt,
++      lastRefreshedAt,
++      graceEndsAt,
++      // Self-hosted license usage reporting is still in development, and covered on its own.
++      usageLimits,
++      usage,
++      usageWarnings,
++      usageReportingEnabled,
++      ...entitlements
++    } = await getSystemLicense();
+ 
+     expect(entitlements).toEqual({
+       plan: ReservedPlanId.SelfHostedPro,
+@@ -56,15 +67,23 @@ describe('self-hosted license', () => {
+   it('should never return the raw license key', async () => {
+     const response = await getSystemLicense();
+ 
+-    expect(Object.keys(response).slice().sort()).toEqual([
+-      'env',
+-      'expiresAt',
+-      'graceEndsAt',
+-      'installedAt',
+-      'lastRefreshedAt',
+-      'plan',
+-      'quota',
+-    ]);
++    expect(Object.keys(response).slice().sort()).toEqual(
++      [
++        'env',
++        'expiresAt',
++        'graceEndsAt',
++        'installedAt',
++        'lastRefreshedAt',
++        'plan',
++        'quota',
++        // Self-hosted license usage reporting is still in development.
++        ...(isDevFeaturesEnabled
++          ? ['usage', 'usageLimits', 'usageReportingEnabled', 'usageWarnings']
++          : []),
++      ]
++        .slice()
++        .sort()
++    );
+     expect(JSON.stringify(response)).not.toContain(license);
+   });
+ 
+@@ -107,7 +126,17 @@ describe('self-hosted license', () => {
+ 
+     expect(response.status).toEqual(204);
+ 
+-    const { installedAt, lastRefreshedAt, graceEndsAt, ...entitlements } = await getSystemLicense();
++    const {
++      installedAt,
++      lastRefreshedAt,
++      graceEndsAt,
++      // Self-hosted license usage reporting is still in development, and covered on its own.
++      usageLimits,
++      usage,
++      usageWarnings,
++      usageReportingEnabled,
++      ...entitlements
++    } = await getSystemLicense();
+ 
+     expect(entitlements).toEqual({
+       plan: ReservedPlanId.SelfHostedEnterprise,
+diff --git a/packages/schemas/src/consts/license.ts b/packages/schemas/src/consts/license.ts
+index 54180e9235280a5833b6ad863a022c1e4f2279e0..e311c657956549721630b46b68e8be0447289de1 100644
+--- a/packages/schemas/src/consts/license.ts
++++ b/packages/schemas/src/consts/license.ts
+@@ -172,6 +172,35 @@ export const licenseUsageWarningGuard = z.object({
+   value: z.number().nonnegative(),
+ }) satisfies ToZodObject<LicenseUsageWarning>;
+ 
++/** The usage of a self-hosted deployment in one full calendar month, for a usage statement. */
++export type LicenseUsageStatementMonth = {
++  /** The calendar month as `YYYY-MM` in UTC. */
++  month: string;
++  /** Monthly active users across all tenants except the admin tenant. */
++  mau: number;
++  /** Access tokens issued across all tenants except the admin tenant. */
++  monthlyAccessTokens: number;
++};
++
++export const licenseUsageStatementMonthGuard = z.object({
++  month: z.string().regex(/^\d{4}-\d{2}$/),
++  mau: z.number().int().nonnegative(),
++  monthlyAccessTokens: z.number().int().nonnegative(),
++}) satisfies ToZodObject<LicenseUsageStatementMonth>;
++
++/**
++ * The monthly usage of a self-hosted deployment over its last full calendar months, from its own
++ * records, which a customer can provide as the usage statement the self-hosted terms ask for.
++ */
++export type LicenseUsageStatement = {
++  /** The last full calendar months, oldest first. A month without usage counts zero. */
++  months: LicenseUsageStatementMonth[];
++};
++
++export const licenseUsageStatementGuard = z.object({
++  months: licenseUsageStatementMonthGuard.array(),
++}) satisfies ToZodObject<LicenseUsageStatement>;
++
+ /**
+  * The payload of a license key, i.e. the claims of the ES256-signed JWT an operator installs on a
+  * self-hosted instance.
+diff --git a/packages/shared/src/node/env/GlobalValues.ts b/packages/shared/src/node/env/GlobalValues.ts
+index c848a6570595fb2500589b233a7b4fdf67e377a8..f8e03848a284b3e570b978033f33d599563ed9a7 100644
+--- a/packages/shared/src/node/env/GlobalValues.ts
++++ b/packages/shared/src/node/env/GlobalValues.ts
+@@ -196,6 +196,17 @@ export default class GlobalValues {
+   /** If the env explicitly indicates it's in the cloud environment. */
+   public readonly isCloud = yes(getEnv('IS_CLOUD'));
+ 
++  /**
++   * Whether a self-hosted deployment stops sending its usage counts with the license refresh. The
++   * refresh itself still runs, and usage is still evaluated locally.
++   *
++   * Reporting is on unless this is set, and there is no other way to change it. Set it on every
++   * instance of the deployment, since whichever instance claims a refresh sends it.
++   */
++  public readonly isLicenseUsageReportingDisabled = yes(
++    getEnv('SELF_HOSTED_LICENSE_USAGE_REPORTING_DISABLED')
++  );
++
+   /**
+    * Whether outbound requests to operator-supplied URLs are protected against SSRF. This covers
+    * oidc-provider's own requests (backchannel logout, client `jwks_uri`, ...) as well as webhook

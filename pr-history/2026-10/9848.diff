@@ -1,0 +1,1081 @@
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 2825b02d10e71f34266dac1198e6548ba0037d15..41f2eab42301fbca28c7b89cd9fac444199b1827 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -56,7 +56,10 @@ import {
+ import { PasswordVerification } from './verifications/password-verification.js';
+ import { SocialVerification } from './verifications/social-verification.js';
+ import { TotpVerification } from './verifications/totp-verification.js';
+-import { SignInPasskeyVerification } from './verifications/web-authn-verification.js';
++import {
++  SignInPasskeyVerification,
++  WebAuthnVerification,
++} from './verifications/web-authn-verification.js';
+ 
+ const { jest } = import.meta;
+ const { mockEsm } = createMockUtils(jest);
+@@ -2067,21 +2070,28 @@ describe('ExperienceInteraction class', () => {
+       expect(signInUserQueries.updateUserById).toHaveBeenCalledTimes(1);
+     });
+ 
+-    const firstFactorCompletionCases: Array<{
++    const requestedMfaPursuitCases: Array<{
+       name: string;
+       user: User;
+       logtoConfig: User['logtoConfig'];
++      error: { code: string; status: number };
+     }> = [
+-      { name: 'no enrolled factor', user: mockUser, logtoConfig: {} },
+       {
+         name: 'an enrolled factor the tenant would skip',
+         user: mockUserWithMfaVerifications,
+         logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++        error: { code: 'session.mfa.require_mfa_verification', status: 403 },
++      },
++      {
++        name: 'no enrolled factor but one the tenant lets the user enroll',
++        user: mockUser,
++        logtoConfig: {},
++        error: { code: 'user.missing_mfa', status: 422 },
+       },
+     ];
+-    it.each(firstFactorCompletionCases)(
+-      'completes immediately when the request also lists the class the password reached ($name)',
+-      async ({ user, logtoConfig }) => {
++    it.each(requestedMfaPursuitCases)(
++      'keeps pursuing the first reachable mfa when the request also lists the class the password reached ($name)',
++      async ({ user, logtoConfig, error }) => {
+         setDevFeaturesEnabled(true);
+         const { experienceInteraction, provider, signInUserQueries } = createSignInInteraction({
+           user: { ...user, logtoConfig },
+@@ -2097,27 +2107,49 @@ describe('ExperienceInteraction class', () => {
+           },
+         });
+ 
+-        await experienceInteraction.submit();
+-
+-        // Any listed class is enough and enrolled factors are never consulted: the password
+-        // reached `1fa`, which the request lists, so the enrolled TOTP is not asked for even
+-        // where `skipMfaOnSignIn` alone would have let it pass.
+-        expect(provider.interactionResult).toHaveBeenCalledWith(
+-          expect.anything(),
+-          expect.anything(),
+-          expect.objectContaining({
+-            login: {
+-              accountId: mockUser.id,
+-              acr: LogtoAcr.FirstFactor,
+-              amr: [AuthenticationMethodReference.Password],
+-            },
+-          })
+-        );
+-        // The sign-in side effects run exactly once, on the submission that passes.
+-        expect(signInUserQueries.updateUserById).toHaveBeenCalledTimes(1);
++        // `mfa` is listed first and is reachable — through an enrolled factor to verify, or a
++        // factor the tenant lets the user enroll — so the password that reached `1fa` never ends
++        // the pursuit at the weaker listed class.
++        await expect(experienceInteraction.submit()).rejects.toMatchObject(error);
++        expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++        expect(provider.interactionResult).not.toHaveBeenCalled();
+       }
+     );
+ 
++    it('falls back to 1fa when the earlier requested mfa is unreachable', async () => {
++      setDevFeaturesEnabled(true);
++      const { experienceInteraction, provider, signInUserQueries } = createSignInInteraction({
++        // The tenant configures no MFA factor: `mfa` cannot be reached even through enrollment,
++        // so the request falls back to the next listed class the password already reached.
++        signInExperienceOverrides: {
++          mfa: { policy: MfaPolicy.NoPrompt, factors: [] },
++        },
++        interactionResult: {
++          authenticationContext: {
++            requestedAcrValues: [LogtoAcr.Mfa, LogtoAcr.FirstFactor],
++          },
++          authenticationProofs: [passwordProof(AuthenticationProofRole.Identify)],
++          verificationRecords: [passwordRecord],
++        },
++      });
++
++      await experienceInteraction.submit();
++
++      expect(provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: mockUser.id,
++            acr: LogtoAcr.FirstFactor,
++            amr: [AuthenticationMethodReference.Password],
++          },
++        })
++      );
++      // The sign-in side effects run exactly once, on the submission that passes.
++      expect(signInUserQueries.updateUserById).toHaveBeenCalledTimes(1);
++    });
++
+     it('asks for a verifiable first factor on a social sign-in under a requested 1fa', async () => {
+       setDevFeaturesEnabled(true);
+       const { experienceInteraction, provider, signInUserQueries } = createSignInInteraction({
+@@ -2537,9 +2569,393 @@ describe('ExperienceInteraction class', () => {
+           availableMethods: [VerificationType.Password],
+         },
+       });
++      // The server-driven UI state describes the same pursued class, so the landing page offers
++      // the password instead of the methods of the unreachable first-listed `mfa`.
++      await expect(experienceInteraction.toSanitizedJson()).resolves.toMatchObject({
++        authenticationContext: {
++          availableMethods: [VerificationType.Password],
++        },
++      });
+       expect(provider.interactionResult).not.toHaveBeenCalled();
+     });
+ 
++    it('pairs the email MFA factor with a distinct first factor instead of dead-ending', async () => {
++      setDevFeaturesEnabled(true);
++      const emailCodeProof: AuthenticationProof = {
++        id: 'email-code',
++        factor: AuthenticationFactor.Email,
++        class: AuthenticationFactorClass.FirstFactor,
++        amr: [AuthenticationMethodReference.Otp],
++        role: AuthenticationProofRole.Identify,
++      };
++      const mfaEmailCodeProof: AuthenticationProof = {
++        id: 'mfa-email',
++        factor: AuthenticationFactor.Email,
++        class: AuthenticationFactorClass.Mfa,
++        amr: [AuthenticationMethodReference.Otp],
++        role: AuthenticationProofRole.Mfa,
++      };
++      const createEmailMfaInteraction = (
++        authenticationProofs: AuthenticationProof[],
++        verificationRecords: Array<Record<string, unknown>> = []
++      ) =>
++        createSignInInteraction({
++          // The email code is a first factor and the email MFA factor is the same kind, so only the
++          // password can complete the pair on this tenant.
++          connectors: [{ type: ConnectorType.Email }],
++          signInExperienceOverrides: {
++            mfa: { policy: MfaPolicy.UserControlled, factors: [MfaFactor.EmailVerificationCode] },
++          },
++          interactionResult: {
++            authenticationContext: { requestedAcrValues: [LogtoAcr.Mfa, LogtoAcr.FirstFactor] },
++            authenticationProofs,
++            verificationRecords,
++          },
++        });
++
++      // The proven first factor pairs with no MFA factor: the interaction asks for the password
++      // instead of failing the submission with no prompt.
++      await expect(
++        createEmailMfaInteraction([emailCodeProof]).experienceInteraction.submit()
++      ).rejects.toMatchObject({
++        code: 'session.step_up.require_verification',
++        status: 403,
++        data: { selectedAcr: LogtoAcr.Mfa, availableMethods: [VerificationType.Password] },
++      });
++
++      // The password is a different kind from the email MFA factor, so the MFA gate asks for it.
++      await expect(
++        createEmailMfaInteraction([
++          emailCodeProof,
++          passwordProof(AuthenticationProofRole.Identify),
++        ]).experienceInteraction.submit()
++      ).rejects.toMatchObject({
++        code: 'session.mfa.require_mfa_verification',
++        status: 403,
++        data: { availableFactors: [MfaFactor.EmailVerificationCode] },
++      });
++
++      // Answering it completes the pair and reaches `mfa`.
++      const { experienceInteraction, provider } = createEmailMfaInteraction(
++        [emailCodeProof, passwordProof(AuthenticationProofRole.Identify), mfaEmailCodeProof],
++        [
++          {
++            id: 'mfa-email',
++            type: VerificationType.MfaEmailVerificationCode,
++            identifier: { type: SignInIdentifier.Email, value: mockUser.primaryEmail },
++            templateType: TemplateType.MfaVerification,
++            verified: true,
++          },
++        ]
++      );
++
++      await experienceInteraction.submit();
++
++      expect(provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: mockUser.id,
++            acr: LogtoAcr.Mfa,
++            amr: [
++              AuthenticationMethodReference.Otp,
++              AuthenticationMethodReference.Password,
++              AuthenticationMethodReference.Mfa,
++            ],
++          },
++        })
++      );
++    });
++
++    it('ignores an MFA factor whose connector is unavailable when pairing', async () => {
++      setDevFeaturesEnabled(true);
++      const { experienceInteraction } = createSignInInteraction({
++        // The phone MFA factor is enabled and the user has a phone, but no SMS connector is
++        // configured: the only usable pair is the password plus the email MFA factor.
++        connectors: [{ type: ConnectorType.Email }],
++        signInExperienceOverrides: {
++          mfa: {
++            policy: MfaPolicy.UserControlled,
++            factors: [MfaFactor.EmailVerificationCode, MfaFactor.PhoneVerificationCode],
++          },
++        },
++        interactionResult: {
++          authenticationContext: { requestedAcrValues: [LogtoAcr.Mfa, LogtoAcr.FirstFactor] },
++          authenticationProofs: [
++            {
++              id: 'email-code',
++              factor: AuthenticationFactor.Email,
++              class: AuthenticationFactorClass.FirstFactor,
++              amr: [AuthenticationMethodReference.Otp],
++              role: AuthenticationProofRole.Identify,
++            },
++          ],
++        },
++      });
++
++      await expect(experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'session.step_up.require_verification',
++        status: 403,
++        data: { selectedAcr: LogtoAcr.Mfa, availableMethods: [VerificationType.Password] },
++      });
++    });
++
++    it('enforces a requested ACR on registration only through what the flow can drive', async () => {
++      setDevFeaturesEnabled(true);
++      const createRegistration = (acrValues: LogtoAcr[], factors: MfaFactor[]) =>
++        createSignInInteraction({
++          interactionEvent: InteractionEvent.Register,
++          connectors: [{ type: ConnectorType.Email }],
++          signInExperienceOverrides: {
++            mfa: { policy: MfaPolicy.UserControlled, factors },
++          },
++          interactionResult: {
++            authenticationContext: { requestedAcrValues: acrValues },
++            authenticationProofs: [passwordProof(AuthenticationProofRole.Bind)],
++          },
++        });
++
++      // A registration cannot challenge the implicit email factor as its own second factor, so
++      // `mfa` is unreachable and the request falls back to the listed `1fa`.
++      const fallback = createRegistration(
++        [LogtoAcr.Mfa, LogtoAcr.FirstFactor],
++        [MfaFactor.EmailVerificationCode]
++      );
++      await fallback.experienceInteraction.submit();
++      expect(fallback.provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: mockUser.id,
++            acr: LogtoAcr.FirstFactor,
++            amr: [AuthenticationMethodReference.Password],
++          },
++        })
++      );
++
++      // With no weaker class to fall back to, the interaction is finished with the OIDC error
++      // before any side effect instead of failing the submission with 403.
++      const unmet = createRegistration([LogtoAcr.Mfa], [MfaFactor.EmailVerificationCode]);
++      await unmet.experienceInteraction.submit();
++      expect(unmet.signInContext.body).toEqual({ redirectTo: 'redirectTo' });
++      expect(unmet.provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({ error: 'unmet_authentication_requirements' })
++      );
++      expect(unmet.signInUserQueries.updateUserById).not.toHaveBeenCalled();
++      expect(unmet.runAction).not.toHaveBeenCalled();
++      expect(unmet.signInContext.appendDataHookContext).not.toHaveBeenCalled();
++      expect(userLibraries.insertUser).not.toHaveBeenCalled();
++
++      // TOTP is bound by the registration flow itself, so `mfa` stays reachable and is enforced.
++      const enroll = createRegistration([LogtoAcr.Mfa], [MfaFactor.TOTP]);
++      await expect(enroll.experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.missing_mfa',
++        status: 422,
++        data: { availableFactors: [MfaFactor.TOTP] },
++      });
++    });
++
++    it('counts only the MFA binding a social registration drives', async () => {
++      setDevFeaturesEnabled(true);
++      const socialUser: User = {
++        ...mockUser,
++        username: null,
++        usernameLower: null,
++        primaryEmail: null,
++        primaryEmailLower: null,
++        primaryPhone: null,
++        passwordEncrypted: null,
++        passwordEncryptionMethod: null,
++      };
++      const createSocialRegistration = (acrValues: LogtoAcr[], factors: MfaFactor[]) =>
++        createSignInInteraction({
++          interactionEvent: InteractionEvent.Register,
++          user: socialUser,
++          signInExperienceOverrides: {
++            signUp: { identifiers: [], password: false, verify: false },
++            mfa: { policy: MfaPolicy.UserControlled, factors },
++          },
++          interactionResult: {
++            authenticationContext: { requestedAcrValues: acrValues },
++            authenticationProofs: [federatedProof(AuthenticationProofRole.Identify)],
++          },
++        });
++
++      // A first factor the registration never prompts for (an establishable password) does not
++      // make `mfa` reachable: the listed `1fa` is pursued, and binding TOTP completes it.
++      const totp = createSocialRegistration([LogtoAcr.Mfa, LogtoAcr.FirstFactor], [MfaFactor.TOTP]);
++      await expect(totp.experienceInteraction.toSanitizedJson()).resolves.toMatchObject({
++        authenticationContext: {
++          establishableMethods: [],
++          enrollableFactors: [MfaFactor.TOTP],
++        },
++      });
++      totp.experienceInteraction.setVerificationRecord(
++        new TotpVerification(totp.signInTenant.libraries, totp.signInTenant.queries, {
++          id: 'new-totp',
++          type: VerificationType.TOTP,
++          userId: socialUser.id,
++          secret: 'new-totp-secret',
++          verified: true,
++        })
++      );
++      await totp.experienceInteraction.mfa.addTotpByVerificationId('new-totp');
++      await totp.experienceInteraction.submit();
++      expect(totp.provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: socialUser.id,
++            acr: LogtoAcr.FirstFactor,
++            amr: [AuthenticationMethodReference.Federated, AuthenticationMethodReference.Otp],
++          },
++        })
++      );
++
++      // WebAuthn is a `both`-class factor the registration binds directly, so it keeps `mfa`
++      // reachable without a first factor: the flow asks for the binding instead of finishing unmet.
++      const webAuthn = createSocialRegistration([LogtoAcr.Mfa], [MfaFactor.WebAuthn]);
++      await expect(webAuthn.experienceInteraction.toSanitizedJson()).resolves.toMatchObject({
++        authenticationContext: { enrollableFactors: [MfaFactor.WebAuthn] },
++      });
++      await expect(webAuthn.experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.missing_mfa',
++        status: 422,
++        data: { availableFactors: [MfaFactor.WebAuthn] },
++      });
++    });
++
++    it('requires the binding a social registration needs to reach the class it pursues', async () => {
++      setDevFeaturesEnabled(true);
++      const socialUser: User = {
++        ...mockUser,
++        username: null,
++        usernameLower: null,
++        primaryEmail: null,
++        primaryEmailLower: null,
++        primaryPhone: null,
++        passwordEncrypted: null,
++        passwordEncryptionMethod: null,
++      };
++      const createSocialRegistration = (factors: MfaFactor[]) =>
++        createSignInInteraction({
++          interactionEvent: InteractionEvent.Register,
++          user: socialUser,
++          signInExperienceOverrides: {
++            signUp: { identifiers: [], password: false, verify: false },
++            mfa: { policy: MfaPolicy.NoPrompt, factors },
++          },
++          interactionResult: {
++            authenticationContext: { requestedAcrValues: [LogtoAcr.Mfa, LogtoAcr.FirstFactor] },
++            authenticationProofs: [federatedProof(AuthenticationProofRole.Identify)],
++          },
++        });
++      const bindTotp = async (
++        interaction: ReturnType<typeof createSocialRegistration>,
++        id: string
++      ) => {
++        interaction.experienceInteraction.setVerificationRecord(
++          new TotpVerification(
++            interaction.signInTenant.libraries,
++            interaction.signInTenant.queries,
++            {
++              id,
++              type: VerificationType.TOTP,
++              userId: socialUser.id,
++              secret: `${id}-secret`,
++              verified: true,
++            }
++          )
++        );
++        await interaction.experienceInteraction.mfa.addTotpByVerificationId(id);
++      };
++
++      // Only TOTP: `mfa` is unreachable, so the listed `1fa` is pursued, and the TOTP binding is
++      // the only way to reach it. The binding is required non-skippably instead of the submission
++      // falling through to the final assert.
++      const totpOnly = createSocialRegistration([MfaFactor.TOTP]);
++      const totpOnlySubmission = totpOnly.experienceInteraction.submit();
++      await expect(totpOnlySubmission).rejects.toMatchObject({
++        code: 'user.missing_mfa',
++        status: 422,
++        data: { availableFactors: [MfaFactor.TOTP] },
++      });
++      await expect(totpOnlySubmission).rejects.not.toHaveProperty('data.skippable');
++
++      await bindTotp(totpOnly, 'totp-only');
++      await totpOnly.experienceInteraction.submit();
++      expect(totpOnly.provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: socialUser.id,
++            acr: LogtoAcr.FirstFactor,
++            amr: [AuthenticationMethodReference.Federated, AuthenticationMethodReference.Otp],
++          },
++        })
++      );
++
++      // TOTP + WebAuthn: `mfa` is reachable through WebAuthn alone, so only WebAuthn is offered.
++      const mixed = createSocialRegistration([MfaFactor.TOTP, MfaFactor.WebAuthn]);
++      await expect(mixed.experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.missing_mfa',
++        status: 422,
++        data: { availableFactors: [MfaFactor.WebAuthn] },
++      });
++
++      // A client that binds TOTP anyway is asked for WebAuthn again, not rejected by the assert.
++      await bindTotp(mixed, 'mixed-totp');
++      await expect(mixed.experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.missing_mfa',
++        status: 422,
++        data: { availableFactors: [MfaFactor.WebAuthn] },
++      });
++
++      // Binding WebAuthn reaches `mfa` on its own and completes the registration.
++      mixed.experienceInteraction.setVerificationRecord(
++        new WebAuthnVerification(mixed.signInTenant.libraries, mixed.signInTenant.queries, {
++          id: 'new-webauthn',
++          type: VerificationType.WebAuthn,
++          userId: socialUser.id,
++          verified: true,
++          registrationInfo: {
++            type: MfaFactor.WebAuthn,
++            rpId: 'logto.dev',
++            credentialId: 'credential-id',
++            publicKey: 'public-key',
++            transports: [],
++            counter: 0,
++            agent: 'test',
++          },
++        })
++      );
++      await mixed.experienceInteraction.mfa.addWebAuthnByVerificationId('new-webauthn');
++      await mixed.experienceInteraction.submit();
++      expect(mixed.provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: socialUser.id,
++            acr: LogtoAcr.Mfa,
++            amr: [
++              AuthenticationMethodReference.Federated,
++              AuthenticationMethodReference.Otp,
++              AuthenticationMethodReference.ProofOfPossession,
++              AuthenticationMethodReference.UserPresence,
++              AuthenticationMethodReference.Mfa,
++            ],
++          },
++        })
++      );
++    });
++
+     it('asks for the first factor before the MFA factor on a social sign-in', async () => {
+       setDevFeaturesEnabled(true);
+       const { experienceInteraction } = createSignInInteraction({
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 7122a28f6271f5a7331bf3298ac2cc36d1d08037..705481974fe07498d70576d57cc390b7551ad0f1 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -13,6 +13,7 @@ import {
+   LogtoAcr,
+   acrSatisfies,
+   getAuthenticationFactor,
++  getAuthenticationFactorClass,
+   loginPromptAuthenticationContextDetailsGuard,
+   MfaFactor,
+   MissingProfile,
+@@ -754,25 +755,6 @@ export default class ExperienceInteraction {
+     return proofs.filter((proof) => this.hasFreshFirstFactor || !isEnrolledFactorProof(proof));
+   }
+ 
+-  /**
+-   * Whether the context the interaction has proven so far satisfies the request. Any requested
+-   * class is enough — the rule `interaction-policy.ts` applies to the OIDC session and re-applies
+-   * to the login result when the interaction resumes — so a submission this lets through is never
+-   * rejected as `unmet_authentication_requirements` afterwards. Only the proofs of this
+-   * interaction are read; enrolled factors are never consulted.
+-   */
+-  private get isRequestedAcrSatisfied(): boolean {
+-    const { requestedAcrValues } = this;
+-
+-    if (requestedAcrValues.length === 0) {
+-      return true;
+-    }
+-
+-    const achievedAcr = achieveAcr(this.countedAuthenticationProofs);
+-
+-    return requestedAcrValues.some((requestedAcr) => acrSatisfies(achievedAcr, requestedAcr));
+-  }
+-
+   /**
+    * Whether the interaction has proven a Logto-verifiable first factor: a proof of class `1fa` or
+    * `both`, verified or established in this interaction. An `mfa`-class proof never satisfies it:
+@@ -819,7 +801,10 @@ export default class ExperienceInteraction {
+    * pursued class (see {@link getPursuedRequestedAcr}) is `1fa` or `mfa` and the interaction has
+    * proven no Logto-verifiable first factor yet. With an eligible method the user can verify, it
+    * throws `session.step_up.require_verification` carrying the pursued class, the methods and the
+-   * masked identifiers, and the next `submit()` re-evaluates the requirement from scratch.
++   * masked identifiers, and the next `submit()` re-evaluates the requirement from scratch. Once a
++   * first factor is proven, the same requirement asks for another one when it pairs with no MFA
++   * factor the user can verify or enroll: a first factor only lifts the context together with a
++   * factor of a different kind.
+    *
+    * With no eligible method but a fresh subject proof, `user.missing_profile` offers the methods
+    * the tenant lets the user establish. If the requested class cannot be reached, even through
+@@ -846,6 +831,28 @@ export default class ExperienceInteraction {
+     }
+ 
+     if (this.hasFreshFirstFactor) {
++      // A proven first factor only lifts the context together with an MFA factor of a different
++      // kind. When nothing pairs with it, ask for another first factor the eligibility offers, so
++      // the methods the sanitized context advertises can actually complete the request.
++      if (await this.hasPairableMfaFactor(decision)) {
++        return;
++      }
++
++      const firstFactorMethods = decision.availableMethods.filter(
++        (method) => getAuthenticationFactorClass(method) !== AuthenticationFactorClass.Mfa
++      );
++
++      if (firstFactorMethods.length > 0) {
++        throw new RequestError(
++          { code: 'session.step_up.require_verification', status: 403 },
++          {
++            selectedAcr,
++            availableMethods: firstFactorMethods,
++            maskedIdentifiers: decision.maskedIdentifiers,
++          }
++        );
++      }
++
+       return;
+     }
+ 
+@@ -1026,8 +1033,10 @@ export default class ExperienceInteraction {
+ 
+     // The first-factor requirement of a requested authentication context joins the chain right
+     // before the MFA verification gate, so a first factor is proven before an MFA factor is asked
+-    // for, all before the first side effect.
+-    const unmetRedirectTo = await this.guardFirstFactor();
++    // for, all before the first side effect. A registration runs no such guard, so its request is
++    // finished as unmet here instead.
++    const unmetRedirectTo =
++      (await this.guardFirstFactor()) ?? (await this.guardUnreachableRequestedAcr());
+ 
+     if (unmetRedirectTo) {
+       log?.append({ error: 'unmet_authentication_requirements' });
+@@ -1070,10 +1079,25 @@ export default class ExperienceInteraction {
+     // A requested `mfa` is enforced as a no-skip mandatory policy of its own, which the SSO
+     // exemption of the tenant's policy does not cover: the relying party asked for the class and
+     // an upstream assertion never reaches it.
+-    const isRequestedMfaUnmet = await this.isRequestedMfaUnmet();
+-
+-    if (!this.hasVerifiedSsoIdentity || isRequestedMfaUnmet) {
+-      await this.mfa.assertMfaFulfilled({ asNoSkipMandatoryPolicy: isRequestedMfaUnmet });
++    const pursued = await this.getPursuedRequestedAcr();
++    const isRequestedMfaUnmet = pursued?.acr === LogtoAcr.Mfa;
++    // A registration drives no verification or establishment: the only way it reaches the class
++    // it pursues is by binding a factor the eligibility says reaches it. Require that binding
++    // non-skippably, and offer only those factors, so a skippable suggestion or a factor that
++    // cannot complete the class does not fall through to the defense-in-depth assert below.
++    const requestedEnrollmentFactors =
++      this.interactionEvent === InteractionEvent.Register
++        ? (pursued?.decision?.enrollableFactors ?? [])
++        : [];
++    const requiresRequestedEnrollment = requestedEnrollmentFactors.length > 0;
++
++    if (!this.hasVerifiedSsoIdentity || isRequestedMfaUnmet || requiresRequestedEnrollment) {
++      await this.mfa.assertMfaFulfilled({
++        asNoSkipMandatoryPolicy: isRequestedMfaUnmet || requiresRequestedEnrollment,
++        ...conditional(
++          requiresRequestedEnrollment && { enrollmentFactors: requestedEnrollmentFactors }
++        ),
++      });
+     }
+ 
+     await this.trustedDevice.assertOptInDecision({
+@@ -1083,11 +1107,11 @@ export default class ExperienceInteraction {
+     });
+ 
+     // Defense in depth: assert once more, right before the first side effect, that the derived
+-    // context satisfies the requested class. A submission below the request fails with 403 and
+-    // leaves nothing behind; the one that passes runs the side effects exactly once below and
++    // context satisfies the class the interaction pursues. A submission below it fails with 403
++    // and leaves nothing behind; the one that passes runs the side effects exactly once below and
+     // finishes with the `login` result carrying the same derived context.
+     assertThat(
+-      this.isRequestedAcrSatisfied,
++      !(await this.getPursuedRequestedAcr()),
+       new RequestError({ code: 'session.step_up.acr_not_satisfied', status: 403 })
+     );
+ 
+@@ -1373,6 +1397,26 @@ export default class ExperienceInteraction {
+     };
+   }
+ 
++  /**
++   * Finish a registration whose requested class the registration flow cannot reach, with the same
++   * `unmet_authentication_requirements` redirect a sign-in uses and before any side effect. A
++   * registration runs neither of the sign-in guards, so without this the defense-in-depth assert
++   * would reject the submission with 403 instead of returning the client to its application.
++   *
++   * @returns The redirect URL when the interaction was finished as unmet.
++   */
++  private async guardUnreachableRequestedAcr(): Promise<string | undefined> {
++    if (this.interactionEvent !== InteractionEvent.Register) {
++      return;
++    }
++
++    const pursued = await this.getPursuedRequestedAcr();
++
++    if (pursued?.decision && !pursued.decision.isReachable) {
++      return this.finishUnmetAuthenticationRequirements();
++    }
++  }
++
+   /** Finish an unreachable authentication request without running sign-in finalization. */
+   private async finishUnmetAuthenticationRequirements(): Promise<string> {
+     const { provider } = this.tenant;
+@@ -1511,10 +1555,12 @@ export default class ExperienceInteraction {
+   }
+ 
+   /**
+-   * The factors that can fill the `mfa` side of a pair with the first factor this interaction has
+-   * proven: a factor of the same kind as a first-factor proof is dropped. With no first-factor
+-   * proof, none is kept: {@link guardFirstFactor} runs first, so reaching the MFA gate without one
+-   * means no first factor can be proven, and an `mfa`-class proof alone never lifts the context.
++   * The factors that can fill the `mfa` side of a pair with the first factors this interaction has
++   * proven: a factor is kept when one of those first factors is of a different kind, so the two
++   * together reach `mfa`. A factor of the same kind as every proven first factor is dropped,
++   * because repeated records of one factor count once. With no first-factor proof, none is kept:
++   * {@link guardFirstFactor} runs first, so reaching the MFA gate without one means no first factor
++   * can be proven, and an `mfa`-class proof alone never lifts the context.
+    */
+   private getPairableMfaFactors(factors: readonly MfaFactor[]): MfaFactor[] {
+     if (!this.hasFreshFirstFactor) {
+@@ -1527,23 +1573,82 @@ export default class ExperienceInteraction {
+         .map(({ factor }) => factor)
+     );
+ 
+-    return factors.filter(
+-      (factor) => !firstFactors.has(getAuthenticationFactor(mfaFactorToVerificationType[factor]))
+-    );
++    return factors.filter((factor) => {
++      const mfaFactor = getAuthenticationFactor(mfaFactorToVerificationType[factor]);
++
++      return [...firstFactors].some((firstFactor) => firstFactor !== mfaFactor);
++    });
++  }
++
++  /**
++   * Whether an MFA factor the user can verify or enroll can pair with a first factor this
++   * interaction has proven: one of a different kind, so the two together reach `mfa`. The factor
++   * must also be one the eligibility offers, which is where the connector availability of the
++   * code-based factors is applied.
++   */
++  private async hasPairableMfaFactor(decision: StepUpEligibility): Promise<boolean> {
++    if (decision.enrollableFactors.length > 0) {
++      return true;
++    }
++
++    const [user, mfaSettings] = await Promise.all([
++      this.getIdentifiedUser(),
++      this.signInExperienceValidator.getMfaSettings(),
++    ]);
++    const availableMethods = new Set(decision.availableMethods);
++
++    return this.getPairableMfaFactors(
++      new MfaValidator(mfaSettings, user).availableUserMfaVerificationTypes
++    ).some((factor) => availableMethods.has(mfaFactorToVerificationType[factor]));
+   }
+ 
+   /**
+    * The requested class the interaction is pursuing, re-derived on every read and never persisted:
+    * the first requested class the user can reach with the methods they have, or the first one when
+-   * none is reachable. `undefined` when the request is already satisfied or carries no class.
++   * none is reachable. `undefined` once what the interaction has proven satisfies that class, or
++   * when the request carries no class.
++   *
++   * `acr_values` is an ordered list of preferences, so a weaker listed class never ends the
++   * pursuit while an earlier one is still reachable: `[mfa, 1fa]` on a password sign-in keeps
++   * asking for MFA while the user or the tenant can reach it, and only falls back to `1fa` when
++   * `mfa` cannot be reached. Only the proofs of this interaction are read; enrolled factors are
++   * never consulted for satisfaction.
+    */
+   private async getPursuedRequestedAcr(): Promise<
+     { acr: LogtoAcr; decision?: StepUpEligibility } | undefined
++  > {
++    const achievedAcr = achieveAcr(this.countedAuthenticationProofs);
++    const [firstAcr] = this.requestedAcrValues;
++
++    // A satisfied first class is also the pursued one: `distanceTo` is 0 for it, so it is reachable,
++    // and the lookup below returns `undefined` all the same. Skipping it spares the subject,
++    // connector and eligibility lookups of every listed class on the happy path, which `submit()`
++    // asks for four times.
++    if (firstAcr && acrSatisfies(achievedAcr, firstAcr)) {
++      return;
++    }
++
++    const pursued = await this.getPursuedAcr();
++
++    if (!pursued || acrSatisfies(achievedAcr, pursued.acr)) {
++      return;
++    }
++
++    return pursued;
++  }
++
++  /**
++   * The class the interaction pursues, whether or not it is already satisfied: the first requested
++   * class the user can reach, or the first requested one when none is reachable. `undefined` when
++   * the interaction carries no requested class.
++   */
++  private async getPursuedAcr(): Promise<
++    { acr: LogtoAcr; decision?: StepUpEligibility } | undefined
+   > {
+     const { requestedAcrValues } = this;
+     const [firstAcr] = requestedAcrValues;
+ 
+-    if (!firstAcr || this.isRequestedAcrSatisfied) {
++    if (!firstAcr) {
+       return;
+     }
+ 
+@@ -1574,14 +1679,13 @@ export default class ExperienceInteraction {
+    * The step-up decision for the subject and the selected class: what `PUT /experience` acts on
+    * and `GET /experience/interaction` projects, computed from the same inputs so the two cannot
+    * disagree. Evaluated on read and never persisted. `undefined` while no subject
+-   * is known or the interaction carries no requested class. A pure step-up pairs the context its
+-   * session carries; a sign-in with requested ACR has no session, and passes the class it pursues
+-   * (see {@link getPursuedRequestedAcr}).
++   * is known or no class is selected. A pure step-up pairs the context its session carries and
++   * reads its persisted `selectedAcr`; a sign-in with requested ACR has no session and passes the
++   * class it pursues (see {@link getPursuedAcr}).
+    */
+   private async getStepUpDecision(acr?: LogtoAcr): Promise<StepUpEligibility | undefined> {
+     const { authenticationContext, subjectUserId } = this;
+-    const selectedAcr =
+-      acr ?? authenticationContext?.selectedAcr ?? authenticationContext?.requestedAcrValues[0];
++    const selectedAcr = acr ?? authenticationContext?.selectedAcr;
+ 
+     if (!selectedAcr || !subjectUserId) {
+       return;
+@@ -1610,14 +1714,44 @@ export default class ExperienceInteraction {
+ 
+     return computeStepUpEligibility({
+       ...input,
+-      // Establishing a first factor and enrolling a factor are offered in pure step-up and in a
+-      // sign-in with requested ACR alike; an ordinary sign-in never gets this far, since it
+-      // carries no requested class.
+-      ...((this.isStepUp || this.interactionEvent === InteractionEvent.SignIn) &&
+-        (await this.getStepUpEnrollmentInput(input, connectors))),
++      ...(await this.getEnrollmentInput(input, connectors)),
+     });
+   }
+ 
++  /**
++   * The enrollment inputs of the interaction. A registration drives only what its flow holds: the
++   * identifier and profile it recorded, and the TOTP / WebAuthn factors `assertMfaFulfilled`
++   * requires, which it binds without proving a first factor first. A step-up or sign-in also offers
++   * establishing a first factor and the factors the tenant lets the user enroll. An ordinary
++   * sign-in never gets this far, since it carries no requested class.
++   */
++  private async getEnrollmentInput(
++    input: StepUpEligibilityInput,
++    connectors: Awaited<ReturnType<TenantContext['connectors']['getLogtoConnectors']>>
++  ): Promise<Partial<StepUpEligibilityInput>> {
++    if (this.interactionEvent === InteractionEvent.Register) {
++      const configuredFactors = await this.signInExperienceValidator.getConfiguredMfaFactors();
++
++      return {
++        hasFreshSubjectProof: this.hasFreshSubjectProof,
++        hasFreshFirstFactor: this.hasFreshFirstFactor,
++        // A registration prompts for neither establishing nor verifying another first factor: the
++        // identifier it verified is already a proof. Only the factors `assertMfaFulfilled` requires
++        // can be bound, and a `both`-class WebAuthn factor reaches `mfa` on its own.
++        tenantEstablishableMethods: [],
++        tenantEnrollableFactors: configuredFactors.filter(
++          (factor) => factor === MfaFactor.TOTP || factor === MfaFactor.WebAuthn
++        ),
++        linkedConnectors: [],
++        registration: true,
++      };
++    }
++
++    return this.isStepUp || this.interactionEvent === InteractionEvent.SignIn
++      ? this.getStepUpEnrollmentInput(input, connectors)
++      : {};
++  }
++
+   /**
+    * The enrollment inputs shared by pure step-up and SignIn with requested ACR: the predicates
+    * read only this interaction's proofs, and the tenant decides what can be established or enrolled.
+@@ -1720,12 +1854,16 @@ export default class ExperienceInteraction {
+ 
+   /**
+    * The authentication context for the sanitized projection: the stored context plus the lists
+-   * computed on this read.
++   * computed on this read. A pure step-up persists its `selectedAcr`; a SignIn or Register with
++   * requested ACR does not, so it projects the class it pursues (see {@link getPursuedAcr}) — the
++   * same class the guards enforce, so the SPA never renders methods for a class the interaction
++   * has already passed over.
+    */
+   private async toSanitizedAuthenticationContext(
+     authenticationContext: RequestedAuthenticationContext
+   ): Promise<InteractionAuthenticationContext> {
+-    const decision = await this.getStepUpDecision();
++    const pursued = authenticationContext.selectedAcr ? undefined : await this.getPursuedAcr();
++    const decision = pursued ? pursued.decision : await this.getStepUpDecision();
+ 
+     return {
+       ...authenticationContext,
+diff --git a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
+index 8befdfef9a3184152f1f538aec3382e4ab76d97f..adfd9c62fd4c42f92a88a4d13bd162d8e03bca46 100644
+--- a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
++++ b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
+@@ -69,6 +69,13 @@ export type StepUpEligibilityInput = {
+   tenantEnrollableFactors?: readonly MfaFactor[];
+   /** The subject's linked social / SSO connectors that could serve as subject proof. */
+   linkedConnectors?: readonly SubjectProofConnector[];
++  /**
++   * Whether the decision is for a registration. A registration drives only the identifier and
++   * profile it already recorded and the MFA factors it can bind: it never prompts for another
++   * method to be verified or for a first factor to be established, and enrolling a factor needs no
++   * fresh first factor first because a `both`-class WebAuthn factor reaches `mfa` on its own.
++   */
++  registration?: boolean;
+ };
+ 
+ /** The first factors a user lacking one to reach the class with may establish. */
+@@ -401,6 +408,7 @@ const computeEnrollment = ({
+   tenantEstablishableMethods,
+   tenantEnrollableFactors,
+   linkedConnectors,
++  registration,
+ }: Required<Omit<StepUpEligibilityInput, 'user' | 'mfaSettings' | 'connectors'>> & {
+   candidates: readonly VerificationType[];
+   isReachableWithEnrolled: boolean;
+@@ -424,8 +432,10 @@ const computeEnrollment = ({
+       established: canEstablish ? establishable : [],
+       enrollable: tenantEnrollableFactors,
+       // Enrolling needs a fresh first factor, so it only counts when one is proven, or can be:
+-      // by verifying an eligible first-factor method or by establishing one.
+-      canProveFirstFactor: hasFreshFirstFactor || canEstablish,
++      // by verifying an eligible first-factor method or by establishing one. A registration is
++      // exempt: its flow binds the factors directly, and only a `both`-class factor reaches `mfa`
++      // without a first factor.
++      canProveFirstFactor: hasFreshFirstFactor || canEstablish || registration,
+     });
+ 
+   return {
+@@ -433,7 +443,7 @@ const computeEnrollment = ({
+     establishableMethods: hasFreshSubjectProof ? establishable : [],
+     // None while an enrolled factor can still reach the class.
+     enrollableFactors:
+-      hasFreshFirstFactor && !isReachableWithEnrolled
++      (hasFreshFirstFactor || registration) && !isReachableWithEnrolled
+         ? filterFactorsReaching(tenantEnrollableFactors, { selectedAcr, carried, proofs })
+         : [],
+     subjectProofConnectors:
+@@ -466,10 +476,13 @@ export const computeStepUpEligibility = ({
+   user,
+   mfaSettings,
+   connectors,
++  registration = false,
+   ...input
+ }: StepUpEligibilityInput): StepUpEligibility => {
+   const { selectedAcr, carried, proofs } = input;
+-  const candidates = getEligibleMethods(user, mfaSettings, connectors);
++  // A registration never prompts for a method to be verified: what it already recorded is in the
++  // proofs, and what it can drive is enrolling a factor.
++  const candidates = registration ? [] : getEligibleMethods(user, mfaSettings, connectors);
+   const distance = distanceTo({ target: selectedAcr, carried, proofs, candidates });
+   const remainingCandidates = (index: number) =>
+     candidates.filter((_, otherIndex) => otherIndex !== index);
+@@ -530,6 +543,7 @@ export const computeStepUpEligibility = ({
+     tenantEstablishableMethods: [],
+     tenantEnrollableFactors: [],
+     linkedConnectors: [],
++    registration,
+     ...input,
+     candidates,
+     isReachableWithEnrolled: Number.isFinite(distance),
+diff --git a/packages/core/src/routes/experience/classes/mfa.test.ts b/packages/core/src/routes/experience/classes/mfa.test.ts
+index 568c499e57d3ad27025bb460ea04f71ae718a065..e6e38d12e7aa83f6b3781e4b87003eb31eb77781 100644
+--- a/packages/core/src/routes/experience/classes/mfa.test.ts
++++ b/packages/core/src/routes/experience/classes/mfa.test.ts
+@@ -96,7 +96,7 @@ describe('Mfa.assertMfaFulfilled', () => {
+ 
+     await mfa.assertMfaFulfilled();
+ 
+-    expect(mandatorySpy).toHaveBeenCalledWith(expect.any(Object), false);
++    expect(mandatorySpy).toHaveBeenCalledWith(expect.any(Object), false, undefined);
+   });
+ 
+   it('reuses submit async context during mandatory check', async () => {
+diff --git a/packages/core/src/routes/experience/classes/mfa.ts b/packages/core/src/routes/experience/classes/mfa.ts
+index 44719b7bfd615ae6f4b8a780c05f92560cf4a92f..8a3dcca39446921bec0c7820ae349257dc908a43 100644
+--- a/packages/core/src/routes/experience/classes/mfa.ts
++++ b/packages/core/src/routes/experience/classes/mfa.ts
+@@ -367,10 +367,19 @@ export class Mfa {
+    *
+    * @param asNoSkipMandatoryPolicy Run the check exactly as a no-skip mandatory policy would:
+    * neither the policy's nor the user's skips apply and `user.missing_mfa` is thrown without
+-   * `skippable`. A requested `mfa` is enforced this way, since the relying party asked for the
++   * `skippable`. A requested class is enforced this way, since the relying party asked for the
+    * class; the tenant's backup-code and additional-factor rules apply unchanged.
++   * @param enrollmentFactors The factors the interaction may bind to reach the class it pursues,
++   * defaulting to the configured factors. A requested class offers only the factors that reach
++   * it, so binding one cannot leave the submission below the class.
+    */
+-  async assertMfaFulfilled({ asNoSkipMandatoryPolicy = false } = {}) {
++  async assertMfaFulfilled({
++    asNoSkipMandatoryPolicy = false,
++    enrollmentFactors,
++  }: {
++    asNoSkipMandatoryPolicy?: boolean;
++    enrollmentFactors?: readonly MfaFactor[];
++  } = {}) {
+     const submitMfaValidationContext = await this.buildSubmitMfaValidationContext();
+ 
+     // For optional MFA, prompt an MFA enrollment page in prior if user hasn't set up or skipped MFA binding yet.
+@@ -379,7 +388,11 @@ export class Mfa {
+       await this.assertOptionalMfaEnablement(submitMfaValidationContext);
+     }
+ 
+-    await this.assertUserMandatoryMfaFulfilled(submitMfaValidationContext, asNoSkipMandatoryPolicy);
++    await this.assertUserMandatoryMfaFulfilled(
++      submitMfaValidationContext,
++      asNoSkipMandatoryPolicy,
++      enrollmentFactors
++    );
+   }
+ 
+   async assertPasskeySignInFulfilled() {
+@@ -481,7 +494,8 @@ export class Mfa {
+   // eslint-disable-next-line complexity
+   private async assertUserMandatoryMfaFulfilled(
+     submitMfaValidationContext: SubmitMfaValidationContext,
+-    asNoSkipMandatoryPolicy = false
++    asNoSkipMandatoryPolicy = false,
++    enrollmentFactors?: readonly MfaFactor[]
+   ) {
+     const { mfaSettings, organizations } = submitMfaValidationContext;
+     const { policy, factors } = mfaSettings;
+@@ -538,7 +552,11 @@ export class Mfa {
+     const isPairableFactor = (factor: MfaFactor) =>
+       !asNoSkipMandatoryPolicy ||
+       (factor !== MfaFactor.EmailVerificationCode && factor !== MfaFactor.PhoneVerificationCode);
+-    const requiredFactors = configuredFactors.filter((factor) => isPairableFactor(factor));
++    // A registration whose pursued class needs a binding offers only the factors that reach it;
++    // the eligibility's `enrollableFactors` is exactly that list.
++    const requiredFactors = (enrollmentFactors ?? configuredFactors).filter((factor) =>
++      isPairableFactor(factor)
++    );
+     const linkedFactors = deduplicate([
+       ...factorsInUser.filter((factor) => isPairableFactor(factor)),
+       ...factorsInBind,
+diff --git a/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.test.ts b/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.test.ts
+index bfb7013a0a31db2159261d8d57b13d177a8ae0cc..caaf182bd0fac12cde3490bfe343f78a3b6c7c26 100644
+--- a/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.test.ts
++++ b/packages/integration-tests/src/tests/api/oidc/sign-in-with-acr.test.ts
+@@ -312,23 +312,58 @@ devFeatureTest.describe('sign-in with requested ACR', () => {
+     await logoutClient(client);
+   });
+ 
+-  it('completes a password sign-in requesting [mfa, 1fa] immediately', async () => {
+-    // The enrolled TOTP is never consulted to select the class: `1fa` is already satisfied.
++  it('pursues the first reachable mfa for a password sign-in requesting [mfa, 1fa]', async () => {
++    // The tenant configures TOTP and the user has it enrolled, so `mfa` is reachable: the
++    // password reaching `1fa` never ends the pursuit at the weaker listed class.
+     const user = await createTotpUser();
+     const issuedAt = nowInSeconds();
+ 
+     const client = await initSignInWithAcr(`${mfaAcr} ${firstFactorAcr}`);
+     await identifyUserWithUsernamePassword(client, user.username, user.password);
+ 
++    await expectRejects(client.submitInteraction(), {
++      code: 'session.mfa.require_mfa_verification',
++      status: 403,
++      expectData: (data: { availableFactors: MfaFactor[] }) => {
++        expect(data.availableFactors).toEqual([MfaFactor.TOTP]);
++      },
++    });
++    await successfullyVerifyTotp(client, { code: authenticator.generate(user.secret) });
++
+     expectAuthenticationContext(
+       await finishSignIn(client),
+-      { sub: user.id, acr: firstFactorAcr, amr: ['pwd'] },
++      { sub: user.id, acr: mfaAcr, amr: ['pwd', 'otp', 'mfa'] },
+       issuedAt
+     );
+ 
+     await logoutClient(client);
+   });
+ 
++  it('falls back to 1fa for a password sign-in requesting [mfa, 1fa] when mfa is unreachable', async () => {
++    // No MFA factor configured, so `mfa` is out of reach even through enrollment and the request
++    // falls back to the next listed class the password already reached.
++    await updateSignInExperience({ mfa: { factors: [], policy: MfaPolicy.NoPrompt } });
++
++    try {
++      const profile = generateNewUserProfile({ username: true, password: true });
++      const { id } = await userApi.create(profile);
++      const issuedAt = nowInSeconds();
++
++      const client = await initSignInWithAcr(`${mfaAcr} ${firstFactorAcr}`);
++      await identifyUserWithUsernamePassword(client, profile.username, profile.password);
++
++      expectAuthenticationContext(
++        await finishSignIn(client),
++        { sub: id, acr: firstFactorAcr, amr: ['pwd'] },
++        issuedAt
++      );
++
++      await logoutClient(client);
++    } finally {
++      await updateSignInExperience({ mfa: userControlledMfa });
++    }
++  });
++
+   it('shares one TOTP verification between the tenant MFA policy and the requested mfa', async () => {
+     await updateSignInExperience({
+       mfa: { factors: [MfaFactor.TOTP], policy: MfaPolicy.Mandatory },

@@ -1,0 +1,1160 @@
+diff --git a/.changeset/serialize-provider-refresh.md b/.changeset/serialize-provider-refresh.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a49b6a298f206e7e6a9d810a4a1ee128a64cd64
+--- /dev/null
++++ b/.changeset/serialize-provider-refresh.md
+@@ -0,0 +1,9 @@
++---
++"@logto/core": patch
++---
++
++fix intermittent failures when concurrent Account API requests retrieve the same expired social or enterprise SSO access token
++
++Logto now coordinates the refresh so the requests don’t reuse a refresh token the provider has already invalidated. When Logto returns `429`, wait for the delay in `Retry-After` before retrying.
++
++For social connections, if the provider rejects the refresh token (`401`), ask the user to reconnect their social account. An unreachable social provider or an unexpected response returns `502`.
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index b7616ca6c6ff9d95a5b3b2af662bdb954d7f4bbd..56607a3d2c2b853de450223985a02311fe06103d 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -93,6 +93,8 @@ jobs:
+     # resolves to, so `playwright install --with-deps` fails before any test runs. Pin the image
+     # until Playwright ships support, as `integration-test.yml` already does for Puppeteer.
+     runs-on: ubuntu-24.04
++    env:
++      CONCURRENCY_TEST_DB_URL: postgres://postgres:postgres@localhost:5432/concurrency_test
+ 
+     steps:
+       - uses: actions/checkout@v4
+@@ -116,15 +118,12 @@ jobs:
+       - name: Setup Postgres
+         uses: ikalnytskyi/action-setup-postgres@v6
+ 
+-      - name: Setup job queue test database
+-        run: pnpm cli db seed --test
+-        env:
+-          DB_URL: postgres://postgres:postgres@localhost:5432/job_queue_test
++      - name: Seed concurrency test database
++        run: |
++          DB_URL="${CONCURRENCY_TEST_DB_URL:?CONCURRENCY_TEST_DB_URL is required for concurrency tests}" pnpm cli db seed --test
+ 
+       - name: Test
+         run: pnpm ci:test
+-        env:
+-          JOB_QUEUE_TEST_DB_URL: postgres://postgres:postgres@localhost:5432/job_queue_test
+ 
+       - name: Codecov core
+         uses: codecov/codecov-action@v4
+diff --git a/packages/core/src/libraries/provider-token.database.test.ts b/packages/core/src/libraries/provider-token.database.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c53c89866a5b0cddd6d38734690f1f9630b261af
+--- /dev/null
++++ b/packages/core/src/libraries/provider-token.database.test.ts
+@@ -0,0 +1,259 @@
++import { randomUUID } from 'node:crypto';
++
++import {
++  type EnterpriseSsoTokenSetSecret,
++  SecretType,
++  type SocialTokenSetSecret,
++} from '@logto/schemas';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++import Sinon from 'sinon';
++
++import { EnvSet } from '#src/env-set/index.js';
++import SecretQueries from '#src/queries/secret.js';
++import { decryptTokens, encryptTokenResponse } from '#src/utils/secret-encryption.js';
++
++import { createProviderTokenLibrary } from './provider-token.js';
++
++const { jest } = import.meta;
++const databaseUrl = process.env.CONCURRENCY_TEST_DB_URL;
++
++// eslint-disable-next-line no-use-extend-native/no-use-extend-native -- Promise.withResolvers is standard in supported Node versions.
++const barrier = () => Promise.withResolvers<void>();
++
++// Use an isolated schema so this test never touches the connected tenant's own secrets.
++const withStoredGrants = async (
++  run: (fixture: {
++    secrets: SecretQueries;
++    account: SocialTokenSetSecret;
++    sso: EnterpriseSsoTokenSetSecret;
++    pool: DatabasePool;
++    onLockAttempt: () => void;
++  }) => Promise<void>
++) => {
++  if (!databaseUrl) {
++    throw new Error('CONCURRENCY_TEST_DB_URL is required');
++  }
++  const schema = 'vault_' + randomUUID().replaceAll('-', '');
++  const admin = await createPool(databaseUrl);
++  const url = new URL(databaseUrl);
++  url.searchParams.set('options', '-c search_path=' + schema);
++  const onLockAttempt = jest.fn();
++  const pool = await createPool(url.toString(), {
++    interceptors: [
++      ...createInterceptorsPreset(),
++      {
++        beforeQueryExecution: (_context, query) => {
++          if (/for update/i.test(query.sql)) {
++            onLockAttempt();
++          }
++          return null;
++        },
++      },
++    ],
++    maximumPoolSize: 2,
++  });
++  const secrets = new SecretQueries(pool);
++  const stub = Sinon.stub(EnvSet, 'values').value({
++    ...EnvSet.values,
++    databasePoolSize: 4, // One in-flight refresh per tenant library in this fixture.
++    secretVaultKek: Buffer.alloc(32).toString('base64'),
++  });
++  try {
++    await admin.query(sql`create schema ${sql.identifier([schema])}`);
++    await pool.query(sql`create table secrets (
++      id text primary key, tenant_id text, user_id text, type text, metadata jsonb, encrypted_dek bytea,
++      auth_tag bytea, iv bytea, ciphertext bytea, created_at timestamptz default now(), updated_at timestamptz default now()
++    )`);
++    await pool.query(
++      sql`create table secret_social_connector_relations(secret_id text, target text, identity_id text, connector_id text)`
++    );
++    await pool.query(sql`create table secret_enterprise_sso_connector_relations (
++      secret_id text, issuer text, identity_id text, sso_connector_id text
++    )`);
++    const { metadata, tokenSecret } = encryptTokenResponse({
++      access_token: 'old-access',
++      refresh_token: 'one-time-refresh',
++      expires_in: -1,
++    });
++    await secrets.insert({
++      id: 'secret',
++      userId: 'alice',
++      type: SecretType.FederatedTokenSet,
++      metadata,
++      ...tokenSecret,
++    });
++    await pool.query(
++      sql`insert into secret_social_connector_relations values ('secret','github','123','github-app')`
++    );
++    const account = await secrets.findSocialTokenSetSecretByUserIdAndTarget('alice', 'github');
++    await secrets.upsertEnterpriseSsoTokenSetSecret(
++      { id: 'sso-secret', userId: 'alice', metadata, ...tokenSecret },
++      { issuer: 'https://idp.example.com', identityId: '456', ssoConnectorId: 'oidc' }
++    );
++    const sso = await secrets.findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId(
++      'alice',
++      'oidc'
++    );
++    if (!account || !sso) {
++      throw new Error('Missing test grant');
++    }
++
++    await run({ secrets, pool, account, sso, onLockAttempt });
++  } finally {
++    stub.restore();
++    await pool.end();
++    await admin.query(sql`drop schema if exists ${sql.identifier([schema])} cascade`);
++    await admin.end();
++  }
++};
++
++(databaseUrl ? describe : describe.skip)('provider token rotation', () => {
++  it.each(['social', 'sso'] as const)(
++    'shares a slow %s refresh locally and returns 429 across instances after the lock wait',
++    async (provider) =>
++      withStoredGrants(async ({ secrets, pool, account, sso, onLockAttempt }) => {
++        const grant = provider === 'social' ? account : sso;
++        const otherGrant = provider === 'social' ? sso : account;
++        const started = barrier();
++        const release = barrier();
++        const refresh = jest.fn(async (refreshToken: string) => {
++          started.resolve();
++          await release.promise;
++          expect(refreshToken).toBe('one-time-refresh');
++          return {
++            access_token: 'new-access',
++            refresh_token: 'new-refresh',
++            expires_in: 3600,
++          };
++        });
++        const socialConnector = { getTokenSetRefresher: jest.fn(async () => refresh) };
++        const ssoConnector = { getTokenSetRefresher: jest.fn(async () => refresh) };
++        const local = createProviderTokenLibrary(secrets, socialConnector, ssoConnector);
++        const remote = createProviderTokenLibrary(
++          new SecretQueries(pool),
++          socialConnector,
++          ssoConnector
++        );
++        const winner = local.retrieveAccessToken(grant);
++        await Promise.race([started.promise, winner]);
++        // Even a regression to blocking locks must eventually release the test connection.
++        const fallback = setTimeout(() => {
++          release.resolve();
++        }, 4000);
++        try {
++          // A local caller shares the pending promise without taking another pool connection.
++          const localReaders = Promise.allSettled([winner, local.retrieveAccessToken(grant)]);
++          await Promise.all([
++            // A burst for different rows in one process cannot take the last pool connection either.
++            expect(local.retrieveAccessToken(otherGrant)).rejects.toMatchObject({ status: 429 }),
++            expect(remote.retrieveAccessToken(grant)).rejects.toMatchObject({
++              code: 'request.rate_limited',
++              status: 429,
++            }),
++            expect(pool.oneFirst(sql`select 1`)).resolves.toBe(1),
++          ]);
++          // One attempt from the winner and one from the competing process.
++          expect(onLockAttempt).toHaveBeenCalledTimes(2);
++          const selected = provider === 'social' ? socialConnector : ssoConnector;
++          expect(selected.getTokenSetRefresher).toHaveBeenCalledTimes(2);
++          expect(selected.getTokenSetRefresher).toHaveBeenCalledWith(
++            provider === 'social' ? account.connectorId : sso.ssoConnectorId
++          );
++          release.resolve();
++          for (const result of await localReaders) {
++            expect(result).toMatchObject({
++              status: 'fulfilled',
++              value: { access_token: 'new-access' },
++            });
++          }
++        } finally {
++          clearTimeout(fallback);
++          release.resolve();
++        }
++        // A client retry re-reads the committed token without a second provider call.
++        await expect(remote.retrieveAccessToken(grant)).resolves.toMatchObject({
++          access_token: 'new-access',
++        });
++        expect(refresh).toHaveBeenCalledTimes(1);
++        expect(decryptTokens(await secrets.findById(grant.id))).toEqual({
++          access_token: 'new-access',
++          refresh_token: 'new-refresh',
++        });
++      })
++  );
++
++  it('returns the refreshed token when another transaction commits during the lock wait', async () =>
++    withStoredGrants(async ({ secrets, pool, account, onLockAttempt }) => {
++      const written = barrier();
++      const locking = barrier();
++      jest.mocked(onLockAttempt).mockImplementationOnce(locking.resolve);
++      const refresh = jest.fn();
++      const reader = createProviderTokenLibrary(
++        secrets,
++        { getTokenSetRefresher: async () => refresh },
++        { getTokenSetRefresher: jest.fn() }
++      );
++      const writer = pool.transaction(async (transaction) => {
++        const { tokenSecret, metadata } = encryptTokenResponse({
++          access_token: 'new-access',
++          expires_in: 3600,
++        });
++        await new SecretQueries(transaction).updateById(account.id, { ...tokenSecret, metadata });
++        written.resolve();
++        await locking.promise;
++        // Keep the update uncommitted briefly once the reader starts its SELECT FOR UPDATE.
++        await transaction.query(sql`select pg_sleep(0.025)`);
++      });
++      try {
++        await Promise.all([
++          writer,
++          expect(
++            written.promise.then(async () => reader.retrieveAccessToken(account))
++          ).resolves.toMatchObject({
++            access_token: 'new-access',
++          }),
++        ]);
++      } finally {
++        locking.resolve();
++      }
++      expect(refresh).not.toHaveBeenCalled();
++    }));
++
++  it('shares a failure and starts a fresh attempt after settlement', async () =>
++    withStoredGrants(async ({ secrets, account }) => {
++      const upstreamError = new Error('provider temporarily unavailable');
++      const refresh = jest
++        .fn(async () => ({
++          access_token: 'recovered',
++          expires_in: 3600,
++        }))
++        .mockRejectedValueOnce(upstreamError);
++      const local = createProviderTokenLibrary(
++        secrets,
++        { getTokenSetRefresher: async () => refresh },
++        { getTokenSetRefresher: jest.fn() }
++      );
++
++      await Promise.all([
++        expect(local.retrieveAccessToken(account)).rejects.toBe(upstreamError),
++        expect(local.retrieveAccessToken(account)).rejects.toBe(upstreamError),
++      ]);
++      expect(refresh).toHaveBeenCalledTimes(1);
++      expect(decryptTokens(await secrets.findById(account.id)).refresh_token).toBe(
++        'one-time-refresh'
++      );
++      await expect(local.retrieveAccessToken(account)).resolves.toMatchObject({
++        access_token: 'recovered',
++      });
++      expect(refresh).toHaveBeenCalledTimes(2);
++      // The provider omitted a replacement, so the original refresh token still works.
++      expect(decryptTokens(await secrets.findById(account.id))).toEqual({
++        access_token: 'recovered',
++        refresh_token: 'one-time-refresh',
++      });
++
++      // A settled promise must never serve a token from a removed vault record.
++      await secrets.deleteById(account.id);
++      await expect(local.retrieveAccessToken(account)).rejects.toMatchObject({ status: 404 });
++    }));
++});
+diff --git a/packages/core/src/libraries/provider-token.ts b/packages/core/src/libraries/provider-token.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0e10559edd8fac217009d89922796e137e08e96
+--- /dev/null
++++ b/packages/core/src/libraries/provider-token.ts
+@@ -0,0 +1,121 @@
++import {
++  type EnterpriseSsoTokenSetSecret,
++  type SocialTokenSetSecret,
++  type TokenSetMetadata,
++  tokenSetMetadataGuard,
++} from '@logto/schemas';
++import { conditional } from '@silverhand/essentials';
++
++import { EnvSet } from '#src/env-set/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import SecretQueries from '#src/queries/secret.js';
++import type Libraries from '#src/tenants/Libraries.js';
++import assertThat from '#src/utils/assert-that.js';
++import { decryptTokens, encryptTokenResponse } from '#src/utils/secret-encryption.js';
++
++export type ProviderTokenSetSecret = SocialTokenSetSecret | EnterpriseSsoTokenSetSecret;
++
++export const formatTokenResponse = (
++  access_token: string,
++  metadata: TokenSetMetadata,
++  now = Math.floor(Date.now() / 1000)
++) => {
++  const { expiresAt, scope, tokenType } = metadata;
++
++  const expires_in = expiresAt ? expiresAt - now : undefined;
++
++  return {
++    access_token,
++    ...conditional(scope && { scope }),
++    ...conditional(tokenType && { token_type: tokenType }),
++    ...conditional(expires_in && { expires_in }),
++  };
++};
++
++type ProviderTokenResponse = ReturnType<typeof formatTokenResponse>;
++
++export const createProviderTokenLibrary = (
++  secrets: SecretQueries,
++  socials: Pick<Libraries['socials'], 'getTokenSetRefresher'>,
++  ssoConnectors: Pick<Libraries['ssoConnectors'], 'getTokenSetRefresher'>
++) => {
++  const pendingRefreshes = new Map<string, Promise<ProviderTokenResponse>>();
++
++  // Leave pool capacity for other requests while a provider is slow.
++  const maxConcurrentRefreshes = Math.max(1, Math.floor(EnvSet.values.databasePoolSize / 4));
++
++  const rotateToken = async (secret: ProviderTokenSetSecret) => {
++    const { id } = secret;
++    const refresh =
++      'ssoConnectorId' in secret
++        ? await ssoConnectors.getTokenSetRefresher(secret.ssoConnectorId)
++        : await socials.getTokenSetRefresher(secret.connectorId);
++
++    // Do not replay a transaction that may already have rotated the token at the provider.
++    return secrets.pool.transaction(async (transaction) => {
++      const transactionSecrets = new SecretQueries(transaction);
++      const locked = await transactionSecrets.findTokenSetForUpdate(id);
++      assertThat(locked, 'secrets.third_party_token_set.token_not_found', 404);
++      // A concurrent request may already have rotated this grant.
++      const current = decryptTokens(locked);
++      const metadata = tokenSetMetadataGuard.parse(locked.metadata);
++      if (!metadata.expiresAt || metadata.expiresAt > Math.floor(Date.now() / 1000)) {
++        return formatTokenResponse(current.access_token, metadata);
++      }
++      assertThat(current.refresh_token, 'secrets.third_party_token_set.access_token_expired', 401);
++      const refreshed = await refresh(current.refresh_token);
++      // Some providers issue a refresh token only on the initial authorization.
++      const { tokenSecret, metadata: refreshedMetadata } = encryptTokenResponse({
++        ...refreshed,
++        refresh_token: refreshed.refresh_token ?? current.refresh_token,
++      });
++      await transactionSecrets.updateById(id, { ...tokenSecret, metadata: refreshedMetadata });
++      return formatTokenResponse(refreshed.access_token, refreshedMetadata);
++    }, 0);
++  };
++
++  const retrieveAccessToken = async (
++    tokenSetSecret: ProviderTokenSetSecret
++  ): Promise<ProviderTokenResponse> => {
++    const { id, metadata } = tokenSetSecret;
++    const { access_token, refresh_token } = decryptTokens(tokenSetSecret);
++
++    if (!access_token) {
++      throw new RequestError({
++        code: 'secrets.third_party_token_set.token_not_found',
++        status: 404,
++      });
++    }
++
++    const { expiresAt } = metadata;
++    const now = Math.floor(Date.now() / 1000);
++
++    if (!expiresAt || now < expiresAt) {
++      return formatTokenResponse(access_token, metadata, now);
++    }
++
++    if (!refresh_token) {
++      await secrets.deleteById(id);
++      throw new RequestError({
++        code: 'secrets.third_party_token_set.access_token_expired',
++        status: 401,
++      });
++    }
++
++    const pending = pendingRefreshes.get(id);
++    if (pending) {
++      return pending;
++    }
++
++    assertThat(pendingRefreshes.size < maxConcurrentRefreshes, 'request.rate_limited', 429);
++    const refresh = rotateToken(tokenSetSecret);
++    pendingRefreshes.set(id, refresh);
++    try {
++      return await refresh;
++    } finally {
++      pendingRefreshes.delete(id);
++    }
++  };
++
++  return { retrieveAccessToken };
++};
+diff --git a/packages/core/src/libraries/social.test.ts b/packages/core/src/libraries/social.test.ts
+index 824a7d1a711930ffde26a633fcc02e6f3b98f912..72a25e5ec54f48c5cdb21c33d074bd66570e975f 100644
+--- a/packages/core/src/libraries/social.test.ts
++++ b/packages/core/src/libraries/social.test.ts
+@@ -1,7 +1,12 @@
+-import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
++import {
++  ConnectorError,
++  ConnectorErrorCodes,
++  getAccessTokenByRefreshToken,
++} from '@logto/connector-kit';
+ import { ConnectorType } from '@logto/schemas';
+ import { ConsoleLog } from '@logto/shared';
+ import { Options, RequestError as GotRequestError } from 'got';
++import nock from 'nock';
+ 
+ import { mockConnector, mockLogtoConnector, mockMetadata } from '#src/__mocks__/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+@@ -182,15 +187,52 @@ describe('social library', () => {
+     });
+   });
+ 
+-  describe('refreshTokenSetSecret()', () => {
++  describe('getTokenSetRefresher()', () => {
++    it('preserves the Account API error when the connector was deleted', async () => {
++      const { getTokenSetRefresher } = createSocialLibrary(new MockQueries({}), {
++        getLogtoConnectorById: jest
++          .fn()
++          .mockRejectedValue(new RequestError({ code: 'entity.not_found', status: 404 })),
++      } as unknown as ConnectorLibrary);
++      await expect(getTokenSetRefresher('deleted')).rejects.toMatchObject({
++        code: 'session.invalid_connector_id',
++        status: 422,
++      });
++    });
++
++    it('returns 401 without the provider response when an OAuth refresh grant is invalid', async () => {
++      const refreshToken = 'revoked-refresh-token';
++      const provider = nock('https://oauth2.googleapis.com')
++        .post('/token')
++        .reply(400, { error: 'invalid_grant', error_description: refreshToken });
++      const { getTokenSetRefresher } = createLibrary({
++        dbEntry: { ...mockConnector, enableTokenStorage: true },
++        metadata: { ...mockMetadata, isTokenStorageSupported: true },
++        getAccessTokenByRefreshToken: async (token) =>
++          getAccessTokenByRefreshToken(
++            { clientId: 'client', clientSecret: 'secret', tokenEndpoint: tokenUrl },
++            token
++          ),
++      });
++
++      const refresh = await getTokenSetRefresher('id');
++      await expect(refresh(refreshToken)).rejects.toMatchObject({
++        code: 'secrets.third_party_token_set.access_token_expired',
++        status: 401,
++        data: undefined,
++      });
++      provider.done();
++    });
++
+     it('should relay an unreachable provider as a 502', async () => {
+-      const { refreshTokenSetSecret } = createLibrary({
++      const { getTokenSetRefresher } = createLibrary({
+         dbEntry: { ...mockConnector, enableTokenStorage: true },
+         metadata: { ...mockMetadata, isTokenStorageSupported: true },
+         getAccessTokenByRefreshToken: jest.fn().mockRejectedValue(fetchFailure),
+       });
+ 
+-      const error = await rejection(refreshTokenSetSecret('id', 'secret-id', 'refresh-token'));
++      const refresh = await getTokenSetRefresher('id');
++      const error = await rejection(refresh('refresh-token'));
+ 
+       expect(error).toMatchObject({
+         ...unreachable,
+diff --git a/packages/core/src/libraries/social.ts b/packages/core/src/libraries/social.ts
+index 7ee1c21f780346ac9f0882d6c610e280e9a124a9..704f9a5174cb9c8d74c7ddb14105bfef19b6dde9 100644
+--- a/packages/core/src/libraries/social.ts
++++ b/packages/core/src/libraries/social.ts
+@@ -1,6 +1,6 @@
+ import { appInsights } from '@logto/app-insights/node';
+ import type { GetSession, SocialUserInfo } from '@logto/connector-kit';
+-import { socialUserInfoGuard } from '@logto/connector-kit';
++import { ConnectorError, ConnectorErrorCodes, socialUserInfoGuard } from '@logto/connector-kit';
+ import type { EncryptedTokenSet, SecretSocialConnectorRelationPayload, User } from '@logto/schemas';
+ import { ConnectorType } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+@@ -21,7 +21,6 @@ import { buildAppInsightsTelemetry } from '#src/utils/request.js';
+ import {
+   deserializeEncryptedSecret,
+   encryptAndSerializeTokenResponse,
+-  encryptTokenResponse,
+   isValidAccessTokenResponse,
+ } from '#src/utils/secret-encryption.js';
+ 
+@@ -257,18 +256,8 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+     );
+   };
+ 
+-  /**
+-   * Refreshes the token set secret by using the provided refresh token.
+-   *
+-   * - Fetches the latest token response using the refresh token.
+-   * - Updates the secret using the latest encrypted token response.
+-   * - Returns the access token and metadata from the updated secret.
+-   */
+-  const refreshTokenSetSecret = async (
+-    connectorId: string,
+-    secretId: string,
+-    refreshToken: string
+-  ) => {
++  /** Resolve the connector and check refresh support before locking the vault row. */
++  const getTokenSetRefresher = async (connectorId: string) => {
+     const connector = await getConnector(connectorId);
+ 
+     assertThat(
+@@ -294,35 +283,34 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+       })
+     );
+ 
+-    const tokenResponse = await callSocialProvider(connectorId, async () =>
+-      getAccessTokenByRefreshToken(refreshToken)
+-    );
+-
+-    assertThat(
+-      isValidAccessTokenResponse(tokenResponse),
+-      new RequestError('connector.invalid_response')
+-    );
+-
+-    // This is to ensure that the refresh token is included in the updated token response.
+-    // For some providers like Google, the refresh token is issued only once during the initial authorization.
+-    // We need keep the original refresh token in the updated token response.
+-    // If new refresh token is returned, it will replace the original one.
+-    const updatedTokenResponse: typeof tokenResponse = {
+-      refresh_token: refreshToken,
+-      ...tokenResponse,
+-    };
+-
+-    const { tokenSecret, metadata } = encryptTokenResponse(updatedTokenResponse);
+-    const { access_token } = updatedTokenResponse;
+-
+-    await queries.secrets.updateById(secretId, {
+-      ...tokenSecret,
+-      metadata,
+-    });
++    return async (refreshToken: string) => {
++      const tokenResponse = await callSocialProvider(connectorId, async () =>
++        getAccessTokenByRefreshToken(refreshToken)
++      ).catch((error: unknown) => {
++        // Never return a provider error body, which may echo credentials, to the API or audit log.
++        if (
++          error instanceof ConnectorError &&
++          error.code === ConnectorErrorCodes.AuthorizationFailed
++        ) {
++          throw new RequestError({
++            code: 'secrets.third_party_token_set.access_token_expired',
++            status: 401,
++          });
++        }
++        if (
++          error instanceof RequestError &&
++          error.code === 'connector.social_provider_unreachable'
++        ) {
++          throw error;
++        }
++        throw new RequestError({ code: 'connector.invalid_response', status: 502 });
++      });
+ 
+-    return {
+-      access_token,
+-      metadata,
++      assertThat(
++        isValidAccessTokenResponse(tokenResponse),
++        new RequestError({ code: 'connector.invalid_response', status: 502 })
++      );
++      return tokenResponse;
+     };
+   };
+ 
+@@ -333,6 +321,6 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+     getUserInfoFromInteractionResult,
+     findSocialRelatedUser,
+     upsertSocialTokenSetSecret,
+-    refreshTokenSetSecret,
++    getTokenSetRefresher,
+   };
+ };
+diff --git a/packages/core/src/libraries/sso-connector.test.ts b/packages/core/src/libraries/sso-connector.test.ts
+index e7dc25cd14bf94fc52e69f2a321dbfba2adfb087..8c61ab91dc32fa2e4f299dee218d0fca65decd06 100644
+--- a/packages/core/src/libraries/sso-connector.test.ts
++++ b/packages/core/src/libraries/sso-connector.test.ts
+@@ -3,6 +3,8 @@ import { ApplicationType, type SsoConnectorIdpInitiatedAuthConfig } from '@logto
+ 
+ import { mockSsoConnector, wellConfiguredSsoConnector } from '#src/__mocks__/sso.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import OidcConnector from '#src/sso/OidcConnector/index.js';
++import { SsoConnectorError, SsoConnectorErrorCodes } from '#src/sso/types/error.js';
+ import { MockQueries } from '#src/test-utils/tenant.js';
+ 
+ import { createSsoConnectorLibrary } from './sso-connector.js';
+@@ -113,6 +115,44 @@ describe('SsoConnectorLibrary', () => {
+     expect(connector).toEqual(mockSsoConnector);
+   });
+ 
++  describe('getTokenSetRefresher()', () => {
++    afterEach(() => {
++      jest.restoreAllMocks();
++    });
++
++    it('rejects disabled token storage before refresh', async () => {
++      getConnectorById.mockResolvedValueOnce(wellConfiguredSsoConnector);
++      await expect(
++        ssoConnectorLibrary.getTokenSetRefresher(wellConfiguredSsoConnector.id)
++      ).rejects.toMatchObject({ code: 'connector.token_storage_not_supported', status: 422 });
++    });
++
++    it('validates OIDC responses and preserves SSO errors', async () => {
++      getConnectorById.mockResolvedValueOnce({
++        ...wellConfiguredSsoConnector,
++        enableTokenStorage: true,
++      });
++      const error = new SsoConnectorError(SsoConnectorErrorCodes.AuthorizationFailed, {
++        message: 'Refresh rejected',
++      });
++      const response = { access_token: 'access', refresh_token: 'rotated', expires_in: 3600 };
++      const exchange = jest
++        .spyOn(OidcConnector.prototype, 'getTokenByRefreshToken')
++        .mockResolvedValueOnce(response)
++        .mockResolvedValueOnce({})
++        .mockRejectedValueOnce(error);
++      const refresh = await ssoConnectorLibrary.getTokenSetRefresher(wellConfiguredSsoConnector.id);
++
++      expect(exchange).not.toHaveBeenCalled();
++      await expect(refresh('original')).resolves.toEqual(response);
++      expect(exchange).toHaveBeenCalledWith('original');
++      await expect(refresh('invalid')).rejects.toMatchObject({
++        code: 'connector.invalid_response',
++      });
++      await expect(refresh('rejected')).rejects.toBe(error);
++    });
++  });
++
+   describe('createSsoConnectorIdpInitiatedAuthConfig()', () => {
+     it.each([
+       ApplicationType.MachineToMachine,
+diff --git a/packages/core/src/libraries/sso-connector.ts b/packages/core/src/libraries/sso-connector.ts
+index bdc3d44e7d853df9184323e423faf4738c928dfc..e084445ce7ca6f21d0f66e78f955248a3b93d2ca 100644
+--- a/packages/core/src/libraries/sso-connector.ts
++++ b/packages/core/src/libraries/sso-connector.ts
+@@ -25,7 +25,6 @@ import { type OmitAutoSetFields } from '#src/utils/sql.js';
+ import OidcConnector from '../sso/OidcConnector/index.js';
+ import {
+   deserializeEncryptedSecret,
+-  encryptTokenResponse,
+   isValidAccessTokenResponse,
+ } from '../utils/secret-encryption.js';
+ 
+@@ -255,18 +254,8 @@ export const createSsoConnectorLibrary = (queries: Queries) => {
+     }
+   };
+ 
+-  /**
+-   * Refreshes the token set secret by using the provided refresh token.
+-   *
+-   * - Fetches the latest token response using the refresh token.
+-   * - Updates the secret using the latest encrypted token response.
+-   * - Returns the access token and metadata from the updated secret.
+-   */
+-  const refreshTokenSetSecret = async (
+-    ssoConnectorId: string,
+-    secretId: string,
+-    refreshToken: string
+-  ) => {
++  /** Resolve the OIDC connector and check token storage before locking the vault row. */
++  const getTokenSetRefresher = async (ssoConnectorId: string) => {
+     const connector = await getSsoConnectorById(ssoConnectorId);
+     const connectorInstance = new ssoConnectorFactories[connector.providerName].constructor(
+       connector,
+@@ -283,33 +272,13 @@ export const createSsoConnectorLibrary = (queries: Queries) => {
+       })
+     );
+ 
+-    const tokenResponse = await connectorInstance.getTokenByRefreshToken(refreshToken);
+-
+-    assertThat(
+-      isValidAccessTokenResponse(tokenResponse),
+-      new RequestError('connector.invalid_response')
+-    );
+-
+-    // This is to ensure that the refresh token is included in the updated token response.
+-    // For some providers like Google, the refresh token is issued only once during the initial authorization.
+-    // We need keep the original refresh token in the updated token response.
+-    // If new refresh token is returned, it will replace the original one.
+-    const updatedTokenResponse: typeof tokenResponse = {
+-      refresh_token: refreshToken,
+-      ...tokenResponse,
+-    };
+-
+-    const { tokenSecret, metadata } = encryptTokenResponse(updatedTokenResponse);
+-    const { access_token } = updatedTokenResponse;
+-
+-    await queries.secrets.updateById(secretId, {
+-      ...tokenSecret,
+-      metadata,
+-    });
+-
+-    return {
+-      access_token,
+-      metadata,
++    return async (refreshToken: string) => {
++      const tokenResponse = await connectorInstance.getTokenByRefreshToken(refreshToken);
++      assertThat(
++        isValidAccessTokenResponse(tokenResponse),
++        new RequestError('connector.invalid_response')
++      );
++      return tokenResponse;
+     };
+   };
+ 
+@@ -321,6 +290,6 @@ export const createSsoConnectorLibrary = (queries: Queries) => {
+     createIdpInitiatedSamlSsoSession,
+     getIdpInitiatedSamlSsoSignInUrl,
+     upsertEnterpriseSsoTokenSetSecret,
+-    refreshTokenSetSecret,
++    getTokenSetRefresher,
+   };
+ };
+diff --git a/packages/core/src/queries/job-queue.database.test.ts b/packages/core/src/queries/job-queue.database.test.ts
+index 215798af35a6b0b2922ed95739b09f43541d1b98..14cfbe7eb849ee106a64b3b50c24975e7be2206b 100644
+--- a/packages/core/src/queries/job-queue.database.test.ts
++++ b/packages/core/src/queries/job-queue.database.test.ts
+@@ -1,7 +1,7 @@
+ /* eslint-disable max-lines -- all Postgres job-queue tests share one test database and must run sequentially in one file */
+ /**
+  * Query tests for the `jobs` adapters against a seeded Postgres database (`logto db seed --test`).
+- * They run only when `JOB_QUEUE_TEST_DB_URL` points to such a database, and they delete every
++ * They run only when `CONCURRENCY_TEST_DB_URL` points to such a database, and they delete every
+  * row in its `jobs` table.
+  */
+ import { createHmac } from 'node:crypto';
+@@ -46,7 +46,7 @@ import { createJobQueries } from './jobs.js';
+ 
+ const { jest } = import.meta;
+ 
+-const databaseUrl = process.env.JOB_QUEUE_TEST_DB_URL;
++const databaseUrl = process.env.CONCURRENCY_TEST_DB_URL;
+ const describeWithDatabase = databaseUrl ? describe : describe.skip;
+ 
+ const jobType = 'test';
+@@ -278,7 +278,7 @@ describeWithDatabase('job queue queries on Postgres', () => {
+   };
+ 
+   beforeAll(async () => {
+-    assert(databaseUrl, new Error('JOB_QUEUE_TEST_DB_URL is required'));
++    assert(databaseUrl, new Error('CONCURRENCY_TEST_DB_URL is required'));
+     // eslint-disable-next-line @silverhand/fp/no-mutation -- pool handle assigned in beforeAll
+     pool = await createPool(databaseUrl, { interceptors: createInterceptorsPreset() });
+   });
+diff --git a/packages/core/src/queries/secret.ts b/packages/core/src/queries/secret.ts
+index 3f8a730b456849013019222e1030c954b864e471..b23c0b709743cd5117fe99ae3c6c17d24c56fb71 100644
+--- a/packages/core/src/queries/secret.ts
++++ b/packages/core/src/queries/secret.ts
+@@ -13,6 +13,9 @@ import {
+   type SocialTokenSetSecret,
+ } from '@logto/schemas';
+ import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++import { DatabaseError } from 'pg-protocol';
++
++import RequestError from '#src/errors/RequestError/index.js';
+ 
+ import { buildInsertIntoWithPool } from '../database/insert-into.js';
+ import SchemaQueries from '../utils/SchemaQueries.js';
+@@ -90,6 +93,24 @@ class SecretQueries extends SchemaQueries<SecretKeys, CreateSecret, Secret> {
+     `);
+   }
+ 
++  /** Use on a transaction connection to keep the token set locked through refresh and save. */
++  public async findTokenSetForUpdate(id: string) {
++    // Allow a concurrent refresh to commit without tying up a connection on a slow provider.
++    await this.pool.query(sql`set local lock_timeout = '250ms'`);
++    try {
++      return await this.pool.maybeOne<Secret>(sql`
++        select ${sql.join(Object.values(secrets.fields), sql`, `)}
++        from ${secrets.table} where ${secrets.fields.id} = ${id}
++        for update
++      `);
++    } catch (error: unknown) {
++      if (error instanceof DatabaseError && error.code === '55P03') {
++        throw new RequestError({ code: 'request.rate_limited', status: 429 });
++      }
++      throw error;
++    }
++  }
++
+   public async upsertEnterpriseSsoTokenSetSecret(
+     secret: Omit<CreateSocialTokenSetSecret, 'type'>,
+     ssoConnectorRelationPayload: SecretEnterpriseSsoConnectorRelationPayload
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index e1caa89a0f5ffc6347422642739600252755afd5..6922a718a27b252fbf878c9617c49cfad95e7661 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -760,6 +760,15 @@
+           "403": {
+             "description": "Permission denied, the access token does not include the identities scope, or the application is a third-party application. Stored third-party provider tokens are only available to first-party applications."
+           },
++          "429": {
++            "description": "Token refresh is busy. Logto briefly waits for a concurrent refresh of the same token. If the wait times out or refresh capacity is exhausted, retry after the indicated delay.",
++            "headers": {
++              "Retry-After": {
++                "description": "Minimum number of seconds to wait before retrying.",
++                "schema": { "type": "integer", "example": 1 }
++              }
++            }
++          },
+           "502": {
+             "description": "The access token is expired and the social provider could not be reached to refresh it."
+           }
+@@ -799,6 +808,15 @@
+           },
+           "403": {
+             "description": "Permission denied, the access token does not include the identities scope, or the application is a third-party application. Stored third-party provider tokens are only available to first-party applications."
++          },
++          "429": {
++            "description": "Token refresh is busy. Logto briefly waits for a concurrent refresh of the same token. If the wait times out or refresh capacity is exhausted, retry after the indicated delay.",
++            "headers": {
++              "Retry-After": {
++                "description": "Minimum number of seconds to wait before retrying.",
++                "schema": { "type": "integer", "example": 1 }
++              }
++            }
+           }
+         }
+       }
+diff --git a/packages/core/src/routes/account/third-party-tokens.test.ts b/packages/core/src/routes/account/third-party-tokens.test.ts
+index e1506c082058ce3e6602e4b289aa33ae3ac2502c..0c934c0e81b4d80ff980a67400b5afd5585fab1a 100644
+--- a/packages/core/src/routes/account/third-party-tokens.test.ts
++++ b/packages/core/src/routes/account/third-party-tokens.test.ts
+@@ -1,4 +1,5 @@
+ import { UserScope } from '@logto/core-kit';
++import { SecretType } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
+ 
+ import { mockUser } from '#src/__mocks__/index.js';
+@@ -23,8 +24,14 @@ const rejectAsThirdParty = () => {
+   );
+ };
+ 
+-const findSocialTokenSetSecretByUserIdAndTarget = jest.fn(async () => null);
+-const findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId = jest.fn(async () => null);
++const findSocialTokenSetSecretByUserIdAndTarget = jest.fn(
++  async (): ReturnType<Queries['secrets']['findSocialTokenSetSecretByUserIdAndTarget']> => null
++);
++const findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId = jest.fn(
++  async (): ReturnType<
++    Queries['secrets']['findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId']
++  > => null
++);
+ 
+ const mockedQueries = {
+   secrets: {
+@@ -37,6 +44,9 @@ const mockedQueries = {
+ } satisfies Partial2<Queries>;
+ 
+ const mockedLibraries = {
++  providerTokens: {
++    retrieveAccessToken: jest.fn(async () => ({ access_token: 'access-token' })),
++  },
+   socials: {
+     upsertSocialTokenSetSecret: jest.fn(),
+   },
+@@ -106,6 +116,47 @@ describe('account third-party token route authorization', () => {
+       expect(findSocialTokenSetSecretByUserIdAndTarget).toHaveBeenCalledWith(mockUser.id, 'google');
+     });
+ 
++    it.each(['identities/google', 'sso-identities/sso-conn'])(
++      'returns the retry delay when refresh is busy for %s',
++      async (path) => {
++        const secret = {
++          id: 'secret',
++          tenantId: 'tenant',
++          type: SecretType.FederatedTokenSet as const,
++          userId: mockUser.id,
++          identityId: 'identity',
++          encryptedDek: Buffer.alloc(0),
++          iv: Buffer.alloc(0),
++          authTag: Buffer.alloc(0),
++          ciphertext: Buffer.alloc(0),
++          metadata: { hasRefreshToken: true },
++          createdAt: 0,
++          updatedAt: 0,
++        };
++        if (path === 'identities/google') {
++          findSocialTokenSetSecretByUserIdAndTarget.mockResolvedValueOnce({
++            ...secret,
++            connectorId: 'google',
++            target: 'google',
++          });
++        } else {
++          findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId.mockResolvedValueOnce({
++            ...secret,
++            ssoConnectorId: 'sso-conn',
++            issuer: 'https://idp.example.com',
++          });
++        }
++        mockedLibraries.providerTokens.retrieveAccessToken.mockRejectedValueOnce(
++          new RequestError({ code: 'request.rate_limited', status: 429 })
++        );
++        const response = await request
++          .get('/my-account/' + path + '/access-token')
++          .expect(429)
++          .expect('Retry-After', '1');
++        expect(response.body).toHaveProperty('code', 'request.rate_limited');
++      }
++    );
++
+     it('passes the scope gate for GET enterprise SSO access-token', async () => {
+       const response = await request.get('/my-account/sso-identities/sso-conn/access-token');
+ 
+diff --git a/packages/core/src/routes/account/third-party-tokens.ts b/packages/core/src/routes/account/third-party-tokens.ts
+index b5ac007434be56924ad6ac2febdea608d0f5a353..15480138a24470f10b23d09fbd1e25bbcafae26b 100644
+--- a/packages/core/src/routes/account/third-party-tokens.ts
++++ b/packages/core/src/routes/account/third-party-tokens.ts
+@@ -1,94 +1,24 @@
+ import { UserScope } from '@logto/core-kit';
+ import {
+-  type EnterpriseSsoTokenSetSecret,
+   getThirdPartyAccessTokenResponseGuard,
+-  type GetThirdPartyAccessTokenResponse,
+-  type SocialTokenSetSecret,
+-  type TokenSetMetadata,
+   VerificationType,
+   tokenSetMetadataGuard,
+ } from '@logto/schemas';
+-import { conditional } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
++import { formatTokenResponse } from '#src/libraries/provider-token.js';
+ import { buildVerificationRecordByIdAndType } from '#src/libraries/verification.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+-import type Libraries from '#src/tenants/Libraries.js';
+-import type Queries from '#src/tenants/Queries.js';
+ import { assertFirstPartyClient } from '#src/utils/assert-first-party-client.js';
+ import assertThat from '#src/utils/assert-that.js';
+ import { decryptTokens } from '#src/utils/secret-encryption.js';
+ 
+ import { type UserRouter, type RouterInitArgs } from '../types.js';
++import { getProviderAccessToken } from '../utils/get-provider-access-token.js';
+ 
+ import { accountApiPrefix } from './constants.js';
+ 
+-const isSocialTokenSetSecret = (
+-  tokenSetSecret: SocialTokenSetSecret | EnterpriseSsoTokenSetSecret
+-): tokenSetSecret is SocialTokenSetSecret =>
+-  'connectorId' in tokenSetSecret && 'target' in tokenSetSecret;
+-
+-const formatTokenResponse = (
+-  access_token: string,
+-  metadata: TokenSetMetadata,
+-  now = Math.floor(Date.now() / 1000)
+-) => {
+-  const { expiresAt, scope, tokenType } = metadata;
+-
+-  const expires_in = expiresAt ? expiresAt - now : undefined;
+-
+-  return {
+-    access_token,
+-    ...conditional(scope && { scope }),
+-    ...conditional(tokenType && { token_type: tokenType }),
+-    ...conditional(expires_in && { expires_in }),
+-  };
+-};
+-
+-const getAccessToken = async (
+-  { socials, ssoConnectors }: Libraries,
+-  { secrets }: Queries,
+-  tokenSetSecret: SocialTokenSetSecret | EnterpriseSsoTokenSetSecret
+-): Promise<GetThirdPartyAccessTokenResponse> => {
+-  const { id, metadata, iv, encryptedDek, ciphertext, authTag } = tokenSetSecret;
+-
+-  const { access_token, refresh_token } = decryptTokens({
+-    iv,
+-    encryptedDek,
+-    ciphertext,
+-    authTag,
+-  });
+-
+-  if (!access_token) {
+-    throw new RequestError({
+-      code: 'secrets.third_party_token_set.token_not_found',
+-      status: 404,
+-    });
+-  }
+-
+-  const { expiresAt } = metadata;
+-  const now = Math.floor(Date.now() / 1000);
+-
+-  if (!expiresAt || now < expiresAt) {
+-    return formatTokenResponse(access_token, metadata, now);
+-  }
+-
+-  if (refresh_token) {
+-    const refreshedResponse = isSocialTokenSetSecret(tokenSetSecret)
+-      ? await socials.refreshTokenSetSecret(tokenSetSecret.connectorId, id, refresh_token)
+-      : await ssoConnectors.refreshTokenSetSecret(tokenSetSecret.ssoConnectorId, id, refresh_token);
+-
+-    return formatTokenResponse(refreshedResponse.access_token, refreshedResponse.metadata);
+-  }
+-
+-  await secrets.deleteById(id);
+-  throw new RequestError({
+-    code: 'secrets.third_party_token_set.access_token_expired',
+-    status: 401,
+-  });
+-};
+-
+ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+   ...[router, { queries, libraries }]: RouterInitArgs<T>
+ ) {
+@@ -107,7 +37,7 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+       params: z.object({
+         target: z.string().min(1),
+       }),
+-      status: [200, 404, 403, 401, 422, 502],
++      status: [200, 404, 403, 401, 422, 429, 502],
+       response: getThirdPartyAccessTokenResponseGuard,
+     }),
+     async (ctx, next) => {
+@@ -134,7 +64,7 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+         });
+       }
+ 
+-      ctx.body = await getAccessToken(libraries, queries, tokenSetSecret);
++      ctx.body = await getProviderAccessToken(ctx, libraries.providerTokens, tokenSetSecret);
+ 
+       return next();
+     }
+@@ -146,7 +76,7 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+       params: z.object({
+         connectorId: z.string().min(1),
+       }),
+-      status: [200, 404, 403, 401],
++      status: [200, 404, 403, 401, 429],
+       response: getThirdPartyAccessTokenResponseGuard,
+     }),
+     async (ctx, next) => {
+@@ -171,7 +101,7 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+         });
+       }
+ 
+-      ctx.body = await getAccessToken(libraries, queries, tokenSetSecret);
++      ctx.body = await getProviderAccessToken(ctx, libraries.providerTokens, tokenSetSecret);
+ 
+       return next();
+     }
+diff --git a/packages/core/src/routes/utils/get-provider-access-token.ts b/packages/core/src/routes/utils/get-provider-access-token.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c21fcd19bf01336177792c133c115b04ccb7199
+--- /dev/null
++++ b/packages/core/src/routes/utils/get-provider-access-token.ts
+@@ -0,0 +1,25 @@
++import type { ExtendableContext } from 'koa';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import type { ProviderTokenSetSecret } from '#src/libraries/provider-token.js';
++import type Libraries from '#src/tenants/Libraries.js';
++
++export const getProviderAccessToken = async (
++  ctx: Pick<ExtendableContext, 'set'>,
++  providerTokens: Libraries['providerTokens'],
++  secret: ProviderTokenSetSecret
++) => {
++  try {
++    return await providerTokens.retrieveAccessToken(secret);
++  } catch (error: unknown) {
++    // Refresh contention is safe to retry because this request has not called the provider.
++    if (
++      error instanceof RequestError &&
++      error.code === 'request.rate_limited' &&
++      error.status === 429
++    ) {
++      ctx.set('Retry-After', '1');
++    }
++    throw error;
++  }
++};
+diff --git a/packages/core/src/tenants/Libraries.ts b/packages/core/src/tenants/Libraries.ts
+index 02c6fa2c536d93358b022cba2401e6766f2a0f1c..552c8026951eec37e62abdda3a0108d1157b1347 100644
+--- a/packages/core/src/tenants/Libraries.ts
++++ b/packages/core/src/tenants/Libraries.ts
+@@ -15,6 +15,7 @@ import { OrganizationInvitationLibrary } from '#src/libraries/organization-invit
+ import { createPasscodeLibrary } from '#src/libraries/passcode.js';
+ import { createPhraseLibrary } from '#src/libraries/phrase.js';
+ import { createProtectedAppLibrary } from '#src/libraries/protected-app.js';
++import { createProviderTokenLibrary } from '#src/libraries/provider-token.js';
+ import { QuotaLibrary } from '#src/libraries/quota.js';
+ import { createRoleScopeLibrary } from '#src/libraries/role-scope.js';
+ import { createSamlApplicationsLibrary } from '#src/libraries/saml-application/saml-applications.js';
+@@ -76,6 +77,12 @@ export default class Libraries {
+   );
+ 
+   ssoConnectors = createSsoConnectorLibrary(this.queries);
++  providerTokens = createProviderTokenLibrary(
++    this.queries.secrets,
++    this.socials,
++    this.ssoConnectors
++  );
++
+   oneTimeTokens = createOneTimeTokenLibrary(this.queries);
+   signInExperiences = createSignInExperienceLibrary(
+     this.tenantId,
+diff --git a/packages/core/src/test-utils/mock-libraries.ts b/packages/core/src/test-utils/mock-libraries.ts
+index 7a7a0cce595547a452f977b67bd3734b44b3794c..d90374389028d9fe9ed86301bac154e3f15e420e 100644
+--- a/packages/core/src/test-utils/mock-libraries.ts
++++ b/packages/core/src/test-utils/mock-libraries.ts
+@@ -33,5 +33,5 @@ export const mockSsoConnectorLibrary: jest.Mocked<SsoConnectorLibrary> = {
+   createIdpInitiatedSamlSsoSession: jest.fn(),
+   getIdpInitiatedSamlSsoSignInUrl: jest.fn(),
+   upsertEnterpriseSsoTokenSetSecret: jest.fn(),
+-  refreshTokenSetSecret: jest.fn(),
++  getTokenSetRefresher: jest.fn(),
+ };

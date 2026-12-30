@@ -1,0 +1,218 @@
+diff --git a/packages/app-insights/src/node.test.ts b/packages/app-insights/src/node.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..314ee2dc19b37f08891abdb28a4a6bbb66c896cf
+--- /dev/null
++++ b/packages/app-insights/src/node.test.ts
+@@ -0,0 +1,137 @@
++import type { TelemetryClient } from 'applicationinsights';
++import { type EnvelopeTelemetry } from 'applicationinsights/out/Declarations/Contracts/index.js';
++import { afterEach, describe, expect, it, vi } from 'vitest';
++
++type TelemetryProcessor = Parameters<TelemetryClient['addTelemetryProcessor']>[0];
++type RequestTelemetryEnvelope = EnvelopeTelemetry & {
++  data: {
++    baseType: string;
++    baseData: {
++      url: string;
++      properties?: Record<string, string | undefined>;
++    };
++  };
++};
++
++const mockAppInsights = vi.hoisted(() => {
++  const addTelemetryProcessor = vi.fn();
++
++  return {
++    addTelemetryProcessor,
++    applicationinsights: {
++      defaultClient: {
++        context: {
++          keys: { cloudRole: 'ai.cloud.role' },
++          tags: {},
++        },
++        addTelemetryProcessor,
++        trackException: vi.fn(),
++      },
++      setup: vi.fn(() => true),
++      start: vi.fn(),
++    },
++  };
++});
++
++vi.mock('applicationinsights', () => ({
++  default: mockAppInsights.applicationinsights,
++}));
++
++const createRequestEnvelope = (): RequestTelemetryEnvelope =>
++  ({
++    data: {
++      baseType: 'RequestData',
++      baseData: {
++        url: 'http://azure-service.local/api/callback?foo=bar',
++        properties: {
++          existing: 'value',
++        },
++      },
++    },
++  }) as unknown as RequestTelemetryEnvelope;
++
++const setupAppInsights = async () => {
++  vi.stubEnv(
++    'APPLICATIONINSIGHTS_CONNECTION_STRING',
++    'InstrumentationKey=00000000-0000-0000-0000-000000000000'
++  );
++  const { appInsights } = await import('./node.js');
++  await appInsights.setup('core');
++
++  return mockAppInsights.addTelemetryProcessor.mock.calls[0]?.[0] as TelemetryProcessor;
++};
++
++describe('appInsights', () => {
++  afterEach(() => {
++    vi.clearAllMocks();
++    vi.resetModules();
++    vi.unstubAllEnvs();
++  });
++
++  it('should add forwarded headers to auto-collected request telemetry properties', async () => {
++    const processor = await setupAppInsights();
++    const envelope = createRequestEnvelope();
++
++    processor(envelope, {
++      'http.ServerRequest': {
++        headers: {
++          'x-forwarded-for': '192.0.2.1',
++          'x-forwarded-host': 'tenant.logto.app',
++          'x-forwarded-proto': 'https',
++        },
++      },
++    });
++
++    expect(envelope.data.baseData).toStrictEqual({
++      url: 'http://azure-service.local/api/callback?foo=bar',
++      properties: {
++        existing: 'value',
++        xForwardedFor: '192.0.2.1',
++        xForwardedHost: 'tenant.logto.app',
++        xForwardedProto: 'https',
++      },
++    });
++  });
++
++  it('should use the first forwarded header value', async () => {
++    const processor = await setupAppInsights();
++    const envelope = createRequestEnvelope();
++
++    processor(envelope, {
++      'http.ServerRequest': {
++        headers: {
++          'x-forwarded-for': '192.0.2.1, 198.51.100.1',
++          'x-forwarded-host': 'tenant.logto.app, azure-service.local',
++          'x-forwarded-proto': 'https, http',
++        },
++      },
++    });
++
++    expect(envelope.data.baseData.properties).toStrictEqual({
++      existing: 'value',
++      xForwardedFor: '192.0.2.1',
++      xForwardedHost: 'tenant.logto.app',
++      xForwardedProto: 'https',
++    });
++  });
++
++  it('should add partial forwarded headers', async () => {
++    const processor = await setupAppInsights();
++    const envelope = createRequestEnvelope();
++
++    processor(envelope, {
++      'http.ServerRequest': {
++        headers: {
++          'x-forwarded-for': '192.0.2.1',
++          'x-forwarded-proto': 'https',
++        },
++      },
++    });
++
++    expect(envelope.data.baseData.properties).toStrictEqual({
++      existing: 'value',
++      xForwardedFor: '192.0.2.1',
++      xForwardedProto: 'https',
++    });
++  });
++});
+diff --git a/packages/app-insights/src/node.ts b/packages/app-insights/src/node.ts
+index d951188097443b29f96d3fe48f8c02bafc856ab5..806b0e2e598c2c325abfde72d3251e5b3956a6d6 100644
+--- a/packages/app-insights/src/node.ts
++++ b/packages/app-insights/src/node.ts
+@@ -1,11 +1,61 @@
+ import { trySafe } from '@silverhand/essentials';
+ import type { TelemetryClient } from 'applicationinsights';
+-import { type ExceptionTelemetry } from 'applicationinsights/out/Declarations/Contracts/index.js';
++import {
++  type EnvelopeTelemetry,
++  type ExceptionTelemetry,
++} from 'applicationinsights/out/Declarations/Contracts/index.js';
+ 
+ import { normalizeError } from './normalize-error.js';
+ 
+ export { type ExceptionTelemetry } from 'applicationinsights/out/Declarations/Contracts/index.js';
+ 
++type RequestTelemetryEnvelope = EnvelopeTelemetry & {
++  data: { baseData?: { properties?: Record<string, string | undefined> } };
++};
++
++type ServerRequestContext = {
++  headers?: {
++    'x-forwarded-for'?: string | string[];
++    'x-forwarded-host'?: string | string[];
++    'x-forwarded-proto'?: string | string[];
++  };
++};
++
++type RequestContext = Record<string, ServerRequestContext>;
++
++const getFirstForwardedHeaderValue = (value?: string | string[]) =>
++  (Array.isArray(value) ? value[0] : value)?.split(',')[0]?.trim();
++
++const appendForwardedHeadersToRequestTelemetry = (
++  envelope: RequestTelemetryEnvelope,
++  { 'http.ServerRequest': request }: RequestContext = {}
++) => {
++  const xForwardedFor = getFirstForwardedHeaderValue(request?.headers?.['x-forwarded-for']);
++  const xForwardedHost = getFirstForwardedHeaderValue(request?.headers?.['x-forwarded-host']);
++  const xForwardedProto = getFirstForwardedHeaderValue(request?.headers?.['x-forwarded-proto']);
++  const forwardedProperties = {
++    ...(xForwardedFor && { xForwardedFor }),
++    ...(xForwardedHost && { xForwardedHost }),
++    ...(xForwardedProto && { xForwardedProto }),
++  };
++
++  if (
++    envelope.data.baseType !== 'RequestData' ||
++    !envelope.data.baseData ||
++    Object.keys(forwardedProperties).length === 0
++  ) {
++    return true;
++  }
++
++  // eslint-disable-next-line @silverhand/fp/no-mutation
++  envelope.data.baseData.properties = {
++    ...envelope.data.baseData.properties,
++    ...forwardedProperties,
++  };
++
++  return true;
++};
++
+ class AppInsights {
+   client?: TelemetryClient;
+ 
+@@ -27,6 +77,7 @@ class AppInsights {
+ 
+     this.client = applicationinsights.defaultClient;
+     this.client.context.tags[this.client.context.keys.cloudRole] = cloudRole;
++    this.client.addTelemetryProcessor(appendForwardedHeadersToRequestTelemetry);
+     applicationinsights.start();
+ 
+     return true;

@@ -1,0 +1,442 @@
+diff --git a/packages/core/src/libraries/user.ts b/packages/core/src/libraries/user.ts
+index 15cf30095be5fd2fd7a5d492943d8bd8609d990a..3cfbecfd9d2dd61a5222ca15d96a7071e25e4dd7 100644
+--- a/packages/core/src/libraries/user.ts
++++ b/packages/core/src/libraries/user.ts
+@@ -8,6 +8,7 @@ import pRetry from 'p-retry';
+ import { buildInsertIntoWithPool } from '#src/database/insert-into.js';
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { type JitOrganization } from '#src/queries/organization/email-domains.js';
+ import OrganizationQueries from '#src/queries/organization/index.js';
+ import { createUsersRolesQueries } from '#src/queries/users-roles.js';
+ import type Queries from '#src/tenants/Queries.js';
+@@ -73,8 +74,8 @@ const converBindMfaToMfaVerification = (bindMfa: BindMfa): MfaVerification => {
+ export type InsertUserResult = [
+   User,
+   {
+-    /** The organization IDs that the user has been provisioned into. */
+-    organizationIds: readonly string[];
++    /** The organizations and organization roles that the user has been provisioned into. */
++    organizations: readonly JitOrganization[];
+   },
+ ];
+ 
+@@ -143,29 +144,42 @@ export const createUserLibrary = (queries: Queries) => {
+       }
+ 
+       // TODO: If the user's email is not verified, we should not provision the user into any organization.
+-      const provisionOrganizations = async (): Promise<readonly string[]> => {
++      const provisionOrganizations = async (): Promise<readonly JitOrganization[]> => {
+         // Just-in-time organization provisioning
+         const userEmailDomain = data.primaryEmail?.split('@')[1];
+         if (userEmailDomain) {
+           const organizationQueries = new OrganizationQueries(connection);
+-          const organizationIds =
+-            await organizationQueries.jit.emailDomains.getOrganizationIdsByDomain(userEmailDomain);
++          const organizations = await organizationQueries.jit.emailDomains.getJitOrganizations(
++            userEmailDomain
++          );
+ 
+-          if (organizationIds.length > 0) {
++          if (organizations.length > 0) {
+             await organizationQueries.relations.users.insert(
+-              ...organizationIds.map<[string, string]>((organizationId) => [
++              ...organizations.map<[string, string]>(({ organizationId }) => [
+                 organizationId,
+                 user.id,
+               ])
+             );
+-            return organizationIds;
++
++            const data = organizations.flatMap(({ organizationId, organizationRoleIds }) =>
++              organizationRoleIds.map<[string, string, string]>((organizationRoleId) => [
++                organizationId,
++                organizationRoleId,
++                user.id,
++              ])
++            );
++            if (data.length > 0) {
++              await organizationQueries.relations.rolesUsers.insert(...data);
++            }
++
++            return organizations;
+           }
+         }
+ 
+         return [];
+       };
+ 
+-      return [user, { organizationIds: await provisionOrganizations() }];
++      return [user, { organizations: await provisionOrganizations() }];
+     });
+   };
+ 
+diff --git a/packages/core/src/queries/organization/email-domains.ts b/packages/core/src/queries/organization/email-domains.ts
+index 4411145cb48196b01d39df4f5a3cd6c94c9067b4..b111a3b5795a272b0b4532fd1a6e4d8553130eb6 100644
+--- a/packages/core/src/queries/organization/email-domains.ts
++++ b/packages/core/src/queries/organization/email-domains.ts
+@@ -2,6 +2,7 @@ import {
+   type OrganizationJitEmailDomain,
+   OrganizationJitEmailDomains,
+   type CreateOrganizationJitEmailDomain,
++  OrganizationJitRoles,
+ } from '@logto/schemas';
+ import { type CommonQueryMethods, sql } from '@silverhand/slonik';
+ 
+@@ -49,13 +50,26 @@ export class EmailDomainQueries {
+     return [Number(count), rows];
+   }
+ 
+-  async getOrganizationIdsByDomain(emailDomain: string): Promise<readonly string[]> {
+-    const rows = await this.pool.any<Pick<OrganizationJitEmailDomain, 'organizationId'>>(sql`
+-      select ${fields.organizationId}
++  /**
++   * Given an email domain, return the organizations and organization roles that need to be
++   * provisioned.
++   */
++  async getJitOrganizations(emailDomain: string): Promise<readonly JitOrganization[]> {
++    const { fields } = convertToIdentifiers(OrganizationJitEmailDomains, true);
++    const organizationJitRoles = convertToIdentifiers(OrganizationJitRoles, true);
++    return this.pool.any<JitOrganization>(sql`
++      select
++        ${fields.organizationId},
++        array_remove(
++          array_agg(${organizationJitRoles.fields.organizationRoleId}),
++          null
++        ) as "organizationRoleIds"
+       from ${table}
++      left join ${organizationJitRoles.table}
++        on ${fields.organizationId} = ${organizationJitRoles.fields.organizationId}
+       where ${fields.emailDomain} = ${emailDomain}
++      group by ${fields.organizationId}
+     `);
+-    return rows.map((row) => row.organizationId);
+   }
+ 
+   async insert(organizationId: string, emailDomain: string): Promise<OrganizationJitEmailDomain> {
+@@ -111,3 +125,8 @@ export class EmailDomainQueries {
+     });
+   }
+ }
++
++export type JitOrganization = {
++  organizationId: string;
++  organizationRoleIds: string[];
++};
+diff --git a/packages/core/src/routes/admin-user/basics.test.ts b/packages/core/src/routes/admin-user/basics.test.ts
+index 4de3d6e5a5dd74c4ed8a803f02523a9e6566a08e..a01526e657d5bf6d873dc8e7cbd874dd493f6fcf 100644
+--- a/packages/core/src/routes/admin-user/basics.test.ts
++++ b/packages/core/src/routes/admin-user/basics.test.ts
+@@ -87,7 +87,7 @@ const usersLibraries = {
+         ...mockUser,
+         ...removeUndefinedKeys(user), // No undefined values will be returned from database
+       },
+-      { organizationIds: [] },
++      { organizations: [] },
+     ]
+   ),
+   verifyUserPassword,
+diff --git a/packages/core/src/routes/admin-user/basics.ts b/packages/core/src/routes/admin-user/basics.ts
+index 330c47ff1b86d6cd775c608596aaba489e8cd1f8..c10a0bd8277f80b4ffd1ab7e2e8c3da641f34c1d 100644
+--- a/packages/core/src/routes/admin-user/basics.ts
++++ b/packages/core/src/routes/admin-user/basics.ts
+@@ -200,7 +200,7 @@ export default function adminUserBasicsRoutes<T extends ManagementApiRouter>(
+ 
+       const id = await generateUserId();
+ 
+-      const [user, { organizationIds }] = await insertUser(
++      const [user, { organizations }] = await insertUser(
+         {
+           id,
+           primaryEmail,
+@@ -221,7 +221,7 @@ export default function adminUserBasicsRoutes<T extends ManagementApiRouter>(
+         []
+       );
+ 
+-      for (const organizationId of organizationIds) {
++      for (const { organizationId } of organizations) {
+         ctx.appendDataHookContext('Organization.Membership.Updated', {
+           ...buildManagementApiContext(ctx),
+           organizationId,
+diff --git a/packages/core/src/routes/admin-user/mfa-verifications.test.ts b/packages/core/src/routes/admin-user/mfa-verifications.test.ts
+index 84c85a2f6e3fadf838c6516866f63759fd15af4f..e26842825d4019a914a504e7a60748037486121a 100644
+--- a/packages/core/src/routes/admin-user/mfa-verifications.test.ts
++++ b/packages/core/src/routes/admin-user/mfa-verifications.test.ts
+@@ -55,7 +55,7 @@ const usersLibraries = {
+         ...mockUser,
+         ...removeUndefinedKeys(user), // No undefined values will be returned from database
+       },
+-      { organizationIds: [] },
++      { organizations: [] },
+     ]
+   ),
+ } satisfies Partial<Libraries['users']>;
+diff --git a/packages/core/src/routes/admin-user/search.test.ts b/packages/core/src/routes/admin-user/search.test.ts
+index 83d7daf8ef60cbfe69ed1e3ee26ce9536cfb1512..acc1cd6395711ac4f2adbfad3ac8ef1660cfc832 100644
+--- a/packages/core/src/routes/admin-user/search.test.ts
++++ b/packages/core/src/routes/admin-user/search.test.ts
+@@ -58,7 +58,7 @@ const usersLibraries = {
+         ...mockUser,
+         ...removeUndefinedKeys(user), // No undefined values will be returned from database
+       },
+-      { organizationIds: [] },
++      { organizations: [] },
+     ]
+   ),
+ } satisfies Partial<Libraries['users']>;
+diff --git a/packages/core/src/routes/admin-user/social.test.ts b/packages/core/src/routes/admin-user/social.test.ts
+index c6dfd41f2304a27cf81686c17b90dfb176cc3ece..99fa2d815668c0b1aa37379ac71d498165b64dd6 100644
+--- a/packages/core/src/routes/admin-user/social.test.ts
++++ b/packages/core/src/routes/admin-user/social.test.ts
+@@ -54,7 +54,7 @@ const usersLibraries = {
+         ...mockUser,
+         ...removeUndefinedKeys(user), // No undefined values will be returned from database
+       },
+-      { organizationIds: [] },
++      { organizations: [] },
+     ]
+   ),
+ } satisfies Partial<Libraries['users']>;
+diff --git a/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts b/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts
+index c02d179e4251c210e978905617d0d044e1ce3031..1471088955a7f95096db3141e6cf502d3abbf9a1 100644
+--- a/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts
++++ b/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts
+@@ -54,7 +54,7 @@ const { hasActiveUsers, updateUserById } = userQueries;
+ 
+ const userLibraries = {
+   generateUserId: jest.fn().mockResolvedValue('uid'),
+-  insertUser: jest.fn().mockResolvedValue([{}, { organizationIds: [] }]),
++  insertUser: jest.fn().mockResolvedValue([{}, { organizations: [] }]),
+ };
+ const { generateUserId, insertUser } = userLibraries;
+ 
+diff --git a/packages/core/src/routes/interaction/actions/submit-interaction.test.ts b/packages/core/src/routes/interaction/actions/submit-interaction.test.ts
+index 90f6a384f45f3137171cf1341e0665acf46bcd7b..858baf5a39b88c49eead03bc4c6f54e79e7eddf1 100644
+--- a/packages/core/src/routes/interaction/actions/submit-interaction.test.ts
++++ b/packages/core/src/routes/interaction/actions/submit-interaction.test.ts
+@@ -64,7 +64,7 @@ const { hasActiveUsers, updateUserById, hasUserWithEmail, hasUserWithPhone } = u
+ const userLibraries = {
+   generateUserId: jest.fn().mockResolvedValue('uid'),
+   insertUser: jest.fn(
+-    async (user: CreateUser): Promise<InsertUserResult> => [user as User, { organizationIds: [] }]
++    async (user: CreateUser): Promise<InsertUserResult> => [user as User, { organizations: [] }]
+   ),
+ };
+ const { generateUserId, insertUser } = userLibraries;
+diff --git a/packages/core/src/routes/interaction/actions/submit-interaction.ts b/packages/core/src/routes/interaction/actions/submit-interaction.ts
+index 36f428f42c2ec4428e7a5368a367d2a59199bcec..53c5367dc5f1c600685b38d23d6ed3b26e29c73d 100644
+--- a/packages/core/src/routes/interaction/actions/submit-interaction.ts
++++ b/packages/core/src/routes/interaction/actions/submit-interaction.ts
+@@ -135,7 +135,7 @@ async function handleSubmitRegister(
+     (invitation) => invitation.status === OrganizationInvitationStatus.Pending
+   );
+ 
+-  const [user, { organizationIds }] = await insertUser(
++  const [user, { organizations: provisionedOrganizations }] = await insertUser(
+     {
+       id,
+       ...userProfile,
+@@ -190,7 +190,7 @@ async function handleSubmitRegister(
+   ctx.assignInteractionHookResult({ userId: id });
+   ctx.appendDataHookContext('User.Created', { user });
+ 
+-  for (const organizationId of organizationIds) {
++  for (const { organizationId } of provisionedOrganizations) {
+     ctx.appendDataHookContext('Organization.Membership.Updated', {
+       organizationId,
+     });
+diff --git a/packages/core/src/routes/interaction/utils/single-sign-on.test.ts b/packages/core/src/routes/interaction/utils/single-sign-on.test.ts
+index eca0d1ad75a83a7f2a4bee3b03faaac994851aa3..682d37b1c7f54e112b1c2bf79ff7c4014bec62ff 100644
+--- a/packages/core/src/routes/interaction/utils/single-sign-on.test.ts
++++ b/packages/core/src/routes/interaction/utils/single-sign-on.test.ts
+@@ -26,7 +26,7 @@ const updateUserSsoIdentityMock = jest.fn();
+ const insertUserSsoIdentityMock = jest.fn();
+ const updateUserMock = jest.fn();
+ const findUserByEmailMock = jest.fn();
+-const insertUserMock = jest.fn().mockResolvedValue([{ id: 'foo' }, { organizationIds: [] }]);
++const insertUserMock = jest.fn().mockResolvedValue([{ id: 'foo' }, { organizations: [] }]);
+ const generateUserIdMock = jest.fn().mockResolvedValue('foo');
+ const getAvailableSsoConnectorsMock = jest.fn();
+ 
+@@ -291,7 +291,7 @@ describe('Single sign on util methods tests', () => {
+ 
+   describe('registerWithSsoAuthentication tests', () => {
+     it('should register if no related user account found', async () => {
+-      insertUserMock.mockResolvedValueOnce([{ id: 'foo' }, { organizationIds: [] }]);
++      insertUserMock.mockResolvedValueOnce([{ id: 'foo' }, { organizations: [] }]);
+ 
+       const { id } = await registerWithSsoAuthentication(mockContext, tenant, {
+         connectorId: wellConfiguredSsoConnector.id,
+diff --git a/packages/core/src/routes/interaction/utils/single-sign-on.ts b/packages/core/src/routes/interaction/utils/single-sign-on.ts
+index 77ae536f2438e10c631664fcd31407265a04aaf0..e59647b8a951a0ab34f1802ccfc43e84fabda7d9 100644
+--- a/packages/core/src/routes/interaction/utils/single-sign-on.ts
++++ b/packages/core/src/routes/interaction/utils/single-sign-on.ts
+@@ -309,7 +309,7 @@ export const registerWithSsoAuthentication = async (
+   };
+ 
+   // Insert new user
+-  const [user, { organizationIds }] = await usersLibrary.insertUser(
++  const [user, { organizations }] = await usersLibrary.insertUser(
+     {
+       id: await usersLibrary.generateUserId(),
+       ...syncingProfile,
+@@ -317,7 +317,7 @@ export const registerWithSsoAuthentication = async (
+     },
+     []
+   );
+-  for (const organizationId of organizationIds) {
++  for (const { organizationId } of organizations) {
+     ctx.appendDataHookContext('Organization.Membership.Updated', {
+       organizationId,
+     });
+diff --git a/packages/integration-tests/src/tests/api/admin-user.organization-jit.test.ts b/packages/integration-tests/src/tests/api/admin-user.organization-jit.test.ts
+index bdb6f489eed2bf04e6817a5109077a55e2f19e28..6cfe0ba5975b70f81d9532922be91111f922b8f2 100644
+--- a/packages/integration-tests/src/tests/api/admin-user.organization-jit.test.ts
++++ b/packages/integration-tests/src/tests/api/admin-user.organization-jit.test.ts
+@@ -11,10 +11,58 @@ describe('organization just-in-time provisioning', () => {
+     await Promise.all([organizationApi.cleanUp(), userApi.cleanUp()]);
+   });
+ 
+-  it('should automatically provision a user to the organization with the matched email domain', async () => {
++  it('should automatically provision a user to the organizations with roles', async () => {
+     const organizations = await Promise.all([
+       organizationApi.create({ name: 'foo' }),
+       organizationApi.create({ name: 'bar' }),
++      organizationApi.create({ name: 'baz' }),
++    ]);
++    const roles = await Promise.all([
++      organizationApi.roleApi.create({ name: randomString() }),
++      organizationApi.roleApi.create({ name: randomString() }),
++    ]);
++    const emailDomain = 'foo.com';
++    await Promise.all(
++      organizations.map(async (organization) =>
++        organizationApi.jit.addEmailDomain(organization.id, emailDomain)
++      )
++    );
++    await Promise.all([
++      organizationApi.jit.addRole(organizations[0].id, [roles[0].id, roles[1].id]),
++      organizationApi.jit.addRole(organizations[1].id, [roles[0].id]),
++    ]);
++
++    const email = randomString() + '@' + emailDomain;
++    const { id } = await userApi.create({ primaryEmail: email });
++
++    const userOrganizations = await getUserOrganizations(id);
++    expect(userOrganizations).toEqual(
++      expect.arrayContaining([
++        expect.objectContaining({
++          id: organizations[0].id,
++          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
++          organizationRoles: expect.arrayContaining([
++            expect.objectContaining({ id: roles[0].id }),
++            expect.objectContaining({ id: roles[1].id }),
++          ]),
++        }),
++        expect.objectContaining({
++          id: organizations[1].id,
++          organizationRoles: [expect.objectContaining({ id: roles[0].id })],
++        }),
++        expect.objectContaining({
++          id: organizations[2].id,
++          organizationRoles: [],
++        }),
++      ])
++    );
++  });
++
++  it('should automatically provision a user to the organizations without roles', async () => {
++    const organizations = await Promise.all([
++      organizationApi.create({ name: 'foo' }),
++      organizationApi.create({ name: 'bar' }),
++      organizationApi.create({ name: 'baz' }),
+     ]);
+     const emailDomain = 'foo.com';
+     await Promise.all(
+@@ -28,7 +76,20 @@ describe('organization just-in-time provisioning', () => {
+ 
+     const userOrganizations = await getUserOrganizations(id);
+     expect(userOrganizations).toEqual(
+-      expect.arrayContaining(organizations.map((item) => expect.objectContaining({ id: item.id })))
++      expect.arrayContaining([
++        expect.objectContaining({
++          id: organizations[0].id,
++          organizationRoles: [],
++        }),
++        expect.objectContaining({
++          id: organizations[1].id,
++          organizationRoles: [],
++        }),
++        expect.objectContaining({
++          id: organizations[2].id,
++          organizationRoles: [],
++        }),
++      ])
+     );
+   });
+ });
+diff --git a/packages/integration-tests/src/tests/api/interaction/organization-jit.test.ts b/packages/integration-tests/src/tests/api/interaction/organization-jit.test.ts
+index 810287a625b5124b8ab738624fa65f020143946b..d14af0d45cf3b00aafd3c4b9bb9b84a7403f6a7c 100644
+--- a/packages/integration-tests/src/tests/api/interaction/organization-jit.test.ts
++++ b/packages/integration-tests/src/tests/api/interaction/organization-jit.test.ts
+@@ -45,10 +45,15 @@ describe('organization just-in-time provisioning', () => {
+     });
+   });
+ 
+-  it('should automatically provision a user to the organization with the matched email domain', async () => {
++  it('should automatically provision a user to the organization with roles', async () => {
+     const organizations = await Promise.all([
+       organizationApi.create({ name: 'foo' }),
+       organizationApi.create({ name: 'bar' }),
++      organizationApi.create({ name: 'baz' }),
++    ]);
++    const roles = await Promise.all([
++      organizationApi.roleApi.create({ name: randomString() }),
++      organizationApi.roleApi.create({ name: randomString() }),
+     ]);
+     const emailDomain = 'foo.com';
+     await Promise.all(
+@@ -56,20 +61,41 @@ describe('organization just-in-time provisioning', () => {
+         organizationApi.jit.addEmailDomain(organization.id, emailDomain)
+       )
+     );
++    await Promise.all([
++      organizationApi.jit.addRole(organizations[0].id, [roles[0].id, roles[1].id]),
++      organizationApi.jit.addRole(organizations[1].id, [roles[0].id]),
++    ]);
+ 
+     const email = randomString() + '@' + emailDomain;
+     const { client, id } = await registerWithEmail(email);
+ 
+     const userOrganizations = await getUserOrganizations(id);
+     expect(userOrganizations).toEqual(
+-      expect.arrayContaining(organizations.map((item) => expect.objectContaining({ id: item.id })))
++      expect.arrayContaining([
++        expect.objectContaining({
++          id: organizations[0].id,
++          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
++          organizationRoles: expect.arrayContaining([
++            expect.objectContaining({ id: roles[0].id }),
++            expect.objectContaining({ id: roles[1].id }),
++          ]),
++        }),
++        expect.objectContaining({
++          id: organizations[1].id,
++          organizationRoles: [expect.objectContaining({ id: roles[0].id })],
++        }),
++        expect.objectContaining({
++          id: organizations[2].id,
++          organizationRoles: [],
++        }),
++      ])
+     );
+ 
+     await logoutClient(client);
+     await deleteUser(id);
+   });
+ 
+-  it('should automatically provision a user to the organization with the matched email from a SSO identity', async () => {
++  it('should automatically provision a user with the matched email to the organization from a SSO identity', async () => {
+     const organization = await organizationApi.create({ name: 'sso_foo' });
+     const domain = 'sso_example.com';
+     await organizationApi.jit.addEmailDomain(organization.id, domain);

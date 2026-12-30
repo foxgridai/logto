@@ -1,0 +1,232 @@
+diff --git a/packages/core/src/queries/oidc-model-instance.ts b/packages/core/src/queries/oidc-model-instance.ts
+index 1181d1f461a4f1b4f9307b39eac0aa026634412b..485061c8f5da00592958fd45bfe5d31e24164942 100644
+--- a/packages/core/src/queries/oidc-model-instance.ts
++++ b/packages/core/src/queries/oidc-model-instance.ts
+@@ -96,8 +96,9 @@ export const createOidcModelInstanceQueries = (pool: CommonQueryMethods) => {
+   };
+ 
+   /**
+-   * This function is designed to query by indexed JSONB fields (e.g. `uid` and `userCode`)
+-   *  to leverage the expression index for better performance.
++   * Finds an instance by its `uid` or `userCode` payload key. Under row-level security the jsonb
++   * comparison is a filter on the `(tenant_id, model_name)` index prefix; `payload_uid` and
++   * `payload_user_code` hold the same values for an index seek.
+    *
+    * @see findPayloadByUid
+    * @see findPayloadByUserCode
+@@ -144,10 +145,9 @@ export const createOidcModelInstanceQueries = (pool: CommonQueryMethods) => {
+ 
+   /**
+    * @deprecated
+-   * This dynamic JSONB key query shape may prevent expression-index
+-   *  usage with prepared generic plans. Keep it as a backup/reference path only.
++   * Keep it as a backup/reference path only.
+    *
+-   * Use `findPayloadByUid` or `findPayloadByUserCode` instead for indexed queries.
++   * Use `findPayloadByUid` or `findPayloadByUserCode` instead.
+    */
+   const findPayloadByPayloadField = async <
+     T extends ValueExpression,
+diff --git a/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts b/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
+index 3c469023108f111d29be8129558a78bbd3f02681..687f9669e9a0bc4e5c598b0d9f484d0a73518c29 100644
+--- a/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
++++ b/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
+@@ -36,7 +36,8 @@ const seedRows = async (connection: DatabasePoolConnection) => {
+       ${defaultTenantId},
+       model,
+       'query-plan-seed-' || lower(model) || '-' || n,
+-      jsonb_build_object('accountId', 'query-plan-seed-account-' || n),
++      jsonb_build_object('accountId', 'query-plan-seed-account-' || n)
++        || case when model = 'Session' then jsonb_build_object('uid', 'query-plan-seed-uid-' || n) else '{}' end,
+       now() + interval '1 hour'
+     from generate_series(1, 10) as n, unnest(array['Session', 'Grant']) as model
+   `);
+@@ -100,7 +101,16 @@ describe('oidc_model_instances query plans under the tenant role', () => {
+       expectFilter(plan, grantIdExpression);
+     });
+ 
+-    it.todo('seeks by the grant id once it is stored in a column');
++    it('seeks by the grant id column', async () => {
++      const plan = await explain(sql`
++        select id from oidc_model_instances
++        where model_name = ${'RefreshToken'}
++          and payload_grant_id = ${'query-plan-seed-grant-1'}
++        limit ${500}
++      `);
++
++      expectIndexCondition(plan, 'payload_grant_id');
++    });
+   });
+ 
+   it.each(['Session', 'Grant'])('seeks a %s lookup by the account id column', async (modelName) => {
+@@ -113,4 +123,18 @@ describe('oidc_model_instances query plans under the tenant role', () => {
+ 
+     expectIndexCondition(plan, 'payload_account_id');
+   });
++
++  it('seeks by the tenant and filters the current uid lookup', async () => {
++    // The shape `findPayloadByUid` runs today, after its expression index was dropped. The planner
++    // may pick any Session-only partial index, which covers `model_name` by its predicate rather
++    // than an Index Cond, so only the tenant seek is stable.
++    const plan = await explain(sql`
++      select payload, consumed_at from oidc_model_instances
++      where model_name = ${'Session'} and payload->>'uid' = ${'query-plan-seed-uid-1'}
++      limit ${2}
++    `);
++
++    expectIndexCondition(plan, 'tenant_id');
++    expectFilter(plan, /payload ->> 'uid'/);
++  });
+ });
+diff --git a/packages/schemas/alterations/next-1793006272-drop-oidc-model-instances-payload-uid-expression-index.ts b/packages/schemas/alterations/next-1793006272-drop-oidc-model-instances-payload-uid-expression-index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e98d6d46dc48bba0701ec52c5876f91590cc9871
+--- /dev/null
++++ b/packages/schemas/alterations/next-1793006272-drop-oidc-model-instances-payload-uid-expression-index.ts
+@@ -0,0 +1,33 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++import { withoutStatementTimeout } from './utils/1792569975-statement-timeout.js';
++
++const alteration: AlterationScript = {
++  beforeUp: async (pool) => {
++    // `if exists` so a rerun after a drop that finished without recording the alteration state
++    // continues instead of failing; a missing index hides nothing here, unlike a leftover create.
++    await withoutStatementTimeout(pool, async (connection) => {
++      await connection.query(
++        sql`drop index concurrently if exists oidc_model_instances__model_name_payload_uid;`
++      );
++    });
++  },
++  up: async () => {
++    /** `concurrently` cannot run inside a transaction. */
++  },
++  beforeDown: async (pool) => {
++    await withoutStatementTimeout(pool, async (connection) => {
++      await connection.query(sql`
++        create index concurrently oidc_model_instances__model_name_payload_uid
++          on oidc_model_instances (tenant_id, model_name, (payload->>'uid'));
++      `);
++    });
++  },
++  down: async () => {
++    /** `concurrently` cannot run inside a transaction. */
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1793006273-drop-oidc-model-instances-payload-user-code-expression-index.ts b/packages/schemas/alterations/next-1793006273-drop-oidc-model-instances-payload-user-code-expression-index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1fa6cad2cc0930d968049d1be587e4526fce716
+--- /dev/null
++++ b/packages/schemas/alterations/next-1793006273-drop-oidc-model-instances-payload-user-code-expression-index.ts
+@@ -0,0 +1,33 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++import { withoutStatementTimeout } from './utils/1792569975-statement-timeout.js';
++
++const alteration: AlterationScript = {
++  beforeUp: async (pool) => {
++    // `if exists` so a rerun after a drop that finished without recording the alteration state
++    // continues instead of failing; a missing index hides nothing here, unlike a leftover create.
++    await withoutStatementTimeout(pool, async (connection) => {
++      await connection.query(
++        sql`drop index concurrently if exists oidc_model_instances__model_name_payload_user_code;`
++      );
++    });
++  },
++  up: async () => {
++    /** `concurrently` cannot run inside a transaction. */
++  },
++  beforeDown: async (pool) => {
++    await withoutStatementTimeout(pool, async (connection) => {
++      await connection.query(sql`
++        create index concurrently oidc_model_instances__model_name_payload_user_code
++          on oidc_model_instances (tenant_id, model_name, (payload->>'userCode'));
++      `);
++    });
++  },
++  down: async () => {
++    /** `concurrently` cannot run inside a transaction. */
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1793006274-add-oidc-model-instances-grant-id-index.ts b/packages/schemas/alterations/next-1793006274-add-oidc-model-instances-grant-id-index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..396da844162495d40462b82349f40bfa33a4eb31
+--- /dev/null
++++ b/packages/schemas/alterations/next-1793006274-add-oidc-model-instances-grant-id-index.ts
+@@ -0,0 +1,32 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++import { withoutStatementTimeout } from './utils/1792569975-statement-timeout.js';
++
++const alteration: AlterationScript = {
++  beforeUp: async (pool) => {
++    await withoutStatementTimeout(pool, async (connection) => {
++      await connection.query(sql`
++        create index concurrently oidc_model_instances__model_name_payload_grant_id
++          on oidc_model_instances (tenant_id, model_name, payload_grant_id)
++          where payload_grant_id is not null;
++      `);
++    });
++  },
++  up: async () => {
++    /** `concurrently` cannot run inside a transaction. */
++  },
++  beforeDown: async (pool) => {
++    await withoutStatementTimeout(pool, async (connection) => {
++      await connection.query(
++        sql`drop index concurrently oidc_model_instances__model_name_payload_grant_id;`
++      );
++    });
++  },
++  down: async () => {
++    /** `concurrently` cannot run inside a transaction. */
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/tables/oidc_model_instances.sql b/packages/schemas/tables/oidc_model_instances.sql
+index 5cecd99a0689111531108fe0e337a0b6f70211b6..89c0535a967ceb3d3fed184023ff658bf0a6ede0 100644
+--- a/packages/schemas/tables/oidc_model_instances.sql
++++ b/packages/schemas/tables/oidc_model_instances.sql
+@@ -21,20 +21,6 @@ create table oidc_model_instances (
+     unique (tenant_id, model_name, id)
+ );
+ 
+-create index oidc_model_instances__model_name_payload_user_code
+-  on oidc_model_instances (
+-    tenant_id,
+-    model_name,
+-    (payload->>'userCode')
+-  );
+-
+-create index oidc_model_instances__model_name_payload_uid
+-  on oidc_model_instances (
+-    tenant_id,
+-    model_name,
+-    (payload->>'uid')
+-  );
+-
+ create index oidc_model_instances__model_name_payload_grant_id_partial
+   on oidc_model_instances (tenant_id, model_name, (payload->>'grantId'))
+   where payload ? 'grantId';
+@@ -55,6 +41,10 @@ create index oidc_model_instances__model_name_payload_account_id_partial
+   on oidc_model_instances (tenant_id, model_name, (payload->>'accountId'))
+   where payload ? 'accountId';
+ 
++create index oidc_model_instances__model_name_payload_grant_id
++  on oidc_model_instances (tenant_id, model_name, payload_grant_id)
++  where payload_grant_id is not null;
++
+ create index oidc_model_instances__model_name_payload_account_id_expires_at
+   on oidc_model_instances (tenant_id, model_name, payload_account_id, expires_at)
+   where payload_account_id is not null;

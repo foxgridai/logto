@@ -1,0 +1,714 @@
+diff --git a/packages/core/src/libraries/session/grant.ts b/packages/core/src/libraries/session/grant.ts
+index 6f135514bb56ca642757016cfa157b8ae2b22269..1fe5dfcb8e3465fcff68ea1a12d3eee92c440837 100644
+--- a/packages/core/src/libraries/session/grant.ts
++++ b/packages/core/src/libraries/session/grant.ts
+@@ -172,9 +172,16 @@ export const createRevokeUserApplication =
+     const failedGrants = grantSummary?.failedTasks ?? [];
+     const failedSessions = sessions.status === 'fulfilled' ? sessions.value.failedTasks : [];
+ 
+-    if (failedSteps.length > 0 || failedGrants.length > 0 || failedSessions.length > 0) {
++    if ([failedSteps, failedGrants, failedSessions].some((failures) => failures.length > 0)) {
++      const onlySessionCleanupFailed =
++        allGrantsRevoked && failedSteps.every(({ name }) => name === 'sessions');
+       const error = new RequestError(
+-        { code: 'oidc.failed_to_revoke_grant', status: 500 },
++        {
++          code: onlySessionCleanupFailed
++            ? 'oidc.failed_to_cleanup_session_authorization'
++            : 'oidc.failed_to_revoke_grant',
++          status: 500,
++        },
+         {
+           details: {
+             revokedGrantIds: grantSummary?.succeededNames ?? [],
+diff --git a/packages/core/src/libraries/session/index.test.ts b/packages/core/src/libraries/session/index.test.ts
+index 241eb1a3ca3c6e1e002364d9d2f16011e16c980a..f66c0d462069bf2cf22b1cb209ebf510532fdb2f 100644
+--- a/packages/core/src/libraries/session/index.test.ts
++++ b/packages/core/src/libraries/session/index.test.ts
+@@ -19,17 +19,17 @@ describe('findUserApplicationGrants', () => {
+   const findApplicationConsentsByUserId = jest.fn<Promise<UserApplicationConsent[]>, [string]>(
+     async () => []
+   );
++  const findApplicationsByUserId = jest.fn<
++    Promise<Array<UserApplicationConsent['application']>>,
++    [string]
++  >(async () => []);
+ 
+   const sessionLibrary = createSessionLibrary({
+-    applications: { userConsentOrganizations: { findApplicationConsentsByUserId } },
+-    oidcModelInstances: {
+-      findUserRegisteredApplicationGrants,
+-      findUserCimdGrants,
+-    },
+-    oidcSessionExtensions: {
+-      findUserActiveSessionsWithExtensions: jest.fn(async () => []),
+-      findUserActiveSessionWithExtension: jest.fn(async () => null),
++    applications: {
++      userConsentOrganizations: { findApplicationConsentsByUserId },
++      userConsentUsers: { findApplicationsByUserId },
+     },
++    oidcModelInstances: { findUserRegisteredApplicationGrants, findUserCimdGrants },
+   } as unknown as Queries);
+ 
+   const basePayload = {
+@@ -56,16 +56,20 @@ describe('findUserApplicationGrants', () => {
+     jest.clearAllMocks();
+   });
+ 
+-  it('should include organization consents even when no active grants remain', async () => {
+-    const wikiConsent = {
+-      application: { id: 'app-wiki', name: 'Wiki' },
+-      organizations: [{ id: 'org-marketing', name: 'Marketing' }],
+-    };
+-    findApplicationConsentsByUserId.mockResolvedValueOnce([wikiConsent]);
++  it('should merge consents by app ID and sort by name then ID without active grants', async () => {
++    const organizations = [{ id: 'org-marketing', name: 'Marketing' }];
++    const taskBoard = { application: registeredGrantRow.application, organizations };
++    const wiki = { application: { id: 'app-wiki', name: 'Wiki' }, organizations };
++    const anotherWiki = { id: 'app-another-wiki', name: 'Wiki' };
++    findApplicationConsentsByUserId.mockResolvedValueOnce([wiki, taskBoard]);
++    findApplicationsByUserId.mockResolvedValueOnce([anotherWiki, taskBoard.application]);
+ 
+     await expect(
+       sessionLibrary.findUserApplicationGrants('user-alice', 'thirdParty')
+-    ).resolves.toEqual({ grants: [], applicationConsents: [wikiConsent] });
++    ).resolves.toEqual({
++      grants: [],
++      applicationConsents: [taskBoard, { application: anotherWiki, organizations: [] }, wiki],
++    });
+     expect(findApplicationConsentsByUserId).toHaveBeenCalledWith('user-alice');
+     expect(findUserRegisteredApplicationGrants).toHaveBeenCalledWith('user-alice', 'thirdParty');
+     expect(findUserCimdGrants).toHaveBeenCalledWith('user-alice');
+@@ -89,17 +93,18 @@ describe('findUserApplicationGrants', () => {
+     });
+   });
+ 
+-  it('should skip CIMD and organization consent queries for the first-party filter', async () => {
++  it('should skip CIMD and consent queries for the first-party filter', async () => {
+     await expect(
+       sessionLibrary.findUserApplicationGrants('user-alice', 'firstParty')
+     ).resolves.toStrictEqual({ grants: [] });
+ 
+     expect(findUserCimdGrants).not.toHaveBeenCalled();
+     expect(findApplicationConsentsByUserId).not.toHaveBeenCalled();
++    expect(findApplicationsByUserId).not.toHaveBeenCalled();
+     expect(findUserRegisteredApplicationGrants).toHaveBeenCalledWith('user-alice', 'firstParty');
+   });
+ 
+-  it('should skip organization consents when dev features are disabled', async () => {
++  it('should skip consent queries when dev features are disabled', async () => {
+     setDevFeaturesEnabled(false);
+     findUserRegisteredApplicationGrants.mockResolvedValueOnce([registeredGrantRow]);
+ 
+@@ -107,6 +112,7 @@ describe('findUserApplicationGrants', () => {
+       sessionLibrary.findUserApplicationGrants('user-alice', 'thirdParty')
+     ).resolves.toStrictEqual({ grants: [registeredGrantRow] });
+     expect(findApplicationConsentsByUserId).not.toHaveBeenCalled();
++    expect(findApplicationsByUserId).not.toHaveBeenCalled();
+   });
+ 
+   it('should throw a server error on an invalid grant payload', async () => {
+diff --git a/packages/core/src/libraries/session/index.ts b/packages/core/src/libraries/session/index.ts
+index f3877524b177ab88e6dba1cce1ecd6d7e1d64ab4..fa89d975753f9f5e491663e7e77add1172e6adaf 100644
+--- a/packages/core/src/libraries/session/index.ts
++++ b/packages/core/src/libraries/session/index.ts
+@@ -134,6 +134,29 @@ export const createSessionLibrary = (queries: Queries) => {
+     return formatSessionWithExtension(result);
+   };
+ 
++  const findUserApplicationConsents = async (userId: string) => {
++    const { userConsentOrganizations, userConsentUsers } = queries.applications;
++    const [organizationConsents, applications] = await Promise.all([
++      userConsentOrganizations.findApplicationConsentsByUserId(userId),
++      userConsentUsers.findApplicationsByUserId(userId),
++    ]);
++
++    const idsWithOrganizations = new Set(
++      organizationConsents.map(({ application }) => application.id)
++    );
++    const userOnlyConsents = applications
++      .filter(({ id }) => !idsWithOrganizations.has(id))
++      .map((application) => ({ application, organizations: [] }));
++
++    return organizationConsents
++      .concat(userOnlyConsents)
++      .toSorted(({ application: left }, { application: right }) => {
++        const byName = left.name.localeCompare(right.name);
++
++        return byName === 0 ? left.id.localeCompare(right.id) : byName;
++      });
++  };
++
+   const findUserApplicationGrants = async (
+     userId: string,
+     applicationType?: 'thirdParty' | 'firstParty'
+@@ -145,7 +168,7 @@ export const createSessionLibrary = (queries: Queries) => {
+       applicationType === 'firstParty' ? [] : queries.oidcModelInstances.findUserCimdGrants(userId),
+       // DEV: Incremental organization consent
+       EnvSet.values.isDevFeaturesEnabled && applicationType !== 'firstParty'
+-        ? queries.applications.userConsentOrganizations.findApplicationConsentsByUserId(userId)
++        ? findUserApplicationConsents(userId)
+         : undefined,
+     ]);
+ 
+diff --git a/packages/core/src/queries/application-user-consent-organizations.ts b/packages/core/src/queries/application-user-consent-organizations.ts
+index 8d435ef11bb8cf36d69617a8fad9c95b1a3a5dc4..303287e255429458f7248a3b9e0f383be9b4aa4f 100644
+--- a/packages/core/src/queries/application-user-consent-organizations.ts
++++ b/packages/core/src/queries/application-user-consent-organizations.ts
+@@ -81,7 +81,6 @@ class ApplicationUserConsentOrganizationsQuery extends RelationQueries<
+       join ${organizations.table} on ${fields.organizationId} = ${organizations.fields.id}
+       where ${fields.userId} = ${userId} and ${applications.fields.isThirdParty}
+       group by ${applications.fields.id}, ${applications.fields.name}
+-      order by ${applications.fields.name}, ${applications.fields.id}
+     `);
+   }
+ 
+diff --git a/packages/core/src/queries/application-user-consent-users.ts b/packages/core/src/queries/application-user-consent-users.ts
+index 45663441a3eb0d0105c764697195212a63348cb2..b0d356a2aad87734de3127ae0fb48a6bf9605d42 100644
+--- a/packages/core/src/queries/application-user-consent-users.ts
++++ b/packages/core/src/queries/application-user-consent-users.ts
+@@ -1,4 +1,9 @@
+-import { ApplicationUserConsentUsers, type ApplicationUserConsentUser } from '@logto/schemas';
++import {
++  Applications,
++  ApplicationUserConsentUsers,
++  type Application,
++  type ApplicationUserConsentUser,
++} from '@logto/schemas';
+ import { sql, type CommonQueryMethods } from '@silverhand/slonik';
+ 
+ import { convertToIdentifiers } from '#src/utils/sql.js';
+@@ -14,6 +19,17 @@ const findConsentQuery = (applicationId: string, userId: string) => sql`
+ `;
+ 
+ export const createApplicationUserConsentUserQueries = (pool: CommonQueryMethods) => {
++  const findApplicationsByUserId = async (userId: string) => {
++    const applications = convertToIdentifiers(Applications, true);
++
++    return pool.any<Pick<Application, 'id' | 'name'>>(sql`
++      select ${applications.fields.id}, ${applications.fields.name}
++      from ${table}
++      join ${applications.table} on ${fields.applicationId} = ${applications.fields.id}
++      where ${fields.userId} = ${userId} and ${applications.fields.isThirdParty}
++    `);
++  };
++
+   /** An older session's Grant stays on the legacy rules even after another session consents. */
+   const findConsent = async (applicationId: string, userId: string, grantIssuedAt?: number) => {
+     const consent = await pool.maybeOne<ApplicationUserConsentUser>(
+@@ -58,5 +74,5 @@ export const createApplicationUserConsentUserQueries = (pool: CommonQueryMethods
+     `);
+   };
+ 
+-  return { findConsent, upsertConsentedScopes, deleteConsent };
++  return { findApplicationsByUserId, findConsent, upsertConsentedScopes, deleteConsent };
+ };
+diff --git a/packages/core/src/routes/account/grants.test.ts b/packages/core/src/routes/account/grants.test.ts
+index 2186f6273766de2819e4f614f5a9833f9186f334..58066aa104aaea92758d47c10f20e626f080a62b 100644
+--- a/packages/core/src/routes/account/grants.test.ts
++++ b/packages/core/src/routes/account/grants.test.ts
+@@ -265,6 +265,7 @@ it('retries a failed user consent deletion even with no grants left', async () =
+   deleteUserConsent.mockRejectedValueOnce(new Error('Consent storage unavailable'));
+   const request = buildRequester();
+   const response = await request.delete(applicationPath).expect(500);
++  expect(response.body).toHaveProperty('code', 'oidc.failed_to_revoke_grant');
+   expect(response.body).toHaveProperty('data.details.failedSteps', ['userConsent']);
+   await request.delete(applicationPath).expect(204);
+   expect(deleteUserConsent).toHaveBeenCalledTimes(2);
+@@ -273,12 +274,13 @@ it('retries a failed user consent deletion even with no grants left', async () =
+ it('rescans sessions after a failed write even when the last grant is gone', async () => {
+   const phone = { sessionUid: 'session-phone', grantId: 'grant-taskboard-phone' };
+   findGrants.mockResolvedValueOnce([taskBoardGrant(phone.grantId)]);
+-  findAuthorizations.mockResolvedValueOnce([phone]).mockResolvedValueOnce([phone]);
++  findAuthorizations.mockResolvedValueOnce([phone]);
+   removeAuthorization.mockRejectedValueOnce(new Error('Phone unavailable'));
+ 
+   const request = buildRequester();
+   const response = await request.delete(applicationPath).expect(500);
+   expect(response.body).toMatchObject({
++    code: 'oidc.failed_to_cleanup_session_authorization',
+     data: {
+       details: {
+         revokedGrantIds: [phone.grantId],
+@@ -286,6 +288,8 @@ it('rescans sessions after a failed write even when the last grant is gone', asy
+       },
+     },
+   });
++
++  findAuthorizations.mockResolvedValueOnce([phone]);
+   await request.delete(applicationPath).expect(204);
+   expect(destroyGrant).toHaveBeenCalledTimes(1);
+   expect(removeAuthorization).toHaveBeenCalledTimes(2);
+@@ -296,6 +300,7 @@ it('keeps user consent but clears organization consent if grant and session look
+   findGrants.mockRejectedValueOnce(new Error('Grant lookup failed'));
+   findAuthorizations.mockRejectedValueOnce(new Error('Session lookup failed'));
+   const response = await buildRequester().delete(applicationPath).expect(500);
++  expect(response.body).toHaveProperty('code', 'oidc.failed_to_revoke_grant');
+   expect(response.body).toHaveProperty('data.details.failedSteps', ['grants', 'sessions']);
+   expect(deleteAllConsents).toHaveBeenCalledTimes(1);
+   expect(deleteUserConsent).not.toHaveBeenCalled();
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index 3bd2b30dfb05e1f7dba922cc456f57eb55b1fc91..ffe27bc72710c38d045328b1950f25d20fe0ee16 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -895,7 +895,7 @@
+                 "schema": {
+                   "properties": {
+                     "applicationConsents": {
+-                      "description": "Registered third-party applications with organization consent, including those without an active grant. Applications and their organizations are each sorted by name, then ID. Omitted when `appType=firstParty`.",
++                      "description": "Registered third-party applications with user or organization consent, including those without an active grant. Each application appears once, with an empty `organizations` array if it has only user consent. Applications and their organizations are each sorted by name, then ID. Omitted when `appType=firstParty`.",
+                       "x-logto-dev-feature": true
+                     }
+                   }
+@@ -968,7 +968,7 @@
+           "404": { "description": "The application does not exist." },
+           "422": { "description": "The target application is not a third-party application." },
+           "500": {
+-            "description": "Revocation was incomplete. Grants or tokens may still be active. `data.details` lists revoked grant IDs, failed grants, failed session authorizations by session UID, and failed steps. Retry with the same application ID before the grants expire, even if the application no longer appears in the list."
++            "description": "On `oidc.failed_to_cleanup_session_authorization`, access was revoked but looking up or updating sessions failed. Any other failure, including a mixed failure, returns `oidc.failed_to_revoke_grant`. Grants or tokens may then still be active. `data.details` lists revoked grant IDs, failed grants, failed session authorizations by session UID, and failed steps. Retry with the same application ID before the grants expire, even if the application no longer appears in the list."
+           }
+         }
+       }
+diff --git a/packages/core/src/routes/admin-user/grants.openapi.json b/packages/core/src/routes/admin-user/grants.openapi.json
+index ff3efa0415d66ee47a97ee6f05cac25982d0133b..e2cd939facc0f94a683e7c7495f8d9d9e77333c1 100644
+--- a/packages/core/src/routes/admin-user/grants.openapi.json
++++ b/packages/core/src/routes/admin-user/grants.openapi.json
+@@ -17,7 +17,7 @@
+                 "schema": {
+                   "properties": {
+                     "applicationConsents": {
+-                      "description": "Registered third-party applications with organization consent, including those without an active grant. Applications and their organizations are each sorted by name, then ID. Omitted when `appType=firstParty`.",
++                      "description": "Registered third-party applications with user or organization consent, including those without an active grant. Each application appears once, with an empty `organizations` array if it has only user consent. Applications and their organizations are each sorted by name, then ID. Omitted when `appType=firstParty`.",
+                       "x-logto-dev-feature": true
+                     }
+                   }
+diff --git a/packages/core/src/routes/applications/application-user-consent-organization.openapi.json b/packages/core/src/routes/applications/application-user-consent-organization.openapi.json
+index 7e065424494c86385c427912b3907d1105c079fd..0947dcbe1ed5198e19b2d6b3dd4cda2a240dff10 100644
+--- a/packages/core/src/routes/applications/application-user-consent-organization.openapi.json
++++ b/packages/core/src/routes/applications/application-user-consent-organization.openapi.json
+@@ -1,5 +1,22 @@
+ {
+   "paths": {
++    "/api/applications/{id}/users/{userId}/consent": {
++      "delete": {
++        "tags": ["Dev feature"],
++        "summary": "Revoke all access to a user's account for a third-party application",
++        "description": "Revoke the user's unexpired grants and associated credentials for a registered third-party application. Remove the application's authorizations from active sessions and clear its organization consents without signing the user out. Clear user consent only after all grants are revoked, including when no grants remain at the time of the request.",
++        "responses": {
++          "204": {
++            "description": "The user has no remaining authorization for this application, including on repeated requests."
++          },
++          "404": { "description": "The user or application does not exist." },
++          "422": { "description": "The target application is not a third-party application." },
++          "500": {
++            "description": "On `oidc.failed_to_cleanup_session_authorization`, access was revoked but looking up or updating sessions failed. Any other failure, including a mixed failure, returns `oidc.failed_to_revoke_grant`. Grants or tokens may then still be active. `data.details` lists revoked grant IDs, failed grants, failed session authorizations and failed steps. Retry with the same user and application IDs before the grants expire."
++          }
++        }
++      }
++    },
+     "/api/applications/{id}/users/{userId}/consent-organizations": {
+       "get": {
+         "summary": "List all the user consented organizations of a application.",
+diff --git a/packages/core/src/routes/applications/application-user-consent-organization.test.ts b/packages/core/src/routes/applications/application-user-consent-organization.test.ts
+index 9c749f1b1fcfa3e39592e5e209dc770c2e472601..33318e84289b7996df3e20d992c581c11291e7f2 100644
+--- a/packages/core/src/routes/applications/application-user-consent-organization.test.ts
++++ b/packages/core/src/routes/applications/application-user-consent-organization.test.ts
+@@ -1,5 +1,7 @@
+ import { pickDefault } from '@logto/shared/esm';
+ 
++import koaErrorHandler from '#src/middleware/koa-error-handler.js';
++import koaI18next from '#src/middleware/koa-i18next.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
+@@ -36,17 +38,34 @@ describe('application user consent organization routes', () => {
+ 
+     const requester = createRequester({
+       authedRoutes: applicationUserConsentOrganizationRoutes,
++      middlewares: [koaI18next(), koaErrorHandler()],
+       tenantContext,
+     });
+ 
+     return {
+       requester,
++      oidcModelInstances: tenantContext.queries.oidcModelInstances,
+       replace,
+       validateUserConsentOrganizationMembership,
+       getApplicationEnabledOrganizationConsentScopes,
+     };
+   };
+ 
++  it('DELETE reports a session cleanup error when only the session lookup fails', async () => {
++    const { requester, oidcModelInstances } = setup();
++    jest
++      .spyOn(oidcModelInstances, 'findUserActiveSessionAuthorizations')
++      .mockRejectedValueOnce(new Error('Session lookup failed'));
++
++    const response = await requester
++      .delete(`/applications/${applicationId}/users/${userId}/consent`)
++      .expect(500);
++    expect(response.body).toMatchObject({
++      code: 'oidc.failed_to_cleanup_session_authorization',
++      data: { details: { failedSteps: ['sessions'] } },
++    });
++  });
++
+   it('PUT skips loading enabled scopes when organizationIds is empty', async () => {
+     const {
+       requester,
+diff --git a/packages/core/src/routes/applications/application-user-consent-organization.ts b/packages/core/src/routes/applications/application-user-consent-organization.ts
+index 4555ec974dde9dded675779039035404301f4bf6..9f43428d03cef579abf0d04932b3fb191aae4cef 100644
+--- a/packages/core/src/routes/applications/application-user-consent-organization.ts
++++ b/packages/core/src/routes/applications/application-user-consent-organization.ts
+@@ -1,6 +1,7 @@
+-import { ManagementApiScope, Organizations } from '@logto/schemas';
++import { ManagementApiScope, Organizations, PredefinedScope } from '@logto/schemas';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaManagementApiPermission from '#src/middleware/koa-management-api-permission.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+@@ -12,8 +13,10 @@ export default function applicationUserConsentOrganizationRoutes<T extends Manag
+   ...[
+     router,
+     {
++      provider,
+       queries: { applications, users },
+       libraries: {
++        session,
+         applications: {
+           getApplicationEnabledOrganizationConsentScopes,
+           validateThirdPartyApplicationById,
+@@ -23,12 +26,12 @@ export default function applicationUserConsentOrganizationRoutes<T extends Manag
+     },
+   ]: RouterInitArgs<T>
+ ) {
+-  // Allow application level user consent organization management
+   const params = Object.freeze({ id: z.string().min(1), userId: z.string().min(1) } as const);
+-  const pathname = '/applications/:id/users/:userId/consent-organizations';
++  const userPath = '/applications/:id/users/:userId';
++  const organizationPath = `${userPath}/consent-organizations`;
+ 
+   // Guard application exists and is a third party application
+-  router.use(pathname, koaGuard({ params: z.object(params) }), async (ctx, next) => {
++  router.use(userPath, koaGuard({ params: z.object(params) }), async (ctx, next) => {
+     const { id, userId } = ctx.guard.params;
+ 
+     await validateThirdPartyApplicationById(id);
+@@ -39,8 +42,24 @@ export default function applicationUserConsentOrganizationRoutes<T extends Manag
+     return next();
+   });
+ 
++  // DEV: Incremental organization consent
++  if (EnvSet.values.isDevFeaturesEnabled) {
++    router.delete(
++      `${userPath}/consent`,
++      koaManagementApiPermission(PredefinedScope.All),
++      koaGuard({ params: z.object(params), status: [204, 404, 422, 500] }),
++      async (ctx, next) => {
++        const { id, userId } = ctx.guard.params;
++        await session.revokeUserApplication(provider, userId, id);
++
++        ctx.status = 204;
++        return next();
++      }
++    );
++  }
++
+   router.get(
+-    pathname,
++    organizationPath,
+     koaManagementApiPermission(ManagementApiScope.ReadApplications),
+     koaPagination(),
+     koaGuard({
+@@ -70,7 +89,7 @@ export default function applicationUserConsentOrganizationRoutes<T extends Manag
+   );
+ 
+   router.put(
+-    pathname,
++    organizationPath,
+     koaGuard({
+       params: z.object(params),
+       body: z.object({ organizationIds: z.string().min(1).array() }),
+@@ -101,7 +120,7 @@ export default function applicationUserConsentOrganizationRoutes<T extends Manag
+   );
+ 
+   router.post(
+-    pathname,
++    organizationPath,
+     koaGuard({
+       params: z.object(params),
+       body: z.object({ organizationIds: z.string().min(1).array().nonempty() }),
+@@ -133,7 +152,7 @@ export default function applicationUserConsentOrganizationRoutes<T extends Manag
+   );
+ 
+   router.delete(
+-    `${pathname}/:organizationId`,
++    `${organizationPath}/:organizationId`,
+     koaGuard({
+       params: z.object({
+         ...params,
+diff --git a/packages/core/src/routes/grants.openapi.test.ts b/packages/core/src/routes/grants.openapi.test.ts
+index b8245bac1772f5655bb2cd38c954734b3d4fc714..ab67ca7f209eb68c4cf46ebda79d82bef477aaf3 100644
+--- a/packages/core/src/routes/grants.openapi.test.ts
++++ b/packages/core/src/routes/grants.openapi.test.ts
+@@ -45,6 +45,20 @@ it.each([false, true])(
+   }
+ );
+ 
++it.each([false, true])(
++  'documents Management consent revocation only when enabled (%s)',
++  async (enabled) => {
++    const response = await getDocument('management', enabled);
++    const path = '/api/applications/{id}/users/{userId}/consent';
++
++    if (enabled) {
++      expect(response.body.paths[path].delete.operationId).toBe('DeleteApplicationUserConsent');
++    } else {
++      expect(response.body.paths).not.toHaveProperty(path);
++    }
++  }
++);
++
+ describe.each([
+   { document: 'management', path: '/api/users/{userId}/grants' },
+   { document: 'user', path: '/api/my-account/grants' },
+diff --git a/packages/core/src/routes/read-only.management-api-scopes.test.ts b/packages/core/src/routes/read-only.management-api-scopes.test.ts
+index 7eedfefc30692e1d1055575e02fa8ca3d1450841..46f86288a7c555e52a282f7d02100c0de6be6bd6 100644
+--- a/packages/core/src/routes/read-only.management-api-scopes.test.ts
++++ b/packages/core/src/routes/read-only.management-api-scopes.test.ts
+@@ -46,7 +46,7 @@ const { All } = PredefinedScope;
+ const expectedRouteScopes: Readonly<
+   Record<string, ManagementApiScope | PredefinedScope.All | undefined>
+ > = {
+-  // Applications, SAML applications & CIMD (14 GETs + 30 all-only writes)
++  // Applications, SAML applications & CIMD (14 GETs + 31 all-only writes)
+   'GET /applications': ReadApplications,
+   'POST /applications': All,
+   'GET /applications/:id': ReadApplications,
+@@ -76,6 +76,7 @@ const expectedRouteScopes: Readonly<
+   'POST /applications/:id/secrets': All,
+   'DELETE /applications/:id/secrets/:name': All,
+   'PATCH /applications/:id/secrets/:name': All,
++  'DELETE /applications/:id/users/:userId/consent': All,
+   'GET /applications/:id/users/:userId/consent-organizations': ReadApplications,
+   'PUT /applications/:id/users/:userId/consent-organizations': All,
+   'POST /applications/:id/users/:userId/consent-organizations': All,
+diff --git a/packages/integration-tests/src/api/application-user-consent-organization.ts b/packages/integration-tests/src/api/application-user-consent-organization.ts
+index 532b37afc1696739b9fab0ddaadeceba614099c5..899468001341b6ad85e64f2f881297b453eb7146 100644
+--- a/packages/integration-tests/src/api/application-user-consent-organization.ts
++++ b/packages/integration-tests/src/api/application-user-consent-organization.ts
+@@ -2,6 +2,9 @@ import { type Organization } from '@logto/schemas';
+ 
+ import { authedAdminApi } from './api.js';
+ 
++export const deleteApplicationUserConsent = async (applicationId: string, userId: string) =>
++  authedAdminApi.delete(`applications/${applicationId}/users/${userId}/consent`);
++
+ export const postApplicationUserConsentOrganization = async (
+   applicationId: string,
+   userId: string,
+diff --git a/packages/integration-tests/src/tests/api/account/grants.test.ts b/packages/integration-tests/src/tests/api/account/grants.test.ts
+index 0594b9ab0a984e75f00fac37c63d105c76a8a9b0..9691d8275aa508b63acf0848717a57f3d6b3e9b5 100644
+--- a/packages/integration-tests/src/tests/api/account/grants.test.ts
++++ b/packages/integration-tests/src/tests/api/account/grants.test.ts
+@@ -7,7 +7,11 @@ import { createPool, sql } from '@silverhand/slonik';
+ import { enableAllAccountCenterFields, updateAccountCenter } from '#src/api/account-center.js';
+ import { getUserApplicationGrants, revokeUserGrant } from '#src/api/admin-user.js';
+ import { authedAdminApi } from '#src/api/api.js';
+-import { postApplicationUserConsentOrganization } from '#src/api/application-user-consent-organization.js';
++import {
++  deleteApplicationUserConsent,
++  deleteApplicationUserConsentOrganization,
++  postApplicationUserConsentOrganization,
++} from '#src/api/application-user-consent-organization.js';
+ import { deleteApplication } from '#src/api/application.js';
+ import { getMyAccountGrants, getSessions, revokeMyAccountGrant } from '#src/api/my-account.js';
+ import { OrganizationApi } from '#src/api/organization.js';
+@@ -129,7 +133,7 @@ describe('account center grant management', () => {
+     });
+   });
+ 
+-  devFeatureTest.describe('organization consents in Account and Management grants APIs', () => {
++  devFeatureTest.describe('application consents in Account and Management grants APIs', () => {
+     const organizations = new OrganizationApi();
+ 
+     it('lists each application once across devices and retains consent after the last grant is revoked', async () => {
+@@ -149,15 +153,18 @@ describe('account center grant management', () => {
+         organizations.create({ name: 'Engineering' }),
+         organizations.create({ name: 'Marketing' }),
+       ]);
++      const wikiApplication = { id: wiki.id, name: wiki.name };
++      const wikiUserConsent = { application: wikiApplication, organizations: [] };
+       const pool = await createPool(assertEnv('DB_URL'));
+ 
+       try {
+         await signIn();
+-        const beforeConsent = await getUserApplicationGrants(alice.id, 'thirdParty');
+-        expect(beforeConsent.applicationConsents).toEqual([]);
+-        const wikiGrant = beforeConsent.grants.find(
+-          ({ application }) => application.id === wiki.id
+-        );
++        const before = await getUserApplicationGrants(alice.id, 'thirdParty');
++        expect(before.applicationConsents).toEqual([
++          { application: { id: taskBoard.id, name: taskBoard.name }, organizations: [] },
++          wikiUserConsent,
++        ]);
++        const wikiGrant = before.grants.find(({ application }) => application.id === wiki.id);
+         assert(wikiGrant, new Error('Missing Wiki grant'));
+ 
+         await Promise.all([
+@@ -180,20 +187,17 @@ describe('account center grant management', () => {
+ 
+         const api = await signInAndGetUserApi(username, password, { scopes: [UserScope.Sessions] });
+         const verificationId = await createVerificationRecordByPassword(api, password);
+-        const responses = await Promise.all([
+-          getMyAccountGrants(api, verificationId, 'thirdParty'),
+-          getUserApplicationGrants(alice.id, 'thirdParty'),
+-        ]);
+-        for (const { grants, applicationConsents } of responses) {
+-          expect(grants.map(({ application }) => application.id)).toEqual([
+-            taskBoard.id,
+-            taskBoard.id,
+-          ]);
+-          expect(applicationConsents?.map(({ application }) => application.id)).toEqual([
+-            taskBoard.id,
+-            wiki.id,
++        const listThirdPartyGrants = async () =>
++          Promise.all([
++            getMyAccountGrants(api, verificationId, 'thirdParty'),
++            getUserApplicationGrants(alice.id, 'thirdParty'),
+           ]);
++        for (const { grants, applicationConsents } of await listThirdPartyGrants()) {
++          const grantAppIds = grants.map(({ application }) => application.id);
++          expect(grantAppIds).toEqual([taskBoard.id, taskBoard.id]);
++          expect(applicationConsents).toHaveLength(2);
+           const [taskBoardConsent, wikiConsent] = applicationConsents ?? [];
++          expect(taskBoardConsent?.application.id).toBe(taskBoard.id);
+           expect(taskBoardConsent?.organizations.map(({ name }) => name)).toEqual([
+             'Engineering',
+             'Engineering',
+@@ -203,7 +207,7 @@ describe('account center grant management', () => {
+             expect.arrayContaining([engineering.id, regionalEngineering.id, marketing.id])
+           );
+           expect(wikiConsent).toEqual({
+-            application: { id: wiki.id, name: wiki.name },
++            application: wikiApplication,
+             organizations: [{ id: marketing.id, name: marketing.name }],
+           });
+         }
+@@ -213,6 +217,30 @@ describe('account center grant management', () => {
+         await expect(getUserApplicationGrants(alice.id, 'firstParty')).resolves.not.toHaveProperty(
+           'applicationConsents'
+         );
++
++        await deleteApplicationUserConsent(taskBoard.id, alice.id);
++        await deleteApplicationUserConsentOrganization(wiki.id, alice.id, marketing.id);
++        for (const response of await listThirdPartyGrants()) {
++          expect(response).toEqual({ grants: [], applicationConsents: [wikiUserConsent] });
++        }
++
++        await deleteApplicationUserConsent(wiki.id, alice.id);
++        for (const response of await listThirdPartyGrants()) {
++          expect(response).toEqual({ grants: [], applicationConsents: [] });
++        }
++        await expect(deleteApplicationUserConsent(wiki.id, alice.id)).resolves.toHaveProperty(
++          'status',
++          204
++        );
++
++        // Bob's organization consent has no corresponding user consent record.
++        const bobGrants = await getUserApplicationGrants(bob.id, 'thirdParty');
++        expect(bobGrants.applicationConsents).toEqual([
++          {
++            application: wikiApplication,
++            organizations: [{ id: engineering.id, name: engineering.name }],
++          },
++        ]);
+       } finally {
+         await Promise.all([
+           pool.end(),
+@@ -267,6 +295,10 @@ describe('account center grant management', () => {
+           values (${defaultTenantId}, ${intranet.id}, ${alice.id}, ${engineering.id})
+         `);
+ 
++        await expectRejects(deleteApplicationUserConsent(intranet.id, alice.id), {
++          code: 'application.third_party_application_only',
++          status: 422,
++        });
+         const api = await signInAndGetUserApi(username, password, { scopes: [UserScope.Sessions] });
+         const verificationId = await createVerificationRecordByPassword(api, password);
+         const responses = await Promise.all([
+diff --git a/packages/integration-tests/src/tests/api/query-plan/application-user-consent-organizations.test.ts b/packages/integration-tests/src/tests/api/query-plan/application-user-consent-organizations.test.ts
+index 277c8cd8e46e6aabb6f9caa274227e27a45c616a..72c1f1d8cda3e20012337f24c34f5d8e8c703dce 100644
+--- a/packages/integration-tests/src/tests/api/query-plan/application-user-consent-organizations.test.ts
++++ b/packages/integration-tests/src/tests/api/query-plan/application-user-consent-organizations.test.ts
+@@ -23,7 +23,14 @@ const applicationConsentsStatement = sql`
+   join organizations on organization_id = organizations.id
+   where user_id = ${'qp-engineer-1'} and applications.is_third_party
+   group by applications.id, applications.name
+-  order by applications.name, applications.id
++`;
++
++// Mirrors `userConsentUsers.findApplicationsByUserId` in core.
++const userConsentsStatement = sql`
++  select applications.id, applications.name
++  from application_user_consent_users
++  join applications on application_id = applications.id
++  where user_id = ${'qp-engineer-1'} and applications.is_third_party
+ `;
+ 
+ const seedRows = async (connection: DatabasePoolConnection) => {
+@@ -53,30 +60,37 @@ const seedRows = async (connection: DatabasePoolConnection) => {
+     from members cross join apps
+     where apps.id in ('qp-wiki-1', 'qp-wiki-2')
+   `);
++  await connection.query(sql`
++    insert into application_user_consent_users (tenant_id, application_id, user_id, resource_scopes, created_at)
++    select tenant_id, application_id, user_id, '{}', now()
++    from application_user_consent_organizations
++    where tenant_id = ${defaultTenantId} and organization_id = 'qp-engineering'
++  `);
+   // Without fresh app statistics, the planner can underestimate the cost of probing the primary key per app.
+-  await connection.query(sql`analyze applications, application_user_consent_organizations`);
++  await connection.query(
++    sql`analyze applications, application_user_consent_organizations, application_user_consent_users`
++  );
+ };
+ 
+ // DEV: Incremental organization consent
+-devFeatureTest.it(
+-  'uses the user index for cross-application consents under the tenant role',
+-  async () => {
++devFeatureTest.it.each([
++  {
++    statement: applicationConsentsStatement,
++    index: 'application_user_consent_organizations__user_id',
++  },
++  { statement: userConsentsStatement, index: 'application_user_consent_users__user_id' },
++])(
++  'uses $index for cross-application consents under the tenant role',
++  async ({ statement, index }) => {
+     const pool = await createPool(assertEnv('DB_URL'), {
+       interceptors: createInterceptorsPreset(),
+     });
+ 
+     try {
+-      const plan = await explainAsTenant(
+-        pool,
+-        defaultTenantId,
+-        applicationConsentsStatement,
+-        seedRows
+-      );
++      const plan = await explainAsTenant(pool, defaultTenantId, statement, seedRows);
+ 
+-      // The primary key can also list user_id in Index Cond despite its two intervening columns.
+-      expect(plan.join('\n')).toContain(
+-        'using application_user_consent_organizations__user_id on '
+-      );
++      // The primary key can also list user_id in Index Cond despite intervening columns.
++      expect(plan.join('\n')).toContain(`using ${index} on `);
+       expectIndexCondition(plan, 'user_id');
+     } finally {
+       await pool.end();

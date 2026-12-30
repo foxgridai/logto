@@ -1,0 +1,1330 @@
+diff --git a/.dockerignore b/.dockerignore
+index 4fd199d1861c67d47d328b94d5de22613097c207..d1f86c2dd6ebed003aad6eabb1e74c6a5823017f 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -41,3 +41,6 @@ dump.rdb
+ # Docker
+ Dockerfile*
+ docker-compose*.yml
++
++# Helm chart
++/charts/
+diff --git a/.github/workflows/helm-test.yml b/.github/workflows/helm-test.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..1dcf3181a99114c1b65e0659bb688830ab3cb33d
+--- /dev/null
++++ b/.github/workflows/helm-test.yml
+@@ -0,0 +1,53 @@
++name: Helm Test
++
++on:
++  pull_request:
++    paths:
++      - 'charts/**'
++      - '.scripts/helm/**'
++      - '.github/workflows/helm-test.yml'
++  push:
++    branches: [master]
++    paths:
++      - 'charts/**'
++      - '.scripts/helm/**'
++      - '.github/workflows/helm-test.yml'
++
++concurrency:
++  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
++  cancel-in-progress: true
++
++permissions:
++  contents: read
++
++jobs:
++  helm:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: azure/setup-helm@v4
++        with:
++          version: v3.19.0
++      - name: Install helm-unittest
++        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.0.3
++      - name: Lint and test chart templates
++        run: |
++          helm lint --strict charts/logto -f charts/logto/ci/smoke-values.yaml
++          helm lint --strict .scripts/helm/test-postgresql --set-string password=lint-only
++          helm unittest --strict charts/logto
++
++  smoke:
++    needs: helm
++    runs-on: ubuntu-latest
++    timeout-minutes: 12
++    steps:
++      - uses: actions/checkout@v4
++      - uses: azure/setup-helm@v4
++        with:
++          version: v3.19.0
++      - uses: helm/kind-action@v1.13.0
++        with:
++          version: v0.30.0
++          install_only: true
++      - name: Install Logto and check its endpoints
++        run: bash .scripts/helm/smoke.sh
+diff --git a/.scripts/helm/smoke.sh b/.scripts/helm/smoke.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bb4d6ae2f27eb0bfad6b2a80224e17c8146c940
+--- /dev/null
++++ b/.scripts/helm/smoke.sh
+@@ -0,0 +1,55 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
++work_dir=$(mktemp -d "${TMPDIR:-/tmp}/logto-helm-smoke.XXXXXX")
++export KUBECONFIG="$work_dir/kubeconfig"
++cluster="logto-helm-$$"
++namespace=logto-smoke
++k=(kubectl --context "kind-$cluster" --namespace "$namespace")
++h=(helm --kube-context "kind-$cluster" --namespace "$namespace")
++
++cleanup() {
++  local status=$?
++  if (( status != 0 )) && [[ -s "$KUBECONFIG" ]]; then
++    "${k[@]}" get pods,jobs,services -o wide || true
++    "${k[@]}" get events --sort-by=.lastTimestamp || true
++    "${k[@]}" logs deployment/postgres --tail=80 || true
++    "${k[@]}" logs deployment/logto --tail=80 || true
++    "${k[@]}" logs job/logto-seed --tail=80 || true
++  fi
++  kind delete cluster --name "$cluster" || true
++  rm -f -- "$KUBECONFIG" "$work_dir/postgres-password"
++  rmdir -- "$work_dir" || true
++}
++trap cleanup EXIT
++
++kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 120s
++"${k[@]}" create namespace "$namespace"
++"${k[@]}" label namespace "$namespace" pod-security.kubernetes.io/enforce=restricted
++
++(umask 077; password=$(openssl rand -hex 24); printf '%s' "$password" > "$work_dir/postgres-password")
++"${h[@]}" install test-postgresql "$repo_root/.scripts/helm/test-postgresql" \
++  --set-file "password=$work_dir/postgres-password" --wait --timeout 2m
++rm -f -- "$work_dir/postgres-password"
++
++"${h[@]}" install logto "$repo_root/charts/logto" \
++  -f "$repo_root/charts/logto/ci/smoke-values.yaml" --wait --timeout 4m
++
++"${k[@]}" exec -i deployment/logto -- node --input-type=module - <<'JS'
++import assert from 'node:assert/strict';
++
++const get = (port, path) =>
++  fetch(`http://logto:${port}${path}`, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
++assert.equal((await get(3001, '/api/status')).status, 204);
++const discovery = await get(3001, '/oidc/.well-known/openid-configuration');
++assert.equal(discovery.status, 200);
++const { issuer, jwks_uri } = await discovery.json();
++assert.equal(issuer, 'http://logto:3001/oidc');
++assert.equal(new URL(jwks_uri).origin, new URL(issuer).origin);
++
++const admin = await get(3002, '/');
++assert.equal(admin.status, 302);
++assert.equal(admin.headers.get('location'), '/console/welcome');
++console.log('Logto smoke passed: health, OIDC discovery, and admin welcome redirect');
++JS
+diff --git a/.scripts/helm/test-postgresql/Chart.yaml b/.scripts/helm/test-postgresql/Chart.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cc7bfaf3ffc2b23742918f8dca94dcb415ece40
+--- /dev/null
++++ b/.scripts/helm/test-postgresql/Chart.yaml
+@@ -0,0 +1,5 @@
++apiVersion: v2
++name: test-postgresql
++description: Disposable PostgreSQL fixture for Logto Helm smoke tests only
++type: application
++version: 0.1.0
+diff --git a/.scripts/helm/test-postgresql/templates/postgresql.yaml b/.scripts/helm/test-postgresql/templates/postgresql.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..851e1bc98a46e03c02d156db29551b835d5cc5bb
+--- /dev/null
++++ b/.scripts/helm/test-postgresql/templates/postgresql.yaml
+@@ -0,0 +1,73 @@
++{{- $password := required "Provide a URL-safe password for the disposable PostgreSQL fixture" .Values.password -}}
++{{- if not (regexMatch "^[A-Za-z0-9_-]+$" $password) -}}
++{{- fail "The disposable PostgreSQL password must be URL-safe" -}}
++{{- end }}
++apiVersion: v1
++kind: Secret
++metadata:
++  name: logto-db
++type: Opaque
++stringData:
++  POSTGRES_PASSWORD: {{ $password | quote }}
++  DB_URL: {{ printf "postgres://postgres:%s@postgres:5432/logto" $password | quote }}
++---
++apiVersion: v1
++kind: Service
++metadata:
++  name: postgres
++spec:
++  selector:
++    app.kubernetes.io/name: test-postgresql
++    app.kubernetes.io/instance: {{ .Release.Name }}
++  ports:
++    - port: 5432
++---
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: postgres
++spec:
++  selector:
++    matchLabels:
++      app.kubernetes.io/name: test-postgresql
++      app.kubernetes.io/instance: {{ .Release.Name }}
++  template:
++    metadata:
++      labels:
++        app.kubernetes.io/name: test-postgresql
++        app.kubernetes.io/instance: {{ .Release.Name }}
++    spec:
++      automountServiceAccountToken: false
++      securityContext:
++        runAsNonRoot: true
++        runAsUser: 70
++        runAsGroup: 70
++        fsGroup: 70
++        seccompProfile:
++          type: RuntimeDefault
++      containers:
++        - name: postgres
++          image: {{ .Values.image | quote }}
++          securityContext:
++            allowPrivilegeEscalation: false
++            capabilities:
++              drop: [ALL]
++          env:
++            - name: POSTGRES_DB
++              value: logto
++            - name: PGDATA
++              value: /var/lib/postgresql/data/pgdata
++            - name: POSTGRES_PASSWORD
++              valueFrom:
++                secretKeyRef:
++                  name: logto-db
++                  key: POSTGRES_PASSWORD
++          readinessProbe:
++            exec:
++              command: [pg_isready, -h, '127.0.0.1', -U, postgres, -d, logto]
++          volumeMounts:
++            - name: data
++              mountPath: /var/lib/postgresql/data
++      volumes:
++        - name: data
++          emptyDir: {}
+diff --git a/.scripts/helm/test-postgresql/values.yaml b/.scripts/helm/test-postgresql/values.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe66d35670af16bfbd46a4eb151e581b320d43ec
+--- /dev/null
++++ b/.scripts/helm/test-postgresql/values.yaml
+@@ -0,0 +1,2 @@
++password: ""
++image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+diff --git a/README.md b/README.md
+index f41d03d1d3f472491a76b9ea618136d1fe4ddbbc..50fd2b67e6c3c35c7cf0a66c6d1bab666de86b86 100644
+--- a/README.md
++++ b/README.md
+@@ -69,6 +69,8 @@ Pick your path:
+ 
+ [📚 Full OSS installation guide →](https://docs.logto.io/logto-oss/get-started-with-oss?ref=readme)
+ 
++For Kubernetes, see the [experimental Helm chart](./charts/logto/README.md).
++
+ ## Integrate anywhere
+ 
+ Logto supports all your apps, APIs, and services with industry-standard protocols.
+diff --git a/charts/logto/.helmignore b/charts/logto/.helmignore
+new file mode 100644
+index 0000000000000000000000000000000000000000..5487db5fd389575dd8f2ac012aa69d708d893b81
+--- /dev/null
++++ b/charts/logto/.helmignore
+@@ -0,0 +1,2 @@
++tests/
++ci/
+diff --git a/charts/logto/Chart.yaml b/charts/logto/Chart.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba6f7f68eaec783c167ef0cd908dc4e7f24e26f7
+--- /dev/null
++++ b/charts/logto/Chart.yaml
+@@ -0,0 +1,6 @@
++apiVersion: v2
++name: logto
++description: Experimental Helm chart for self-hosted Logto
++type: application
++version: 0.1.0
++appVersion: "1.47.0"
+diff --git a/charts/logto/README.md b/charts/logto/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..63d32c62f5c18921c96c3e00d8d6e2936ca23dc8
+--- /dev/null
++++ b/charts/logto/README.md
+@@ -0,0 +1,205 @@
++# Logto Helm chart (experimental)
++
++This chart installs Logto, not PostgreSQL. Supply a dedicated, reachable PostgreSQL database and
++an existing Kubernetes Secret in the release namespace containing its connection URL under `DB_URL`
++(configurable with `database.secretKey`). Pass the Secret's **name**, not the URL, to Helm. Logto
++needs permission to create PostgreSQL roles; check this with your managed database provider first.
++
++## Install
++
++For a fresh, empty database:
++
++```sh
++helm install logto ./charts/logto --namespace logto --wait --timeout 5m \
++  --set database.existingSecret=logto-db \
++  --set database.seedOnInstall=true
++```
++
++Leave `seedOnInstall` disabled for an existing database. The seed Job uses `--swe` (skip when the
++Logto config table exists); it does not upgrade an older database. Apply any required alterations
++with the target image before installing against an existing database. Otherwise, new Pods may
++fail the startup schema checks. The seed option runs one Helm hook Job before creating the Deployment,
++not an init container that runs in every replica. The default Pod runs as a non-root user and has
++a writable, Pod-local directory for the alteration scripts that Logto copies at startup.
++Containers use a read-only root filesystem by default. `/tmp` (including the npm cache) and the
++alteration-scripts directory are writable. If a custom image needs another writable path, adapt the
++image or set `securityContext.readOnlyRootFilesystem=false`.
++
++For a local check without Ingress:
++
++```sh
++kubectl -n logto port-forward svc/logto 3001:3001 3002:3002
++curl -fsS http://localhost:3001/api/status
++curl -fsS http://localhost:3001/oidc/.well-known/openid-configuration
++```
++
++Startup and readiness use `/api/status` on the core port (3001). That route can depend on
++PostgreSQL, so liveness only checks whether the core TCP listener is open. An outage can make
++Pods unready without liveness restarting them. No probe checks the Admin Console listener on
++port 3002; monitor it separately if you expose it.
++
++For Ingress, use a controller already installed in the cluster and provide the public origins.
++The origins must use the matching host and `http` or `https`, with no explicit port, path, or
++trailing slash:
++
++```yaml
++endpoint: https://login.example.com
++adminEndpoint: https://admin.example.com
++trustProxyHeader: true
++ingress:
++  enabled: true
++  className: nginx
++  host: login.example.com
++  adminHost: admin.example.com
++  tls:
++    - secretName: logto-tls
++      hosts: [login.example.com, admin.example.com]
++```
++
++Enable proxy header trust (`trustProxyHeader: true`) whenever Ingress terminates TLS for an
++`https://` `endpoint` or `adminEndpoint`, and only if a trusted proxy sanitizes incoming forwarded
++headers and clients cannot reach Logto directly. Omit `ingress.adminHost` if Admin Console should
++not be exposed through this Ingress. That does not disable Admin Console on the internal Service. To
++disable it entirely, leave `adminEndpoint` unset and set `ADMIN_DISABLE_LOCALHOST` to `"1"` via
++`extraEnv`. Do not override `PORT` or `ADMIN_PORT` via `extraEnv`; the Service and probes use the
++default ports.
++
++Use the same image and connector set on all replicas; bake custom connectors into a compatible
++image rather than modifying individual Pods. This chart does not install connectors at runtime.
++
++## Optional Redis cache
++
++Redis is disabled by default (`redis.mode=disabled`). Logto still uses PostgreSQL as its database.
++Redis is only a [shared cache](https://docs.logto.io/logto-oss/central-cache).
++
++- **Bundled** (`redis.mode=bundled`): deploys one password-protected Redis Pod and a ClusterIP
++  Service. Create a Secret in the release namespace containing `REDIS_PASSWORD` (or the key from
++  `redis.passwordKey`), then set `redis.existingSecret` to its name. Use a long random password
++  made only of letters, digits, `_`, and `-` so it can be used in the connection URL. This cache
++  has no persistence, HA, or TLS. Restrict its network access to trusted workloads, and use an
++  existing Redis service if you need TLS or HA. Restart both deployments after rotating the Secret.
++- **External** (`redis.mode=external`): set `redis.existingSecret` to a Secret containing the
++  Redis connection URL under `REDIS_URL` (or `redis.urlKey`). Use `rediss://` for TLS, and
++  percent-encode special characters in the credentials. No Redis Pods are created by the chart.
++
++Only the Logto application Pods receive the Redis configuration, not the database Jobs. If you
++already set `REDIS_URL` through `extraEnv`, keep `redis.mode=disabled` or move that setting into
++the Redis Secret configuration; do not use both.
++
++## Pod configuration
++
++`extraEnv` applies only to Logto application Pods; use `database.extraEnv` for seed and migration
++Jobs. Both accept Kubernetes `EnvVar` entries, including `valueFrom` for Secret references. Use
++`database.existingSecret` and `database.secretKey` to configure `DB_URL` for both.
++
++`nodeSelector`, `tolerations`, `affinity`, `podAnnotations`, `serviceAccountName` and
++`imagePullSecrets` apply to application, database Job, and bundled Redis Pods. Use label selectors
++in affinity rules if you only want them to match one workload. Provide an existing ServiceAccount
++in the release namespace if you set a name. The
++chart disables automatic ServiceAccount token mounts. Workload identity injection by the platform
++may still work independently of that setting.
++
++Set `podDisruptionBudget.enabled=true` to limit voluntary evictions when the fixed replica count
++or HPA minimum is at least two (`podDisruptionBudget.maxUnavailable` defaults to `1`). It does not
++govern Deployment rollouts or protect against involuntary outages.
++
++## Optional autoscaling
++
++The Horizontal Pod Autoscaler (HPA) is disabled by default. To enable CPU-based scaling, make
++sure the cluster exposes `metrics.k8s.io` (for example via Metrics Server) and set a CPU request:
++
++```yaml
++autoscaling:
++  enabled: true
++  minReplicas: 2
++  maxReplicas: 5
++  targetCPUUtilizationPercentage: 70
++resources:
++  requests:
++    cpu: 250m
++```
++
++When enabled, the HPA manages the Logto Deployment's replica count instead of `replicaCount`.
++Size the CPU request with load tests and cap `maxReplicas` to fit the PostgreSQL connection
++budget. When enabling the HPA on an existing release, plan for a possible brief drop to one
++replica as Helm removes the fixed replica count. For a database upgrade that requires downtime,
++disable autoscaling first so the HPA cannot restore the old Pods before the migration.
++
++## PostgreSQL connection budget
++
++Each Logto Pod uses one shared pool plus one pool per loaded tenant. The default pool limit is
++`DATABASE_POOL_SIZE=20` for each pool. With both OSS tenants (`default` and `admin`) loaded, the
++configured ceiling is `(1 + 2) × 20 = 60` connections per Pod, or 300 for five Pods. These are
++configured limits, not measurements of concurrent connections. Budget for peak live Pods,
++including rolling-update surge; reserve additional capacity for the migration Job (which uses
++its own CLI pool), PostgreSQL reserved connections, and other clients. Check your server's
++`max_connections` and use `pg_stat_activity` under representative load to check actual usage.
++
++For example, to cap the application pools at 5 connections each (up to 75 across five standard
++OSS Pods, before surge or other clients), tune the application environment:
++
++```yaml
++extraEnv:
++  - name: DATABASE_POOL_SIZE
++    value: "5"
++```
++
++## Upgrade
++
++Read the [Logto upgrade guide](https://docs.logto.io/logto-oss/upgrading-oss-version), back up the
++database, and pin the target image version. Pass your values file when upgrading, or use
++`--reset-then-reuse-values` (Helm 3.14 or later) to carry forward your overrides while picking up new
++defaults. When the database is not migrated externally,
++`database.migrateOnUpgrade=true` runs a single pre-upgrade Job from the target image and blocks
++the rollout if it fails. Do not run overlapping upgrades or manage the same database with multiple
++releases running schema hooks. A Helm rollback does **not** roll back the database. If a Job fails,
++inspect its logs and database state before retrying. The Job does not retry failed Pods, but
++rerunning Helm can create another Job. GitOps tools that only render Helm templates
++should run seed and migrations separately unless they implement the required Helm hook lifecycle.
++
++The pre-upgrade migration Job counts toward `helm upgrade --timeout` (`5m` by default). On a large
++database, alterations such as concurrent index builds and batched backfills can take longer, so set
++`--timeout` long enough for the migration (or run alterations externally with
++`migrateOnUpgrade=false`). If `helm upgrade` times out, the migration Job keeps running in the
++cluster; check for a still-running `-migrate` Job and wait for it to finish before re-running
++`helm upgrade`. Re-running while the Job is still active deletes it mid-run via
++`before-hook-creation`, which can interrupt a concurrent index build and leave an invalid
++PostgreSQL index that blocks later migrations until dropped manually.
++
++The hook migrates the database **while the old Pods are still running**. The default `RollingUpdate`
++strategy also briefly runs both application versions together. Logto's upgrade guide describes
++alterations as compatible with the **previous** version; verify the exact upgrade path, especially
++if skipping releases. `strategy.type=Recreate` avoids overlap during the application rollout, but
++does **not** stop old Pods before the pre-upgrade hook runs. If the migration is incompatible with
++running old Pods (or compatibility is unknown), schedule downtime: suspend any reconciler or
++autoscaler that would restore replicas, scale the old Deployment to zero and wait for its Pods to
++exit, then run `helm upgrade` with the desired replica count.
++
++With `migrateOnUpgrade=false`, apply all required alterations using the target image before
++upgrading. Logto refuses to start on a schema with missing alterations or required row-level
++security. This is especially important with `Recreate`: the old Pods are already gone when the
++new Pods start, so an unmigrated schema can take the entire service offline.
++
++## Testing the chart
++
++The [Helm workflow](../../.github/workflows/helm-test.yml) lints the chart and runs its template
++unit tests in `tests/`, then
++installs a separate test-only PostgreSQL chart into a fresh kind cluster. It then installs Logto
++with `ci/smoke-values.yaml` to exercise the external database and pre-install seed Job. It verifies database seed and
++startup, the core health endpoint, OIDC discovery, and the Admin Console welcome redirect. It
++does not test Ingress, TLS, optional Redis at runtime, or a database upgrade.
++It uses the published image pinned by `Chart.yaml`'s `appVersion`, not an image built from the PR.
++Changes to the Dockerfile or runtime write paths require separate testing with a locally built
++image, especially under the chart's non-root and read-only defaults. Before publishing this chart,
++agree with maintainers on keeping `appVersion` aligned with released `@logto/core` image tags.
++
++To run the template tests locally, install the same plugin version as CI and run:
++
++```sh
++helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.0.3
++helm unittest --strict charts/logto
++```
++
++To run the same smoke test locally with Docker, kind, kubectl, and Helm installed, run
++`bash .scripts/helm/smoke.sh` from the repository root. The script uses a separate kubeconfig and
++deletes only the cluster it creates.
+diff --git a/charts/logto/ci/smoke-values.yaml b/charts/logto/ci/smoke-values.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..fea0463b8b53760e70108c4badaa45bad4e747cc
+--- /dev/null
++++ b/charts/logto/ci/smoke-values.yaml
+@@ -0,0 +1,5 @@
++database:
++  existingSecret: logto-db
++  seedOnInstall: true
++endpoint: http://logto:3001
++adminEndpoint: http://logto:3002
+diff --git a/charts/logto/templates/_helpers.tpl b/charts/logto/templates/_helpers.tpl
+new file mode 100644
+index 0000000000000000000000000000000000000000..f571ecc5d61eb8cab69c9961ce3cecaf015a8f3e
+--- /dev/null
++++ b/charts/logto/templates/_helpers.tpl
+@@ -0,0 +1,126 @@
++{{- define "logto.fullname" -}}
++{{- if contains .Chart.Name .Release.Name -}}
++{{- .Release.Name | trunc 52 | trimSuffix "-" -}}
++{{- else -}}
++{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 52 | trimSuffix "-" -}}
++{{- end -}}
++{{- end -}}
++
++{{- define "logto.selectorLabels" -}}
++app.kubernetes.io/name: {{ .Chart.Name }}
++app.kubernetes.io/instance: {{ .Release.Name }}
++{{- end -}}
++
++{{- define "logto.chartLabels" -}}
++helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" | quote }}
++app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
++{{- end -}}
++
++{{- define "logto.labels" -}}
++{{- $rawVersion := default .Chart.AppVersion .Values.image.tag -}}
++{{- $tag := splitList "@" $rawVersion | first -}}
++{{- $version := regexReplaceAll "[^A-Za-z0-9_.-]+" $tag "-" | trunc 63 | trimAll "-_." -}}
++{{ include "logto.chartLabels" . }}
++{{- if $version }}
++app.kubernetes.io/version: {{ $version | quote }}
++{{- end }}
++{{ include "logto.selectorLabels" . }}
++{{- end -}}
++
++{{- define "logto.podOptions" -}}
++automountServiceAccountToken: false
++{{- with .Values.serviceAccountName }}
++serviceAccountName: {{ . | quote }}
++{{- end }}
++{{- with .Values.nodeSelector }}
++nodeSelector:
++  {{- toYaml . | nindent 2 }}
++{{- end }}
++{{- with .Values.tolerations }}
++tolerations:
++  {{- toYaml . | nindent 2 }}
++{{- end }}
++{{- with .Values.affinity }}
++affinity:
++  {{- toYaml . | nindent 2 }}
++{{- end }}
++{{- end -}}
++
++{{- define "logto.image" -}}
++{{- $tag := default .Chart.AppVersion .Values.image.tag -}}
++{{- if hasPrefix "@" $tag -}}
++{{- printf "%s%s" .Values.image.repository $tag -}}
++{{- else -}}
++{{- printf "%s:%s" .Values.image.repository $tag -}}
++{{- end -}}
++{{- end -}}
++
++{{- define "logto.dbEnv" -}}
++- name: DB_URL
++  valueFrom:
++    secretKeyRef:
++      name: {{ required "database.existingSecret is required" .Values.database.existingSecret | quote }}
++      key: {{ .Values.database.secretKey | quote }}
++{{- end -}}
++
++{{- define "logto.redisName" -}}
++{{- printf "%s-redis" (include "logto.fullname" .) -}}
++{{- end -}}
++
++{{- define "logto.redisSelectorLabels" -}}
++app.kubernetes.io/name: {{ include "logto.redisName" . | quote }}
++app.kubernetes.io/instance: {{ .Release.Name }}
++{{- end -}}
++
++{{- define "logto.redisLabels" -}}
++{{ include "logto.chartLabels" . }}
++{{ include "logto.redisSelectorLabels" . }}
++app.kubernetes.io/component: cache
++{{- end -}}
++
++{{- define "logto.redisPasswordEnv" -}}
++- name: REDIS_PASSWORD
++  valueFrom:
++    secretKeyRef:
++      name: {{ required "redis.existingSecret is required in bundled mode" .Values.redis.existingSecret | quote }}
++      key: {{ .Values.redis.passwordKey | quote }}
++{{- end -}}
++
++{{- define "logto.redisEnv" -}}
++{{- $mode := .Values.redis.mode -}}
++{{- if not (has $mode (list "disabled" "bundled" "external")) -}}
++{{- fail "redis.mode must be disabled, bundled, or external" -}}
++{{- end -}}
++{{- if ne $mode "disabled" -}}
++{{- range .Values.extraEnv -}}
++{{- if or (eq .name "REDIS_URL") (and (eq $mode "bundled") (eq .name "REDIS_PASSWORD")) -}}
++{{- fail "configure Redis with redis.* or extraEnv, not both" -}}
++{{- end -}}
++{{- end -}}
++{{- end -}}
++{{- if eq $mode "bundled" -}}
++{{ include "logto.redisPasswordEnv" . }}
++- name: REDIS_URL
++  value: {{ printf "redis://:$(REDIS_PASSWORD)@%s:6379" (include "logto.redisName" .) | quote }}
++{{- else if eq $mode "external" -}}
++- name: REDIS_URL
++  valueFrom:
++    secretKeyRef:
++      name: {{ required "redis.existingSecret is required in external mode" .Values.redis.existingSecret | quote }}
++      key: {{ .Values.redis.urlKey | quote }}
++{{- end -}}
++{{- end -}}
++
++{{- define "logto.writableMounts" -}}
++- name: alteration-scripts
++  mountPath: /etc/logto/packages/cli/alteration-scripts
++- name: tmp
++  mountPath: /tmp
++{{- end -}}
++
++{{- define "logto.writableVolumes" -}}
++- name: alteration-scripts
++  emptyDir: {}
++- name: tmp
++  emptyDir: {}
++{{- end -}}
+diff --git a/charts/logto/templates/database-job.yaml b/charts/logto/templates/database-job.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6275622a913582b32d000bf6539a8d4b2a9c730b
+--- /dev/null
++++ b/charts/logto/templates/database-job.yaml
+@@ -0,0 +1,52 @@
++{{- $seed := and .Release.IsInstall .Values.database.seedOnInstall -}}
++{{- $migrate := and .Release.IsUpgrade .Values.database.migrateOnUpgrade -}}
++{{- if or $seed $migrate }}
++apiVersion: batch/v1
++kind: Job
++metadata:
++  name: {{ include "logto.fullname" . }}-{{ ternary "seed" "migrate" $seed }}
++  labels:
++    {{- include "logto.labels" . | nindent 4 }}
++  annotations:
++    helm.sh/hook: {{ ternary "pre-install" "pre-upgrade" $seed }}
++    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
++spec:
++  backoffLimit: 0
++  ttlSecondsAfterFinished: 3600
++  template:
++    {{- with .Values.podAnnotations }}
++    metadata:
++      annotations:
++        {{- toYaml . | nindent 8 }}
++    {{- end }}
++    spec:
++      restartPolicy: Never
++      {{- include "logto.podOptions" . | nindent 6 }}
++      securityContext:
++        {{- toYaml .Values.podSecurityContext | nindent 8 }}
++      {{- with .Values.imagePullSecrets }}
++      imagePullSecrets:
++        {{- toYaml . | nindent 8 }}
++      {{- end }}
++      containers:
++        - name: database
++          image: {{ include "logto.image" . | quote }}
++          imagePullPolicy: {{ .Values.image.pullPolicy }}
++          securityContext:
++            {{- toYaml .Values.securityContext | nindent 12 }}
++          command: ["npm", "run", "cli", "--"]
++          args: {{ ternary (list "db" "seed" "--swe") (list "db" "alteration" "deploy" "latest") $seed | toJson }}
++          env:
++            {{- include "logto.dbEnv" . | nindent 12 }}
++            - name: npm_config_cache
++              value: /tmp/npm
++            - name: CI
++              value: "true"
++            {{- with .Values.database.extraEnv }}
++            {{- toYaml . | nindent 12 }}
++            {{- end }}
++          volumeMounts:
++            {{- include "logto.writableMounts" . | nindent 12 }}
++      volumes:
++        {{- include "logto.writableVolumes" . | nindent 8 }}
++{{- end }}
+diff --git a/charts/logto/templates/deployment.yaml b/charts/logto/templates/deployment.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b36d972954e81deb3f9f7bc56c76b414318fa48
+--- /dev/null
++++ b/charts/logto/templates/deployment.yaml
+@@ -0,0 +1,90 @@
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: {{ include "logto.fullname" . }}
++  labels:
++    {{- include "logto.labels" . | nindent 4 }}
++spec:
++  {{- if not .Values.autoscaling.enabled }}
++  replicas: {{ .Values.replicaCount }}
++  {{- end }}
++  strategy:
++    {{- if eq .Values.strategy.type "Recreate" }}
++    type: Recreate
++    # Clear the API-defaulted RollingUpdate settings when switching strategies.
++    rollingUpdate: null
++    {{- else }}
++    {{- toYaml .Values.strategy | nindent 4 }}
++    {{- end }}
++  selector:
++    matchLabels:
++      {{- include "logto.selectorLabels" . | nindent 6 }}
++  template:
++    metadata:
++      labels:
++        {{- include "logto.labels" . | nindent 8 }}
++      {{- with .Values.podAnnotations }}
++      annotations:
++        {{- toYaml . | nindent 8 }}
++      {{- end }}
++    spec:
++      {{- include "logto.podOptions" . | nindent 6 }}
++      securityContext:
++        {{- toYaml .Values.podSecurityContext | nindent 8 }}
++      {{- with .Values.imagePullSecrets }}
++      imagePullSecrets:
++        {{- toYaml . | nindent 8 }}
++      {{- end }}
++      containers:
++        - name: logto
++          image: {{ include "logto.image" . | quote }}
++          imagePullPolicy: {{ .Values.image.pullPolicy }}
++          securityContext:
++            {{- toYaml .Values.securityContext | nindent 12 }}
++          ports:
++            - name: http
++              containerPort: 3001
++            - name: admin
++              containerPort: 3002
++          env:
++            {{- include "logto.dbEnv" . | nindent 12 }}
++            - name: npm_config_cache
++              value: /tmp/npm
++            {{- with include "logto.redisEnv" . }}
++            {{- . | nindent 12 }}
++            {{- end }}
++            {{- with .Values.endpoint }}
++            - name: ENDPOINT
++              value: {{ . | quote }}
++            {{- end }}
++            {{- with .Values.adminEndpoint }}
++            - name: ADMIN_ENDPOINT
++              value: {{ . | quote }}
++            {{- end }}
++            {{- if .Values.trustProxyHeader }}
++            - name: TRUST_PROXY_HEADER
++              value: "1"
++            {{- end }}
++            {{- with .Values.extraEnv }}
++            {{- toYaml . | nindent 12 }}
++            {{- end }}
++          startupProbe:
++            httpGet:
++              path: /api/status
++              port: http
++            failureThreshold: 30
++            periodSeconds: 5
++          readinessProbe:
++            httpGet:
++              path: /api/status
++              port: http
++          livenessProbe:
++            tcpSocket:
++              port: http
++            periodSeconds: 15
++          resources:
++            {{- toYaml .Values.resources | nindent 12 }}
++          volumeMounts:
++            {{- include "logto.writableMounts" . | nindent 12 }}
++      volumes:
++        {{- include "logto.writableVolumes" . | nindent 8 }}
+diff --git a/charts/logto/templates/hpa.yaml b/charts/logto/templates/hpa.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecf7480342e6a64116a8b992256798239c62a1b9
+--- /dev/null
++++ b/charts/logto/templates/hpa.yaml
+@@ -0,0 +1,34 @@
++{{- if .Values.autoscaling.enabled }}
++{{- $min := int .Values.autoscaling.minReplicas }}
++{{- $max := int .Values.autoscaling.maxReplicas }}
++{{- $target := int .Values.autoscaling.targetCPUUtilizationPercentage }}
++{{- if or (lt $min 1) (lt $max $min) }}
++{{- fail "autoscaling requires 1 <= minReplicas <= maxReplicas" }}
++{{- end }}
++{{- if lt $target 1 }}
++{{- fail "autoscaling.targetCPUUtilizationPercentage must be positive" }}
++{{- end }}
++{{- if not (dig "requests" "cpu" "" .Values.resources) }}
++{{- fail "resources.requests.cpu is required when autoscaling is enabled" }}
++{{- end }}
++apiVersion: autoscaling/v2
++kind: HorizontalPodAutoscaler
++metadata:
++  name: {{ include "logto.fullname" . }}
++  labels:
++    {{- include "logto.labels" . | nindent 4 }}
++spec:
++  scaleTargetRef:
++    apiVersion: apps/v1
++    kind: Deployment
++    name: {{ include "logto.fullname" . }}
++  minReplicas: {{ $min }}
++  maxReplicas: {{ $max }}
++  metrics:
++    - type: Resource
++      resource:
++        name: cpu
++        target:
++          type: Utilization
++          averageUtilization: {{ $target }}
++{{- end }}
+diff --git a/charts/logto/templates/ingress.yaml b/charts/logto/templates/ingress.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..4df9fbc3c78ef47d4b1d7279fb92d56f4e836413
+--- /dev/null
++++ b/charts/logto/templates/ingress.yaml
+@@ -0,0 +1,52 @@
++{{- if .Values.ingress.enabled }}
++{{- $host := required "ingress.host is required when enabling Ingress" .Values.ingress.host }}
++{{- $endpoint := required "endpoint is required when enabling Ingress" .Values.endpoint }}
++{{- if not (or (eq $endpoint (printf "https://%s" $host)) (eq $endpoint (printf "http://%s" $host))) }}
++{{- fail "endpoint must be http:// or https:// followed by ingress.host, with no explicit port, path, or trailing slash" }}
++{{- end }}
++{{- if and (hasPrefix "https://" $endpoint) (not .Values.trustProxyHeader) }}
++{{- fail "trustProxyHeader must be true when using an https:// endpoint with Ingress" }}
++{{- end }}
++{{- with .Values.ingress.adminHost }}
++{{- $adminEndpoint := required "adminEndpoint is required when enabling the admin Ingress" $.Values.adminEndpoint }}
++{{- if or (eq . $host) (not (or (eq $adminEndpoint (printf "https://%s" .)) (eq $adminEndpoint (printf "http://%s" .)))) }}
++{{- fail "adminEndpoint must be http:// or https:// followed by ingress.adminHost, with no explicit port, path, or trailing slash; ingress.adminHost must differ from ingress.host" }}
++{{- end }}
++{{- if and (hasPrefix "https://" $adminEndpoint) (not $.Values.trustProxyHeader) }}
++{{- fail "trustProxyHeader must be true when using an https:// adminEndpoint with Ingress" }}
++{{- end }}
++{{- end }}
++apiVersion: networking.k8s.io/v1
++kind: Ingress
++metadata:
++  name: {{ include "logto.fullname" . }}
++  labels:
++    {{- include "logto.labels" . | nindent 4 }}
++  {{- with .Values.ingress.annotations }}
++  annotations:
++    {{- toYaml . | nindent 4 }}
++  {{- end }}
++spec:
++  {{- with .Values.ingress.className }}
++  ingressClassName: {{ . | quote }}
++  {{- end }}
++  {{- with .Values.ingress.tls }}
++  tls:
++    {{- toYaml . | nindent 4 }}
++  {{- end }}
++  rules:
++    {{- range $ruleHost := list $host .Values.ingress.adminHost }}
++    {{- if $ruleHost }}
++    - host: {{ $ruleHost | quote }}
++      http:
++        paths:
++          - path: /
++            pathType: Prefix
++            backend:
++              service:
++                name: {{ include "logto.fullname" $ }}
++                port:
++                  name: http
++    {{- end }}
++    {{- end }}
++{{- end }}
+diff --git a/charts/logto/templates/poddisruptionbudget.yaml b/charts/logto/templates/poddisruptionbudget.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cf326b6182b0d6d4d3fca7e5272f1949be3e12f
+--- /dev/null
++++ b/charts/logto/templates/poddisruptionbudget.yaml
+@@ -0,0 +1,14 @@
++{{- $minReplicas := ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled }}
++{{- if and .Values.podDisruptionBudget.enabled (gt (int $minReplicas) 1) }}
++apiVersion: policy/v1
++kind: PodDisruptionBudget
++metadata:
++  name: {{ include "logto.fullname" . }}
++  labels:
++    {{- include "logto.labels" . | nindent 4 }}
++spec:
++  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable | toJson }}
++  selector:
++    matchLabels:
++      {{- include "logto.selectorLabels" . | nindent 6 }}
++{{- end }}
+diff --git a/charts/logto/templates/redis.yaml b/charts/logto/templates/redis.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..990b5242a441c4644d32b92a951b2006d6b125db
+--- /dev/null
++++ b/charts/logto/templates/redis.yaml
+@@ -0,0 +1,86 @@
++{{- if eq .Values.redis.mode "bundled" }}
++apiVersion: v1
++kind: Service
++metadata:
++  name: {{ include "logto.redisName" . }}
++  labels:
++    {{- include "logto.redisLabels" . | nindent 4 }}
++spec:
++  ports:
++    - name: redis
++      port: 6379
++      targetPort: redis
++  selector:
++    {{- include "logto.redisSelectorLabels" . | nindent 4 }}
++---
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: {{ include "logto.redisName" . }}
++  labels:
++    {{- include "logto.redisLabels" . | nindent 4 }}
++spec:
++  replicas: 1
++  strategy:
++    type: Recreate
++  selector:
++    matchLabels:
++      {{- include "logto.redisSelectorLabels" . | nindent 6 }}
++  template:
++    metadata:
++      labels:
++        {{- include "logto.redisLabels" . | nindent 8 }}
++      {{- with .Values.podAnnotations }}
++      annotations:
++        {{- toYaml . | nindent 8 }}
++      {{- end }}
++    spec:
++      {{- include "logto.podOptions" . | nindent 6 }}
++      {{- with .Values.imagePullSecrets }}
++      imagePullSecrets:
++        {{- toYaml . | nindent 8 }}
++      {{- end }}
++      securityContext:
++        runAsNonRoot: true
++        runAsUser: 999
++        runAsGroup: 1000
++        fsGroup: 1000
++        seccompProfile:
++          type: RuntimeDefault
++      containers:
++        - name: redis
++          image: {{ .Values.redis.image | quote }}
++          securityContext:
++            allowPrivilegeEscalation: false
++            readOnlyRootFilesystem: true
++            capabilities:
++              drop: [ALL]
++          command: ["sh", "-ec"]
++          args:
++            - |
++              case "$REDIS_PASSWORD" in
++                ''|*[!A-Za-z0-9_-]*) echo 'Redis password must use URL-safe base64 characters' >&2; exit 1 ;;
++              esac
++              umask 077
++              printf 'requirepass %s\nsave ""\nappendonly no\ndir /tmp\n' "$REDIS_PASSWORD" >/tmp/redis.conf
++              exec redis-server /tmp/redis.conf
++          env:
++            {{- include "logto.redisPasswordEnv" . | nindent 12 }}
++          ports:
++            - name: redis
++              containerPort: 6379
++          readinessProbe:
++            exec:
++              command: ["sh", "-ec", 'test "$(REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping)" = PONG']
++          livenessProbe:
++            tcpSocket:
++              port: redis
++          resources:
++            {{- toYaml .Values.redis.resources | nindent 12 }}
++          volumeMounts:
++            - name: tmp
++              mountPath: /tmp
++      volumes:
++        - name: tmp
++          emptyDir: {}
++{{- end }}
+diff --git a/charts/logto/templates/service.yaml b/charts/logto/templates/service.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a46e0c20594d706a03f7cee7b1e979cbfa8506e
+--- /dev/null
++++ b/charts/logto/templates/service.yaml
+@@ -0,0 +1,17 @@
++apiVersion: v1
++kind: Service
++metadata:
++  name: {{ include "logto.fullname" . }}
++  labels:
++    {{- include "logto.labels" . | nindent 4 }}
++spec:
++  type: ClusterIP
++  ports:
++    - name: http
++      port: 3001
++      targetPort: http
++    - name: admin
++      port: 3002
++      targetPort: admin
++  selector:
++    {{- include "logto.selectorLabels" . | nindent 4 }}
+diff --git a/charts/logto/tests/database-job_test.yaml b/charts/logto/tests/database-job_test.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6546a74c9ba104ca4121e8d608ace030add41c24
+--- /dev/null
++++ b/charts/logto/tests/database-job_test.yaml
+@@ -0,0 +1,29 @@
++suite: Database lifecycle hooks
++templates:
++  - database-job.yaml
++set:
++  database.existingSecret: logto-db
++tests:
++  - it: seeds a fresh database before install when requested
++    set:
++      database.seedOnInstall: true
++    asserts:
++      - equal:
++          path: metadata.annotations["helm.sh/hook"]
++          value: pre-install
++      - equal:
++          path: spec.template.spec.containers[0].args
++          value: [db, seed, --swe]
++  - it: migrates before an upgrade rather than running seed again
++    release:
++      upgrade: true
++    set:
++      database.seedOnInstall: true
++      database.migrateOnUpgrade: true
++    asserts:
++      - equal:
++          path: metadata.annotations["helm.sh/hook"]
++          value: pre-upgrade
++      - equal:
++          path: spec.template.spec.containers[0].args
++          value: [db, alteration, deploy, latest]
+diff --git a/charts/logto/tests/deployment_test.yaml b/charts/logto/tests/deployment_test.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..b352fa0352affb8ca89a853cb9f99b7ccc73ad7c
+--- /dev/null
++++ b/charts/logto/tests/deployment_test.yaml
+@@ -0,0 +1,74 @@
++suite: Logto Deployment
++templates:
++  - deployment.yaml
++set:
++  database.existingSecret: logto-db
++tests:
++  - it: defaults to one replica and keeps PostgreSQL out of liveness
++    asserts:
++      - equal:
++          path: spec.replicas
++          value: 1
++      - equal:
++          path: spec.template.spec.containers[0].livenessProbe.tcpSocket.port
++          value: http
++      - notExists:
++          path: spec.template.spec.containers[0].livenessProbe.httpGet
++      - equal:
++          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
++          value: /api/status
++  - it: leaves the replica count to the HPA when autoscaling is enabled
++    set:
++      autoscaling.enabled: true
++      resources.requests.cpu: 250m
++    asserts:
++      - notExists:
++          path: spec.replicas
++  - it: configures Recreate without rolling update settings
++    release:
++      upgrade: true
++    set:
++      strategy.type: Recreate
++    asserts:
++      - equal:
++          path: spec.strategy.type
++          value: Recreate
++      - isNullOrEmpty:
++          path: spec.strategy.rollingUpdate
++  - it: references the existing Redis URL Secret in external mode
++    set:
++      redis.mode: external
++      redis.existingSecret: logto-redis-url
++    asserts:
++      - contains:
++          path: spec.template.spec.containers[0].env
++          content:
++            name: REDIS_URL
++            valueFrom:
++              secretKeyRef:
++                name: logto-redis-url
++                key: REDIS_URL
++  - it: strips image digests from the version label while keeping the full image reference
++    set:
++      image.tag: 1.46.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
++    asserts:
++      - equal:
++          path: metadata.labels["app.kubernetes.io/version"]
++          value: "1.46.0"
++      - equal:
++          path: spec.template.metadata.labels["app.kubernetes.io/version"]
++          value: "1.46.0"
++      - equal:
++          path: spec.template.spec.containers[0].image
++          value: ghcr.io/logto-io/logto:1.46.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
++  - it: omits the version label and colon separator when image.tag is digest-only
++    set:
++      image.tag: "@sha256:0123456789abcdef"
++    asserts:
++      - notExists:
++          path: metadata.labels["app.kubernetes.io/version"]
++      - notExists:
++          path: spec.template.metadata.labels["app.kubernetes.io/version"]
++      - equal:
++          path: spec.template.spec.containers[0].image
++          value: ghcr.io/logto-io/logto@sha256:0123456789abcdef
+diff --git a/charts/logto/tests/options_test.yaml b/charts/logto/tests/options_test.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..88ed0dae0b065be8cd7ea9e6a728027e83ecadef
+--- /dev/null
++++ b/charts/logto/tests/options_test.yaml
+@@ -0,0 +1,125 @@
++suite: Optional Logto resources
++templates:
++  - hpa.yaml
++  - poddisruptionbudget.yaml
++  - ingress.yaml
++  - redis.yaml
++release:
++  name: logto
++set:
++  database.existingSecret: logto-db
++tests:
++  - it: does not create optional resources by default
++    asserts:
++      - hasDocuments:
++          count: 0
++  - it: targets the Logto Deployment when autoscaling is enabled
++    template: hpa.yaml
++    set:
++      autoscaling.enabled: true
++      resources.requests.cpu: 250m
++    asserts:
++      - isKind:
++          of: HorizontalPodAutoscaler
++      - equal:
++          path: spec.scaleTargetRef
++          value: {apiVersion: apps/v1, kind: Deployment, name: logto}
++      - equal:
++          path: spec.minReplicas
++          value: 2
++  - it: creates a PDB for the HPA minimum even with a fixed replica count of one
++    template: poddisruptionbudget.yaml
++    set:
++      autoscaling.enabled: true
++      resources.requests.cpu: 250m
++      podDisruptionBudget.enabled: true
++    asserts:
++      - isKind:
++          of: PodDisruptionBudget
++  - it: creates a PDB with two fixed replicas when requested
++    template: poddisruptionbudget.yaml
++    set:
++      replicaCount: 2
++      podDisruptionBudget.enabled: true
++    asserts:
++      - isKind:
++          of: PodDisruptionBudget
++  - it: routes the public and admin hosts to the http Service port
++    template: ingress.yaml
++    set:
++      ingress.enabled: true
++      ingress.host: login.example.com
++      ingress.adminHost: admin.example.com
++      endpoint: https://login.example.com
++      adminEndpoint: https://admin.example.com
++      trustProxyHeader: true
++    asserts:
++      - equal:
++          path: spec.rules[0].host
++          value: login.example.com
++      - equal:
++          path: spec.rules[0].http.paths[0].backend.service
++          value: {name: logto, port: {name: http}}
++      - equal:
++          path: spec.rules[1].host
++          value: admin.example.com
++      - equal:
++          path: spec.rules[1].http.paths[0].backend.service
++          value: {name: logto, port: {name: http}}
++  - it: fails when Ingress uses an https endpoint without trustProxyHeader
++    template: ingress.yaml
++    set:
++      ingress.enabled: true
++      ingress.host: login.example.com
++      endpoint: https://login.example.com
++    asserts:
++      - failedTemplate:
++          errorPattern: trustProxyHeader must be true
++  - it: fails when Ingress uses an https adminEndpoint without trustProxyHeader
++    template: ingress.yaml
++    set:
++      ingress.enabled: true
++      ingress.host: login.example.com
++      ingress.adminHost: admin.example.com
++      endpoint: http://login.example.com
++      adminEndpoint: https://admin.example.com
++    asserts:
++      - failedTemplate:
++          errorPattern: trustProxyHeader must be true
++  - it: allows http Ingress origins without trustProxyHeader
++    template: ingress.yaml
++    set:
++      ingress.enabled: true
++      ingress.host: login.example.com
++      ingress.adminHost: admin.example.com
++      endpoint: http://login.example.com
++      adminEndpoint: http://admin.example.com
++    asserts:
++      - isKind:
++          of: Ingress
++  - it: creates a Redis Service and Deployment in bundled mode
++    template: redis.yaml
++    set:
++      redis.mode: bundled
++      redis.existingSecret: logto-redis-auth
++    asserts:
++      - hasDocuments:
++          count: 2
++      - isKind:
++          of: Service
++        documentSelector:
++          path: kind
++          value: Service
++      - isKind:
++          of: Deployment
++        documentSelector:
++          path: kind
++          value: Deployment
++  - it: does not create Redis resources in external mode
++    template: redis.yaml
++    set:
++      redis.mode: external
++      redis.existingSecret: logto-redis-url
++    asserts:
++      - hasDocuments:
++          count: 0
+diff --git a/charts/logto/values.yaml b/charts/logto/values.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cb0f93b177c6ddc537ddb5b9cb0dd0fefd1b30b
+--- /dev/null
++++ b/charts/logto/values.yaml
+@@ -0,0 +1,75 @@
++replicaCount: 1
++autoscaling:
++  enabled: false
++  minReplicas: 2
++  maxReplicas: 5
++  targetCPUUtilizationPercentage: 70
++
++strategy:
++  type: RollingUpdate
++
++podDisruptionBudget:
++  enabled: false # Only rendered when the fixed replica count or HPA minimum is at least two.
++  maxUnavailable: 1
++
++image:
++  repository: ghcr.io/logto-io/logto
++  tag: "" # Defaults to the chart's appVersion. Pin to an exact release for upgrades.
++  pullPolicy: IfNotPresent
++imagePullSecrets: []
++
++database:
++  existingSecret: ""
++  secretKey: DB_URL
++  # For a fresh, empty database only. The Secret and database must already exist.
++  seedOnInstall: false
++  # Run alterations from the target release image before rolling out its Pods.
++  migrateOnUpgrade: false
++  # Extra environment variables for seed and migration Jobs only.
++  extraEnv: []
++
++# Optional central cache: disabled, bundled (in-cluster), or external.
++redis:
++  mode: disabled
++  existingSecret: ""
++  passwordKey: REDIS_PASSWORD # Used in bundled mode; use a random URL-safe password.
++  urlKey: REDIS_URL # Used in external mode.
++  image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
++  resources: {}
++
++# Public origins, required when using Ingress. Keep the two hosts separate.
++endpoint: ""
++adminEndpoint: ""
++trustProxyHeader: false
++
++ingress:
++  enabled: false
++  className: ""
++  annotations: {}
++  host: ""
++  adminHost: ""
++  tls: []
++
++# Extra environment variables for the application Pods only.
++extraEnv: []
++resources: {}
++
++# Applied to application, database Job, and bundled Redis Pods. A ServiceAccount is optional.
++nodeSelector: {}
++tolerations: []
++affinity: {}
++podAnnotations: {}
++serviceAccountName: ""
++
++podSecurityContext:
++  runAsNonRoot: true
++  runAsUser: 1000
++  runAsGroup: 1000
++  fsGroup: 1000
++  seccompProfile:
++    type: RuntimeDefault
++securityContext:
++  allowPrivilegeEscalation: false
++  readOnlyRootFilesystem: true
++  capabilities:
++    drop: [ALL]

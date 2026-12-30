@@ -1,0 +1,472 @@
+diff --git a/.changeset/github-rejected-refresh-token.md b/.changeset/github-rejected-refresh-token.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..1af8c79df3e165c6a38528c41ae6b29a6f953d45
+--- /dev/null
++++ b/.changeset/github-rejected-refresh-token.md
+@@ -0,0 +1,7 @@
++---
++"@logto/connector-github": patch
++---
++
++report an authorization failure when GitHub rejects a GitHub App refresh token
++
++The connector now returns `ConnectorErrorCodes.AuthorizationFailed`, so applications can prompt the user to reconnect GitHub.
+diff --git a/.changeset/oauth-invalid-refresh-grant.md b/.changeset/oauth-invalid-refresh-grant.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8acc08856ab9540900368fca82613207ebf5df00
+--- /dev/null
++++ b/.changeset/oauth-invalid-refresh-grant.md
+@@ -0,0 +1,9 @@
++---
++"@logto/connector-kit": minor
++"@logto/connector-oauth": patch
++"@logto/connector-oidc": patch
++---
++
++report an authorization failure when Google, OAuth2, or OIDC rejects a refresh token with `invalid_grant`
++
++Connector authors can use `isInvalidGrantResponse(status, body)` to recognize an HTTP 4xx JSON response with this error. The OAuth2 and OIDC connectors also use their default client authentication method during refresh when none is configured.
+diff --git a/packages/connectors/connector-github/src/index.test.ts b/packages/connectors/connector-github/src/index.test.ts
+index f998670d6f890039219c70bb27cda1b2f7f00631..0e30e1561c23000497774d1e18107417015e584b 100644
+--- a/packages/connectors/connector-github/src/index.test.ts
++++ b/packages/connectors/connector-github/src/index.test.ts
+@@ -82,6 +82,59 @@ describe('getAccessToken', () => {
+   });
+ });
+ 
++describe('refreshing a GitHub App user access token', () => {
++  it('requests JSON and returns the rotated credentials', async () => {
++    const rotated = {
++      access_token: 'new-token',
++      refresh_token: 'new-refresh',
++      token_type: 'bearer',
++      scope: 'repo',
++    };
++    nock(accessTokenEndpoint)
++      .matchHeader('accept', 'application/json')
++      .post('')
++      .reply(200, rotated);
++    const connector = await createConnector({ getConfig });
++    await expect(connector.getAccessTokenByRefreshToken?.('old-token')).resolves.toMatchObject(
++      rotated
++    );
++  });
++
++  it.each([
++    [401, JSON.stringify({ error: 'invalid_client' })],
++    [503, '<html>Service unavailable</html>'],
++    [503, JSON.stringify({ error: 'invalid_grant' })],
++  ] as const)('preserves other HTTP errors (%i, %s)', async (status, body) => {
++    nock(accessTokenEndpoint).post('').reply(status, body);
++    const connector = await createConnector({ getConfig });
++    await expect(connector.getAccessTokenByRefreshToken?.('old-token')).rejects.toStrictEqual(
++      new ConnectorError(ConnectorErrorCodes.General, body)
++    );
++  });
++
++  it('reports a malformed successful response as invalid', async () => {
++    nock(accessTokenEndpoint).post('').reply(200, 'malformed JSON');
++    const connector = await createConnector({ getConfig });
++    await expect(connector.getAccessTokenByRefreshToken?.('old-token')).rejects.toMatchObject({
++      code: ConnectorErrorCodes.InvalidResponse,
++    });
++  });
++
++  it.each([
++    ['bad_refresh_token', 200],
++    ['invalid_grant', 400],
++  ] as const)('recognizes a rejected grant (%s, HTTP %s)', async (error, status) => {
++    nock(accessTokenEndpoint)
++      .matchHeader('accept', 'application/json')
++      .post('')
++      .reply(status, { error });
++    const connector = await createConnector({ getConfig });
++    await expect(connector.getAccessTokenByRefreshToken?.('old-token')).rejects.toStrictEqual(
++      new ConnectorError(ConnectorErrorCodes.AuthorizationFailed)
++    );
++  });
++});
++
+ describe('getUserInfo', () => {
+   beforeEach(() => {
+     nock(accessTokenEndpoint).post('').query(true).reply(200, {
+diff --git a/packages/connectors/connector-github/src/index.ts b/packages/connectors/connector-github/src/index.ts
+index fef125842cfeff03e70b01abd7638e0ba293c659..bdb18bf6c6196b69df5ad28b40d5f71428c77b5a 100644
+--- a/packages/connectors/connector-github/src/index.ts
++++ b/packages/connectors/connector-github/src/index.ts
+@@ -33,6 +33,7 @@ import {
+   githubConfigGuard,
+   emailAddressGuard,
+   accessTokenResponseGuard,
++  rejectedRefreshTokenGuard,
+   userInfoResponseGuard,
+   authResponseGuard,
+ } from './types.js';
+@@ -112,17 +113,31 @@ export const getAccessToken = async (config: GithubConfig, codeObject: { code: s
+ const _getAccessTokenByRefreshToken = async (config: GithubConfig, refreshToken: string) => {
+   const { clientId: client_id, clientSecret: client_secret } = config;
+ 
+-  const httpResponse = await ky
+-    .post(accessTokenEndpoint, {
+-      body: new URLSearchParams({
+-        client_id,
+-        client_secret,
+-        refresh_token: refreshToken,
+-        grant_type: 'refresh_token',
+-      }),
+-      timeout: defaultTimeout,
+-    })
+-    .json();
++  const response = await ky.post(accessTokenEndpoint, {
++    body: new URLSearchParams({
++      client_id,
++      client_secret,
++      refresh_token: refreshToken,
++      grant_type: 'refresh_token',
++    }),
++    timeout: defaultTimeout,
++    headers: { accept: 'application/json' },
++    throwHttpErrors: false,
++  });
++  const body = await response.text();
++  const httpResponse = trySafe((): unknown => JSON.parse(body));
++
++  // GitHub can return a grant error with HTTP 200 as well as 4xx.
++  if (
++    (response.ok || (response.status >= 400 && response.status < 500)) &&
++    rejectedRefreshTokenGuard.safeParse(httpResponse).success
++  ) {
++    throw new ConnectorError(ConnectorErrorCodes.AuthorizationFailed);
++  }
++
++  if (!response.ok) {
++    throw new ConnectorError(ConnectorErrorCodes.General, body);
++  }
+ 
+   const result = accessTokenResponseGuard.safeParse(httpResponse);
+ 
+@@ -235,15 +250,7 @@ const getAccessTokenByRefreshToken =
+     const config = await getConfig(defaultMetadata.id);
+     validateConfig(config, githubConfigGuard);
+ 
+-    try {
+-      return await _getAccessTokenByRefreshToken(config, refreshToken);
+-    } catch (error: unknown) {
+-      if (error instanceof HTTPError) {
+-        throw new ConnectorError(ConnectorErrorCodes.General, await error.response.text());
+-      }
+-
+-      throw error;
+-    }
++    return _getAccessTokenByRefreshToken(config, refreshToken);
+   };
+ 
+ const createGithubConnector: CreateConnector<SocialConnector> = async ({ getConfig }) => {
+diff --git a/packages/connectors/connector-github/src/types.ts b/packages/connectors/connector-github/src/types.ts
+index ae099994070461f0e823c5a636e8c88ba87759a0..edac09ffff4c083af2fb3801c0c42ce471e08390 100644
+--- a/packages/connectors/connector-github/src/types.ts
++++ b/packages/connectors/connector-github/src/types.ts
+@@ -29,6 +29,10 @@ export const accessTokenResponseGuard = z.object({
+ 
+ export type AccessTokenResponse = z.infer<typeof accessTokenResponseGuard>;
+ 
++export const rejectedRefreshTokenGuard = z.object({
++  error: z.enum(['bad_refresh_token', 'invalid_grant']),
++});
++
+ export const userInfoResponseGuard = z.object({
+   id: z.number(),
+   avatar_url: z.string().optional().nullable(),
+diff --git a/packages/connectors/connector-oauth2/src/index.test.ts b/packages/connectors/connector-oauth2/src/index.test.ts
+index 59e0fdceea14faac29e729526c962f95360af73e..c019eb6ea7c5397e6bdf02f40d61d2fd373850bd 100644
+--- a/packages/connectors/connector-oauth2/src/index.test.ts
++++ b/packages/connectors/connector-oauth2/src/index.test.ts
+@@ -1,5 +1,7 @@
+ import nock from 'nock';
+ 
++import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
++
+ import { mockConfig } from './mock.js';
+ 
+ const getConfig = vi.fn().mockResolvedValue(mockConfig);
+@@ -191,3 +193,27 @@ describe('getUserInfo', () => {
+     expect(userInfo).toStrictEqual({ id: userId, rawData: { sub: userId } });
+   });
+ });
++
++describe('getAccessTokenByRefreshToken', () => {
++  afterEach(() => {
++    nock.cleanAll();
++  });
++
++  it.each([undefined, 'client_secret_basic'])(
++    'reports a rejected refresh grant without provider details (auth method: %s)',
++    async (tokenEndpointAuthMethod) => {
++      const { origin, pathname } = new URL(mockConfig.tokenEndpoint);
++      const endpoint = nock(origin)
++        .post(pathname)
++        .reply(400, { error: 'invalid_grant', error_description: 'sensitive provider detail' });
++      const connector = await createConnector({
++        getConfig: vi.fn().mockResolvedValue({ ...mockConfig, tokenEndpointAuthMethod }),
++      });
++
++      await expect(connector.getAccessTokenByRefreshToken?.('revoked-token')).rejects.toStrictEqual(
++        new ConnectorError(ConnectorErrorCodes.AuthorizationFailed)
++      );
++      endpoint.done();
++    }
++  );
++});
+diff --git a/packages/connectors/connector-oauth2/src/index.ts b/packages/connectors/connector-oauth2/src/index.ts
+index 9d43f2da22b3ed28e24b716709396179904413b2..83e157fb7994b8412f6149e02d86589724259aa5 100644
+--- a/packages/connectors/connector-oauth2/src/index.ts
++++ b/packages/connectors/connector-oauth2/src/index.ts
+@@ -134,7 +134,8 @@ const getAccessTokenByRefreshToken =
+   async (refreshToken: string) => {
+     const config = await getConfig(defaultMetadata.id);
+     validateConfig(config, oauth2ConnectorConfigGuard);
+-    return _getAccessTokenByRefreshToken(config, refreshToken);
++    const parsedConfig = oauth2ConnectorConfigGuard.parse(config);
++    return _getAccessTokenByRefreshToken(parsedConfig, refreshToken);
+   };
+ 
+ const createOauthConnector: CreateConnector<SocialConnector> = async ({ getConfig }) => {
+diff --git a/packages/connectors/connector-oauth2/src/oauth2/utils.test.ts b/packages/connectors/connector-oauth2/src/oauth2/utils.test.ts
+index 82c7ed4838245b72dd01c0401614a5da2e962a10..2247851e91c9aee2ee6f9bf22c9d598db8528d25 100644
+--- a/packages/connectors/connector-oauth2/src/oauth2/utils.test.ts
++++ b/packages/connectors/connector-oauth2/src/oauth2/utils.test.ts
+@@ -184,26 +184,31 @@ describe('constructAuthorizationUri', () => {
+     expect(result).toBe(`${authorizationEndpoint}?${expectedParams}`);
+   });
+ 
+-  it('should surface the error response body from the token endpoint', async () => {
+-    const errorBody = { status: 403, message: 'invalid client secret' };
+-    const failingTokenEndpoint = 'https://failing.example.com/token';
+-    nock('https://failing.example.com').post('/token').reply(403, errorBody);
+-
+-    await expect(
+-      requestTokenEndpoint({
+-        tokenEndpoint: failingTokenEndpoint,
+-        tokenEndpointAuthOptions: { method: TokenEndpointAuthMethod.ClientSecretPost },
+-        tokenRequestBody: {
+-          grantType: 'authorization_code',
+-          code: 'authcode123',
+-          redirectUri: 'https://example.com/callback',
+-          clientId: 'client123',
+-          clientSecret: 'secret123',
+-        },
+-      })
+-    ).rejects.toMatchObject({
+-      code: ConnectorErrorCodes.General,
+-      data: { message: JSON.stringify(errorBody) },
+-    });
+-  });
++  it.each([
++    [403, { status: 403, message: 'invalid client secret' }],
++    [400, { error: 'invalid_grant' }],
++  ] as const)(
++    'preserves HTTP %i errors during an authorization code exchange',
++    async (status, errorBody) => {
++      const failingTokenEndpoint = 'https://failing.example.com/token';
++      nock('https://failing.example.com').post('/token').reply(status, errorBody);
++
++      await expect(
++        requestTokenEndpoint({
++          tokenEndpoint: failingTokenEndpoint,
++          tokenEndpointAuthOptions: { method: TokenEndpointAuthMethod.ClientSecretPost },
++          tokenRequestBody: {
++            grantType: 'authorization_code',
++            code: 'authcode123',
++            redirectUri: 'https://example.com/callback',
++            clientId: 'client123',
++            clientSecret: 'secret123',
++          },
++        })
++      ).rejects.toMatchObject({
++        code: ConnectorErrorCodes.General,
++        data: { message: JSON.stringify(errorBody) },
++      });
++    }
++  );
+ });
+diff --git a/packages/connectors/connector-oauth2/src/oauth2/utils.ts b/packages/connectors/connector-oauth2/src/oauth2/utils.ts
+index 355cebfdc45f19ffac2eabc8d052a81b4fe1a8dd..0835143001a547b87d33a02f7c9aadce275d0af4 100644
+--- a/packages/connectors/connector-oauth2/src/oauth2/utils.ts
++++ b/packages/connectors/connector-oauth2/src/oauth2/utils.ts
+@@ -1,7 +1,7 @@
+ import { removeUndefinedKeys } from '@silverhand/essentials';
+ import snakecaseKeys from 'snakecase-keys';
+ 
+-import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
++import { ConnectorError, ConnectorErrorCodes, isInvalidGrantResponse } from '@logto/connector-kit';
+ import { generateStandardId } from '@logto/shared/universal';
+ import { SignJWT } from 'jose';
+ import ky, { HTTPError } from 'ky';
+@@ -73,7 +73,15 @@ export const requestTokenEndpoint = async ({
+       });
+     } catch (error: unknown) {
+       if (error instanceof HTTPError) {
+-        throw new ConnectorError(ConnectorErrorCodes.General, await error.response.text());
++        const body = await error.response.text();
++        if (
++          tokenRequestBody.grantType === 'refresh_token' &&
++          isInvalidGrantResponse(error.response.status, body)
++        ) {
++          throw new ConnectorError(ConnectorErrorCodes.AuthorizationFailed);
++        }
++
++        throw new ConnectorError(ConnectorErrorCodes.General, body);
+       }
+ 
+       throw error;
+diff --git a/packages/connectors/connector-oidc/src/index.test.ts b/packages/connectors/connector-oidc/src/index.test.ts
+index 1efe4cd51f636c1d404287aa6b639c8af7bfd098..6557276620ec6f3dcb2665b44eec4be69cc1310e 100644
+--- a/packages/connectors/connector-oidc/src/index.test.ts
++++ b/packages/connectors/connector-oidc/src/index.test.ts
+@@ -1,5 +1,7 @@
+ import nock from 'nock';
+ 
++import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
++
+ import { mockConfig } from './mock.js';
+ 
+ const getConfig = vi.fn().mockResolvedValue(mockConfig);
+@@ -94,3 +96,27 @@ describe('getUserInfo', () => {
+     expect(userInfo).toMatchObject({ id: userId, rawData: { sub: userId, nonce: 'nonce' } });
+   });
+ });
++
++describe('getAccessTokenByRefreshToken', () => {
++  afterEach(() => {
++    nock.cleanAll();
++  });
++
++  it.each([undefined, 'client_secret_basic'])(
++    'reports a rejected refresh grant without provider details (auth method: %s)',
++    async (tokenEndpointAuthMethod) => {
++      const { origin, pathname } = new URL(mockConfig.tokenEndpoint);
++      const endpoint = nock(origin)
++        .post(pathname)
++        .reply(403, { error: 'invalid_grant', error_description: 'sensitive provider detail' });
++      const connector = await createConnector({
++        getConfig: vi.fn().mockResolvedValue({ ...mockConfig, tokenEndpointAuthMethod }),
++      });
++
++      await expect(connector.getAccessTokenByRefreshToken?.('revoked-token')).rejects.toStrictEqual(
++        new ConnectorError(ConnectorErrorCodes.AuthorizationFailed)
++      );
++      endpoint.done();
++    }
++  );
++});
+diff --git a/packages/connectors/connector-oidc/src/index.ts b/packages/connectors/connector-oidc/src/index.ts
+index 07963126b3c27b7ad6743f80819b540f80d3d739..9198146340d0efcc7c7f2e0c3f881b4979d35cb9 100644
+--- a/packages/connectors/connector-oidc/src/index.ts
++++ b/packages/connectors/connector-oidc/src/index.ts
+@@ -213,7 +213,8 @@ const getAccessTokenByRefreshToken =
+   async (refreshToken: string) => {
+     const config = await getConfig(defaultMetadata.id);
+     validateConfig(config, oidcConnectorConfigGuard);
+-    return _getAccessTokenByRefreshToken(config, refreshToken);
++    const parsedConfig = oidcConnectorConfigGuard.parse(config);
++    return _getAccessTokenByRefreshToken(parsedConfig, refreshToken);
+   };
+ 
+ const createOidcConnector: CreateConnector<SocialConnector> = async ({ getConfig }) => {
+diff --git a/packages/toolkit/connector-kit/src/index.test.ts b/packages/toolkit/connector-kit/src/index.test.ts
+index d486f028df35819e54127963de803a55b9413d15..393b86cf5a606d7ad749ff95953ee77222159bb2 100644
+--- a/packages/toolkit/connector-kit/src/index.test.ts
++++ b/packages/toolkit/connector-kit/src/index.test.ts
+@@ -212,14 +212,33 @@ describe('getAccessTokenByRefreshToken', () => {
+     expect(scope).toEqual('chat:read chat:edit');
+   });
+ 
+-  it('should surface the error response body from the token endpoint', async () => {
+-    const errorBody = { error: 'invalid_grant', error_description: 'Invalid refresh token' };
+-    nock(tokenEndpoint).post('').reply(400, errorBody);
++  it.each([400, 403])(
++    'should report a rejected refresh grant without provider details (HTTP %i)',
++    async (status) => {
++      nock(tokenEndpoint)
++        .post('')
++        .reply(status, { error: 'invalid_grant', error_description: mockRefreshToken });
++      await expect(
++        getAccessTokenByRefreshToken(mockedConfig, mockRefreshToken)
++      ).rejects.toMatchObject({
++        code: ConnectorErrorCodes.AuthorizationFailed,
++        data: undefined,
++        message: `ConnectorError: ${ConnectorErrorCodes.AuthorizationFailed}`,
++      });
++    }
++  );
++
++  it.each([
++    [400, JSON.stringify({ error: 'invalid_client' })],
++    [400, 'token endpoint returned plain text'],
++    [503, JSON.stringify({ error: 'invalid_grant' })],
++  ] as const)('should preserve other token endpoint errors (%i, %s)', async (status, body) => {
++    nock(tokenEndpoint).post('').reply(status, body);
+     await expect(
+       getAccessTokenByRefreshToken(mockedConfig, mockRefreshToken)
+     ).rejects.toMatchObject({
+       code: ConnectorErrorCodes.General,
+-      data: { message: JSON.stringify(errorBody) },
++      data: { message: body },
+     });
+   });
+ });
+diff --git a/packages/toolkit/connector-kit/src/index.ts b/packages/toolkit/connector-kit/src/index.ts
+index e31884ae707b1ff7f9aa5d303437732dabb8a37e..ac37f2e51fb991ead7cf0b5634e190f24f1eb240 100644
+--- a/packages/toolkit/connector-kit/src/index.ts
++++ b/packages/toolkit/connector-kit/src/index.ts
+@@ -1,6 +1,7 @@
++import { trySafe } from '@silverhand/essentials';
+ import { type Json, type JsonObject } from '@withtyped/server';
+ import ky, { HTTPError } from 'ky';
+-import { type ZodType, type ZodTypeDef } from 'zod';
++import { z, type ZodType, type ZodTypeDef } from 'zod';
+ 
+ import {
+   ConnectorError,
+@@ -60,18 +61,21 @@ export const mockConnectorFilePaths = Object.freeze({
+   [ConnectorType.Email]: '/tmp/logto/mock_email_record.txt',
+ });
+ 
+-/**
+- * Shared function to get access token by refresh token.
+- * This function provides a standard interface for OAuth/OIDC social connectors
+- * to exchange a refresh token for an access token.
+- * It is used by connectors like Google, GitHub, etc.
+- */
++const invalidGrantResponseGuard = z.object({ error: z.literal('invalid_grant') });
++
++/** Checks whether an OAuth token endpoint rejected a grant with an HTTP 4xx JSON response. */
++export const isInvalidGrantResponse = (status: number, body: string): boolean =>
++  status >= 400 &&
++  status < 500 &&
++  invalidGrantResponseGuard.safeParse(trySafe((): unknown => JSON.parse(body))).success;
++
+ type ConnectorConfig = {
+   clientId: string;
+   clientSecret: string;
+   tokenEndpoint: string;
+ };
+ 
++/** Exchanges a refresh token at an OAuth/OIDC provider's token endpoint. */
+ export const getAccessTokenByRefreshToken = async (
+   { clientId, clientSecret, tokenEndpoint }: ConnectorConfig,
+   refreshToken: string
+@@ -103,7 +107,12 @@ export const getAccessTokenByRefreshToken = async (
+     return result.data;
+   } catch (error: unknown) {
+     if (error instanceof HTTPError) {
+-      throw new ConnectorError(ConnectorErrorCodes.General, await error.response.text());
++      const body = await error.response.text();
++      if (isInvalidGrantResponse(error.response.status, body)) {
++        throw new ConnectorError(ConnectorErrorCodes.AuthorizationFailed);
++      }
++
++      throw new ConnectorError(ConnectorErrorCodes.General, body);
+     }
+ 
+     throw error;

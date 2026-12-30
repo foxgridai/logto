@@ -1,0 +1,714 @@
+diff --git a/.changeset/prevent-totp-replay.md b/.changeset/prevent-totp-replay.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d313d35d09f26f6ebdc0a8952ec0dbc58f83f652
+--- /dev/null
++++ b/.changeset/prevent-totp-replay.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": patch
++---
++
++prevent replaying an already accepted TOTP code during MFA verification
++
++Existing TOTP verification now records the accepted TOTP time-step counter and rejects any later verification that matches the same or an older counter. This enforces one-time use for TOTP codes across the RFC 6238 acceptance window.
+diff --git a/packages/core/src/libraries/verification-helpers/totp-validation.test.ts b/packages/core/src/libraries/verification-helpers/totp-validation.test.ts
+index 24a10a914bb70baab6af4f245f751e9ba004e1a1..6c4fb401fd6c4e3ee55eaa92f7dce1907bf69a72 100644
+--- a/packages/core/src/libraries/verification-helpers/totp-validation.test.ts
++++ b/packages/core/src/libraries/verification-helpers/totp-validation.test.ts
+@@ -1,8 +1,7 @@
+ const { jest } = import.meta;
+ 
+-const { generateTotpSecret, validateTotpToken, validateTotpSecret } = await import(
+-  './totp-validation.js'
+-);
++const { generateTotpSecret, getTotpTokenTimeStep, validateTotpToken, validateTotpSecret } =
++  await import('./totp-validation.js');
+ 
+ describe('generateTotpSecret', () => {
+   it('should generate a secret', () => {
+@@ -44,3 +43,28 @@ describe('validateTotpToken', () => {
+     expect(validateTotpToken(secret, token)).toBe(false);
+   });
+ });
++
++describe('getTotpTokenTimeStep', () => {
++  beforeAll(() => {
++    jest.useFakeTimers();
++    jest.setSystemTime(new Date(1_695_010_563_617));
++  });
++
++  afterAll(() => {
++    jest.useRealTimers();
++  });
++
++  it('should return the matched TOTP time step', () => {
++    const secret = 'JBSWY3DPEHPK3PXP';
++    const token = '971144';
++
++    expect(getTotpTokenTimeStep(secret, token)).toBe(56_500_352);
++  });
++
++  it('should return undefined on invalid token', () => {
++    const secret = 'JBSWY3DPEHPK3PXP';
++    const token = '123456';
++
++    expect(getTotpTokenTimeStep(secret, token)).toBeUndefined();
++  });
++});
+diff --git a/packages/core/src/libraries/verification-helpers/totp-validation.ts b/packages/core/src/libraries/verification-helpers/totp-validation.ts
+index b76b5f4c4e3b3b79fc5d230af3754653891ac882..78d22ae56bbc54cf03737a59cd22492f1c68bd30 100644
+--- a/packages/core/src/libraries/verification-helpers/totp-validation.ts
++++ b/packages/core/src/libraries/verification-helpers/totp-validation.ts
+@@ -26,3 +26,17 @@ export const validateTotpSecret = (secret: string) => {
+ export const validateTotpToken = (secret: string, token: string) => {
+   return authenticator.check(token, secret);
+ };
++
++export const getTotpTokenTimeStep = (secret: string, token: string) => {
++  const epoch = Date.now();
++  const authenticatorAtEpoch = authenticator.clone({ epoch });
++  const delta = authenticatorAtEpoch.checkDelta(token, secret);
++
++  if (delta === null) {
++    return;
++  }
++
++  const { step } = authenticatorAtEpoch.allOptions();
++
++  return Math.floor(epoch / step / 1000) + delta;
++};
+diff --git a/packages/core/src/queries/user.test.ts b/packages/core/src/queries/user.test.ts
+index 6bb9c09ad31cfb211bc1b1339b3f18a865494305..5bd8f72c79feff64d30e3a1f83ce1e9699666459 100644
+--- a/packages/core/src/queries/user.test.ts
++++ b/packages/core/src/queries/user.test.ts
+@@ -30,6 +30,7 @@ const {
+   hasUserWithIdentity,
+   hasUserWithPhone,
+   updateUserById,
++  updateUserTotpMfaVerificationLastUsed,
+   deleteUserById,
+   deleteUserIdentity,
+ } = createUserQueries(pool);
+@@ -341,6 +342,66 @@ describe('user query', () => {
+     await expect(updateUserById(id, { username })).resolves.toEqual(databaseValue);
+   });
+ 
++  it('updateUserTotpMfaVerificationLastUsed', async () => {
++    const id = 'foo';
++    const mfaVerificationId = 'totp-id';
++    const usedTimeStep = 100;
++    const lastUsedAt = '2024-01-01T00:00:00.000Z';
++    const expectSql = sql`
++      update ${table}
++      set ${fields.mfaVerifications} = (
++        select jsonb_agg(
++          case
++            when item->>'id' = $1 and item->>'type' = $2
++              then item || jsonb_build_object(
++                'lastUsedAt', $3::text,
++                'lastUsedTimeStep', $4::integer
++              )
++            else item
++          end
++          order by ordinal
++        )
++        from jsonb_array_elements(${fields.mfaVerifications}::jsonb) with ordinality as mfa(item, ordinal)
++      )
++      where ${fields.id} = $5
++        and exists (
++          select 1
++          from jsonb_array_elements(${fields.mfaVerifications}::jsonb) as mfa(item)
++          where item->>'id' = $6
++            and item->>'type' = $7
++            and (
++              not (item ? 'lastUsedTimeStep')
++              or case
++                when jsonb_typeof(item->'lastUsedTimeStep') = 'number'
++                  then (item->>'lastUsedTimeStep')::integer < $8::integer
++                else false
++              end
++            )
++        )
++      returning *
++    `;
++
++    mockQuery.mockImplementationOnce(async (sql, values) => {
++      expectSqlAssert(sql, expectSql.sql);
++      expect(values).toEqual([
++        mfaVerificationId,
++        MfaFactor.TOTP,
++        lastUsedAt,
++        usedTimeStep,
++        id,
++        mfaVerificationId,
++        MfaFactor.TOTP,
++        usedTimeStep,
++      ]);
++
++      return createMockQueryResult([databaseValue]);
++    });
++
++    await expect(
++      updateUserTotpMfaVerificationLastUsed(id, mfaVerificationId, usedTimeStep, lastUsedAt)
++    ).resolves.toEqual(databaseValue);
++  });
++
+   it('deleteUserById', async () => {
+     const id = 'foo';
+     const expectSql = sql`
+diff --git a/packages/core/src/queries/user.ts b/packages/core/src/queries/user.ts
+index 28090759ad8621962f14fd74bd97e7d4e757d68b..3dc72ac101da5ddfb8761ec680381e60abb85ee3 100644
+--- a/packages/core/src/queries/user.ts
++++ b/packages/core/src/queries/user.ts
+@@ -405,6 +405,46 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     });
+   };
+ 
++  const updateUserTotpMfaVerificationLastUsed = async (
++    id: string,
++    mfaVerificationId: string,
++    usedTimeStep: number,
++    lastUsedAt = new Date().toISOString()
++  ) =>
++    pool.maybeOne<User>(sql`
++      update ${table}
++      set ${fields.mfaVerifications} = (
++        select jsonb_agg(
++          case
++            when item->>'id' = ${mfaVerificationId} and item->>'type' = ${MfaFactor.TOTP}
++              then item || jsonb_build_object(
++                'lastUsedAt', ${lastUsedAt}::text,
++                'lastUsedTimeStep', ${usedTimeStep}::integer
++              )
++            else item
++          end
++          order by ordinal
++        )
++        from jsonb_array_elements(${fields.mfaVerifications}::jsonb) with ordinality as mfa(item, ordinal)
++      )
++      where ${fields.id} = ${id}
++        and exists (
++          select 1
++          from jsonb_array_elements(${fields.mfaVerifications}::jsonb) as mfa(item)
++          where item->>'id' = ${mfaVerificationId}
++            and item->>'type' = ${MfaFactor.TOTP}
++            and (
++              not (item ? 'lastUsedTimeStep')
++              or case
++                when jsonb_typeof(item->'lastUsedTimeStep') = 'number'
++                  then (item->>'lastUsedTimeStep')::integer < ${usedTimeStep}::integer
++                else false
++              end
++            )
++        )
++      returning *
++    `);
++
+   const insertUserQuery = buildInsertIntoWithPool(pool)(Users, {
+     returning: true,
+   });
+@@ -483,6 +523,7 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     findUsers,
+     findUsersByIds,
+     updateUserById,
++    updateUserTotpMfaVerificationLastUsed,
+     insertUser,
+     deleteUserById,
+     deleteUserIdentity,
+diff --git a/packages/core/src/routes/experience/classes/verifications/totp-verification.test.ts b/packages/core/src/routes/experience/classes/verifications/totp-verification.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3897271264a5d17befd7db74bc3e8f06b4bfafc0
+--- /dev/null
++++ b/packages/core/src/routes/experience/classes/verifications/totp-verification.test.ts
+@@ -0,0 +1,102 @@
++import { MfaFactor, VerificationType } from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const { getTotpTokenTimeStep } = await mockEsmWithActual(
++  '#src/libraries/verification-helpers/totp-validation.js',
++  () => ({
++    getTotpTokenTimeStep: jest.fn().mockReturnValue(100),
++  })
++);
++
++const { TotpVerification } = await import('./totp-verification.js');
++
++describe('TotpVerification', () => {
++  const userId = 'userId';
++  const findUserById = jest.fn();
++  const updateUserTotpMfaVerificationLastUsed = jest.fn();
++  const tenant = new MockTenant(undefined, {
++    users: { findUserById, updateUserTotpMfaVerificationLastUsed },
++  });
++
++  beforeEach(() => {
++    jest.clearAllMocks();
++    getTotpTokenTimeStep.mockReturnValue(100);
++    updateUserTotpMfaVerificationLastUsed.mockResolvedValue({});
++  });
++
++  const createVerification = () =>
++    new TotpVerification(tenant.libraries, tenant.queries, {
++      id: 'verificationId',
++      type: VerificationType.TOTP,
++      verified: false,
++      userId,
++    });
++
++  it('should verify existing TOTP and persist the used time step', async () => {
++    findUserById.mockResolvedValueOnce({
++      mfaVerifications: [
++        {
++          id: 'totpId',
++          type: MfaFactor.TOTP,
++          key: 'key',
++          createdAt: '2024-01-01T00:00:00.000Z',
++        },
++      ],
++    });
++
++    const verification = createVerification();
++
++    await verification.verifyUserExistingTotp('123456');
++
++    expect(verification.isVerified).toBe(true);
++    expect(updateUserTotpMfaVerificationLastUsed).toHaveBeenCalledWith(userId, 'totpId', 100);
++  });
++
++  it('should reject a TOTP code whose time step was already used', async () => {
++    findUserById.mockResolvedValueOnce({
++      mfaVerifications: [
++        {
++          id: 'totpId',
++          type: MfaFactor.TOTP,
++          key: 'key',
++          createdAt: '2024-01-01T00:00:00.000Z',
++          lastUsedTimeStep: 100,
++        },
++      ],
++    });
++
++    const verification = createVerification();
++
++    await expect(verification.verifyUserExistingTotp('123456')).rejects.toEqual(
++      new RequestError('session.mfa.invalid_totp_code')
++    );
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++  });
++
++  it('should reject when the used time step fails to persist atomically', async () => {
++    findUserById.mockResolvedValueOnce({
++      mfaVerifications: [
++        {
++          id: 'totpId',
++          type: MfaFactor.TOTP,
++          key: 'key',
++          createdAt: '2024-01-01T00:00:00.000Z',
++        },
++      ],
++    });
++    updateUserTotpMfaVerificationLastUsed.mockResolvedValueOnce(null);
++
++    const verification = createVerification();
++
++    await expect(verification.verifyUserExistingTotp('123456')).rejects.toEqual(
++      new RequestError('session.mfa.invalid_totp_code')
++    );
++    expect(verification.isVerified).toBe(false);
++  });
++});
+diff --git a/packages/core/src/routes/experience/classes/verifications/totp-verification.ts b/packages/core/src/routes/experience/classes/verifications/totp-verification.ts
+index ca7e417e71f7113c0ef8fe65c26da95e32acc08f..e14d3ae99419551b18bd591964993c9a2f64079b 100644
+--- a/packages/core/src/routes/experience/classes/verifications/totp-verification.ts
++++ b/packages/core/src/routes/experience/classes/verifications/totp-verification.ts
+@@ -14,6 +14,7 @@ import qrcode from 'qrcode';
+ 
+ import {
+   generateTotpSecret,
++  getTotpTokenTimeStep,
+   validateTotpToken,
+ } from '#src/libraries/verification-helpers/totp-validation.js';
+ import { type WithLogContext } from '#src/middleware/koa-audit-log.js';
+@@ -124,7 +125,7 @@ export class TotpVerification implements MfaVerificationRecord<VerificationType.
+    */
+   async verifyUserExistingTotp(code: string) {
+     const {
+-      users: { findUserById, updateUserById },
++      users: { findUserById, updateUserTotpMfaVerificationLastUsed },
+     } = this.queries;
+ 
+     const { mfaVerifications } = await findUserById(this.userId);
+@@ -135,23 +136,23 @@ export class TotpVerification implements MfaVerificationRecord<VerificationType.
+     // Can not found totp verification, this is an invalid request, throw invalid code error anyway for security reason
+     assertThat(totpVerification, 'session.mfa.invalid_totp_code');
+ 
+-    assertThat(validateTotpToken(totpVerification.key, code), 'session.mfa.invalid_totp_code');
++    const usedTimeStep = getTotpTokenTimeStep(totpVerification.key, code);
+ 
+-    this.verified = true;
++    assertThat(usedTimeStep !== undefined, 'session.mfa.invalid_totp_code');
++    assertThat(
++      totpVerification.lastUsedTimeStep === undefined ||
++        usedTimeStep > totpVerification.lastUsedTimeStep,
++      'session.mfa.invalid_totp_code'
++    );
+ 
+-    // Update last used time
+-    await updateUserById(this.userId, {
+-      mfaVerifications: mfaVerifications.map((mfa) => {
+-        if (mfa.id !== totpVerification.id) {
+-          return mfa;
+-        }
+-
+-        return {
+-          ...mfa,
+-          lastUsedAt: new Date().toISOString(),
+-        };
+-      }),
+-    });
++    const updatedUser = await updateUserTotpMfaVerificationLastUsed(
++      this.userId,
++      totpVerification.id,
++      usedTimeStep
++    );
++    assertThat(updatedUser, 'session.mfa.invalid_totp_code');
++
++    this.verified = true;
+   }
+ 
+   toBindMfa(): BindTotp {
+diff --git a/packages/core/src/routes/experience/verification-routes/totp-verification.ts b/packages/core/src/routes/experience/verification-routes/totp-verification.ts
+index 205b6e8e034e1c25453a7589007047f49e7675b1..5bcb513666427c08789a7ef112cad2c2ff7540e0 100644
+--- a/packages/core/src/routes/experience/verification-routes/totp-verification.ts
++++ b/packages/core/src/routes/experience/verification-routes/totp-verification.ts
+@@ -92,7 +92,6 @@ export default function totpVerificationRoutes<T extends ExperienceInteractionRo
+       verificationAuditLog.append({
+         payload: {
+           verificationId,
+-          code,
+         },
+       });
+ 
+diff --git a/packages/core/src/routes/interaction/mfa.test.ts b/packages/core/src/routes/interaction/mfa.test.ts
+index 5a0f93c5cebd90adf746fc3c03b3999fad850244..695c00165be073d5f5a9eb60e79199d390afd3a2 100644
+--- a/packages/core/src/routes/interaction/mfa.test.ts
++++ b/packages/core/src/routes/interaction/mfa.test.ts
+@@ -66,6 +66,7 @@ const baseProviderMock = {
+ };
+ 
+ const updateUserById = jest.fn();
++const updateUserTotpMfaVerificationLastUsed = jest.fn().mockResolvedValue({});
+ const findDefaultSignInExperience = jest.fn().mockResolvedValue(mockSignInExperience);
+ 
+ const tenantContext = new MockTenant(
+@@ -77,6 +78,7 @@ const tenantContext = new MockTenant(
+     users: {
+       findUserById: jest.fn().mockResolvedValue(mockUserWithMfaVerifications),
+       updateUserById,
++      updateUserTotpMfaVerificationLastUsed,
+     },
+   }
+ );
+@@ -224,6 +226,7 @@ describe('interaction routes (MFA verification)', () => {
+       verifyMfaPayloadVerification.mockResolvedValue({
+         type: MfaFactor.TOTP,
+         id: 'id',
++        usedTimeStep: 100,
+       });
+ 
+       const body = {
+@@ -235,7 +238,8 @@ describe('interaction routes (MFA verification)', () => {
+       expect(response.status).toEqual(204);
+       expect(getInteractionStorage).toBeCalled();
+       expect(verifyMfaPayloadVerification).toBeCalled();
+-      expect(updateUserById).toBeCalled();
++      expect(updateUserTotpMfaVerificationLastUsed).toBeCalledWith('accountId', 'id', 100);
++      expect(updateUserById).not.toBeCalled();
+       expect(storeInteractionResult).toBeCalledWith(
+         {
+           verifiedMfa: {
+@@ -248,6 +252,30 @@ describe('interaction routes (MFA verification)', () => {
+         expect.anything()
+       );
+     });
++
++    it('should reject when the used TOTP time step fails to persist atomically', async () => {
++      getInteractionStorage.mockReturnValue({
++        event: InteractionEvent.SignIn,
++      });
++      verifyIdentifier.mockResolvedValue({
++        event: InteractionEvent.SignIn,
++        accountId: 'accountId',
++      });
++      verifyMfaPayloadVerification.mockResolvedValue({
++        type: MfaFactor.TOTP,
++        id: 'id',
++        usedTimeStep: 100,
++      });
++      updateUserTotpMfaVerificationLastUsed.mockResolvedValueOnce(null);
++
++      const response = await sessionRequest.put(path).send({
++        type: MfaFactor.TOTP,
++        code: '123456',
++      });
++
++      expect(response.status).toEqual(400);
++      expect(storeInteractionResult).not.toBeCalled();
++    });
+   });
+ 
+   describe('PUT /interaction/mfa-skipped', () => {
+diff --git a/packages/core/src/routes/interaction/mfa.ts b/packages/core/src/routes/interaction/mfa.ts
+index 3db6f86effe9d49fc8000ef44e51581cf67aea9a..c43bfbb2db6e9c090e3ec77bfcb813d3d009a379 100644
+--- a/packages/core/src/routes/interaction/mfa.ts
++++ b/packages/core/src/routes/interaction/mfa.ts
+@@ -128,23 +128,33 @@ export default function mfaRoutes<T extends IRouterParamContext>(
+         interactionStorage,
+         { accountId, rpId: hostname, origin }
+       );
++      const { usedTimeStep, ...verifiedMfaResult } = verifiedMfa;
+ 
+       // Update last used time
+-      const user = await queries.users.findUserById(accountId);
+-      await queries.users.updateUserById(accountId, {
+-        mfaVerifications: user.mfaVerifications.map((mfa) => {
+-          if (mfa.id !== verifiedMfa.id) {
+-            return mfa;
+-          }
+-
+-          return {
+-            ...mfa,
+-            lastUsedAt: new Date().toISOString(),
+-          };
+-        }),
+-      });
++      if (usedTimeStep === undefined) {
++        const user = await queries.users.findUserById(accountId);
++        await queries.users.updateUserById(accountId, {
++          mfaVerifications: user.mfaVerifications.map((mfa) => {
++            if (mfa.id !== verifiedMfa.id) {
++              return mfa;
++            }
++
++            return {
++              ...mfa,
++              lastUsedAt: new Date().toISOString(),
++            };
++          }),
++        });
++      } else {
++        const updatedUser = await queries.users.updateUserTotpMfaVerificationLastUsed(
++          accountId,
++          verifiedMfa.id,
++          usedTimeStep
++        );
++        assertThat(updatedUser, 'session.mfa.invalid_totp_code');
++      }
+ 
+-      await storeInteractionResult({ verifiedMfa }, ctx, provider, true);
++      await storeInteractionResult({ verifiedMfa: verifiedMfaResult }, ctx, provider, true);
+ 
+       ctx.status = 204;
+ 
+diff --git a/packages/core/src/routes/interaction/verifications/mfa-payload-verification.test.ts b/packages/core/src/routes/interaction/verifications/mfa-payload-verification.test.ts
+index 55586b67805a4d104bbd6e169737d6dc3d29f061..3c1e5501f6cdb8153a89f68510da93b6f660d276 100644
+--- a/packages/core/src/routes/interaction/verifications/mfa-payload-verification.test.ts
++++ b/packages/core/src/routes/interaction/verifications/mfa-payload-verification.test.ts
+@@ -31,9 +31,10 @@ const tenantContext = new MockTenant(undefined, {
+   },
+ });
+ 
+-const { validateTotpToken } = mockEsm(
++const { getTotpTokenTimeStep, validateTotpToken } = mockEsm(
+   '#src/libraries/verification-helpers/totp-validation.js',
+   () => ({
++    getTotpTokenTimeStep: jest.fn().mockReturnValue(100),
+     validateTotpToken: jest.fn().mockReturnValue(true),
+   })
+ );
+@@ -61,6 +62,14 @@ const { bindMfaPayloadVerification, verifyMfaPayloadVerification } = await impor
+   './mfa-payload-verification.js'
+ );
+ 
++const verifyTotpPayload = async () =>
++  verifyMfaPayloadVerification(
++    tenantContext,
++    { type: MfaFactor.TOTP, code: '123456' },
++    { event: InteractionEvent.SignIn },
++    { rpId: 'rpId', origin: 'origin', accountId: 'accountId' }
++  );
++
+ const additionalParameters = {
+   rpId: 'logto.io',
+   userAgent: 'userAgent',
+@@ -227,64 +236,53 @@ describe('bindMfaPayloadVerification', () => {
+ 
+ describe('verifyMfaPayloadVerification', () => {
+   describe('totp', () => {
++    beforeEach(() => {
++      getTotpTokenTimeStep.mockReturnValue(100);
++    });
++
+     it('should return result of VerifyMfaResult', async () => {
+       findUserById.mockResolvedValueOnce({
+         mfaVerifications: [{ type: MfaFactor.TOTP, key: 'key', id: 'id' }],
+       });
+ 
+-      await expect(
+-        verifyMfaPayloadVerification(
+-          tenantContext,
+-          {
+-            type: MfaFactor.TOTP,
+-            code: '123456',
+-          },
+-          { event: InteractionEvent.SignIn },
+-          { rpId: 'rpId', origin: 'origin', accountId: 'accountId' }
+-        )
+-      ).resolves.toMatchObject({
++      await expect(verifyTotpPayload()).resolves.toMatchObject({
+         type: MfaFactor.TOTP,
+         id: 'id',
+       });
+ 
+       expect(findUserById).toHaveBeenCalled();
+-      expect(validateTotpToken).toHaveBeenCalled();
++      expect(getTotpTokenTimeStep).toHaveBeenCalled();
+     });
+ 
+     it('should reject when totp can not be found in user mfaVerifications', async () => {
+       findUserById.mockResolvedValueOnce({
+         mfaVerifications: [],
+       });
+-      await expect(
+-        verifyMfaPayloadVerification(
+-          tenantContext,
+-          {
+-            type: MfaFactor.TOTP,
+-            code: '123456',
+-          },
+-          { event: InteractionEvent.SignIn },
+-          { rpId: 'rpId', origin: 'origin', accountId: 'accountId' }
+-        )
+-      ).rejects.toEqual(new RequestError('session.mfa.invalid_totp_code'));
++
++      await expect(verifyTotpPayload()).rejects.toEqual(
++        new RequestError('session.mfa.invalid_totp_code')
++      );
+     });
+ 
+     it('should reject when code is invalid', async () => {
+       findUserById.mockResolvedValueOnce({
+         mfaVerifications: [{ type: MfaFactor.TOTP, key: 'key', id: 'id' }],
+       });
+-      validateTotpToken.mockReturnValueOnce(false);
++      getTotpTokenTimeStep.mockReset();
+ 
+-      await expect(
+-        verifyMfaPayloadVerification(
+-          tenantContext,
+-          {
+-            type: MfaFactor.TOTP,
+-            code: '123456',
+-          },
+-          { event: InteractionEvent.SignIn },
+-          { rpId: 'rpId', origin: 'origin', accountId: 'accountId' }
+-        )
+-      ).rejects.toEqual(new RequestError('session.mfa.invalid_totp_code'));
++      await expect(verifyTotpPayload()).rejects.toEqual(
++        new RequestError('session.mfa.invalid_totp_code')
++      );
++    });
++
++    it('should reject when TOTP code time step is already used', async () => {
++      findUserById.mockResolvedValueOnce({
++        mfaVerifications: [{ type: MfaFactor.TOTP, key: 'key', id: 'id', lastUsedTimeStep: 100 }],
++      });
++
++      await expect(verifyTotpPayload()).rejects.toEqual(
++        new RequestError('session.mfa.invalid_totp_code')
++      );
+     });
+   });
+ 
+diff --git a/packages/core/src/routes/interaction/verifications/mfa-payload-verification.ts b/packages/core/src/routes/interaction/verifications/mfa-payload-verification.ts
+index b740483e5b54c8a41d21730bc57e96700ce4cb47..c58946732a17edb9de69ed2b08afa8d874a76f1f 100644
+--- a/packages/core/src/routes/interaction/verifications/mfa-payload-verification.ts
++++ b/packages/core/src/routes/interaction/verifications/mfa-payload-verification.ts
+@@ -21,7 +21,10 @@ import {
+ import { pick } from '@silverhand/essentials';
+ import { isoBase64URL } from '@simplewebauthn/server/helpers';
+ 
+-import { validateTotpToken } from '#src/libraries/verification-helpers/totp-validation.js';
++import {
++  getTotpTokenTimeStep,
++  validateTotpToken,
++} from '#src/libraries/verification-helpers/totp-validation.js';
+ import {
+   verifyWebAuthnAuthentication,
+   verifyWebAuthnRegistration,
+@@ -32,6 +35,10 @@ import assertThat from '#src/utils/assert-that.js';
+ 
+ import type { AnonymousInteractionResult } from '../types/index.js';
+ 
++export type VerifyMfaPayloadVerificationResult = VerifyMfaResult & {
++  usedTimeStep?: number;
++};
++
+ const verifyBindTotp = async (
+   interactionStorage: AnonymousInteractionResult,
+   payload: BindTotpPayload,
+@@ -59,18 +66,23 @@ const findUserTotp = (
+ const verifyTotp = async (
+   mfaVerifications: User['mfaVerifications'],
+   payload: TotpVerificationPayload
+-): Promise<VerifyMfaResult> => {
++): Promise<VerifyMfaPayloadVerificationResult> => {
+   const totp = findUserTotp(mfaVerifications);
+ 
+   // Can not found totp verification, this is an invalid request, throw invalid code error anyway for security reason
+   assertThat(totp, 'session.mfa.invalid_totp_code');
+ 
+   const { code } = payload;
+-  const { key, id, type } = totp;
++  const { key, id, type, lastUsedTimeStep } = totp;
++  const usedTimeStep = getTotpTokenTimeStep(key, code);
+ 
+-  assertThat(validateTotpToken(key, code), 'session.mfa.invalid_totp_code');
++  assertThat(usedTimeStep !== undefined, 'session.mfa.invalid_totp_code');
++  assertThat(
++    lastUsedTimeStep === undefined || usedTimeStep > lastUsedTimeStep,
++    'session.mfa.invalid_totp_code'
++  );
+ 
+-  return { type, id };
++  return { type, id, usedTimeStep };
+ };
+ 
+ const verifyBindWebAuthn = async (
+@@ -215,7 +227,7 @@ export async function verifyMfaPayloadVerification(
+     origin: string;
+     accountId: string;
+   }
+-): Promise<VerifyMfaResult> {
++): Promise<VerifyMfaPayloadVerificationResult> {
+   const user = await tenant.queries.users.findUserById(accountId);
+ 
+   if (verifyMfaPayload.type === MfaFactor.TOTP) {
+diff --git a/packages/schemas/src/foundations/jsonb-types/users.ts b/packages/schemas/src/foundations/jsonb-types/users.ts
+index 35e599d7a00569e9a7d840c749d2a70c8dc06279..b24280b4b3fdb3d975e38ea919fd8458c5e21907 100644
+--- a/packages/schemas/src/foundations/jsonb-types/users.ts
++++ b/packages/schemas/src/foundations/jsonb-types/users.ts
+@@ -76,6 +76,7 @@ export const mfaVerificationTotp = z.object({
+   type: z.literal(MfaFactor.TOTP),
+   ...baseMfaVerification,
+   key: z.string(),
++  lastUsedTimeStep: z.number().int().nonnegative().optional(),
+ });
+ 
+ export type MfaVerificationTotp = z.infer<typeof mfaVerificationTotp>;

@@ -1,0 +1,164 @@
+diff --git a/.changeset/chatty-moons-boil.md b/.changeset/chatty-moons-boil.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4d9a6de107ecba8910945ff901c4d8382030b79
+--- /dev/null
++++ b/.changeset/chatty-moons-boil.md
+@@ -0,0 +1,5 @@
++---
++"@logto/core": patch
++---
++
++decode percent-encoded Redis cluster credentials so connections succeed when usernames or passwords include URL-reserved characters
+diff --git a/packages/core/src/caches/index.test.ts b/packages/core/src/caches/index.test.ts
+index a212c9e610aaa9fa880eec7a8fe9e366a2f693c9..cd7132552d9d77e8b291b5776505b7ecd82faa15 100644
+--- a/packages/core/src/caches/index.test.ts
++++ b/packages/core/src/caches/index.test.ts
+@@ -20,17 +20,21 @@ const createClient = jest.fn((_config?: { socket?: { tls?: boolean } }) => ({
+   on: mockFunction,
+ }));
+ 
+-const createCluster = jest.fn((_config?: { defaults?: { socket?: { tls?: boolean } } }) => ({
+-  // The cluster client only exposes `isOpen`; default to open so commands run.
+-  isOpen: true,
+-  set: mockFunction,
+-  get: mockFunction,
+-  del: mockFunction,
+-  sendCommand: async () => 'PONG',
+-  connect: mockFunction,
+-  disconnect: mockFunction,
+-  on: mockFunction,
+-}));
++const createCluster = jest.fn(
++  (_config?: {
++    defaults?: { username?: string; password?: string; socket?: { tls?: boolean } };
++  }) => ({
++    // The cluster client only exposes `isOpen`; default to open so commands run.
++    isOpen: true,
++    set: mockFunction,
++    get: mockFunction,
++    del: mockFunction,
++    sendCommand: async () => 'PONG',
++    connect: mockFunction,
++    disconnect: mockFunction,
++    on: mockFunction,
++  })
++);
+ 
+ mockEsm('redis', () => ({
+   createClient,
+@@ -115,6 +119,78 @@ describe('RedisCache', () => {
+     }
+   });
+ 
++  it('should decode percent-encoded credentials for the cluster client', () => {
++    jest.clearAllMocks();
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      redisUrl: 'rediss://user:p%40ss%2Fword@redis.example:6379?cluster=1',
++    });
++
++    try {
++      redisCacheFactory();
++
++      const options = createCluster.mock.calls[0]?.[0];
++      expect(options?.defaults?.username).toBe('user');
++      expect(options?.defaults?.password).toBe('p@ss/word'); // `%40`->`@`, `%2F`->`/`
++    } finally {
++      stub.restore();
++    }
++  });
++
++  it('should not throw and decode selectively when credentials mix literal `%` with encoded chars', () => {
++    jest.clearAllMocks();
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      redisUrl: 'rediss://user:pa%s^s@redis.example:6379?cluster=1', // `pa%s^s` parses to `pa%s%5Es`
++    });
++
++    try {
++      redisCacheFactory();
++
++      const options = createCluster.mock.calls[0]?.[0];
++      expect(options?.defaults?.username).toBe('user');
++      expect(options?.defaults?.password).toBe('pa%s^s'); // `%s` kept literal, `%5E`->`^`
++    } finally {
++      stub.restore();
++    }
++  });
++
++  it('should decode multi-byte UTF-8 sequences in credentials', () => {
++    jest.clearAllMocks();
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      // `café`/`你好` -> `caf%C3%A9`/`%E4%BD%A0%E5%A5%BD`
++      redisUrl: 'rediss://caf%C3%A9:%E4%BD%A0%E5%A5%BD@redis.example:6379?cluster=1',
++    });
++
++    try {
++      redisCacheFactory();
++
++      const options = createCluster.mock.calls[0]?.[0];
++      expect(options?.defaults?.username).toBe('café');
++      expect(options?.defaults?.password).toBe('你好');
++    } finally {
++      stub.restore();
++    }
++  });
++
++  it('should pass undefined cluster credentials when the URL has none', () => {
++    jest.clearAllMocks();
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      redisUrl: 'rediss://redis.example:6379?cluster=1',
++    });
++
++    try {
++      redisCacheFactory();
++      const options = createCluster.mock.calls[0]?.[0];
++      expect(options?.defaults?.username).toBeUndefined();
++      expect(options?.defaults?.password).toBeUndefined();
++    } finally {
++      stub.restore();
++    }
++  });
++
+   it('should short-circuit get and set when the client is not ready, but still issue delete', async () => {
+     jest.clearAllMocks();
+     const cache = new RedisCache('redis://url');
+diff --git a/packages/core/src/caches/index.ts b/packages/core/src/caches/index.ts
+index 5de10856f8e2ba815fd8539daf51667872cbca43..157b37093443b9d307ca12bd58f3d60e749980d0 100644
+--- a/packages/core/src/caches/index.ts
++++ b/packages/core/src/caches/index.ts
+@@ -17,6 +17,21 @@ const redisCacheWriteTimeout = 5000;
+ 
+ const timeoutSentinel = Symbol('redis-cache-timeout');
+ 
++/**
++ * Safely decode URL-encoded strings from new URL()
++ *
++ * `new URL()` percent-encodes reserved characters (e.g. `^` becomes `%5E`)
++ * so the raw values must be decoded before being passed to Redis `AUTH`.
++ * However, `decodeURIComponent` throws a `URIError` if the string contains a literal `%`
++ * `safeDecode` decodes only maximal runs of valid `%XX` sequences and leaves any stray `%` untouched.
++ * It also takes into account multi-byte UTF-8 sequences like `%C3%A9`
++ */
++const safeDecode = (value: string): string =>
++  value.replaceAll(
++    /(?:%[\dA-Fa-f]{2})+/g,
++    (sequence) => trySafe(() => decodeURIComponent(sequence)) ?? sequence
++  );
++
+ /**
+  * Race a Redis command against a deadline so cache I/O can never block a request indefinitely.
+  * On timeout, logs a warning and resolves to `undefined` so callers degrade to a cache miss.
+@@ -215,8 +230,8 @@ export class RedisClusterCache extends RedisCacheBase {
+       useReplicas: true,
+       defaults: {
+         socket: this.getSocketOptions(connectionUrl),
+-        username: connectionUrl.username,
+-        password: connectionUrl.password,
++        username: connectionUrl.username ? safeDecode(connectionUrl.username) : undefined,
++        password: connectionUrl.password ? safeDecode(connectionUrl.password) : undefined,
+       },
+     });
+ 

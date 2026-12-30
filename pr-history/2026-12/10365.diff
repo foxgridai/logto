@@ -1,0 +1,989 @@
+diff --git a/packages/connectors/connector-logto-sms/src/constant.ts b/packages/connectors/connector-logto-sms/src/constant.ts
+index 3dd3b911baad7e610976a71f0644a314008f27c3..a344c558eb114300806f81b8d612933331835530 100644
+--- a/packages/connectors/connector-logto-sms/src/constant.ts
++++ b/packages/connectors/connector-logto-sms/src/constant.ts
+@@ -1,8 +1,17 @@
+-import type { ConnectorMetadata } from '@logto/connector-kit';
++import type { ConnectorMetadata, ManagedVerification } from '@logto/connector-kit';
+ import { ServiceConnector } from '@logto/connector-kit';
+ 
+ export const smsEndpoint = '/services/sms';
+-export const smsVerificationApproveEndpoint = '/services/sms/verifications/approve';
++export const smsVerificationCheckEndpoint = '/services/sms/verifications/check';
++
++/**
++ * A code from Twilio Verify is valid for 10 minutes and allows 5 checks. Logto stops at 4, because
++ * using all of them may block new verifications for the same number until the current one expires.
++ */
++export const verificationLimits: ManagedVerification['limits'] = {
++  expirationDuration: 600,
++  maxRetryAttempts: 4,
++};
+ 
+ export const defaultMetadata: ConnectorMetadata = {
+   id: ServiceConnector.Sms,
+diff --git a/packages/connectors/connector-logto-sms/src/index.test.ts b/packages/connectors/connector-logto-sms/src/index.test.ts
+index 1354535610c1d1f8c91103e0f0de646ab9808c3b..aa788a88b0599f9938dbf184b7f3088c604e18ff 100644
+--- a/packages/connectors/connector-logto-sms/src/index.test.ts
++++ b/packages/connectors/connector-logto-sms/src/index.test.ts
+@@ -13,6 +13,15 @@ import { logtoSmsConfigGuard } from './types.js';
+ 
+ const getConfig = vi.fn().mockResolvedValue({});
+ 
++const createManagedVerification = async (post = vi.fn(), config: unknown = {}) => {
++  const { managedVerification } = await createConnector({
++    getConfig: vi.fn().mockResolvedValue(config),
++    getCloudServiceClient: vi.fn().mockResolvedValue({ post }),
++  });
++
++  return managedVerification;
++};
++
+ describe('connector-logto-sms', () => {
+   it('exposes expected zero-config metadata and type', async () => {
+     const connector = await createConnector({ getConfig });
+@@ -31,128 +40,99 @@ describe('connector-logto-sms', () => {
+     });
+   });
+ 
+-  describe('sendMessage()', () => {
++  describe('managedVerification', () => {
++    const sendData = {
++      to: '+14155550100',
++      type: TemplateType.SignIn,
++      payload: { locale: 'en' },
++      ip: '203.0.113.1',
++    };
++    const checkData = { to: '+14155550100', code: '123456', reference: 'log_id' };
++
++    it('stops one check before the limit of Twilio Verify', async () => {
++      const { limits } = await createManagedVerification();
++
++      expect(limits).toEqual({ expirationDuration: 600, maxRetryAttempts: 4 });
++    });
++
+     it('throws NotImplemented when getCloudServiceClient is absent', async () => {
+-      const { sendMessage } = await createConnector({ getConfig });
+-
+-      await expect(
+-        sendMessage({
+-          to: '+14155550100',
+-          type: TemplateType.SignIn,
+-          payload: { code: '123456' },
+-        })
+-      ).rejects.toMatchObject(new ConnectorError(ConnectorErrorCodes.NotImplemented));
++      const {
++        managedVerification: { send, check },
++      } = await createConnector({ getConfig });
++      const error = new ConnectorError(ConnectorErrorCodes.NotImplemented);
++
++      await expect(send(sendData)).rejects.toMatchObject(error);
++      await expect(check(checkData)).rejects.toMatchObject(error);
+     });
+ 
+     it('throws InvalidConfig when config fails guard', async () => {
+       const post = vi.fn();
+-      const { sendMessage } = await createConnector({
+-        getConfig,
+-        getCloudServiceClient: vi.fn().mockResolvedValue({ post }),
+-      });
++      const { send, check } = await createManagedVerification(post, 'invalid-config');
+ 
+-      await expect(
+-        sendMessage(
+-          {
+-            to: '+14155550100',
+-            type: TemplateType.SignIn,
+-            payload: { code: '123456' },
+-          },
+-          'invalid-config'
+-        )
+-      ).rejects.toMatchObject({ code: ConnectorErrorCodes.InvalidConfig });
++      await expect(send(sendData)).rejects.toMatchObject({
++        code: ConnectorErrorCodes.InvalidConfig,
++      });
++      await expect(check(checkData)).rejects.toMatchObject({
++        code: ConnectorErrorCodes.InvalidConfig,
++      });
+       expect(post).not.toHaveBeenCalled();
+     });
+ 
+-    it('posts to /api/services/sms without ip', async () => {
+-      const post = vi.fn();
+-      const { sendMessage } = await createConnector({
+-        getConfig,
+-        getCloudServiceClient: vi.fn().mockResolvedValue({ post }),
+-      });
+-
+-      await sendMessage({
+-        to: '+14155550100',
+-        type: TemplateType.SignIn,
+-        payload: { code: '123456', locale: 'en' },
+-        ip: '203.0.113.1',
+-      });
++    it('sends without ip and returns the reference', async () => {
++      const post = vi.fn().mockResolvedValue({ reference: 'log_id' });
++      const { send } = await createManagedVerification(post);
+ 
++      await expect(send(sendData)).resolves.toEqual({ reference: 'log_id' });
+       expect(post).toHaveBeenCalledWith('/api/services/sms', {
+         body: {
+-          data: {
+-            to: '+14155550100',
+-            type: TemplateType.SignIn,
+-            payload: { code: '123456', locale: 'en' },
+-          },
++          data: { to: '+14155550100', type: TemplateType.SignIn, payload: { locale: 'en' } },
+         },
+       });
+     });
+ 
+-    it('propagates HostedMessagingError and falls back on unmapped 429 errors', async () => {
+-      class HttpStatusError extends Error {
+-        constructor(
+-          message: string,
+-          public readonly status: number
+-        ) {
+-          super(message);
+-        }
++    it.each(['approved', 'incorrect', 'expired', 'attempts_exceeded'])(
++      'returns %s from a check',
++      async (result) => {
++        const post = vi.fn().mockResolvedValue({ result });
++        const { check } = await createManagedVerification(post);
++
++        await expect(check(checkData)).resolves.toBe(result);
++        expect(post).toHaveBeenCalledWith('/api/services/sms/verifications/check', {
++          body: checkData,
++        });
+       }
++    );
+ 
+-      const hostedError = new HostedMessagingError({
+-        reason: HostedMessagingErrorReason.CountryNotAllowed,
+-        countryCode: 'GB',
+-      });
+-      const post = vi
+-        .fn()
+-        .mockRejectedValueOnce(hostedError)
+-        .mockRejectedValueOnce(new HttpStatusError('Too Many Requests', 429));
+-
+-      const { sendMessage } = await createConnector({
+-        getConfig,
+-        getCloudServiceClient: vi.fn().mockResolvedValue({ post }),
+-      });
++    it.each([
++      new HostedMessagingError({ reason: HostedMessagingErrorReason.SendRejected }),
++      new Error('Response error 502: Bad Gateway'),
++    ])('propagates "$message" unchanged', async (error) => {
++      const { send, check } = await createManagedVerification(vi.fn().mockRejectedValue(error));
+ 
+-      await expect(
+-        sendMessage({
+-          to: '+447911123456',
+-          type: TemplateType.SignIn,
+-          payload: { code: '123456' },
+-        })
+-      ).rejects.toBe(hostedError);
+-
+-      await expect(
+-        sendMessage({
+-          to: '+14155550100',
+-          type: TemplateType.SignIn,
+-          payload: { code: '123456' },
+-        })
+-      ).rejects.toMatchObject(new ConnectorError(ConnectorErrorCodes.UsageLimitExceeded));
++      await expect(send(sendData)).rejects.toBe(error);
++      await expect(check(checkData)).rejects.toBe(error);
+     });
+-  });
+ 
+-  describe('reportVerificationApproved()', () => {
+-    it('throws NotImplemented when getCloudServiceClient is absent', async () => {
+-      const { reportVerificationApproved } = await createConnector({ getConfig });
+-
+-      await expect(reportVerificationApproved?.({ to: '+14155550100' })).rejects.toMatchObject(
+-        new ConnectorError(ConnectorErrorCodes.NotImplemented)
+-      );
+-    });
++    it.each([undefined, { reference: '' }, { reference: 'x'.repeat(129) }])(
++      'rejects an unusable send response: %j',
++      async (response) => {
++        const { send } = await createManagedVerification(vi.fn().mockResolvedValue(response));
+ 
+-    it('posts to /api/services/sms/verifications/approve', async () => {
+-      const post = vi.fn();
+-      const { reportVerificationApproved } = await createConnector({
+-        getConfig,
+-        getCloudServiceClient: vi.fn().mockResolvedValue({ post }),
+-      });
++        await expect(send(sendData)).rejects.toMatchObject({
++          code: ConnectorErrorCodes.InvalidResponse,
++          data: { issues: [{ path: response === undefined ? [] : ['reference'] }] },
++        });
++      }
++    );
+ 
+-      await reportVerificationApproved?.({ to: '+14155550100' });
++    it('throws InvalidResponse for an unknown check result', async () => {
++      const { check } = await createManagedVerification(
++        vi.fn().mockResolvedValue({ result: 'pending' })
++      );
+ 
+-      expect(post).toHaveBeenCalledWith('/api/services/sms/verifications/approve', {
+-        body: {
+-          to: '+14155550100',
+-        },
++      await expect(check(checkData)).rejects.toMatchObject({
++        code: ConnectorErrorCodes.InvalidResponse,
++        data: { issues: [{ path: ['result'] }] },
+       });
+     });
+   });
+diff --git a/packages/connectors/connector-logto-sms/src/index.ts b/packages/connectors/connector-logto-sms/src/index.ts
+index af637dd6a0c1e4664021c6b58e092964242cbb0f..6a9fd3c582efac10a85f1f988041695001e827d0 100644
+--- a/packages/connectors/connector-logto-sms/src/index.ts
++++ b/packages/connectors/connector-logto-sms/src/index.ts
+@@ -2,21 +2,27 @@ import { assert } from '@silverhand/essentials';
+ 
+ import type {
+   CreateConnector,
+-  GetCloudServiceClient,
+-  GetConnectorConfig,
+-  ReportVerificationApprovedFunction,
+-  SendMessageFunction,
+-  SendMessagePayload,
+-  SmsConnector,
+-  TemplateType,
++  ManagedSmsConnector,
++  ManagedVerification,
++  VerificationCodeCheckResult,
++} from '@logto/connector-kit';
++import {
++  ConnectorError,
++  ConnectorErrorCodes,
++  ConnectorType,
++  validateConfig,
+ } from '@logto/connector-kit';
+-import { ConnectorError, ConnectorErrorCodes, ConnectorType } from '@logto/connector-kit';
+ import type { BaseRoutes, PathGuard, RequestContext, Router } from '@withtyped/server';
+ 
+-import { defaultMetadata, smsEndpoint, smsVerificationApproveEndpoint } from './constant.js';
+-import { logtoSmsConfigGuard } from './types.js';
++import {
++  defaultMetadata,
++  smsEndpoint,
++  smsVerificationCheckEndpoint,
++  verificationLimits,
++} from './constant.js';
++import { checkResponseGuard, logtoSmsConfigGuard, sendResponseGuard } from './types.js';
+ 
+-// TODO(LOG-14890): import type router from '@logto/cloud/routes' once POST /api/services/sms is published.
++// TODO(LOG-14890): import type router from '@logto/cloud/routes' once these routes are published.
+ type CloudSmsRouter = Router<
+   RequestContext,
+   RequestContext,
+@@ -25,93 +31,63 @@ type CloudSmsRouter = Router<
+       '/api/services/sms': PathGuard<
+         '/api/services/sms',
+         unknown,
+-        {
+-          data: {
+-            to: string;
+-            type: TemplateType;
+-            payload: SendMessagePayload;
+-          };
+-        },
+-        undefined
++        { data: Omit<Parameters<ManagedVerification['send']>[0], 'ip'> },
++        { reference: string }
+       >;
+-      '/api/services/sms/verifications/approve': PathGuard<
+-        '/api/services/sms/verifications/approve',
++      '/api/services/sms/verifications/check': PathGuard<
++        '/api/services/sms/verifications/check',
+         unknown,
+-        {
+-          to: string;
+-        },
+-        undefined
++        Parameters<ManagedVerification['check']>[0],
++        { result: VerificationCodeCheckResult }
+       >;
+     };
+   },
+   '/api'
+ >;
+ 
+-const sendMessage =
+-  (
+-    getConfig: GetConnectorConfig,
+-    getClient?: GetCloudServiceClient<CloudSmsRouter>
+-  ): SendMessageFunction =>
+-  async (data, inputConfig) => {
+-    const rawConfig = inputConfig ?? (await getConfig(defaultMetadata.id));
+-    const parsedConfig = logtoSmsConfigGuard.safeParse(rawConfig);
+-
+-    if (!parsedConfig.success) {
+-      throw new ConnectorError(ConnectorErrorCodes.InvalidConfig, parsedConfig.error);
+-    }
+-
+-    const { to, type, payload } = data;
+-
+-    assert(getClient, new ConnectorError(ConnectorErrorCodes.NotImplemented));
+-    const client = await getClient();
+-
+-    try {
+-      await client.post(`/api${smsEndpoint}`, {
+-        body: {
+-          data: {
+-            to,
+-            type,
+-            payload,
+-          },
+-        },
+-      });
+-    } catch (error: unknown) {
+-      // Defensive fallback when a client does not map HTTP 429 in `before.error` (e.g. direct
+-      // `getClient()` injection). Mapped `HostedMessagingError` instances pass straight through.
+-      if (
+-        !(error instanceof ConnectorError) &&
+-        error instanceof Error &&
+-        'status' in error &&
+-        error.status === 429
+-      ) {
+-        throw new ConnectorError(ConnectorErrorCodes.UsageLimitExceeded);
+-      }
+-
+-      throw error;
+-    }
+-  };
+-
+-const reportVerificationApproved =
+-  (getClient?: GetCloudServiceClient<CloudSmsRouter>): ReportVerificationApprovedFunction =>
+-  async ({ to }) => {
+-    assert(getClient, new ConnectorError(ConnectorErrorCodes.NotImplemented));
+-    const client = await getClient();
++const createLogtoSmsConnector: CreateConnector<ManagedSmsConnector, CloudSmsRouter> = async ({
++  getConfig,
++  getCloudServiceClient,
++}) => {
++  const getClient = async () => {
++    const config = await getConfig(defaultMetadata.id);
++    validateConfig(config, logtoSmsConfigGuard);
++    assert(getCloudServiceClient, new ConnectorError(ConnectorErrorCodes.NotImplemented));
+ 
+-    await client.post(`/api${smsVerificationApproveEndpoint}`, {
+-      body: { to },
+-    });
++    return getCloudServiceClient();
+   };
+ 
+-const createLogtoSmsConnector: CreateConnector<SmsConnector, CloudSmsRouter> = async ({
+-  getConfig,
+-  getCloudServiceClient: getClient,
+-}) => {
+   return {
+     metadata: defaultMetadata,
+     type: ConnectorType.Sms,
+     configGuard: logtoSmsConfigGuard,
+-    sendMessage: sendMessage(getConfig, getClient),
+-    reportVerificationApproved: reportVerificationApproved(getClient),
++    managedVerification: {
++      limits: verificationLimits,
++      send: async ({ to, type, payload }) => {
++        const client = await getClient();
++        const response = await client.post(`/api${smsEndpoint}`, {
++          body: { data: { to, type, payload } },
++        });
++        const result = sendResponseGuard.safeParse(response);
++        if (!result.success) {
++          throw new ConnectorError(ConnectorErrorCodes.InvalidResponse, result.error);
++        }
++
++        return result.data;
++      },
++      check: async ({ to, code, reference }) => {
++        const client = await getClient();
++        const response = await client.post(`/api${smsVerificationCheckEndpoint}`, {
++          body: { to, code, reference },
++        });
++        const result = checkResponseGuard.safeParse(response);
++        if (!result.success) {
++          throw new ConnectorError(ConnectorErrorCodes.InvalidResponse, result.error);
++        }
++
++        return result.data.result;
++      },
++    },
+   };
+ };
+ 
+diff --git a/packages/connectors/connector-logto-sms/src/types.ts b/packages/connectors/connector-logto-sms/src/types.ts
+index 51a86d5dc1d8033d6e8420e33424a05f51417ef1..56d9b4c4116e7196f163627139196f718d3d8cfb 100644
+--- a/packages/connectors/connector-logto-sms/src/types.ts
++++ b/packages/connectors/connector-logto-sms/src/types.ts
+@@ -1,5 +1,15 @@
+ import { z } from 'zod';
+ 
++import type { ManagedVerification, VerificationCodeCheckResult } from '@logto/connector-kit';
++
+ export const logtoSmsConfigGuard = z.object({});
+ 
+ export type LogtoSmsConfig = z.infer<typeof logtoSmsConfigGuard>;
++
++export const sendResponseGuard = z.object({
++  reference: z.string().min(1).max(128),
++}) satisfies z.ZodType<Awaited<ReturnType<ManagedVerification['send']>>>;
++
++export const checkResponseGuard = z.object({
++  result: z.enum(['approved', 'incorrect', 'expired', 'attempts_exceeded']),
++}) satisfies z.ZodType<{ result: VerificationCodeCheckResult }>;
+diff --git a/packages/console/src/components/ConnectorTester/HostedSmsTester.tsx b/packages/console/src/components/ConnectorTester/HostedSmsTester.tsx
+index 45873b01a07f6741751d68fb7702c4c7215ec22b..d974d882552e777980e3e1137e4f9a876c91e99a 100644
+--- a/packages/console/src/components/ConnectorTester/HostedSmsTester.tsx
++++ b/packages/console/src/components/ConnectorTester/HostedSmsTester.tsx
+@@ -36,6 +36,11 @@ type Props = {
+   readonly updateUsage?: () => void;
+ };
+ 
++type TestResult = 'accepted' | ReturnType<typeof getServerBlocker>;
++
++const getBlockingReason = (result: TestResult) =>
++  result === 'accepted' || result === 'rejected' ? undefined : result;
++
+ const actions = {
+   no_countries: { action: 'connectors.sms.enable' },
+   disabled: { action: 'connectors.sms.enable' },
+@@ -110,7 +115,7 @@ function HostedSmsTester({ className, updateUsage }: Props) {
+   const draftCountries = useContext(DraftSmsCountriesContext);
+   const api = useApi({ hideErrorToast: true });
+   const { handleError } = useGlobalRequestErrorHandler();
+-  const [result, setResult] = useState<'accepted' | ReturnType<typeof getServerBlocker>>();
++  const [result, setResult] = useState<TestResult>();
+   const {
+     register,
+     watch,
+@@ -131,12 +136,12 @@ function HostedSmsTester({ className, updateUsage }: Props) {
+       countries.data &&
+       getSmsBlocker(countries.data, wallet.data, destination?.countryCode, draftCountries)
+     : 'plan';
+-  const reason = blocker ?? (result === 'accepted' ? undefined : result);
++  const reason = blocker ?? getBlockingReason(result);
+   const canSend = Boolean(!isSubmitting && !error && !reason && wallet.data && rate);
+   const invalid = Boolean(touchedFields.phone && phone && !destination);
+ 
+   useEffect(() => {
+-    setResult((previous) => (previous === 'accepted' ? previous : undefined));
++    setResult((previous) => (getBlockingReason(previous) ? undefined : previous));
+   }, [wallet.data, countries.data, isEligible]);
+ 
+   const { mutate: refreshWallet } = wallet;
+@@ -235,6 +240,11 @@ function HostedSmsTester({ className, updateUsage }: Props) {
+             {t('connectors.sms.test_success')}
+           </InlineNotification>
+         )}
++        {result === 'rejected' && (
++          <InlineNotification severity="error">
++            {t('connectors.sms.test_rejected')}
++          </InlineNotification>
++        )}
+         {error && (
+           <InlineNotification severity="error" action="general.retry" onClick={refresh}>
+             {error.message}
+diff --git a/packages/console/src/components/ConnectorTester/hosted-sms.test.ts b/packages/console/src/components/ConnectorTester/hosted-sms.test.ts
+index da615db39c6f87fc509ee07498cbc094a9dd94bd..a08ebd81cc68d754e4549436851f4b1c3f8bb28c 100644
+--- a/packages/console/src/components/ConnectorTester/hosted-sms.test.ts
++++ b/packages/console/src/components/ConnectorTester/hosted-sms.test.ts
+@@ -64,9 +64,10 @@ describe('built-in SMS test', () => {
+     expect(getSmsBlocker(stale, wallet, 'US')).toBe('disabled');
+   });
+ 
+-  it('does not mistake generic throttling for a billing problem', () => {
++  it('distinguishes rejected sends and generic throttling from billing problems', () => {
+     expect(getServerBlocker('daily_spend_limit_exceeded')).toBe('limit');
+     expect(getServerBlocker('insufficient_balance')).toBe('balance');
++    expect(getServerBlocker('send_rejected')).toBe('rejected');
+     expect(getServerBlocker('rate_limited')).toBeUndefined();
+   });
+ });
+diff --git a/packages/console/src/components/ConnectorTester/hosted-sms.ts b/packages/console/src/components/ConnectorTester/hosted-sms.ts
+index 7f5643e46edccbf0584d6983ac248121f233d9b0..463d40b5504a36bbe742e490d7b164d6ff1b7ec6 100644
+--- a/packages/console/src/components/ConnectorTester/hosted-sms.ts
++++ b/packages/console/src/components/ConnectorTester/hosted-sms.ts
+@@ -80,6 +80,9 @@ export const getServerBlocker = (reason: unknown) => {
+     case HostedMessagingErrorReason.EntitlementRequired: {
+       return 'plan';
+     }
++    case HostedMessagingErrorReason.SendRejected: {
++      return 'rejected';
++    }
+     default:
+   }
+ };
+diff --git a/packages/core/src/libraries/hosted-messaging.test.ts b/packages/core/src/libraries/hosted-messaging.test.ts
+index 361c530acafa92aa824488729093401b2ed71dc3..dc4ff8df4397112483ec81fdc7d1bcdc3833ed2e 100644
+--- a/packages/core/src/libraries/hosted-messaging.test.ts
++++ b/packages/core/src/libraries/hosted-messaging.test.ts
+@@ -53,6 +53,21 @@ describe('mapHostedMessagingError()', () => {
+     });
+   });
+ 
++  it('maps a rejected send that is not a 429', async () => {
++    const response = new Response(
++      JSON.stringify({ message: 'Rejected.', error: { reason: 'send_rejected' } }),
++      { status: 422, headers: { 'content-type': 'application/json' } }
++    );
++
++    const mapped = await mapHostedMessagingError(new ResponseError(response));
++
++    expect(mapped).toBeInstanceOf(HostedMessagingError);
++    expect(mapped).toMatchObject({
++      code: ConnectorErrorCodes.UsageLimitExceeded,
++      reason: HostedMessagingErrorReason.SendRejected,
++    });
++  });
++
+   it('falls back to UsageLimitExceeded ConnectorError on plain 429 responses', async () => {
+     const response = new Response(JSON.stringify({ message: 'Service usage limit reached.' }), {
+       status: 429,
+diff --git a/packages/core/src/libraries/passcode.ts b/packages/core/src/libraries/passcode.ts
+index c36481fa28bd4fa36ec853fed10d58ac7d2c77be..941e604399cc26bce894073b16663e51cab3b27c 100644
+--- a/packages/core/src/libraries/passcode.ts
++++ b/packages/core/src/libraries/passcode.ts
+@@ -9,7 +9,7 @@ import {
+   type Passcode,
+   type User,
+ } from '@logto/schemas';
+-import { conditional, trySafe } from '@silverhand/essentials';
++import { conditional } from '@silverhand/essentials';
+ import { customAlphabet, nanoid } from 'nanoid';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+@@ -103,20 +103,6 @@ export const createPasscodeLibrary = (queries: Queries, connectorLibrary: Connec
+   } = queries.passcodes;
+   const { getLogtoConnectors, getMessageConnector } = connectorLibrary;
+ 
+-  const reportSmsVerificationApproved = async (phone: string): Promise<void> => {
+-    await trySafe(
+-      async () => {
+-        const connector = await getMessageConnector(ConnectorType.Sms);
+-        await connector.reportVerificationApproved?.({ to: phone });
+-      },
+-      (error) => {
+-        void appInsights.trackException(error, {
+-          properties: { operation: 'reportSmsVerificationApproved' },
+-        });
+-      }
+-    );
+-  };
+-
+   /**
+    * Get the limits of a passcode without a verification reference. If the enabled SMS connector is
+    * managed, its limits apply to every phone passcode. Otherwise, a skipped or refused send would
+@@ -329,11 +315,6 @@ export const createPasscodeLibrary = (queries: Queries, connectorLibrary: Connec
+     if (!consumedPasscode) {
+       throw new RequestError('verification_code.not_found');
+     }
+-
+-    // Built-in SMS service
+-    if (EnvSet.values.isDevFeaturesEnabled && 'phone' in payload && !managedVerification) {
+-      void reportSmsVerificationApproved(payload.phone);
+-    }
+   };
+ 
+   /**
+diff --git a/packages/core/src/libraries/passcode.verify.test.ts b/packages/core/src/libraries/passcode.verify.test.ts
+index dfda653b58a5b0ccd34e5a00d658947efce48526..3ee194324f743fe44870fee8d09191b9b0ed1f36 100644
+--- a/packages/core/src/libraries/passcode.verify.test.ts
++++ b/packages/core/src/libraries/passcode.verify.test.ts
+@@ -1,9 +1,7 @@
+-import { appInsights } from '@logto/app-insights/node';
+-import { ConnectorType, TemplateType } from '@logto/connector-kit';
++import { TemplateType } from '@logto/connector-kit';
+ import { type Passcode } from '@logto/schemas';
+ 
+ import { mockSignInExperience } from '#src/__mocks__/index.js';
+-import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { MockQueries } from '#src/test-utils/tenant.js';
+ 
+@@ -28,8 +26,6 @@ const {
+   consumePasscode,
+ } = passcodeQueries;
+ 
+-const getMessageConnector = jest.fn();
+-
+ const { verifyPasscode } = createPasscodeLibrary(
+   new MockQueries({
+     passcodes: passcodeQueries,
+@@ -38,7 +34,7 @@ const { verifyPasscode } = createPasscodeLibrary(
+     },
+   }),
+   // @ts-expect-error Only connector lookups are required in these tests.
+-  { getMessageConnector, getLogtoConnectors: async () => [] }
++  { getLogtoConnectors: async () => [] }
+ );
+ 
+ describe('verifyPasscode', () => {
+@@ -180,88 +176,4 @@ describe('verifyPasscode', () => {
+       verifyPasscode(passcode.interactionJti, passcode.type, passcode.code, { phone: 'phone' })
+     ).rejects.toThrow(new RequestError('verification_code.not_found'));
+   });
+-
+-  describe('SMS verification approval report', () => {
+-    const originalIsDevFeaturesEnabled = EnvSet.values.isDevFeaturesEnabled;
+-
+-    afterEach(() => {
+-      Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', originalIsDevFeaturesEnabled);
+-      jest.restoreAllMocks();
+-    });
+-
+-    it('reports approval asynchronously after phone passcode verification when dev features are enabled', async () => {
+-      Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', true);
+-      findUnconsumedPasscodeByJtiAndType.mockResolvedValue(passcode);
+-      const reportVerificationApproved = jest.fn(async () => {
+-        await Promise.resolve();
+-      });
+-      getMessageConnector.mockResolvedValue({ reportVerificationApproved });
+-
+-      await verifyPasscode(passcode.interactionJti, passcode.type, passcode.code, {
+-        phone: 'phone',
+-      });
+-
+-      await Promise.resolve();
+-      expect(getMessageConnector).toHaveBeenCalledWith(ConnectorType.Sms);
+-      expect(reportVerificationApproved).toHaveBeenCalledWith({ to: 'phone' });
+-    });
+-
+-    it('does not report approval for email verification, disabled dev features, or failed verification', async () => {
+-      Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', true);
+-      findUnconsumedPasscodeByJtiAndType.mockResolvedValue({
+-        ...passcode,
+-        phone: null,
+-        email: 'user@example.com',
+-      });
+-      await verifyPasscode(passcode.interactionJti, passcode.type, passcode.code, {
+-        email: 'user@example.com',
+-      });
+-      expect(getMessageConnector).not.toHaveBeenCalled();
+-
+-      findUnconsumedPasscodeByJtiAndType.mockResolvedValue(passcode);
+-      await expect(
+-        verifyPasscode(passcode.interactionJti, passcode.type, 'wrong-code', { phone: 'phone' })
+-      ).rejects.toThrow(new RequestError('verification_code.code_mismatch'));
+-      expect(getMessageConnector).not.toHaveBeenCalled();
+-
+-      Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
+-      await verifyPasscode(passcode.interactionJti, passcode.type, passcode.code, {
+-        phone: 'phone',
+-      });
+-      expect(getMessageConnector).not.toHaveBeenCalled();
+-    });
+-
+-    it('never fails verification when reporting fails', async () => {
+-      Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', true);
+-      findUnconsumedPasscodeByJtiAndType.mockResolvedValue(passcode);
+-      const trackExceptionSpy = jest.spyOn(appInsights, 'trackException').mockResolvedValue();
+-
+-      // Connector without reportVerificationApproved is a clean no-op.
+-      getMessageConnector.mockResolvedValueOnce({});
+-      await expect(
+-        verifyPasscode(passcode.interactionJti, passcode.type, passcode.code, { phone: 'phone' })
+-      ).resolves.toBeUndefined();
+-      await new Promise((resolve) => {
+-        setTimeout(resolve, 0);
+-      });
+-      expect(trackExceptionSpy).not.toHaveBeenCalled();
+-
+-      // Unexpected rejection is swallowed and reported to telemetry.
+-      const failure = new Error('Cloud timeout');
+-      getMessageConnector.mockResolvedValueOnce({
+-        reportVerificationApproved: jest.fn(async () => {
+-          throw failure;
+-        }),
+-      });
+-      await expect(
+-        verifyPasscode(passcode.interactionJti, passcode.type, passcode.code, { phone: 'phone' })
+-      ).resolves.toBeUndefined();
+-      await new Promise((resolve) => {
+-        setTimeout(resolve, 0);
+-      });
+-      expect(trackExceptionSpy).toHaveBeenCalledWith(failure, {
+-        properties: { operation: 'reportSmsVerificationApproved' },
+-      });
+-    });
+-  });
+ });
+diff --git a/packages/phrases/src/locales/ar/translation/admin-console/connectors.ts b/packages/phrases/src/locales/ar/translation/admin-console/connectors.ts
+index 6e4a56030fcb05d70c8966425d4372384df88232..8b0b505dab6fddfc5c02b7901537f3a6590dec08 100644
+--- a/packages/phrases/src/locales/ar/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/ar/translation/admin-console/connectors.ts
+@@ -27,6 +27,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} لكل رسالة قصيرة',
+     accepted: 'قبِل المزوّد الرسالة',
+     test_success: 'تحقّق من وصول الرسالة النصية التجريبية إلى هاتفك.',
++    test_rejected:
++      'رُفض إرسال الرسالة النصية التجريبية. تحقّق من رقم الهاتف أو حاول مرة أخرى لاحقًا.',
+     paused: 'تم إيقاف إرسال الرسائل القصيرة مؤقتًا لأن حد الإنفاق اليومي هو $0.',
+     limit:
+       'لا تكفي ميزانيتك المتبقية اليوم لتغطية تكلفة هذه الرسالة القصيرة. يُصفّر الإنفاق اليومي عند الساعة 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/de/translation/admin-console/connectors.ts b/packages/phrases/src/locales/de/translation/admin-console/connectors.ts
+index 4490df067de1fb6c4cdcaf619e93c799c5c5d030..d7d4df91610156362fd4cc93091a80a3db0becb0 100644
+--- a/packages/phrases/src/locales/de/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/de/translation/admin-console/connectors.ts
+@@ -28,6 +28,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} pro SMS',
+     accepted: 'Vom Anbieter angenommen',
+     test_success: 'Prüfen Sie, ob die Test-SMS auf Ihrem Handy angekommen ist.',
++    test_rejected:
++      'Die Test-SMS wurde abgelehnt. Prüfen Sie die Telefonnummer oder versuchen Sie es später erneut.',
+     paused: 'Der SMS-Versand ist pausiert, da Ihr Tageslimit bei $0 liegt.',
+     limit:
+       'Ihr verbleibendes Tagesbudget reicht für diese SMS nicht aus. Die Tagesausgaben werden um 00:00 UTC zurückgesetzt.',
+diff --git a/packages/phrases/src/locales/en/translation/admin-console/connectors.ts b/packages/phrases/src/locales/en/translation/admin-console/connectors.ts
+index 9a520dd647e2149dc35fcb9dfc0aeceff8410244..a46193077cfeb87869cd27b6d0cc9866172355c8 100644
+--- a/packages/phrases/src/locales/en/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/en/translation/admin-console/connectors.ts
+@@ -26,6 +26,7 @@ const connectors = {
+     rate: '{{country}} · {{price}} per SMS',
+     accepted: 'Accepted by provider',
+     test_success: 'Check your phone for the test SMS.',
++    test_rejected: 'The test SMS was rejected. Check the phone number or try again later.',
+     paused: 'SMS sending is paused because your daily limit is $0.',
+     limit: 'Your remaining daily budget cannot cover this SMS. Daily spend resets at 00:00 UTC.',
+     balance: 'Your prepaid balance cannot cover this SMS.',
+diff --git a/packages/phrases/src/locales/es/translation/admin-console/connectors.ts b/packages/phrases/src/locales/es/translation/admin-console/connectors.ts
+index ac582b3784a1544cafac32bf6ff3bd3f58d3e574..16d0ead513b6e9cb5f35ccd85d71db2257b4ea81 100644
+--- a/packages/phrases/src/locales/es/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/es/translation/admin-console/connectors.ts
+@@ -28,6 +28,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} por SMS',
+     accepted: 'Aceptado por el proveedor',
+     test_success: 'Comprueba si has recibido el SMS de prueba en tu teléfono.',
++    test_rejected:
++      'Se rechazó el SMS de prueba. Comprueba el número de teléfono o vuelve a intentarlo más tarde.',
+     paused: 'El envío de SMS está en pausa porque su límite diario es de $0.',
+     limit:
+       'El presupuesto restante de hoy no cubre el coste de este SMS. El gasto diario se restablece a las 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/fa-ir/translation/admin-console/connectors.ts b/packages/phrases/src/locales/fa-ir/translation/admin-console/connectors.ts
+index 9732267cd8dcc34e8f3327b268a859e38788c522..82eb6a514be2174cdad25f53eec219ece3ffadd1 100644
+--- a/packages/phrases/src/locales/fa-ir/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/fa-ir/translation/admin-console/connectors.ts
+@@ -28,6 +28,7 @@ const connectors = {
+     rate: '{{country}} · {{price}} برای هر پیامک',
+     accepted: 'ارائه‌دهنده پیامک را پذیرفت',
+     test_success: 'گوشی خود را برای دریافت پیامک آزمایشی بررسی کنید.',
++    test_rejected: 'ارسال پیامک آزمایشی رد شد. شماره تلفن را بررسی کنید یا بعداً دوباره تلاش کنید.',
+     paused: 'ارسال پیامک موقتاً متوقف شده است زیرا سقف هزینهٔ روزانهٔ شما $0 است.',
+     limit:
+       'بودجهٔ باقی‌ماندهٔ امروز شما برای پرداخت هزینهٔ این پیامک کافی نیست. مجموع هزینه‌های روزانه در ساعت 00:00 UTC صفر می‌شود.',
+diff --git a/packages/phrases/src/locales/fr/translation/admin-console/connectors.ts b/packages/phrases/src/locales/fr/translation/admin-console/connectors.ts
+index b775a74e2c3a80d0ffc4ea5a7f6b3cf92d02bae6..02e989875cc04ab3d32242549700c31e876c6c37 100644
+--- a/packages/phrases/src/locales/fr/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/fr/translation/admin-console/connectors.ts
+@@ -29,6 +29,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} par SMS',
+     accepted: 'Accepté par le fournisseur',
+     test_success: 'Vérifiez si vous avez reçu le SMS de test sur votre téléphone.',
++    test_rejected:
++      'Le SMS de test a été refusé. Vérifiez le numéro de téléphone ou réessayez plus tard.',
+     paused: 'L’envoi de SMS est suspendu, car votre plafond quotidien est de $0.',
+     limit:
+       'Votre budget restant pour aujourd’hui ne couvre pas le coût de ce SMS. Le total des dépenses quotidiennes est remis à zéro à 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/it/translation/admin-console/connectors.ts b/packages/phrases/src/locales/it/translation/admin-console/connectors.ts
+index 2d5a031cd225adbfb0dd19eedd3715482616f179..1d2739dfe8a829a93950a138dd9b66123f5e03bd 100644
+--- a/packages/phrases/src/locales/it/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/it/translation/admin-console/connectors.ts
+@@ -28,6 +28,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} per SMS',
+     accepted: 'Accettato dal fornitore',
+     test_success: 'Controlla se hai ricevuto l’SMS di prova sul telefono.',
++    test_rejected:
++      'L’SMS di prova è stato rifiutato. Controlla il numero di telefono o riprova più tardi.',
+     paused: 'L’invio di SMS è sospeso perché il limite giornaliero è di $0.',
+     limit:
+       'Il budget residuo per oggi non copre il costo di questo SMS. La spesa giornaliera si azzera alle 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/ja/translation/admin-console/connectors.ts b/packages/phrases/src/locales/ja/translation/admin-console/connectors.ts
+index 3d905cdbb587090b1abd1383740757753e4d5d99..5dc7fc83eb59c7cf0f6f29c7d49679c6cea6eb01 100644
+--- a/packages/phrases/src/locales/ja/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/ja/translation/admin-console/connectors.ts
+@@ -26,6 +26,8 @@ const connectors = {
+     rate: '{{country}} · SMS 1 通あたり {{price}}',
+     accepted: 'プロバイダーが受け付けました',
+     test_success: '携帯電話でテスト SMS を確認してください。',
++    test_rejected:
++      'テスト SMS の送信が拒否されました。電話番号を確認するか、しばらくしてからもう一度お試しください。',
+     paused: '1 日の上限が $0 のため、SMS の送信を一時停止しています。',
+     limit:
+       '本日の残り予算ではこの SMS の料金を支払えません。1 日の利用額は毎日 00:00 UTC にリセットされます。',
+diff --git a/packages/phrases/src/locales/ko/translation/admin-console/connectors.ts b/packages/phrases/src/locales/ko/translation/admin-console/connectors.ts
+index e0cdc6dc4c7a03db0e6a81f0920c7bdd57958c45..955eda08280e98acec03458e57e81242fe4d0275 100644
+--- a/packages/phrases/src/locales/ko/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/ko/translation/admin-console/connectors.ts
+@@ -27,6 +27,8 @@ const connectors = {
+     rate: '{{country}} · SMS 건당 {{price}}',
+     accepted: '제공업체가 요청을 수락함',
+     test_success: '휴대폰에서 테스트 SMS를 확인하세요.',
++    test_rejected:
++      '테스트 SMS 전송이 거부되었습니다. 전화번호를 확인하거나 나중에 다시 시도하세요.',
+     paused: '일일 한도가 $0이므로 SMS 전송이 일시 중지되었습니다.',
+     limit:
+       '오늘 남은 예산으로는 이 SMS 요금을 결제할 수 없습니다. 일일 지출액은 매일 00:00 UTC에 초기화됩니다.',
+diff --git a/packages/phrases/src/locales/pl-pl/translation/admin-console/connectors.ts b/packages/phrases/src/locales/pl-pl/translation/admin-console/connectors.ts
+index 974b4d8b1407e856a4b5c3fa792efdd6e6a79bd8..3a40c0bea0b51f83c29b69c1d2c4de8d30c3831b 100644
+--- a/packages/phrases/src/locales/pl-pl/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/pl-pl/translation/admin-console/connectors.ts
+@@ -27,6 +27,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} za SMS',
+     accepted: 'Dostawca przyjął wiadomość',
+     test_success: 'Sprawdź, czy na telefon dotarł testowy SMS.',
++    test_rejected:
++      'Testowy SMS został odrzucony. Sprawdź numer telefonu lub spróbuj ponownie później.',
+     paused: 'Wysyłanie SMS-ów zostało wstrzymane, ponieważ dzienny limit wynosi $0.',
+     limit:
+       'Pozostały budżet na dziś nie wystarcza na pokrycie kosztu tego SMS-a. Suma dziennych wydatków jest zerowana o 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/pt-br/translation/admin-console/connectors.ts b/packages/phrases/src/locales/pt-br/translation/admin-console/connectors.ts
+index 42036618d0f142c3235761aee2f1efddfdb6909b..164add92b95322e58a6a74e74ff4c52d6fc406b1 100644
+--- a/packages/phrases/src/locales/pt-br/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/pt-br/translation/admin-console/connectors.ts
+@@ -28,6 +28,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} por SMS',
+     accepted: 'Aceito pelo provedor',
+     test_success: 'Confira se o SMS de teste chegou ao seu celular.',
++    test_rejected:
++      'O SMS de teste foi recusado. Confira o número de telefone ou tente novamente mais tarde.',
+     paused: 'O envio de SMS está pausado porque seu limite diário é de $0.',
+     limit:
+       'O orçamento restante de hoje não cobre o custo deste SMS. O gasto diário é zerado às 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/pt-pt/translation/admin-console/connectors.ts b/packages/phrases/src/locales/pt-pt/translation/admin-console/connectors.ts
+index a591b9df3a7a9945e69cbecaf0b5d4a12bfda5dd..f75f5a2b074e50781e79df8593f58f8845468af2 100644
+--- a/packages/phrases/src/locales/pt-pt/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/pt-pt/translation/admin-console/connectors.ts
+@@ -28,6 +28,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} por SMS',
+     accepted: 'Aceite pelo fornecedor',
+     test_success: 'Verifique se recebeu o SMS de teste no seu telemóvel.',
++    test_rejected:
++      'O SMS de teste foi rejeitado. Verifique o número de telefone ou tente novamente mais tarde.',
+     paused: 'O envio de SMS está suspenso porque o seu limite diário é de $0.',
+     limit:
+       'O orçamento restante para hoje não cobre o custo deste SMS. O total de despesas diárias volta a zero às 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/ru/translation/admin-console/connectors.ts b/packages/phrases/src/locales/ru/translation/admin-console/connectors.ts
+index 107164309dcc3b1df110cd039906a2aac2a5ab31..856e57b2f8c2bc61e0f04eb61c994a6be9df07ab 100644
+--- a/packages/phrases/src/locales/ru/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/ru/translation/admin-console/connectors.ts
+@@ -27,6 +27,8 @@ const connectors = {
+     rate: '{{country}} · {{price}} за SMS',
+     accepted: 'Принято провайдером',
+     test_success: 'Проверьте, пришло ли тестовое SMS на телефон.',
++    test_rejected:
++      'Отправка тестового SMS отклонена. Проверьте номер телефона или повторите попытку позже.',
+     paused: 'Отправка SMS приостановлена, так как дневной лимит составляет $0.',
+     limit:
+       'Остатка дневного бюджета недостаточно для оплаты этого SMS. Сумма расходов за день обнуляется в 00:00 UTC.',
+diff --git a/packages/phrases/src/locales/th/translation/admin-console/connectors.ts b/packages/phrases/src/locales/th/translation/admin-console/connectors.ts
+index ec5a64470fdfb12dd5feb52c95b402c5f8ce4bca..23d6e4485179d8fd2b0657b984d82332371a8aba 100644
+--- a/packages/phrases/src/locales/th/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/th/translation/admin-console/connectors.ts
+@@ -26,6 +26,7 @@ const connectors = {
+     rate: '{{country}} · {{price}} ต่อ SMS',
+     accepted: 'ผู้ให้บริการรับคำขอแล้ว',
+     test_success: 'ตรวจสอบ SMS ทดสอบบนโทรศัพท์ของคุณ',
++    test_rejected: 'การส่ง SMS ทดสอบถูกปฏิเสธ โปรดตรวจสอบหมายเลขโทรศัพท์หรือลองอีกครั้งในภายหลัง',
+     paused: 'การส่ง SMS ถูกระงับชั่วคราวเนื่องจากวงเงินรายวันของคุณคือ $0',
+     limit:
+       'งบประมาณที่เหลือสำหรับวันนี้ไม่เพียงพอสำหรับ SMS นี้ ยอดใช้จ่ายรายวันจะรีเซ็ตเวลา 00:00 UTC',
+diff --git a/packages/phrases/src/locales/tr-tr/translation/admin-console/connectors.ts b/packages/phrases/src/locales/tr-tr/translation/admin-console/connectors.ts
+index 5c0570208947de12476b9ba1407f51951eb1262e..e8fafa0781b83fdc990fd5838d953787bff499f8 100644
+--- a/packages/phrases/src/locales/tr-tr/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/tr-tr/translation/admin-console/connectors.ts
+@@ -28,6 +28,8 @@ const connectors = {
+     rate: '{{country}} · SMS başına {{price}}',
+     accepted: 'Sağlayıcı kabul etti',
+     test_success: 'Test SMS’inin telefonunuza gelip gelmediğini kontrol edin.',
++    test_rejected:
++      'Test SMS’i reddedildi. Telefon numarasını kontrol edin veya daha sonra tekrar deneyin.',
+     paused: 'Günlük limitiniz $0 olduğu için SMS gönderimi duraklatıldı.',
+     limit:
+       'Bugün kalan bütçeniz bu SMS’in ücretini karşılamıyor. Günlük harcama tutarı her gün 00:00 UTC’de sıfırlanır.',
+diff --git a/packages/phrases/src/locales/zh-cn/translation/admin-console/connectors.ts b/packages/phrases/src/locales/zh-cn/translation/admin-console/connectors.ts
+index 0185b73aac6dc91c3a751f975622cac222d0a500..0606eb05b29888c06c5661b33240bcc814c547bf 100644
+--- a/packages/phrases/src/locales/zh-cn/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/zh-cn/translation/admin-console/connectors.ts
+@@ -23,6 +23,7 @@ const connectors = {
+     rate: '{{country}} · 每条短信 {{price}}',
+     accepted: '服务商已接受请求',
+     test_success: '请在手机上查收测试短信。',
++    test_rejected: '测试短信发送被拒绝。请检查手机号码或稍后重试。',
+     paused: '由于每日限额为 $0，短信发送已暂停。',
+     limit: '今日剩余预算不足以支付这条短信的费用。每日支出会在 UTC 00:00 重置。',
+     balance: '你的预付余额不足以支付这条短信的费用。',
+diff --git a/packages/phrases/src/locales/zh-hk/translation/admin-console/connectors.ts b/packages/phrases/src/locales/zh-hk/translation/admin-console/connectors.ts
+index 873b5c243eeef2c0b938022ae68caa831b144a3a..e658d90a5d0e3ee97541c3216b1cf39ad1c3c83e 100644
+--- a/packages/phrases/src/locales/zh-hk/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/zh-hk/translation/admin-console/connectors.ts
+@@ -23,6 +23,7 @@ const connectors = {
+     rate: '{{country}} · 每則短信 {{price}}',
+     accepted: '服務供應商已接受請求',
+     test_success: '請在手機上查收測試短訊。',
++    test_rejected: '測試短訊的發送請求被拒絕。請檢查手機號碼或稍後再試。',
+     paused: '由於每日限額為 $0，短信發送已暫停。',
+     limit: '今日剩餘預算不足以支付這則短信的費用。每日開支會在 UTC 00:00 重設。',
+     balance: '你的預付餘額不足以支付這則短信的費用。',
+diff --git a/packages/phrases/src/locales/zh-tw/translation/admin-console/connectors.ts b/packages/phrases/src/locales/zh-tw/translation/admin-console/connectors.ts
+index f981ac36e838b32e55750aee73cb73101377bab7..4ec64277925f8334d01fb3ac17159e6e5a8631ca 100644
+--- a/packages/phrases/src/locales/zh-tw/translation/admin-console/connectors.ts
++++ b/packages/phrases/src/locales/zh-tw/translation/admin-console/connectors.ts
+@@ -23,6 +23,7 @@ const connectors = {
+     rate: '{{country}} · 每則簡訊 {{price}}',
+     accepted: '服務供應商已接受請求',
+     test_success: '請在手機上查看測試簡訊。',
++    test_rejected: '測試簡訊的傳送要求遭到拒絕。請檢查手機號碼或稍後再試。',
+     paused: '由於每日限額為 $0，已暫停傳送簡訊。',
+     limit: '今日剩餘預算不足以支付這則簡訊的費用。每日支出會在 UTC 00:00 重設。',
+     balance: '你的預付餘額不足以支付這則簡訊的費用。',
+diff --git a/packages/toolkit/connector-kit/src/types/hosted-messaging.ts b/packages/toolkit/connector-kit/src/types/hosted-messaging.ts
+index e3d7ef70eea0d9ac2ee8e6c152f637b0545ba605..45dd266b8ebb1dbea5d1745393832930409dbcb5 100644
+--- a/packages/toolkit/connector-kit/src/types/hosted-messaging.ts
++++ b/packages/toolkit/connector-kit/src/types/hosted-messaging.ts
+@@ -9,6 +9,8 @@ export enum HostedMessagingErrorReason {
+   CountryUnsupported = 'country_unsupported',
+   LicenseInactive = 'license_inactive',
+   EntitlementRequired = 'entitlement_required',
++  /** The number is invalid, or the provider rejected the send. */
++  SendRejected = 'send_rejected',
+ }
+ 
+ export type HostedMessagingErrorData = {
+diff --git a/packages/toolkit/connector-kit/src/types/passwordless.ts b/packages/toolkit/connector-kit/src/types/passwordless.ts
+index 9673450c7dbe09165ab52963a73c7b0822dc25ca..76e047956cc9ef3b642aef6e31ec00b415ef5823 100644
+--- a/packages/toolkit/connector-kit/src/types/passwordless.ts
++++ b/packages/toolkit/connector-kit/src/types/passwordless.ts
+@@ -137,14 +137,6 @@ export type SendMessageFunction = (data: SendMessageData, config?: unknown) => P
+ 
+ export type GetUsageFunction = (startFrom?: Date) => Promise<number>;
+ 
+-export type ReportVerificationApprovedData = {
+-  to: string;
+-};
+-
+-export type ReportVerificationApprovedFunction = (
+-  data: ReportVerificationApprovedData
+-) => Promise<void>;
+-
+ export type VerificationCodeCheckResult =
+   | 'approved'
+   | 'incorrect'
+@@ -200,11 +192,6 @@ export type ManagedVerification = {
+ 
+ type BaseSmsConnector = BaseConnector<ConnectorType.Sms> & {
+   getUsage?: GetUsageFunction;
+-  /**
+-   * Called after a phone verification code is verified. It is not awaited, and errors do not affect
+-   * the verification. The code may have been sent by a previously configured connector.
+-   */
+-  reportVerificationApproved?: ReportVerificationApprovedFunction;
+ };
+ 
+ /** Delivers the verification code that Logto generates and checks. */

@@ -1,0 +1,2760 @@
+diff --git a/packages/console/src/consts/webhooks.test.ts b/packages/console/src/consts/webhooks.test.ts
+index 22453770c7205030d47e02a27461a1adda9166bd..91686c74d6022fbd0bb7e465e5975bfa4036b355 100644
+--- a/packages/console/src/consts/webhooks.test.ts
++++ b/packages/console/src/consts/webhooks.test.ts
+@@ -6,6 +6,8 @@ import {
+   schemaGroupedDataHookEvents,
+ } from './webhooks';
+ 
++jest.mock('@/consts/env', () => ({ isDevFeaturesEnabled: true }));
++
+ it('includes the adaptive MFA hook event', () => {
+   expect(interactionHookEvents).toContain(InteractionHookEvent.PostSignInAdaptiveMfaTriggered);
+ });
+@@ -19,3 +21,17 @@ it('exposes and groups trusted-device events', () => {
+     ['TrustedDevice.Created', 'TrustedDevice.Deleted'],
+   ]);
+ });
++
++it('exposes user role assignment events', () => {
++  expect(availableHookEvents).toEqual(
++    expect.arrayContaining(['User.Roles.Updated', 'Organization.UserRoles.Updated'])
++  );
++  expect(schemaGroupedDataHookEvents).toContainEqual([
++    'User',
++    expect.arrayContaining(['User.Roles.Updated']),
++  ]);
++  expect(schemaGroupedDataHookEvents).toContainEqual([
++    'Organization',
++    expect.arrayContaining(['Organization.UserRoles.Updated']),
++  ]);
++});
+diff --git a/packages/console/src/consts/webhooks.ts b/packages/console/src/consts/webhooks.ts
+index f11e4405b67dcde2f7d9efc8f92421320ed5a772..939e8a33b1813c6157598460dc56932c6e45283e 100644
+--- a/packages/console/src/consts/webhooks.ts
++++ b/packages/console/src/consts/webhooks.ts
+@@ -1,11 +1,14 @@
+ import { type AdminConsoleKey } from '@logto/phrases';
+ import {
+   DataHookSchema,
++  devFeatureHookEvents,
+   InteractionHookEvent,
+   hookEvents,
+   type DataHookEvent,
+ } from '@logto/schemas';
+ 
++import { isDevFeaturesEnabled } from '@/consts/env';
++
+ export const dataHookEventsLabel = Object.freeze({
+   [DataHookSchema.User]: 'webhooks.schemas.user',
+   [DataHookSchema.TrustedDevice]: 'webhooks.schemas.trusted_device',
+@@ -18,8 +21,11 @@ export const dataHookEventsLabel = Object.freeze({
+ 
+ export const interactionHookEvents = Object.values(InteractionHookEvent);
+ const interactionHookEventSet = new Set<string>(interactionHookEvents);
++const devFeatureHookEventSet = new Set<string>(devFeatureHookEvents);
+ 
+-export const availableHookEvents = [...hookEvents];
++export const availableHookEvents = hookEvents.filter(
++  (event) => isDevFeaturesEnabled || !devFeatureHookEventSet.has(event)
++);
+ 
+ const dataHookEvents: DataHookEvent[] = availableHookEvents.filter(
+   (event): event is DataHookEvent => !interactionHookEventSet.has(event)
+diff --git a/packages/core/src/libraries/hook/context-manager.ts b/packages/core/src/libraries/hook/context-manager.ts
+index ca4db3f4a8365588dd38abb1d5f0624d327d94f9..5203f362e14f86fd580b2264cae32c1673f00319 100644
+--- a/packages/core/src/libraries/hook/context-manager.ts
++++ b/packages/core/src/libraries/hook/context-manager.ts
+@@ -63,6 +63,21 @@ type DataHookContextMap = {
+   'User.Created': UserContext;
+   'User.Data.Updated': UserContext;
+   'User.Deleted': UserContext;
++  'User.Roles.Updated': {
++    userId: string;
++    /** Role IDs actually added by this request; empty when only roles were removed. */
++    addedRoleIds: readonly string[];
++    /** Role IDs actually removed by this request; empty when only roles were added. */
++    removedRoleIds: readonly string[];
++  };
++  'Organization.UserRoles.Updated': {
++    organizationId: string;
++    userId: string;
++    /** Organization role IDs actually added by this request. */
++    addedOrganizationRoleIds: readonly string[];
++    /** Organization role IDs actually removed by this request. */
++    removedOrganizationRoleIds: readonly string[];
++  };
+   'TrustedDevice.Created': { data: TrustedDeviceEventData };
+   'TrustedDevice.Deleted': { data: TrustedDeviceEventData };
+ };
+@@ -116,6 +131,27 @@ export class HookContextManager {
+     });
+   }
+ 
++  /**
++   * Prepend a data hook context. Used for the route's registered primary event so it is triggered
++   * before follow-up events appended inside the route handler (e.g. `User.Created` before
++   * `User.Roles.Updated` on `POST /users`).
++   */
++  prependDataHookContext<Event extends DataHookEvent>(
++    event: Event,
++    context: Event extends keyof DataHookContextMap
++      ? DataHookContextMap[Event] & Partial<ManagementApiContext> & Record<string, unknown>
++      : HookContext
++  ) {
++    const { user, ...rest } = context;
++    // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++    this.dataHookContextArray.unshift({
++      event,
++      // eslint-disable-next-line no-restricted-syntax -- trust the input
++      ...(user ? { data: pick(user as User, ...userInfoSelectFields) } : {}),
++      ...rest,
++    });
++  }
++
+   appendExceptionHookContext<Event extends ExceptionHookEvent>(event: Event, context: HookContext) {
+     // eslint-disable-next-line @silverhand/fp/no-mutating-methods
+     this.exceptionHookContextArray.push({
+diff --git a/packages/core/src/libraries/organization-invitation.ts b/packages/core/src/libraries/organization-invitation.ts
+index 32a4fcc81c82e728ce861edfcfa83191739bad31..84d8ce8af7f60dec6f49308f24a2ad707bfb3029 100644
+--- a/packages/core/src/libraries/organization-invitation.ts
++++ b/packages/core/src/libraries/organization-invitation.ts
+@@ -153,7 +153,8 @@ export class OrganizationInvitationLibrary {
+    * @param status The new status of the invitation (`Accepted`).
+    * @param acceptedUserId The user ID of the user who accepted the invitation.
+    * @param connection A transaction to run in, instead of a new one.
+-   * @returns A promise that resolves to the updated invitation.
++   * @returns A promise that resolves to the updated invitation plus the organization role IDs
++   * that were actually assigned by this acceptance.
+    * @see {@link endingStatuses} for the ending statuses.
+    */
+   async updateStatus(
+@@ -161,14 +162,14 @@ export class OrganizationInvitationLibrary {
+     status: OrganizationInvitationStatus.Accepted,
+     acceptedUserId: string,
+     connection?: DatabaseTransactionConnection
+-  ): Promise<OrganizationInvitationEntity>;
++  ): Promise<OrganizationInvitationEntity & { addedOrganizationRoleIds: readonly string[] }>;
+   // TODO: Error i18n
+   async updateStatus(
+     id: string,
+     status: OrganizationInvitationStatus,
+     acceptedUserId?: string,
+     connection?: DatabaseTransactionConnection
+-  ): Promise<OrganizationInvitationEntity> {
++  ): Promise<OrganizationInvitationEntity & { addedOrganizationRoleIds: readonly string[] }> {
+     const run = async (transaction: DatabaseTransactionConnection) => {
+       const organizationQueries = new OrganizationQueries(transaction);
+       const userQueries = createUserQueries(transaction);
+@@ -201,6 +202,9 @@ export class OrganizationInvitationLibrary {
+         });
+       }
+ 
++      // eslint-disable-next-line @silverhand/fp/no-let
++      let addedOrganizationRoleIds: readonly string[] = [];
++
+       switch (status) {
+         case OrganizationInvitationStatus.Accepted: {
+           // Normally this shouldn't happen, so we use `TypeError` instead of `RequestError`.
+@@ -224,12 +228,18 @@ export class OrganizationInvitationLibrary {
+           });
+ 
+           if (entity.organizationRoles.length > 0) {
+-            await organizationQueries.relations.usersRoles.insert(
+-              ...entity.organizationRoles.map((role) => ({
+-                organizationId: entity.organizationId,
+-                organizationRoleId: role.id,
+-                userId: acceptedUserId,
+-              }))
++            const insertedRelations =
++              await organizationQueries.relations.usersRoles.insertWithResult(
++                ...entity.organizationRoles.map((role) => ({
++                  organizationId: entity.organizationId,
++                  organizationRoleId: role.id,
++                  userId: acceptedUserId,
++                }))
++              );
++
++            // eslint-disable-next-line @silverhand/fp/no-mutation
++            addedOrganizationRoleIds = insertedRelations.map(
++              ({ organizationRoleId }) => organizationRoleId
+             );
+           }
+           break;
+@@ -249,7 +259,7 @@ export class OrganizationInvitationLibrary {
+       };
+       await organizationQueries.invitations.updateById(id, updated);
+ 
+-      return { ...entity, ...removeUndefinedKeys(updated) };
++      return { ...entity, ...removeUndefinedKeys(updated), addedOrganizationRoleIds };
+     };
+ 
+     return connection ? run(connection) : this.queries.pool.transaction(run);
+diff --git a/packages/core/src/libraries/user.test.ts b/packages/core/src/libraries/user.test.ts
+index f91c8ea44e87520c28b70f31f2ba1537c164db80..9872b7d6a1ff5bb24c5175e90c40e6e5f347509f 100644
+--- a/packages/core/src/libraries/user.test.ts
++++ b/packages/core/src/libraries/user.test.ts
+@@ -336,3 +336,49 @@ describe('addUserMfaVerification()', () => {
+     });
+   });
+ });
++
++describe('provisionOrganizations()', () => {
++  it('reports roles newly assigned to an existing member', async () => {
++    const insertWithResult = jest.fn().mockResolvedValue([
++      {
++        organizationId: 'org-1',
++        userId: mockUser.id,
++        organizationRoleId: 'role-new',
++      },
++    ]);
++    const getExistingOrganizationIds = jest.fn().mockResolvedValue(['org-1']);
++    const jitOrganizations = [
++      { organizationId: 'org-1', organizationRoleIds: ['role-existing', 'role-new'] },
++    ];
++    const jitQueries = new MockQueries({
++      organizations: {
++        relations: {
++          users: { getExistingOrganizationIds, insert: jest.fn() },
++          usersRoles: { insertWithResult },
++        },
++        jit: {
++          ssoConnectors: {
++            getJitOrganizations: jest.fn().mockResolvedValue(jitOrganizations),
++          },
++        },
++      } as unknown as InstanceType<typeof MockQueries>['organizations'],
++    });
++    const { provisionOrganizations } = createUserLibrary(defaultTenantId, jitQueries);
++
++    await expect(
++      provisionOrganizations({ userId: mockUser.id, ssoConnectorId: 'connector-id' })
++    ).resolves.toEqual([
++      {
++        organizationId: 'org-1',
++        organizationRoleIds: ['role-existing', 'role-new'],
++        isNewMembership: false,
++        assignedOrganizationRoleIds: ['role-new'],
++      },
++    ]);
++
++    expect(insertWithResult).toHaveBeenCalledWith(
++      { organizationId: 'org-1', organizationRoleId: 'role-existing', userId: mockUser.id },
++      { organizationId: 'org-1', organizationRoleId: 'role-new', userId: mockUser.id }
++    );
++  });
++});
+diff --git a/packages/core/src/libraries/user.ts b/packages/core/src/libraries/user.ts
+index 78af56c95935dbd0da3959806b891b7d511a9de4..a6ba409b311f5b5fe828998e84c91a9409d65343 100644
+--- a/packages/core/src/libraries/user.ts
++++ b/packages/core/src/libraries/user.ts
+@@ -23,7 +23,17 @@ import { captureDeveloperEvent } from '../utils/posthog.js';
+ import { isPasswordValid, rejectInvalidCredentials } from './user-password-verification.js';
+ import { convertBindMfaToMfaVerification, encryptUserPassword } from './user.utils.js';
+ 
+-export type InsertUserResult = [User];
++export type InsertUserResult = [User, readonly string[]];
++
++/**
++ * The outcome of one JIT organization provisioning run. Besides the resolved organization, it
++ * reports whether the membership itself is new and which organization roles were actually
++ * inserted (a user who is already a member can still gain roles from a later JIT run).
++ */
++export type JitOrganizationProvisionResult = JitOrganization & {
++  isNewMembership: boolean;
++  assignedOrganizationRoleIds: readonly string[];
++};
+ 
+ export type UserLibrary = ReturnType<typeof createUserLibrary>;
+ 
+@@ -89,7 +99,7 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+ 
+     assertThat(parameterRoles.length === roleNames.length, 'role.default_role_missing');
+ 
+-    const result = await pool.transaction<[User]>(async (connection) => {
++    const result = await pool.transaction<InsertUserResult>(async (connection) => {
+       const user = await insertUserQuery(data);
+       const roles = deduplicateByKey([...parameterRoles, ...defaultRoles], 'id');
+ 
+@@ -100,7 +110,7 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+         );
+       }
+ 
+-      return [user];
++      return [user, roles.map(({ id }) => id)];
+     });
+ 
+     if (tenantId === adminTenantId) {
+@@ -257,12 +267,14 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+ 
+   /**
+    * Insert the user into the resolved JIT organizations and assign the corresponding JIT roles.
+-   * Returns only the orgs the user was newly added to (i.e. orgs the user was not already a member of).
++   * Returns every resolved organization with the membership and role delta that this run actually
++   * wrote, so callers can emit `Organization.Membership.Updated` for new memberships and
++   * `Organization.UserRoles.Updated` for roles added to existing members as well.
+    */
+   const insertJitMemberships = async (
+     userId: string,
+     jitOrganizations: readonly JitOrganization[]
+-  ): Promise<readonly JitOrganization[]> => {
++  ): Promise<readonly JitOrganizationProvisionResult[]> => {
+     if (jitOrganizations.length === 0) {
+       return [];
+     }
+@@ -285,27 +297,31 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+         userId,
+       }))
+     );
+-    if (data.length > 0) {
+-      await organizations.relations.usersRoles.insert(...data);
+-    }
+ 
+-    return jitOrganizations.filter(
+-      ({ organizationId }) => !existingOrganizationIds.has(organizationId)
+-    );
++    const assignedRoleRelations =
++      data.length > 0 ? await organizations.relations.usersRoles.insertWithResult(...data) : [];
++
++    return jitOrganizations.map(({ organizationId, organizationRoleIds }) => ({
++      organizationId,
++      organizationRoleIds,
++      isNewMembership: !existingOrganizationIds.has(organizationId),
++      assignedOrganizationRoleIds: assignedRoleRelations
++        .filter((relation) => relation.organizationId === organizationId)
++        .map(({ organizationRoleId }) => organizationRoleId),
++    }));
+   };
+ 
+   /**
+    * Provision the user with JIT organizations and roles based on SSO connector or explicit org IDs.
+    * For email-domain JIT, use `provisionOrganizationsByEmailDomain` instead.
+-   * Returns only the JIT orgs the user was newly added to (i.e. orgs the user was not already a
+-   * member of) so callers can decide whether to emit `Organization.Membership.Updated` for each
+-   * org and what `addedUserIds` to include.
++   * Returns every resolved JIT organization with the membership and role delta that this run
++   * actually wrote, so callers can emit the corresponding membership and user-role events.
+    */
+   const provisionOrganizations = async ({
+     userId,
+     ssoConnectorId,
+     organizationIds,
+-  }: ProvisionOrganizationsParams): Promise<readonly JitOrganization[]> => {
++  }: ProvisionOrganizationsParams): Promise<readonly JitOrganizationProvisionResult[]> => {
+     const jitOrganizations = condArray(
+       ssoConnectorId && (await organizations.jit.ssoConnectors.getJitOrganizations(ssoConnectorId)),
+       organizationIds && (await organizations.jit.getJitOrganizationsByIds(organizationIds))
+@@ -317,12 +333,13 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+   // TODO: If the user's email is not verified, we should not provision the user into any organization.
+   /**
+    * Provision the user with JIT organizations and roles based on the email domain.
+-   * Returns only the JIT orgs the user was newly added to.
++   * Returns every resolved JIT organization with the membership and role delta that this run
++   * actually wrote.
+    */
+   const provisionOrganizationsByEmailDomain = async (
+     userId: string,
+     email: string
+-  ): Promise<readonly JitOrganization[]> => {
++  ): Promise<readonly JitOrganizationProvisionResult[]> => {
+     const userEmailDomain = email.split('@')[1];
+     if (!userEmailDomain) {
+       return [];
+diff --git a/packages/core/src/libraries/verification-helpers/single-sign-on.test.ts b/packages/core/src/libraries/verification-helpers/single-sign-on.test.ts
+index d1cd7a7ee420d8fdbbe90f78121928789bcfc375..266233b5bae85320649ac7e5028b7469ea4c58d4 100644
+--- a/packages/core/src/libraries/verification-helpers/single-sign-on.test.ts
++++ b/packages/core/src/libraries/verification-helpers/single-sign-on.test.ts
+@@ -34,7 +34,7 @@ const updateUserSsoIdentityMock = jest.fn();
+ const insertUserSsoIdentityMock = jest.fn();
+ const updateUserMock = jest.fn();
+ const findUserByEmailMock = jest.fn();
+-const insertUserMock = jest.fn().mockResolvedValue([{ id: 'foo' }, { organizations: [] }]);
++const insertUserMock = jest.fn().mockResolvedValue([{ id: 'foo' }, []]);
+ const generateUserIdMock = jest.fn().mockResolvedValue('foo');
+ const getAvailableSsoConnectorsMock = jest.fn();
+ 
+@@ -326,7 +326,7 @@ describe('Single sign on util methods tests', () => {
+ 
+   describe('registerWithSsoAuthentication tests', () => {
+     it('should register if no related user account found', async () => {
+-      insertUserMock.mockResolvedValueOnce([{ id: 'foo' }, { organizations: [] }]);
++      insertUserMock.mockResolvedValueOnce([{ id: 'foo' }, ['role-id']]);
+ 
+       const { id } = await registerWithSsoAuthentication(mockContext, tenant, {
+         connectorId: wellConfiguredSsoConnector.id,
+@@ -336,6 +336,15 @@ describe('Single sign on util methods tests', () => {
+ 
+       expect(id).toBe('foo');
+ 
++      expect(mockContext.appendDataHookContext).toHaveBeenCalledWith('User.Created', {
++        user: { id: 'foo' },
++      });
++      expect(mockContext.appendDataHookContext).toHaveBeenCalledWith('User.Roles.Updated', {
++        userId: 'foo',
++        addedRoleIds: ['role-id'],
++        removedRoleIds: [],
++      });
++
+       // Should create new user
+       expect(insertUserMock).toBeCalledWith(
+         {
+diff --git a/packages/core/src/libraries/verification-helpers/single-sign-on.ts b/packages/core/src/libraries/verification-helpers/single-sign-on.ts
+index a187c73f5dbaa1834b1c5126d74dd0b54e56c11b..c95be1d788c05166bec529797aa6284ead90a953 100644
+--- a/packages/core/src/libraries/verification-helpers/single-sign-on.ts
++++ b/packages/core/src/libraries/verification-helpers/single-sign-on.ts
+@@ -440,10 +440,25 @@ const signInAndLinkWithSsoAuthentication = async (
+     ssoConnectorId: connectorId,
+   });
+ 
+-  for (const { organizationId } of provisionedOrganizations) {
+-    ctx.appendDataHookContext('Organization.Membership.Updated', {
+-      organizationId,
+-    });
++  for (const {
++    organizationId,
++    isNewMembership,
++    assignedOrganizationRoleIds,
++  } of provisionedOrganizations) {
++    if (isNewMembership) {
++      ctx.appendDataHookContext('Organization.Membership.Updated', {
++        organizationId,
++      });
++    }
++
++    if (assignedOrganizationRoleIds.length > 0) {
++      ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++        organizationId,
++        userId,
++        addedOrganizationRoleIds: assignedOrganizationRoleIds,
++        removedOrganizationRoleIds: [],
++      });
++    }
+   }
+ 
+   log.append({
+@@ -482,7 +497,7 @@ export const registerWithSsoAuthentication = async (
+   };
+ 
+   // Insert new user
+-  const [user] = await usersLibrary.insertUser(
++  const [user, assignedRoleIds] = await usersLibrary.insertUser(
+     {
+       id: await usersLibrary.generateUserId(),
+       ...syncingProfile,
+@@ -509,9 +524,33 @@ export const registerWithSsoAuthentication = async (
+     ssoConnectorId: connectorId,
+   });
+ 
+-  for (const { organizationId } of provisionedOrganizations) {
+-    ctx.appendDataHookContext('Organization.Membership.Updated', {
+-      organizationId,
++  for (const {
++    organizationId,
++    isNewMembership,
++    assignedOrganizationRoleIds,
++  } of provisionedOrganizations) {
++    if (isNewMembership) {
++      ctx.appendDataHookContext('Organization.Membership.Updated', {
++        organizationId,
++      });
++    }
++
++    if (assignedOrganizationRoleIds.length > 0) {
++      ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++        organizationId,
++        userId,
++        addedOrganizationRoleIds: assignedOrganizationRoleIds,
++        removedOrganizationRoleIds: [],
++      });
++    }
++  }
++
++  ctx.appendDataHookContext('User.Created', { user });
++  if (assignedRoleIds.length > 0) {
++    ctx.appendDataHookContext('User.Roles.Updated', {
++      userId,
++      addedRoleIds: assignedRoleIds,
++      removedRoleIds: [],
+     });
+   }
+ 
+diff --git a/packages/core/src/middleware/koa-management-api-hooks.test.ts b/packages/core/src/middleware/koa-management-api-hooks.test.ts
+index 4565d2ecbcf7c89d23da9501cb99192f614d0439..f220e3a2e7bffe05e2cc0e5a302c969de0f3ee1a 100644
+--- a/packages/core/src/middleware/koa-management-api-hooks.test.ts
++++ b/packages/core/src/middleware/koa-management-api-hooks.test.ts
+@@ -108,6 +108,49 @@ describe('koaManagementApiHooks', () => {
+         })
+       );
+     });
++
++    it('should prepend the registered event before events appended in the route handler', async () => {
++      const ctxParams = createContextWithRouteParameters();
++      const ctx: ParameterizedContext<unknown, WithHookContext> = {
++        ...ctxParams,
++        header: {},
++        appendDataHookContext: notToBeCalled,
++        appendExceptionHookContext: notToBeCalled,
++        method: 'POST',
++        _matchedRoute: '/users',
++        path: '/users',
++        response: {
++          ...ctxParams.response,
++          body: { key: 'POST /users' },
++        },
++        status: 200,
++      };
++
++      const nextWithFollowUp = jest.fn(async () => {
++        ctx.appendDataHookContext('User.Roles.Updated', {
++          userId: 'user-id',
++          addedRoleIds: ['role-id'],
++          removedRoleIds: [],
++        });
++      });
++
++      await koaManagementApiHooks(mockHooksLibrary)(ctx, nextWithFollowUp);
++
++      expect(triggerDataHooks).toBeCalledWith(
++        expect.any(ConsoleLog),
++        expect.objectContaining({
++          dataHookContextArray: [
++            expect.objectContaining({ event: 'User.Created', data: { key: 'POST /users' } }),
++            expect.objectContaining({
++              event: 'User.Roles.Updated',
++              userId: 'user-id',
++              addedRoleIds: ['role-id'],
++              removedRoleIds: [],
++            }),
++          ],
++        })
++      );
++    });
+   });
+ 
+   describe('exception hooks', () => {
+diff --git a/packages/core/src/middleware/koa-management-api-hooks.ts b/packages/core/src/middleware/koa-management-api-hooks.ts
+index f115af052eef2b34a1eb8b5ee869b737418eb42c..9126ecf67a938cbd31ec889e17cdf6366568f4f5 100644
+--- a/packages/core/src/middleware/koa-management-api-hooks.ts
++++ b/packages/core/src/middleware/koa-management-api-hooks.ts
+@@ -41,11 +41,13 @@ export const koaManagementApiHooks = <StateT, ContextT extends IRouterParamConte
+     try {
+       await next();
+ 
+-      // Auto append pre-registered management API hooks if any
++      // Auto append pre-registered management API hooks if any. Prepend the primary route event
++      // so events appended inside the route handler (e.g. `User.Roles.Updated` after
++      // `POST /users`) follow it in the trigger order.
+       const registeredDataHookContext = hooksContextManager.getRegisteredHookEventContext(ctx);
+ 
+       if (registeredDataHookContext) {
+-        hooksContextManager.appendDataHookContext(...registeredDataHookContext);
++        hooksContextManager.prependDataHookContext(...registeredDataHookContext);
+       }
+ 
+       // Trigger data hooks
+diff --git a/packages/core/src/queries/organization/user-role-relations.test.ts b/packages/core/src/queries/organization/user-role-relations.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..94f5297c977f1604115f7606e0a6091e129adc20
+--- /dev/null
++++ b/packages/core/src/queries/organization/user-role-relations.test.ts
+@@ -0,0 +1,123 @@
++import {
++  createMockPool,
++  createMockQueryResult,
++  type DatabasePool,
++  type QueryResultRow,
++} from '@silverhand/slonik';
++import { type PrimitiveValueExpression } from '@silverhand/slonik/dist/src/types.js';
++
++import { UserRoleRelationQueries } from './user-role-relations.js';
++
++const { jest } = import.meta;
++
++type CapturedQuery = {
++  sql: string;
++  values: readonly PrimitiveValueExpression[];
++};
++
++/** Records each SQL statement issued (including the ones inside `pool.transaction`). */
++const createCapturingPool = (
++  responses: QueryResultRow[]
++): { pool: DatabasePool; captured: CapturedQuery[] } => {
++  const captured: CapturedQuery[] = [];
++  // eslint-disable-next-line @silverhand/fp/no-let
++  let cursor = 0;
++  const pool = createMockPool({
++    query: async (sql, values) => {
++      // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++      captured.push({ sql, values });
++      const row = responses[cursor];
++      if (row === undefined) {
++        throw new Error(
++          `Capturing pool received ${cursor + 1} queries but only ${responses.length} responses were provisioned. Last SQL: ${sql}`
++        );
++      }
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      cursor += 1;
++      return createMockQueryResult([row]);
++    },
++  });
++
++  return { pool, captured };
++};
++
++describe('UserRoleRelationQueries.insertWithResult()', () => {
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('issues no query when called with no relations', async () => {
++    const { pool, captured } = createCapturingPool([]);
++    const queries = new UserRoleRelationQueries(pool);
++
++    await expect(queries.insertWithResult()).resolves.toEqual([]);
++    expect(captured).toHaveLength(0);
++  });
++
++  it('returns only the relations the database actually inserted', async () => {
++    const insertedRows = [
++      {
++        organizationId: 'org-1',
++        userId: 'user-1',
++        organizationRoleId: 'role-new',
++      },
++    ];
++    const { pool, captured } = createCapturingPool(insertedRows);
++    const queries = new UserRoleRelationQueries(pool);
++
++    await expect(
++      queries.insertWithResult(
++        { organizationId: 'org-1', userId: 'user-1', organizationRoleId: 'role-existing' },
++        { organizationId: 'org-1', userId: 'user-1', organizationRoleId: 'role-new' }
++      )
++    ).resolves.toEqual(insertedRows);
++
++    const [statement] = captured;
++    expect(statement?.sql).toMatch(/insert into "organization_role_user_relations"/);
++    expect(statement?.sql).toMatch(/on conflict do nothing/);
++    expect(statement?.sql).toMatch(/returning/);
++    expect(statement?.values).toEqual([
++      'org-1',
++      'user-1',
++      'role-existing',
++      'org-1',
++      'user-1',
++      'role-new',
++    ]);
++  });
++});
++
++describe('UserRoleRelationQueries.replaceWithDelta()', () => {
++  it('locks the user and returns the added and removed role IDs', async () => {
++    const { pool, captured } = createCapturingPool([
++      { id: 'user-1' },
++      { added: ['role-new'], removed: ['role-old'] },
++    ]);
++    const queries = new UserRoleRelationQueries(pool);
++
++    await expect(
++      queries.replaceWithDelta('org-1', 'user-1', ['role-new', 'role-keep'])
++    ).resolves.toEqual({ added: ['role-new'], removed: ['role-old'] });
++
++    expect(captured[0]?.sql).toMatch(/for update/i);
++    expect(captured[0]?.values).toEqual(['user-1']);
++
++    const delta = captured[1]?.sql ?? '';
++    expect(delta).toMatch(/\bwith\b/i);
++    expect(delta).toMatch(/insert into "organization_role_user_relations"/);
++    expect(delta).toMatch(/on conflict do nothing/i);
++    expect(delta).toMatch(/deleted as/i);
++    expect(delta).toMatch(/array_agg\(\s*id\s*\)\s+from\s+inserted/i);
++    expect(delta).toMatch(/array_agg\(\s*id\s*\)\s+from\s+deleted/i);
++  });
++
++  it('returns empty arrays when nothing changes', async () => {
++    const { pool } = createCapturingPool([{ id: 'user-1' }, { added: [], removed: [] }]);
++    const queries = new UserRoleRelationQueries(pool);
++
++    await expect(queries.replaceWithDelta('org-1', 'user-1', [])).resolves.toEqual({
++      added: [],
++      removed: [],
++    });
++  });
++});
+diff --git a/packages/core/src/queries/organization/user-role-relations.ts b/packages/core/src/queries/organization/user-role-relations.ts
+index 25d36686ae8a213aeba006ca7751673653030cb1..0ffb64ede71103523b2ca75c63be0387e0f93230 100644
+--- a/packages/core/src/queries/organization/user-role-relations.ts
++++ b/packages/core/src/queries/organization/user-role-relations.ts
+@@ -104,6 +104,51 @@ export class UserRoleRelationQueries extends RelationQueries<
+     `);
+   }
+ 
++  /**
++   * Insert organization user-role relations, ignoring ones that already exist, and return the
++   * relations that were actually inserted. Callers use the returned rows to report an accurate
++   * webhook delta instead of the requested role IDs.
++   */
++  async insertWithResult(
++    ...data: ReadonlyArray<{
++      organizationId: string;
++      userId: string;
++      organizationRoleId: string;
++    }>
++  ): Promise<
++    ReadonlyArray<{ organizationId: string; userId: string; organizationRoleId: string }>
++  > {
++    if (data.length === 0) {
++      return [];
++    }
++
++    const { table, fields } = convertToIdentifiers(OrganizationRoleUserRelations);
++
++    return this.pool.any<{
++      organizationId: string;
++      userId: string;
++      organizationRoleId: string;
++    }>(sql`
++      insert into ${table} (
++        ${fields.organizationId},
++        ${fields.userId},
++        ${fields.organizationRoleId}
++      )
++      values ${sql.join(
++        data.map(
++          ({ organizationId, userId, organizationRoleId }) =>
++            sql`(${organizationId}, ${userId}, ${organizationRoleId})`
++        ),
++        sql`, `
++      )}
++      on conflict do nothing
++      returning
++        ${fields.organizationId} as "organizationId",
++        ${fields.userId} as "userId",
++        ${fields.organizationRoleId} as "organizationRoleId"
++    `);
++  }
++
+   /** Replace the roles of a user in an organization. */
+   async replace(organizationId: string, userId: string, roleIds: string[]) {
+     const users = convertToIdentifiers(Users);
+@@ -143,4 +188,75 @@ export class UserRoleRelationQueries extends RelationQueries<
+       `);
+     });
+   }
++
++  /**
++   * Replace the roles of a user in an organization and return the role IDs that were actually
++   * added and removed.
++   *
++   * Unlike {@link replace}, this writes only the rows that change. That keeps existing rows (and
++   * any cascades attached to them) untouched and produces an accurate webhook delta.
++   */
++  async replaceWithDelta(
++    organizationId: string,
++    userId: string,
++    roleIds: readonly string[]
++  ): Promise<{ added: readonly string[]; removed: readonly string[] }> {
++    const users = convertToIdentifiers(Users);
++    const relations = convertToIdentifiers(OrganizationRoleUserRelations);
++
++    return this.pool.transaction(async (transaction) => {
++      // Lock user, matching `replace()`.
++      await transaction.query(sql`
++        select 1
++        from ${users.table}
++        where ${users.fields.id} = ${userId}
++        for update
++      `);
++
++      const nextIds = sql.array(roleIds, 'varchar');
++
++      const row = await transaction.one<{
++        added: readonly string[];
++        removed: readonly string[];
++      }>(sql`
++        with
++          next_set as (
++            select unnest(${nextIds}) as id
++          ),
++          existing as (
++            select ${relations.fields.organizationRoleId} as id
++            from ${relations.table}
++            where ${relations.fields.organizationId} = ${organizationId}
++              and ${relations.fields.userId} = ${userId}
++          ),
++          inserted as (
++            insert into ${relations.table} (
++              ${relations.fields.organizationId},
++              ${relations.fields.userId},
++              ${relations.fields.organizationRoleId}
++            )
++            select ${organizationId}, ${userId}, next_set.id
++            from next_set
++            left join existing on existing.id = next_set.id
++            where existing.id is null
++            on conflict do nothing
++            returning ${relations.fields.organizationRoleId} as id
++          ),
++          deleted as (
++            delete from ${relations.table}
++            where ${relations.fields.organizationId} = ${organizationId}
++              and ${relations.fields.userId} = ${userId}
++              and not exists (
++                select 1 from next_set where next_set.id = ${relations.fields.organizationRoleId}
++              )
++            returning ${relations.fields.organizationRoleId} as id
++          )
++        select
++          coalesce((select array_agg(id) from inserted), array[]::varchar[]) as added,
++          coalesce((select array_agg(id) from deleted), array[]::varchar[]) as removed
++      `);
++
++      return { added: row.added, removed: row.removed };
++    });
++  }
+ }
+diff --git a/packages/core/src/routes/admin-user/basics.test.ts b/packages/core/src/routes/admin-user/basics.test.ts
+index f8fe243a23b244d4136e8eb69f48d8e4bfd4c33d..6969a05b34273b01777017c4deac1dd9e6834f5a 100644
+--- a/packages/core/src/routes/admin-user/basics.test.ts
++++ b/packages/core/src/routes/admin-user/basics.test.ts
+@@ -8,6 +8,7 @@ import { StatementTimeoutError } from '@silverhand/slonik';
+ import { mockSignInExperience, mockUser, mockUserResponse } from '#src/__mocks__/index.js';
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { type HookContextManager } from '#src/libraries/hook/context-manager.js';
+ import { type InsertUserResult } from '#src/libraries/user.js';
+ import { koaManagementApiHooks } from '#src/middleware/koa-management-api-hooks.js';
+ import type Libraries from '#src/tenants/Libraries.js';
+@@ -91,6 +92,7 @@ const usersLibraries = {
+         ...mockUser,
+         ...removeUndefinedKeys(user), // No undefined values will be returned from database
+       },
++      [],
+     ]
+   ),
+   verifyUserPassword,
+@@ -100,8 +102,10 @@ const usersLibraries = {
+ const adminUserRoutes = await pickDefault(import('./basics.js'));
+ 
+ describe('adminUserRoutes', () => {
++  const triggerDataHooks = jest.fn();
+   const tenantContext = new MockTenant(undefined, mockedQueries, undefined, {
+     users: usersLibraries,
++    hooks: { triggerDataHooks },
+   });
+   const userRequest = createRequester({
+     middlewares: [koaManagementApiHooks(tenantContext.libraries.hooks)],
+@@ -109,6 +113,14 @@ describe('adminUserRoutes', () => {
+     tenantContext,
+   });
+ 
++  const getDataHookContextArray = () => {
++    const contextManager = triggerDataHooks.mock.calls.at(-1)?.[1] as
++      | HookContextManager
++      | undefined;
++
++    return contextManager?.dataHookContextArray ?? [];
++  };
++
+   afterEach(() => {
+     jest.clearAllMocks();
+     jest.useRealTimers();
+@@ -155,6 +167,33 @@ describe('adminUserRoutes', () => {
+     expect(insertedUser.passwordUpdatedAt).toBeDefined();
+   });
+ 
++  it('POST /users emits initial roles after User.Created', async () => {
++    usersLibraries.insertUser.mockResolvedValueOnce([{ ...mockUser, id: 'fooId' }, ['role-id']]);
++
++    const response = await userRequest.post('/users').send({
++      username: 'MJAtLogto',
++      password: 'PASSWORD1234',
++      name: 'Michael',
++    });
++
++    expect(response.status).toEqual(200);
++    expect(getDataHookContextArray()).toHaveLength(2);
++
++    const [createdEvent, roleEvent] = getDataHookContextArray();
++    expect(createdEvent).toMatchObject({
++      event: 'User.Created',
++      matchedRoute: '/users',
++    });
++    expect(createdEvent?.data).toEqual(response.body);
++    expect(roleEvent).toMatchObject({
++      event: 'User.Roles.Updated',
++      userId: 'fooId',
++      addedRoleIds: ['role-id'],
++      removedRoleIds: [],
++      matchedRoute: '/users',
++    });
++  });
++
+   it('POST /users should be ok with simple passwords', async () => {
+     const username = 'MJAtLogto';
+     const name = 'Michael';
+diff --git a/packages/core/src/routes/admin-user/basics.ts b/packages/core/src/routes/admin-user/basics.ts
+index cd6ea115ff590eb312e4e90ba26f7dec96ff7ff1..fab2c67f3fcd4b81f9e3704cb05023c1e6e67db5 100644
+--- a/packages/core/src/routes/admin-user/basics.ts
++++ b/packages/core/src/routes/admin-user/basics.ts
+@@ -313,7 +313,7 @@ export default function adminUserBasicsRoutes<T extends ManagementApiRouter>(
+             })
+           : undefined;
+ 
+-      const [user] = await insertUser({
++      const [user, assignedRoleIds] = await insertUser({
+         id,
+         primaryEmail,
+         primaryPhone,
+@@ -326,6 +326,16 @@ export default function adminUserBasicsRoutes<T extends ManagementApiRouter>(
+       });
+ 
+       ctx.body = transpileAdminUserProfileResponse(user);
++
++      if (assignedRoleIds.length > 0) {
++        ctx.appendDataHookContext('User.Roles.Updated', {
++          ...buildManagementApiContext(ctx),
++          userId: user.id,
++          addedRoleIds: assignedRoleIds,
++          removedRoleIds: [],
++        });
++      }
++
+       return next();
+     }
+   );
+diff --git a/packages/core/src/routes/admin-user/mfa-verifications.test.ts b/packages/core/src/routes/admin-user/mfa-verifications.test.ts
+index c1fc80616bc114770ad473204b2ee913f8d02b10..aa8a3d94eadfa8e32e338c48da8247a63c65325a 100644
+--- a/packages/core/src/routes/admin-user/mfa-verifications.test.ts
++++ b/packages/core/src/routes/admin-user/mfa-verifications.test.ts
+@@ -47,6 +47,7 @@ const mockLibraries = {
+           ...mockUser,
+           ...removeUndefinedKeys(user), // No undefined values will be returned from database
+         },
++        [],
+       ]
+     ),
+     addUserMfaVerification: jest.fn(),
+diff --git a/packages/core/src/routes/admin-user/role.test.ts b/packages/core/src/routes/admin-user/role.test.ts
+index 43e2f9d5d3ce0dec113ccb339fdf268c0d87ec81..b9ff772420f5e07de5ce8058b702cc65133d1c75 100644
+--- a/packages/core/src/routes/admin-user/role.test.ts
++++ b/packages/core/src/routes/admin-user/role.test.ts
+@@ -8,6 +8,8 @@ import {
+   mockAdminUserRole3,
+   mockUserRole,
+ } from '#src/__mocks__/index.js';
++import { type HookContextManager } from '#src/libraries/hook/context-manager.js';
++import { koaManagementApiHooks } from '#src/middleware/koa-management-api-hooks.js';
+ import { mockId, mockIdGenerators } from '#src/test-utils/nanoid.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+@@ -33,12 +35,26 @@ const usersRoles = {
+ const { findUsersRolesByUserId, insertUsersRoles, deleteUsersRolesByUserIdAndRoleId } = usersRoles;
+ const { findRolesByRoleIds } = roles;
+ 
+-const tenantContext = new MockTenant(undefined, { usersRoles, users, roles });
++const triggerDataHooks = jest.fn();
++
++const tenantContext = new MockTenant(undefined, { usersRoles, users, roles }, undefined, {
++  hooks: { triggerDataHooks },
++});
+ 
+ const roleRoutes = await pickDefault(import('./role.js'));
+ 
++const getDataHookContextArray = () => {
++  const contextManager = triggerDataHooks.mock.calls.at(-1)?.[1] as HookContextManager | undefined;
++
++  return contextManager?.dataHookContextArray ?? [];
++};
++
+ describe('user role routes', () => {
+-  const roleRequester = createRequester({ authedRoutes: roleRoutes, tenantContext });
++  const roleRequester = createRequester({
++    middlewares: [koaManagementApiHooks(tenantContext.libraries.hooks)],
++    authedRoutes: roleRoutes,
++    tenantContext,
++  });
+ 
+   it('GET /users/:id/roles', async () => {
+     findUsersRolesByUserId.mockResolvedValueOnce([]);
+@@ -152,4 +168,110 @@ describe('user role routes', () => {
+       );
+     });
+   });
++
++  describe('User.Roles.Updated hook', () => {
++    beforeEach(() => {
++      jest.clearAllMocks();
++    });
++
++    it('POST /users/:userId/roles reports only roles that were actually added', async () => {
++      findUsersRolesByUserId.mockResolvedValueOnce([mockUserRole]);
++      findRolesByRoleIds.mockResolvedValueOnce([mockAdminUserRole2]);
++
++      const response = await roleRequester
++        .post(`/users/${mockUser.id}/roles`)
++        .send({ roleIds: [mockUserRole.roleId, mockAdminUserRole2.id] });
++
++      expect(response.status).toEqual(201);
++      expect(getDataHookContextArray()).toContainEqual(
++        expect.objectContaining({
++          event: 'User.Roles.Updated',
++          userId: mockUser.id,
++          addedRoleIds: [mockAdminUserRole2.id],
++          removedRoleIds: [],
++          path: `/users/${mockUser.id}/roles`,
++          method: 'POST',
++          status: 201,
++          matchedRoute: '/users/:userId/roles',
++          params: { userId: mockUser.id },
++        })
++      );
++    });
++
++    it('POST /users/:userId/roles deduplicates requested role IDs', async () => {
++      findUsersRolesByUserId.mockResolvedValueOnce([]);
++      findRolesByRoleIds.mockResolvedValueOnce([mockAdminUserRole2]);
++
++      const response = await roleRequester
++        .post(`/users/${mockUser.id}/roles`)
++        .send({ roleIds: [mockAdminUserRole2.id, mockAdminUserRole2.id] });
++
++      expect(response.status).toEqual(201);
++      expect(response.body).toEqual({
++        roleIds: [mockAdminUserRole2.id],
++        addedRoleIds: [mockAdminUserRole2.id],
++      });
++      expect(insertUsersRoles).toHaveBeenCalledWith([
++        { id: mockId, userId: mockUser.id, roleId: mockAdminUserRole2.id },
++      ]);
++      expect(getDataHookContextArray()).toContainEqual(
++        expect.objectContaining({
++          event: 'User.Roles.Updated',
++          addedRoleIds: [mockAdminUserRole2.id],
++        })
++      );
++    });
++
++    it('PUT /users/:userId/roles reports both added and removed roles', async () => {
++      findUsersRolesByUserId.mockResolvedValueOnce([mockUserRole]);
++      findRolesByRoleIds.mockResolvedValueOnce([mockAdminUserRole2]);
++
++      const response = await roleRequester
++        .put(`/users/${mockUser.id}/roles`)
++        .send({ roleIds: [mockAdminUserRole2.id] });
++
++      expect(response.status).toEqual(200);
++      expect(getDataHookContextArray()).toContainEqual(
++        expect.objectContaining({
++          event: 'User.Roles.Updated',
++          userId: mockUser.id,
++          addedRoleIds: [mockAdminUserRole2.id],
++          removedRoleIds: [mockUserRole.roleId],
++          method: 'PUT',
++          status: 200,
++          matchedRoute: '/users/:userId/roles',
++        })
++      );
++    });
++
++    it('PUT /users/:userId/roles does not emit when the role set is unchanged', async () => {
++      findUsersRolesByUserId.mockResolvedValueOnce([mockUserRole]);
++
++      const response = await roleRequester
++        .put(`/users/${mockUser.id}/roles`)
++        .send({ roleIds: [mockUserRole.roleId] });
++
++      expect(response.status).toEqual(200);
++      expect(getDataHookContextArray()).toEqual([]);
++    });
++
++    it('DELETE /users/:userId/roles/:roleId reports the removed role', async () => {
++      const response = await roleRequester.delete(
++        `/users/${mockUser.id}/roles/${mockUserRole.roleId}`
++      );
++
++      expect(response.status).toEqual(204);
++      const event = getDataHookContextArray().find(({ event }) => event === 'User.Roles.Updated');
++      expect(event).toMatchObject({
++        event: 'User.Roles.Updated',
++        userId: mockUser.id,
++        addedRoleIds: [],
++        removedRoleIds: [mockUserRole.roleId],
++        method: 'DELETE',
++        status: 204,
++        matchedRoute: '/users/:userId/roles/:roleId',
++        params: { userId: mockUser.id, roleId: mockUserRole.roleId },
++      });
++    });
++  });
+ });
+diff --git a/packages/core/src/routes/admin-user/role.ts b/packages/core/src/routes/admin-user/role.ts
+index 718cf62bd796abb37b6b4de860dd7b6ef4196c7c..ee3a5227bbfd498d6bf794be601237e686a671e1 100644
+--- a/packages/core/src/routes/admin-user/role.ts
++++ b/packages/core/src/routes/admin-user/role.ts
+@@ -1,9 +1,10 @@
+ import { RoleType, Roles } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+-import { tryThat } from '@silverhand/essentials';
++import { deduplicate, tryThat } from '@silverhand/essentials';
+ import { array, object, string } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
++import { buildManagementApiContext } from '#src/libraries/hook/utils.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+ import koaRoleRlsErrorHandler from '#src/middleware/koa-role-rls-error-handler.js';
+@@ -81,8 +82,9 @@ export default function adminUserRoleRoutes<T extends ManagementApiRouter>(
+     async (ctx, next) => {
+       const {
+         params: { userId },
+-        body: { roleIds },
++        body: { roleIds: requestedRoleIds },
+       } = ctx.guard;
++      const roleIds = deduplicate(requestedRoleIds);
+ 
+       await findUserById(userId);
+       const usersRoles = await findUsersRolesByUserId(userId);
+@@ -107,6 +109,15 @@ export default function adminUserRoleRoutes<T extends ManagementApiRouter>(
+       ctx.body = { roleIds, addedRoleIds: roleIdsToAdd };
+       ctx.status = 201;
+ 
++      if (roleIdsToAdd.length > 0) {
++        ctx.appendDataHookContext('User.Roles.Updated', {
++          ...buildManagementApiContext(ctx),
++          userId,
++          addedRoleIds: roleIdsToAdd,
++          removedRoleIds: [],
++        });
++      }
++
+       return next();
+     }
+   );
+@@ -122,8 +133,9 @@ export default function adminUserRoleRoutes<T extends ManagementApiRouter>(
+     async (ctx, next) => {
+       const {
+         params: { userId },
+-        body: { roleIds },
++        body: { roleIds: requestedRoleIds },
+       } = ctx.guard;
++      const roleIds = deduplicate(requestedRoleIds);
+ 
+       await findUserById(userId);
+       const usersRoles = await findUsersRolesByUserId(userId);
+@@ -145,9 +157,18 @@ export default function adminUserRoleRoutes<T extends ManagementApiRouter>(
+         roleIdsToAdd.map((roleId) => ({ id: generateStandardId(), userId, roleId }))
+       );
+ 
+-      ctx.body = { roleIds: [...new Set(roleIds)] };
++      ctx.body = { roleIds };
+       ctx.status = 200;
+ 
++      if (roleIdsToAdd.length > 0 || roleIdsToRemove.length > 0) {
++        ctx.appendDataHookContext('User.Roles.Updated', {
++          ...buildManagementApiContext(ctx),
++          userId,
++          addedRoleIds: roleIdsToAdd,
++          removedRoleIds: roleIdsToRemove,
++        });
++      }
++
+       return next();
+     }
+   );
+@@ -167,6 +188,13 @@ export default function adminUserRoleRoutes<T extends ManagementApiRouter>(
+ 
+       ctx.status = 204;
+ 
++      ctx.appendDataHookContext('User.Roles.Updated', {
++        ...buildManagementApiContext(ctx),
++        userId,
++        addedRoleIds: [],
++        removedRoleIds: [roleId],
++      });
++
+       return next();
+     }
+   );
+diff --git a/packages/core/src/routes/admin-user/search.test.ts b/packages/core/src/routes/admin-user/search.test.ts
+index c6da97d24fde774318662b9a367d966e9d5c55ff..6b30d9e27db3a7f57c7cfc759a73f0c3dc60766a 100644
+--- a/packages/core/src/routes/admin-user/search.test.ts
++++ b/packages/core/src/routes/admin-user/search.test.ts
+@@ -67,6 +67,7 @@ const usersLibraries = {
+         ...mockUser,
+         ...removeUndefinedKeys(user), // No undefined values will be returned from database
+       },
++      [],
+     ]
+   ),
+ } satisfies Partial<Libraries['users']>;
+diff --git a/packages/core/src/routes/admin-user/social.test.ts b/packages/core/src/routes/admin-user/social.test.ts
+index 07527fa417c2c3988fed226874e4a1f68525ca2f..ffc6cf5cf5ae8cb6b1c380f26af1b35ed85976bc 100644
+--- a/packages/core/src/routes/admin-user/social.test.ts
++++ b/packages/core/src/routes/admin-user/social.test.ts
+@@ -54,6 +54,7 @@ const usersLibraries = {
+         ...mockUser,
+         ...removeUndefinedKeys(user), // No undefined values will be returned from database
+       },
++      [],
+     ]
+   ),
+ } satisfies Partial<Libraries['users']>;
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index b526b35a7f6858d7de55fa8a9cd9e31a7a667299..e0cb9cf838acb5f5b7c9d912b554e447682a54ae 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -104,7 +104,7 @@ const userQueries = {
+ const userLibraries = {
+   checkIdentifierCollision: jest.fn().mockResolvedValue(null),
+   generateUserId: jest.fn().mockResolvedValue('uid'),
+-  insertUser: jest.fn(async (user: CreateUser): Promise<InsertUserResult> => [user as User]),
++  insertUser: jest.fn(async (user: CreateUser): Promise<InsertUserResult> => [user as User, []]),
+   provisionOrganizations: jest.fn().mockResolvedValue([]),
+   provisionOrganizationsByEmailDomain: jest.fn().mockResolvedValue([]),
+ };
+diff --git a/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts b/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts
+index c952f8cfb3fb465b22d745622780079fc063a779..76ad5576d354b8830e6ede58796fc11b33c14cb0 100644
+--- a/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts
++++ b/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts
+@@ -41,9 +41,11 @@ const encryptedTokenSet = {
+ const createProvisionLibrary = ({
+   invitations = [],
+   user = mockUser,
++  assignedRoleIds = [],
+ }: {
+   invitations?: Array<{ status: OrganizationInvitationStatus }>;
+   user?: User;
++  assignedRoleIds?: readonly string[];
+ } = {}) => {
+   const hasActiveUsers = jest.fn().mockResolvedValue(true);
+   const findUserById = jest.fn(async (): Promise<User> => user);
+@@ -56,7 +58,9 @@ const createProvisionLibrary = ({
+   );
+   const checkIdentifierCollision = jest.fn();
+   const generateUserId = jest.fn().mockResolvedValue('uid');
+-  const insertUser = jest.fn(async (user: CreateUser): Promise<InsertUserResult> => [user as User]);
++  const insertUser = jest.fn(
++    async (user: CreateUser): Promise<InsertUserResult> => [user as User, assignedRoleIds]
++  );
+   const provisionOrganizations = jest.fn().mockResolvedValue([]);
+   const provisionOrganizationsByEmailDomain = jest.fn().mockResolvedValue([]);
+   const upsertSocialTokenSetSecret = jest.fn();
+@@ -291,6 +295,84 @@ describe('ProvisionLibrary', () => {
+       });
+     });
+ 
++    it('emits initial roles after User.Created', async () => {
++      const { provisionLibrary, ctx } = createProvisionLibrary({
++        assignedRoleIds: ['role-id'],
++      });
++
++      await provisionLibrary.createUser({ name: 'Jane Doe' });
++
++      expect(ctx.appendDataHookContext).toHaveBeenNthCalledWith(
++        1,
++        'User.Created',
++        expect.any(Object)
++      );
++      expect(ctx.appendDataHookContext).toHaveBeenNthCalledWith(2, 'User.Roles.Updated', {
++        userId: 'uid',
++        addedRoleIds: ['role-id'],
++        removedRoleIds: [],
++      });
++    });
++
++    it('emits organization user roles for roles added to an existing member', async () => {
++      const { provisionLibrary, ctx, provisionOrganizations } = createProvisionLibrary();
++      provisionOrganizations.mockResolvedValueOnce([
++        {
++          organizationId: 'org-1',
++          organizationRoleIds: ['role-1'],
++          isNewMembership: false,
++          assignedOrganizationRoleIds: ['role-1'],
++        },
++      ]);
++
++      await provisionLibrary.provisionJitOrganization({
++        userId: 'uid',
++        organizationIds: ['org-1'],
++      });
++
++      expect(ctx.appendDataHookContext).toHaveBeenCalledWith('Organization.UserRoles.Updated', {
++        organizationId: 'org-1',
++        userId: 'uid',
++        addedOrganizationRoleIds: ['role-1'],
++        removedOrganizationRoleIds: [],
++      });
++      expect(ctx.appendDataHookContext).not.toHaveBeenCalledWith(
++        'Organization.Membership.Updated',
++        expect.anything()
++      );
++    });
++
++    it('emits membership and user role events for a new JIT membership', async () => {
++      const { provisionLibrary, ctx, provisionOrganizations } = createProvisionLibrary();
++      provisionOrganizations.mockResolvedValueOnce([
++        {
++          organizationId: 'org-1',
++          organizationRoleIds: ['role-1'],
++          isNewMembership: true,
++          assignedOrganizationRoleIds: ['role-1'],
++        },
++      ]);
++
++      await provisionLibrary.provisionJitOrganization({
++        userId: 'uid',
++        organizationIds: ['org-1'],
++      });
++
++      expect(ctx.appendDataHookContext).toHaveBeenCalledWith(
++        'Organization.Membership.Updated',
++        expect.objectContaining({
++          organizationId: 'org-1',
++          addedUserIds: ['uid'],
++        })
++      );
++      expect(ctx.appendDataHookContext).toHaveBeenCalledWith('Organization.UserRoles.Updated', {
++        organizationId: 'org-1',
++        userId: 'uid',
++        addedOrganizationRoleIds: ['role-1'],
++        removedOrganizationRoleIds: [],
++      });
++    });
++
+     it('merges hook customData with internally generated onboarding customData', async () => {
+       // eslint-disable-next-line @silverhand/fp/no-mutation
+       (EnvSet.values as { isCloud: boolean }).isCloud = true;
+diff --git a/packages/core/src/routes/experience/classes/libraries/provision-library.ts b/packages/core/src/routes/experience/classes/libraries/provision-library.ts
+index 83caa1cac60eefd0af0564fad5fe17b07412af78..59e943edf443f773a4af7b67240bb5b485a5ae60 100644
+--- a/packages/core/src/routes/experience/classes/libraries/provision-library.ts
++++ b/packages/core/src/routes/experience/classes/libraries/provision-library.ts
+@@ -23,8 +23,8 @@ import { condArray, conditional, conditionalArray, trySafe } from '@silverhand/e
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import { truncateMembershipDelta } from '#src/libraries/hook/utils.js';
++import { type JitOrganizationProvisionResult } from '#src/libraries/user.js';
+ import { buildUserPasswordPayload } from '#src/libraries/user.utils.js';
+-import { type JitOrganization } from '#src/queries/organization/email-domains.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
+ import { buildAppInsightsTelemetry } from '#src/utils/request.js';
+ import { getTenantId } from '#src/utils/tenant.js';
+@@ -142,7 +142,7 @@ export class ProvisionLibrary {
+       ? mergeCreateUserCustomData(customData, profile.customData)
+       : customData;
+ 
+-    const [user] = await insertUser(
++    const [user, assignedRoleIds] = await insertUser(
+       {
+         id: await generateUserId(),
+         ...rest,
+@@ -192,6 +192,7 @@ export class ProvisionLibrary {
+     await this.provisionNewUserJitOrganizations(user.id, profile);
+ 
+     this.ctx.appendDataHookContext('User.Created', { user });
++    this.appendUserRolesUpdatedHook(user.id, assignedRoleIds);
+ 
+     this.triggerAnalyticReports(user);
+ 
+@@ -300,16 +301,43 @@ export class ProvisionLibrary {
+ 
+   private appendMembershipUpdatedHooks(
+     userId: string,
+-    provisionedOrganizations: readonly JitOrganization[]
++    provisionedOrganizations: readonly JitOrganizationProvisionResult[]
+   ) {
+-    for (const { organizationId } of provisionedOrganizations) {
+-      this.ctx.appendDataHookContext('Organization.Membership.Updated', {
+-        organizationId,
+-        ...truncateMembershipDelta({ addedUserIds: [userId] }),
+-      });
++    for (const {
++      organizationId,
++      isNewMembership,
++      assignedOrganizationRoleIds,
++    } of provisionedOrganizations) {
++      if (isNewMembership) {
++        this.ctx.appendDataHookContext('Organization.Membership.Updated', {
++          organizationId,
++          ...truncateMembershipDelta({ addedUserIds: [userId] }),
++        });
++      }
++
++      if (assignedOrganizationRoleIds.length > 0) {
++        this.ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++          organizationId,
++          userId,
++          addedOrganizationRoleIds: assignedOrganizationRoleIds,
++          removedOrganizationRoleIds: [],
++        });
++      }
+     }
+   }
+ 
++  private appendUserRolesUpdatedHook(userId: string, addedRoleIds: readonly string[]) {
++    if (addedRoleIds.length === 0) {
++      return;
++    }
++
++    this.ctx.appendDataHookContext('User.Roles.Updated', {
++      userId,
++      addedRoleIds,
++      removedRoleIds: [],
++    });
++  }
++
+   /**
+    * This method is used to get the provision context for a new user registration.
+    * It will return the provision context based on the current tenant and the request context.
+diff --git a/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts b/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts
+index 49c492fe0d8793994c340f754aff7a796144e747..71d9c3529226c2a3ee6881bf1960c4542faba654 100644
+--- a/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts
++++ b/packages/core/src/routes/interaction/actions/submit-interaction.mfa.test.ts
+@@ -54,7 +54,7 @@ const { hasActiveUsers, updateUserById } = userQueries;
+ 
+ const userLibraries = {
+   generateUserId: jest.fn().mockResolvedValue('uid'),
+-  insertUser: jest.fn().mockResolvedValue([{}, { organizations: [] }]),
++  insertUser: jest.fn().mockResolvedValue([{}, []]),
+ };
+ const { generateUserId, insertUser } = userLibraries;
+ 
+diff --git a/packages/core/src/routes/interaction/actions/submit-interaction.test.ts b/packages/core/src/routes/interaction/actions/submit-interaction.test.ts
+index 690ea578baa5534366730451b0c15fc43bf37e56..17c60a5d0e63322df65e0d4e8130f17a8cc5852e 100644
+--- a/packages/core/src/routes/interaction/actions/submit-interaction.test.ts
++++ b/packages/core/src/routes/interaction/actions/submit-interaction.test.ts
+@@ -10,6 +10,7 @@ import {
+ import { createMockUtils, pickDefault } from '@logto/shared/esm';
+ import type { Provider } from 'oidc-provider';
+ 
++import { mockUser } from '#src/__mocks__/user.js';
+ import { type InsertUserResult } from '#src/libraries/user.js';
+ import { createMockLogContext } from '#src/test-utils/koa-audit-log.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+@@ -64,7 +65,7 @@ const { hasActiveUsers, updateUserById, hasUserWithEmail, hasUserWithNormalizedP
+ 
+ const userLibraries = {
+   generateUserId: jest.fn().mockResolvedValue('uid'),
+-  insertUser: jest.fn(async (user: CreateUser): Promise<InsertUserResult> => [user as User]),
++  insertUser: jest.fn(async (user: CreateUser): Promise<InsertUserResult> => [user as User, []]),
+ };
+ const { generateUserId, insertUser } = userLibraries;
+ 
+@@ -163,6 +164,28 @@ describe('submit action', () => {
+     });
+   });
+ 
++  it('register emits initial roles after User.Created', async () => {
++    const createdUser = { ...mockUser, id: 'uid', primaryEmail: 'email@logto.io' };
++    insertUser.mockResolvedValueOnce([createdUser, ['role-id']]);
++
++    const interaction: VerifiedRegisterInteractionResult = {
++      event: InteractionEvent.Register,
++      profile,
++      identifiers,
++    };
++
++    await submitInteraction(interaction, ctx, tenant);
++
++    expect(ctx.appendDataHookContext).toHaveBeenNthCalledWith(1, 'User.Created', {
++      user: createdUser,
++    });
++    expect(ctx.appendDataHookContext).toHaveBeenNthCalledWith(2, 'User.Roles.Updated', {
++      userId: 'uid',
++      addedRoleIds: ['role-id'],
++      removedRoleIds: [],
++    });
++  });
++
+   it('register and use pendingAccountId', async () => {
+     const interaction: VerifiedRegisterInteractionResult = {
+       event: InteractionEvent.Register,
+diff --git a/packages/core/src/routes/interaction/actions/submit-interaction.ts b/packages/core/src/routes/interaction/actions/submit-interaction.ts
+index 5429ae80d935220277e26ec018d99c6d84a389fd..11d61b71095528de07f45de19e673b9ee968ba61 100644
+--- a/packages/core/src/routes/interaction/actions/submit-interaction.ts
++++ b/packages/core/src/routes/interaction/actions/submit-interaction.ts
+@@ -134,7 +134,7 @@ async function handleSubmitRegister(
+     (invitation) => invitation.status === OrganizationInvitationStatus.Pending
+   );
+ 
+-  const [user] = await insertUser(
++  const [user, assignedRoleIds] = await insertUser(
+     {
+       id,
+       ...userProfile,
+@@ -191,6 +191,13 @@ async function handleSubmitRegister(
+ 
+   ctx.assignReleaseOnSuccessInteractionHookResult({ userId: id });
+   ctx.appendDataHookContext('User.Created', { user });
++  if (assignedRoleIds.length > 0) {
++    ctx.appendDataHookContext('User.Roles.Updated', {
++      userId: user.id,
++      addedRoleIds: assignedRoleIds,
++      removedRoleIds: [],
++    });
++  }
+ 
+   // JIT provisioning for email domain
+   if (user.primaryEmail) {
+@@ -202,10 +209,25 @@ async function handleSubmitRegister(
+       user.primaryEmail
+     );
+ 
+-    for (const { organizationId } of provisionedOrganizations) {
+-      ctx.appendDataHookContext('Organization.Membership.Updated', {
+-        organizationId,
+-      });
++    for (const {
++      organizationId,
++      isNewMembership,
++      assignedOrganizationRoleIds,
++    } of provisionedOrganizations) {
++      if (isNewMembership) {
++        ctx.appendDataHookContext('Organization.Membership.Updated', {
++          organizationId,
++        });
++      }
++
++      if (assignedOrganizationRoleIds.length > 0) {
++        ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++          organizationId,
++          userId: id,
++          addedOrganizationRoleIds: assignedOrganizationRoleIds,
++          removedOrganizationRoleIds: [],
++        });
++      }
+     }
+   }
+ 
+diff --git a/packages/core/src/routes/interaction/single-sign-on.ts b/packages/core/src/routes/interaction/single-sign-on.ts
+index 7b0e1b5fa12bc5d2783a2ca096c91e467400ae1c..37df24ccff22612a18b4c65a77a9979b7e00a720 100644
+--- a/packages/core/src/routes/interaction/single-sign-on.ts
++++ b/packages/core/src/routes/interaction/single-sign-on.ts
+@@ -135,7 +135,6 @@ export default function singleSignOnRoutes<T extends IRouterParamContext>(
+     async (ctx, next) => {
+       const {
+         assignReleaseOnSuccessInteractionHookResult,
+-        appendDataHookContext,
+         guard: { params },
+       } = ctx;
+       const {
+@@ -161,7 +160,6 @@ export default function singleSignOnRoutes<T extends IRouterParamContext>(
+ 
+       // Trigger webhooks
+       assignReleaseOnSuccessInteractionHookResult({ userId: accountId });
+-      appendDataHookContext('User.Created', { user });
+ 
+       return next();
+     }
+diff --git a/packages/core/src/routes/organization-invitation/index.test.ts b/packages/core/src/routes/organization-invitation/index.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..35c2537e1b617399f6da6d216ea8c6e6c75365dc
+--- /dev/null
++++ b/packages/core/src/routes/organization-invitation/index.test.ts
+@@ -0,0 +1,114 @@
++import { OrganizationInvitationStatus, OrganizationInvitations } from '@logto/schemas';
++import { pickDefault } from '@logto/shared/esm';
++
++import { type HookContextManager } from '#src/libraries/hook/context-manager.js';
++import { koaManagementApiHooks } from '#src/middleware/koa-management-api-hooks.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++const { jest } = import.meta;
++
++const triggerDataHooks = jest.fn();
++const findInvitationById = jest.fn();
++const getExistingUserIds = jest.fn();
++const updateStatus = jest.fn();
++
++const tenantContext = new MockTenant(undefined, undefined, undefined, {
++  hooks: { triggerDataHooks },
++});
++
++// eslint-disable-next-line @silverhand/fp/no-mutation
++tenantContext.queries.organizations.invitations.findById = findInvitationById;
++// eslint-disable-next-line @silverhand/fp/no-mutation
++tenantContext.queries.organizations.relations.users.getExistingUserIds = getExistingUserIds;
++// eslint-disable-next-line @silverhand/fp/no-mutation
++tenantContext.libraries.organizationInvitations.updateStatus = updateStatus;
++
++const organizationInvitationRoutes = await pickDefault(import('./index.js'));
++
++const request = createRequester({
++  middlewares: [koaManagementApiHooks(tenantContext.libraries.hooks)],
++  authedRoutes: organizationInvitationRoutes,
++  tenantContext,
++});
++
++const getDataHookContextArray = () => {
++  const contextManager = triggerDataHooks.mock.calls.at(-1)?.[1] as HookContextManager | undefined;
++
++  return contextManager?.dataHookContextArray ?? [];
++};
++
++const invitation = OrganizationInvitations.guard.parse({
++  tenantId: 'default',
++  id: 'invitation-id',
++  inviterId: null,
++  invitee: 'invitee@example.com',
++  acceptedUserId: null,
++  organizationId: 'organization-id',
++  status: OrganizationInvitationStatus.Pending,
++  createdAt: Date.now(),
++  updatedAt: Date.now(),
++  expiresAt: Date.now() + 1_000_000,
++});
++
++describe('organization invitation status route', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    findInvitationById.mockResolvedValueOnce(invitation);
++    getExistingUserIds.mockResolvedValueOnce([]);
++  });
++
++  it('emits Organization.UserRoles.Updated with actually assigned roles', async () => {
++    updateStatus.mockResolvedValueOnce({
++      ...invitation,
++      status: OrganizationInvitationStatus.Accepted,
++      acceptedUserId: 'user-id',
++      organizationRoles: [],
++      addedOrganizationRoleIds: ['role-id'],
++    });
++
++    const response = await request.put('/organization-invitations/invitation-id/status').send({
++      status: OrganizationInvitationStatus.Accepted,
++      acceptedUserId: 'user-id',
++    });
++
++    expect(response.status).toEqual(200);
++    expect(getDataHookContextArray()).toEqual([
++      expect.objectContaining({
++        event: 'Organization.Membership.Updated',
++        organizationId: 'organization-id',
++        addedUserIds: ['user-id'],
++        matchedRoute: '/organization-invitations/:id/status',
++      }),
++      expect.objectContaining({
++        event: 'Organization.UserRoles.Updated',
++        organizationId: 'organization-id',
++        userId: 'user-id',
++        addedOrganizationRoleIds: ['role-id'],
++        removedOrganizationRoleIds: [],
++        matchedRoute: '/organization-invitations/:id/status',
++      }),
++    ]);
++  });
++
++  it('does not emit Organization.UserRoles.Updated when no roles were assigned', async () => {
++    updateStatus.mockResolvedValueOnce({
++      ...invitation,
++      status: OrganizationInvitationStatus.Accepted,
++      acceptedUserId: 'user-id',
++      organizationRoles: [],
++      addedOrganizationRoleIds: [],
++    });
++
++    const response = await request.put('/organization-invitations/invitation-id/status').send({
++      status: OrganizationInvitationStatus.Accepted,
++      acceptedUserId: 'user-id',
++    });
++
++    expect(response.status).toEqual(200);
++    expect(getDataHookContextArray()).toHaveLength(1);
++    expect(getDataHookContextArray()[0]).toMatchObject({
++      event: 'Organization.Membership.Updated',
++    });
++  });
++});
+diff --git a/packages/core/src/routes/organization-invitation/index.ts b/packages/core/src/routes/organization-invitation/index.ts
+index 7f2a51cbe9f3508707d823d664bb3568b1b99fa2..19353c8c1d224767766fef4700991bdcf30065ad 100644
+--- a/packages/core/src/routes/organization-invitation/index.ts
++++ b/packages/core/src/routes/organization-invitation/index.ts
+@@ -179,13 +179,23 @@ export default function organizationInvitationRoutes<T extends ManagementApiRout
+       // Always emit, matching every other Organization.Membership.Updated trigger. The
+       // helper omits empty arrays, so a re-accept (no real change) reduces to the legacy
+       // `{ organizationId }`-only shape.
+-      const { organizationId } = result;
++      const { organizationId, addedOrganizationRoleIds } = result;
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
+         ...buildManagementApiContext(ctx),
+         organizationId,
+         ...truncateMembershipDelta({ addedUserIds }),
+       });
+ 
++      if (addedOrganizationRoleIds.length > 0) {
++        ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++          ...buildManagementApiContext(ctx),
++          organizationId,
++          userId: acceptedUserId,
++          addedOrganizationRoleIds,
++          removedOrganizationRoleIds: [],
++        });
++      }
++
+       return next();
+     }
+   );
+diff --git a/packages/core/src/routes/organization/user/index.test.ts b/packages/core/src/routes/organization/user/index.test.ts
+index 46613082a6c85bc6b6fc88ba64437f752ecd3f8f..43964a1f5d877b0cb8c56e005fb384b649d73489 100644
+--- a/packages/core/src/routes/organization/user/index.test.ts
++++ b/packages/core/src/routes/organization/user/index.test.ts
+@@ -2,6 +2,8 @@ import type { UserWithOrganizationRoles } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
+ 
+ import { mockUserResponse } from '#src/__mocks__/user.js';
++import { type HookContextManager } from '#src/libraries/hook/context-manager.js';
++import { koaManagementApiHooks } from '#src/middleware/koa-management-api-hooks.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ 
+ const { jest } = import.meta;
+@@ -13,15 +15,40 @@ const getUsersByOrganizationId = jest.fn(
+   async (): Promise<[number, UserWithOrganizationRoles[]]> => [4, users]
+ );
+ 
+-const tenantContext = new MockTenant();
++const triggerDataHooks = jest.fn();
++const insertWithResult = jest.fn();
++const replaceWithDelta = jest.fn();
++const deleteUserRole = jest.fn();
++const organizationMembershipExists = jest.fn(async () => true);
++const tenantContext = new MockTenant(undefined, undefined, undefined, {
++  hooks: { triggerDataHooks },
++});
+ const { createRequester } = await import('#src/utils/test-utils.js');
+ const organizationRoutes = await pickDefault(import('../index.js'));
+ 
+ // eslint-disable-next-line @silverhand/fp/no-mutation
+ tenantContext.queries.organizations.relations.users.getUsersByOrganizationId =
+   getUsersByOrganizationId;
++// eslint-disable-next-line @silverhand/fp/no-mutation
++tenantContext.queries.organizations.relations.users.exists = organizationMembershipExists;
++// eslint-disable-next-line @silverhand/fp/no-mutation
++tenantContext.queries.organizations.relations.usersRoles.insertWithResult = insertWithResult;
++// eslint-disable-next-line @silverhand/fp/no-mutation
++tenantContext.queries.organizations.relations.usersRoles.replaceWithDelta = replaceWithDelta;
++// eslint-disable-next-line @silverhand/fp/no-mutation
++tenantContext.queries.organizations.relations.usersRoles.delete = deleteUserRole;
+ 
+-const organizationRequest = createRequester({ authedRoutes: organizationRoutes, tenantContext });
++const organizationRequest = createRequester({
++  middlewares: [koaManagementApiHooks(tenantContext.libraries.hooks)],
++  authedRoutes: organizationRoutes,
++  tenantContext,
++});
++
++const getDataHookContextArray = () => {
++  const contextManager = triggerDataHooks.mock.calls.at(-1)?.[1] as HookContextManager | undefined;
++
++  return contextManager?.dataHookContextArray ?? [];
++};
+ 
+ describe('organization user routes', () => {
+   afterEach(() => {
+@@ -69,3 +96,129 @@ describe('organization user routes', () => {
+     expect(getUsersByOrganizationId).not.toHaveBeenCalled();
+   });
+ });
++
++describe('organization user role hooks', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('POST /organizations/:id/users/:userId/roles emits only actually added roles', async () => {
++    insertWithResult.mockResolvedValueOnce([
++      {
++        organizationId: 'organization-id',
++        userId: 'user-id',
++        organizationRoleId: 'role-id',
++      },
++    ]);
++
++    const response = await organizationRequest
++      .post('/organizations/organization-id/users/user-id/roles')
++      .send({ organizationRoleIds: ['role-id'] });
++
++    expect(response.status).toEqual(201);
++    expect(getDataHookContextArray()).toContainEqual(
++      expect.objectContaining({
++        event: 'Organization.UserRoles.Updated',
++        organizationId: 'organization-id',
++        userId: 'user-id',
++        addedOrganizationRoleIds: ['role-id'],
++        removedOrganizationRoleIds: [],
++        method: 'POST',
++        status: 201,
++        matchedRoute: '/organizations/:id/users/:userId/roles',
++      })
++    );
++  });
++
++  it('PUT /organizations/:id/users/:userId/roles emits both added and removed roles', async () => {
++    replaceWithDelta.mockResolvedValueOnce({
++      added: ['role-new'],
++      removed: ['role-old'],
++    });
++
++    const response = await organizationRequest
++      .put('/organizations/organization-id/users/user-id/roles')
++      .send({ organizationRoleIds: ['role-new'] });
++
++    expect(response.status).toEqual(204);
++    expect(getDataHookContextArray()).toContainEqual(
++      expect.objectContaining({
++        event: 'Organization.UserRoles.Updated',
++        organizationId: 'organization-id',
++        userId: 'user-id',
++        addedOrganizationRoleIds: ['role-new'],
++        removedOrganizationRoleIds: ['role-old'],
++        method: 'PUT',
++        status: 204,
++        matchedRoute: '/organizations/:id/users/:userId/roles',
++      })
++    );
++  });
++
++  it('PUT /organizations/:id/users/:userId/roles emits nothing when the set is unchanged', async () => {
++    replaceWithDelta.mockResolvedValueOnce({ added: [], removed: [] });
++
++    const response = await organizationRequest
++      .put('/organizations/organization-id/users/user-id/roles')
++      .send({ organizationRoleIds: ['role-id'] });
++
++    expect(response.status).toEqual(204);
++    expect(getDataHookContextArray()).toEqual([]);
++  });
++
++  it('DELETE /organizations/:id/users/:userId/roles/:organizationRoleId reports the removed role', async () => {
++    deleteUserRole.mockResolvedValueOnce(undefined as never);
++
++    const response = await organizationRequest.delete(
++      '/organizations/organization-id/users/user-id/roles/role-id'
++    );
++
++    expect(response.status).toEqual(204);
++    expect(getDataHookContextArray()).toContainEqual(
++      expect.objectContaining({
++        event: 'Organization.UserRoles.Updated',
++        organizationId: 'organization-id',
++        userId: 'user-id',
++        addedOrganizationRoleIds: [],
++        removedOrganizationRoleIds: ['role-id'],
++        method: 'DELETE',
++        status: 204,
++        matchedRoute: '/organizations/:id/users/:userId/roles/:organizationRoleId',
++      })
++    );
++  });
++
++  it('POST /organizations/:id/users/roles emits one event per user', async () => {
++    insertWithResult.mockResolvedValueOnce([
++      {
++        organizationId: 'organization-id',
++        userId: 'user-1',
++        organizationRoleId: 'role-id',
++      },
++      {
++        organizationId: 'organization-id',
++        userId: 'user-2',
++        organizationRoleId: 'role-id',
++      },
++    ]);
++
++    const response = await organizationRequest
++      .post('/organizations/organization-id/users/roles')
++      .send({
++        userIds: ['user-1', 'user-2'],
++        organizationRoleIds: ['role-id'],
++      });
++
++    expect(response.status).toEqual(201);
++    const userRoleEvents = getDataHookContextArray().filter(
++      ({ event }) => event === 'Organization.UserRoles.Updated'
++    );
++    expect(userRoleEvents).toHaveLength(2);
++    expect(userRoleEvents).toEqual(
++      expect.arrayContaining([
++        expect.objectContaining({ userId: 'user-1', addedOrganizationRoleIds: ['role-id'] }),
++        expect.objectContaining({ userId: 'user-2', addedOrganizationRoleIds: ['role-id'] }),
++      ])
++    );
++  });
++});
+diff --git a/packages/core/src/routes/organization/user/index.ts b/packages/core/src/routes/organization/user/index.ts
+index 31fa116e07eb4406dbcde4798f80c388f8748302..c861d11a0fe17408360268678421fe1d40889827 100644
+--- a/packages/core/src/routes/organization/user/index.ts
++++ b/packages/core/src/routes/organization/user/index.ts
+@@ -195,13 +195,30 @@ export default function userRoutes(
+       const { id } = ctx.guard.params;
+       const { userIds, organizationRoleIds } = ctx.guard.body;
+ 
+-      await organizations.relations.usersRoles.insert(
++      const insertedRelations = await organizations.relations.usersRoles.insertWithResult(
+         ...organizationRoleIds.flatMap((roleId) =>
+           userIds.map((userId) => ({ organizationId: id, organizationRoleId: roleId, userId }))
+         )
+       );
+ 
+       ctx.status = 201;
++
++      for (const userId of new Set(userIds)) {
++        const addedOrganizationRoleIds = insertedRelations
++          .filter((relation) => relation.userId === userId)
++          .map(({ organizationRoleId }) => organizationRoleId);
++
++        if (addedOrganizationRoleIds.length > 0) {
++          ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++            ...buildManagementApiContext(ctx),
++            organizationId: id,
++            userId,
++            addedOrganizationRoleIds,
++            removedOrganizationRoleIds: [],
++          });
++        }
++      }
++
+       return next();
+     }
+   );
+diff --git a/packages/core/src/routes/organization/user/role-relations.ts b/packages/core/src/routes/organization/user/role-relations.ts
+index d0ae931cfb3458370f0cd334197386cc20e8e824..53eb9e34f7c7633607751b6d4bb3e04abb6fae5d 100644
+--- a/packages/core/src/routes/organization/user/role-relations.ts
++++ b/packages/core/src/routes/organization/user/role-relations.ts
+@@ -9,6 +9,7 @@ import { deduplicate } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
++import { buildManagementApiContext } from '#src/libraries/hook/utils.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+ import type OrganizationQueries from '#src/queries/organization/index.js';
+@@ -103,7 +104,7 @@ export default function userRoleRelationRoutes(
+         ...organizationRoleIdsFromNames.map(({ id }) => id),
+       ]);
+ 
+-      await organizations.relations.usersRoles.insert(
++      const insertedRelations = await organizations.relations.usersRoles.insertWithResult(
+         ...roleIds.map((roleId) => ({
+           organizationId: id,
+           organizationRoleId: roleId,
+@@ -113,6 +114,21 @@ export default function userRoleRelationRoutes(
+ 
+       ctx.body = { organizationRoleIds: roleIds };
+       ctx.status = 201;
++
++      const addedOrganizationRoleIds = insertedRelations.map(
++        ({ organizationRoleId }) => organizationRoleId
++      );
++
++      if (addedOrganizationRoleIds.length > 0) {
++        ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++          ...buildManagementApiContext(ctx),
++          organizationId: id,
++          userId,
++          addedOrganizationRoleIds,
++          removedOrganizationRoleIds: [],
++        });
++      }
++
+       return next();
+     }
+   );
+@@ -153,9 +169,24 @@ export default function userRoleRelationRoutes(
+         ...organizationRoleIdsFromNames.map(({ id }) => id),
+       ]);
+ 
+-      await organizations.relations.usersRoles.replace(id, userId, roleIds);
++      const { added, removed } = await organizations.relations.usersRoles.replaceWithDelta(
++        id,
++        userId,
++        roleIds
++      );
+ 
+       ctx.status = 204;
++
++      if (added.length > 0 || removed.length > 0) {
++        ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++          ...buildManagementApiContext(ctx),
++          organizationId: id,
++          userId,
++          addedOrganizationRoleIds: added,
++          removedOrganizationRoleIds: removed,
++        });
++      }
++
+       return next();
+     }
+   );
+@@ -176,6 +207,15 @@ export default function userRoleRelationRoutes(
+       });
+ 
+       ctx.status = 204;
++
++      ctx.appendDataHookContext('Organization.UserRoles.Updated', {
++        ...buildManagementApiContext(ctx),
++        organizationId: id,
++        userId,
++        addedOrganizationRoleIds: [],
++        removedOrganizationRoleIds: [organizationRoleId],
++      });
++
+       return next();
+     }
+   );
+diff --git a/packages/core/src/routes/role.user.test.ts b/packages/core/src/routes/role.user.test.ts
+index 35f8ab2e15c1811fe6f971a5d3dcf3dc7bb0268b..4c9cc24bb52d420d7ff5dcbf952bfc55fecd7953 100644
+--- a/packages/core/src/routes/role.user.test.ts
++++ b/packages/core/src/routes/role.user.test.ts
+@@ -1,6 +1,8 @@
+ import { pickDefault } from '@logto/shared/esm';
+ 
+ import { mockAdminUserRole, mockUser } from '#src/__mocks__/index.js';
++import { type HookContextManager } from '#src/libraries/hook/context-manager.js';
++import { koaManagementApiHooks } from '#src/middleware/koa-management-api-hooks.js';
+ import { mockId, mockIdGenerators } from '#src/test-utils/nanoid.js';
+ import { createMockQuotaLibrary } from '#src/test-utils/quota.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+@@ -36,6 +38,8 @@ const {
+ 
+ const roleUserRoutes = await pickDefault(import('./role.user.js'));
+ 
++const triggerDataHooks = jest.fn();
++
+ const tenantContext = new MockTenant(
+   undefined,
+   {
+@@ -44,11 +48,21 @@ const tenantContext = new MockTenant(
+     roles,
+   },
+   undefined,
+-  { quota: createMockQuotaLibrary() }
++  { quota: createMockQuotaLibrary(), hooks: { triggerDataHooks } }
+ );
+ 
++const getDataHookContextArray = () => {
++  const contextManager = triggerDataHooks.mock.calls.at(-1)?.[1] as HookContextManager | undefined;
++
++  return contextManager?.dataHookContextArray ?? [];
++};
++
+ describe('role user routes', () => {
+-  const roleUserRequester = createRequester({ authedRoutes: roleUserRoutes, tenantContext });
++  const roleUserRequester = createRequester({
++    middlewares: [koaManagementApiHooks(tenantContext.libraries.hooks)],
++    authedRoutes: roleUserRoutes,
++    tenantContext,
++  });
+ 
+   it('GET /roles/:id/users', async () => {
+     findRoleById.mockResolvedValueOnce(mockAdminUserRole);
+@@ -80,4 +94,59 @@ describe('role user routes', () => {
+       mockAdminUserRole.id
+     );
+   });
++
++  describe('User.Roles.Updated hook', () => {
++    beforeEach(() => {
++      jest.clearAllMocks();
++    });
++
++    it('POST /roles/:id/users emits one event per user', async () => {
++      findRoleById.mockResolvedValueOnce(mockAdminUserRole);
++      const userIds = ['user-1', 'user-2'];
++
++      const response = await roleUserRequester
++        .post(`/roles/${mockAdminUserRole.id}/users`)
++        .send({ userIds });
++
++      expect(response.status).toEqual(201);
++      const userRoleEvents = getDataHookContextArray().filter(
++        ({ event }) => event === 'User.Roles.Updated'
++      );
++      expect(userRoleEvents).toHaveLength(2);
++      expect(userRoleEvents).toEqual(
++        expect.arrayContaining(
++          userIds.map((userId) =>
++            expect.objectContaining({
++              event: 'User.Roles.Updated',
++              userId,
++              addedRoleIds: [mockAdminUserRole.id],
++              removedRoleIds: [],
++              matchedRoute: '/roles/:id/users',
++              method: 'POST',
++              status: 201,
++            })
++          )
++        )
++      );
++    });
++
++    it('DELETE /roles/:id/users/:userId reports the removed role', async () => {
++      const response = await roleUserRequester.delete(
++        `/roles/${mockAdminUserRole.id}/users/${mockUser.id}`
++      );
++
++      expect(response.status).toEqual(204);
++      expect(getDataHookContextArray()).toContainEqual(
++        expect.objectContaining({
++          event: 'User.Roles.Updated',
++          userId: mockUser.id,
++          addedRoleIds: [],
++          removedRoleIds: [mockAdminUserRole.id],
++          matchedRoute: '/roles/:id/users/:userId',
++          method: 'DELETE',
++          status: 204,
++        })
++      );
++    });
++  });
+ });
+diff --git a/packages/core/src/routes/role.user.ts b/packages/core/src/routes/role.user.ts
+index 9c74dd03518acac785e79c1baa48da19e9a0ad39..9e45915bb94c5717fb0755d5ccebdc569cd29c93 100644
+--- a/packages/core/src/routes/role.user.ts
++++ b/packages/core/src/routes/role.user.ts
+@@ -4,6 +4,7 @@ import { tryThat } from '@silverhand/essentials';
+ import { object, string } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
++import { buildManagementApiContext } from '#src/libraries/hook/utils.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+ import { type UserConditions } from '#src/queries/user.js';
+@@ -108,6 +109,15 @@ export default function roleUserRoutes<T extends ManagementApiRouter>(
+       );
+       ctx.status = 201;
+ 
++      for (const userId of userIds) {
++        ctx.appendDataHookContext('User.Roles.Updated', {
++          ...buildManagementApiContext(ctx),
++          userId,
++          addedRoleIds: [id],
++          removedRoleIds: [],
++        });
++      }
++
+       return next();
+     }
+   );
+@@ -125,6 +135,13 @@ export default function roleUserRoutes<T extends ManagementApiRouter>(
+       await deleteUsersRolesByUserIdAndRoleId(userId, id);
+       ctx.status = 204;
+ 
++      ctx.appendDataHookContext('User.Roles.Updated', {
++        ...buildManagementApiContext(ctx),
++        userId,
++        addedRoleIds: [],
++        removedRoleIds: [id],
++      });
++
+       return next();
+     }
+   );
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+index e17fe2b4f6b42874dec49e13752fcb5af90807ef..b1ec42b6de1caa70be2c9aa68f423d56786686ff 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+@@ -13,6 +13,7 @@ import {
+   scopesDataHookTestCases,
+   userDataHookTestCases,
+ } from './test-cases.js';
++import { assertHookLogResult } from './utils.js';
+ import { createDataHookFixture, partitionManagementApiHookKeys } from './webhook-fixtures.js';
+ 
+ const fixture = createDataHookFixture(9999, 'management-api-hook');
+@@ -35,8 +36,11 @@ describe('user data hook events', () => {
+     const { user } = await generateNewUser({ username: true, password: true });
+     // eslint-disable-next-line @silverhand/fp/no-mutation
+     userId = user.id;
+-    const userCreateHook = await getWebhookResult('POST /users');
+-    expect(userCreateHook?.payload.event).toBe('User.Created');
++    // Read the log instead of the per-route mock result: `POST /users` may also emit
++    // `User.Roles.Updated` when a default role exists, and both share the same route key.
++    await assertHookLogResult(webHookApi.hooks.get(hookName)!, 'User.Created', {
++      hookPayload: { event: 'User.Created', path: '/users' },
++    });
+   });
+ 
+   it.each(userDataHookTestCases)(
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
+index 92f2f79034087fbfc142b8a7106c59a691909f80..1d74bbc4b44061000415fee29ba14e7e12675934 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
+@@ -3,6 +3,8 @@ import { assert, noop } from '@silverhand/essentials';
+ 
+ import { authedAdminApi } from '#src/api/api.js';
+ import { createApplication, deleteApplication } from '#src/api/application.js';
++import { createResource, deleteResource } from '#src/api/resource.js';
++import { createScope } from '#src/api/scope.js';
+ import {
+   OrganizationApiTest,
+   OrganizationInvitationApiTest,
+@@ -171,6 +173,8 @@ describe('organization role data hook events', () => {
+   /* eslint-disable @silverhand/fp/no-let */
+   let roleId: string;
+   let scopeId: string;
++  let resourceId: string;
++  let resourceScopeId: string;
+   /* eslint-enable @silverhand/fp/no-let */
+ 
+   const organizationScopeApi = new OrganizationScopeApiTest();
+@@ -187,9 +191,14 @@ describe('organization role data hook events', () => {
+       description: 'organization role data hook test scope.',
+     });
+ 
++    const resource = await createResource();
++    const resourceScope = await createScope(resource.id);
++
+     /* eslint-disable @silverhand/fp/no-mutation */
+     roleId = role.id;
+     scopeId = scope.id;
++    resourceId = resource.id;
++    resourceScopeId = resourceScope.id;
+     /* eslint-enable @silverhand/fp/no-mutation */
+ 
+     const organizationRoleCreateHook = await getWebhookResult('POST /organization-roles');
+@@ -198,14 +207,24 @@ describe('organization role data hook events', () => {
+ 
+   afterAll(async () => {
+     await Promise.all([organizationScopeApi.cleanUp(), roleApi.cleanUp()]);
++    await deleteResource(resourceId);
+   });
+ 
+   it.each(organizationRoleDataHookTestCases)(
+     'test case %#: %p',
+     async ({ route, event, method, endpoint, payload }) => {
+       await authedAdminApi[method](
+-        endpoint.replace('{organizationRoleId}', roleId).replace('{scopeId}', scopeId),
+-        { json: JSON.parse(JSON.stringify(payload).replace('{scopeId}', scopeId)) }
++        endpoint
++          .replace('{organizationRoleId}', roleId)
++          .replace('{scopeId}', scopeId)
++          .replace('{resourceScopeId}', resourceScopeId),
++        {
++          json: JSON.parse(
++            JSON.stringify(payload)
++              .replace('{scopeId}', scopeId)
++              .replace('{resourceScopeId}', resourceScopeId)
++          ),
++        }
+       );
+       const hook = await getWebhookResult(route);
+       expect(hook?.payload.event).toBe(event);
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.role-assignment.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.role-assignment.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..770f06668e7abfe508c4a00aecbb47fbbe8ff693
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.role-assignment.test.ts
+@@ -0,0 +1,433 @@
++import { OrganizationInvitationStatus, RoleType } from '@logto/schemas';
++import { assert } from '@silverhand/essentials';
++
++import { authedAdminApi } from '#src/api/api.js';
++import { getWebhookRecentLogs } from '#src/api/logs.js';
++import { createRole, deleteRole } from '#src/api/role.js';
++import { updateSignInExperience } from '#src/api/sign-in-experience.js';
++import { SsoConnectorApi } from '#src/api/sso-connector.js';
++import { signInWithEnterpriseSso } from '#src/helpers/experience/index.js';
++import { OrganizationApiTest, OrganizationInvitationApiTest } from '#src/helpers/organization.js';
++import { UserApiTest } from '#src/helpers/user.js';
++import { generateEmail, generateName, randomString, waitFor } from '#src/utils.js';
++
++import { createDataHookFixture } from './webhook-fixtures.js';
++
++const fixture = createDataHookFixture(9999, 'role-assignment-webhook');
++const { webHookApi, hookName, webhookResults, getWebhookResult } = fixture;
++
++beforeAll(async () => {
++  await fixture.start();
++});
++
++afterAll(async () => {
++  await fixture.cleanup();
++});
++
++type UserRolesPayload = {
++  event: 'User.Roles.Updated';
++  userId: string;
++  addedRoleIds: string[];
++  removedRoleIds: string[];
++  matchedRoute?: string;
++};
++
++type OrganizationUserRolesPayload = {
++  event: 'Organization.UserRoles.Updated';
++  organizationId: string;
++  userId: string;
++  addedOrganizationRoleIds: string[];
++  removedOrganizationRoleIds: string[];
++  matchedRoute?: string;
++};
++
++const readHookPayloads = async <T extends { event: string }>(event: T['event']) => {
++  const hook = webHookApi.hooks.get(hookName);
++  assert(hook, new Error('Webhook not found'));
++
++  const logs = await getWebhookRecentLogs(
++    hook.id,
++    new URLSearchParams({ logKey: `TriggerHook.${event}`, page_size: '50' })
++  );
++
++  return logs
++    .map((log) => {
++      const payload = log.payload as { hookRequest?: { body?: T } };
++      return payload.hookRequest?.body;
++    })
++    .filter((payload): payload is T => payload !== undefined);
++};
++
++const waitForHookPayloads = async <T extends { event: string }>(
++  event: T['event'],
++  predicate: (payload: T) => boolean,
++  expectedCount: number,
++  retries = 50
++): Promise<T[]> => {
++  const payloads = await readHookPayloads<T>(event);
++  const filtered = payloads.filter((payload) => predicate(payload));
++
++  if (filtered.length >= expectedCount || retries <= 0) {
++    return filtered;
++  }
++
++  await waitFor(100);
++
++  return waitForHookPayloads(event, predicate, expectedCount, retries - 1);
++};
++
++describe('tenant user role webhooks', () => {
++  const userApi = new UserApiTest();
++  /* eslint-disable @silverhand/fp/no-let */
++  let user: Awaited<ReturnType<UserApiTest['create']>>;
++  let roleA: Awaited<ReturnType<typeof createRole>>;
++  let roleB: Awaited<ReturnType<typeof createRole>>;
++  let roleC: Awaited<ReturnType<typeof createRole>>;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation */
++    user = await userApi.create({ name: generateName() });
++    roleA = await createRole({ type: RoleType.User });
++    roleB = await createRole({ type: RoleType.User });
++    roleC = await createRole({ type: RoleType.User });
++    /* eslint-enable @silverhand/fp/no-mutation */
++  });
++
++  afterAll(async () => {
++    await Promise.all([
++      userApi.cleanUp(),
++      deleteRole(roleA.id),
++      deleteRole(roleB.id),
++      deleteRole(roleC.id),
++    ]);
++  });
++
++  it('POST reports only roles that were actually added', async () => {
++    await authedAdminApi.post(`users/${user.id}/roles`, { json: { roleIds: [roleA.id] } });
++    await getWebhookResult('POST /users/:userId/roles');
++
++    webhookResults.delete('POST /users/:userId/roles');
++
++    await authedAdminApi.post(`users/${user.id}/roles`, {
++      json: { roleIds: [roleA.id, roleB.id] },
++    });
++
++    const hook = await getWebhookResult('POST /users/:userId/roles');
++    expect(hook?.payload).toMatchObject({
++      event: 'User.Roles.Updated',
++      userId: user.id,
++      addedRoleIds: [roleB.id],
++      removedRoleIds: [],
++      method: 'POST',
++      status: 201,
++      matchedRoute: '/users/:userId/roles',
++    });
++  });
++
++  it('PUT reports both added and removed roles', async () => {
++    webhookResults.delete('PUT /users/:userId/roles');
++
++    await authedAdminApi.put(`users/${user.id}/roles`, {
++      json: { roleIds: [roleA.id, roleC.id] },
++    });
++
++    const hook = await getWebhookResult('PUT /users/:userId/roles');
++    expect(hook?.payload).toMatchObject({
++      event: 'User.Roles.Updated',
++      userId: user.id,
++      addedRoleIds: [roleC.id],
++      removedRoleIds: [roleB.id],
++      method: 'PUT',
++      status: 200,
++      matchedRoute: '/users/:userId/roles',
++    });
++  });
++
++  it('PUT emits nothing when the role set is unchanged', async () => {
++    webhookResults.delete('PUT /users/:userId/roles');
++
++    await authedAdminApi.put(`users/${user.id}/roles`, {
++      json: { roleIds: [roleA.id, roleC.id] },
++    });
++
++    expect(await getWebhookResult('PUT /users/:userId/roles')).toBeUndefined();
++  });
++
++  it('DELETE reports the removed role', async () => {
++    webhookResults.delete('DELETE /users/:userId/roles/:roleId');
++
++    await authedAdminApi.delete(`users/${user.id}/roles/${roleA.id}`);
++
++    const hook = await getWebhookResult('DELETE /users/:userId/roles/:roleId');
++    expect(hook?.payload).toMatchObject({
++      event: 'User.Roles.Updated',
++      userId: user.id,
++      addedRoleIds: [],
++      removedRoleIds: [roleA.id],
++      method: 'DELETE',
++      status: 204,
++      matchedRoute: '/users/:userId/roles/:roleId',
++    });
++  });
++
++  it('bulk POST emits one event per user', async () => {
++    const users = await Promise.all([userApi.create({}), userApi.create({})]);
++    const role = await createRole({ type: RoleType.User });
++
++    await authedAdminApi.post(`roles/${role.id}/users`, {
++      json: { userIds: users.map(({ id }) => id) },
++    });
++
++    const payloads = await waitForHookPayloads<UserRolesPayload>(
++      'User.Roles.Updated',
++      (payload) =>
++        payload.matchedRoute === '/roles/:id/users' &&
++        users.some(({ id }) => id === payload.userId),
++      users.length
++    );
++
++    expect(payloads).toHaveLength(users.length);
++    for (const user of users) {
++      expect(payloads).toContainEqual(
++        expect.objectContaining({
++          event: 'User.Roles.Updated',
++          userId: user.id,
++          addedRoleIds: [role.id],
++          removedRoleIds: [],
++        })
++      );
++    }
++
++    await deleteRole(role.id);
++  });
++
++  it('emits initial roles after user creation', async () => {
++    const defaultRole = await createRole({ type: RoleType.User, isDefault: true });
++    const created = await userApi.create({});
++
++    const payloads = await waitForHookPayloads<UserRolesPayload>(
++      'User.Roles.Updated',
++      (payload) => payload.userId === created.id,
++      1
++    );
++
++    expect(payloads).toHaveLength(1);
++    expect(payloads[0]).toMatchObject({
++      userId: created.id,
++      removedRoleIds: [],
++      matchedRoute: '/users',
++    });
++    expect(payloads[0]?.addedRoleIds).toEqual(expect.arrayContaining([defaultRole.id]));
++
++    await deleteRole(defaultRole.id);
++  });
++});
++
++describe('organization user role webhooks', () => {
++  const organizationApi = new OrganizationApiTest();
++  const userApi = new UserApiTest();
++  const invitationApi = new OrganizationInvitationApiTest();
++
++  /* eslint-disable @silverhand/fp/no-let */
++  let organization: Awaited<ReturnType<OrganizationApiTest['create']>>;
++  let user: Awaited<ReturnType<UserApiTest['create']>>;
++  let roleA: Awaited<ReturnType<OrganizationApiTest['roleApi']['create']>>;
++  let roleB: Awaited<ReturnType<OrganizationApiTest['roleApi']['create']>>;
++  let roleC: Awaited<ReturnType<OrganizationApiTest['roleApi']['create']>>;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation */
++    organization = await organizationApi.create({ name: generateName() });
++    user = await userApi.create({ name: generateName() });
++    roleA = await organizationApi.roleApi.create({ name: generateName() });
++    roleB = await organizationApi.roleApi.create({ name: generateName() });
++    roleC = await organizationApi.roleApi.create({ name: generateName() });
++    /* eslint-enable @silverhand/fp/no-mutation */
++    await organizationApi.addUsers(organization.id, [user.id]);
++  });
++
++  afterAll(async () => {
++    await Promise.all([userApi.cleanUp(), organizationApi.cleanUp(), invitationApi.cleanUp()]);
++  });
++
++  it('POST reports only roles that were actually added', async () => {
++    await organizationApi.addUserRoles(organization.id, user.id, [roleA.id]);
++    await getWebhookResult('POST /organizations/:id/users/:userId/roles');
++
++    webhookResults.delete('POST /organizations/:id/users/:userId/roles');
++
++    await organizationApi.addUserRoles(organization.id, user.id, [roleA.id, roleB.id]);
++
++    const hook = await getWebhookResult('POST /organizations/:id/users/:userId/roles');
++    expect(hook?.payload).toMatchObject({
++      event: 'Organization.UserRoles.Updated',
++      organizationId: organization.id,
++      userId: user.id,
++      addedOrganizationRoleIds: [roleB.id],
++      removedOrganizationRoleIds: [],
++      method: 'POST',
++      status: 201,
++      matchedRoute: '/organizations/:id/users/:userId/roles',
++    });
++  });
++
++  it('PUT reports both added and removed roles', async () => {
++    webhookResults.delete('PUT /organizations/:id/users/:userId/roles');
++
++    await organizationApi.replaceUserRoles(organization.id, user.id, [roleA.id, roleC.id]);
++
++    const hook = await getWebhookResult('PUT /organizations/:id/users/:userId/roles');
++    expect(hook?.payload).toMatchObject({
++      event: 'Organization.UserRoles.Updated',
++      organizationId: organization.id,
++      userId: user.id,
++      addedOrganizationRoleIds: [roleC.id],
++      removedOrganizationRoleIds: [roleB.id],
++      method: 'PUT',
++      status: 204,
++      matchedRoute: '/organizations/:id/users/:userId/roles',
++    });
++  });
++
++  it('PUT emits nothing when the role set is unchanged', async () => {
++    webhookResults.delete('PUT /organizations/:id/users/:userId/roles');
++
++    await organizationApi.replaceUserRoles(organization.id, user.id, [roleA.id, roleC.id]);
++
++    expect(await getWebhookResult('PUT /organizations/:id/users/:userId/roles')).toBeUndefined();
++  });
++
++  it('DELETE reports the removed role', async () => {
++    webhookResults.delete('DELETE /organizations/:id/users/:userId/roles/:organizationRoleId');
++
++    await organizationApi.deleteUserRole(organization.id, user.id, roleA.id);
++
++    const hook = await getWebhookResult(
++      'DELETE /organizations/:id/users/:userId/roles/:organizationRoleId'
++    );
++    expect(hook?.payload).toMatchObject({
++      event: 'Organization.UserRoles.Updated',
++      organizationId: organization.id,
++      userId: user.id,
++      addedOrganizationRoleIds: [],
++      removedOrganizationRoleIds: [roleA.id],
++      method: 'DELETE',
++      status: 204,
++      matchedRoute: '/organizations/:id/users/:userId/roles/:organizationRoleId',
++    });
++  });
++
++  it('bulk POST emits one event per user', async () => {
++    const users = await Promise.all([userApi.create({}), userApi.create({})]);
++    await organizationApi.addUsers(
++      organization.id,
++      users.map(({ id }) => id)
++    );
++
++    await organizationApi.addUsersRoles(
++      organization.id,
++      users.map(({ id }) => id),
++      [roleA.id, roleB.id]
++    );
++
++    const payloads = await waitForHookPayloads<OrganizationUserRolesPayload>(
++      'Organization.UserRoles.Updated',
++      (payload) =>
++        payload.matchedRoute === '/organizations/:id/users/roles' &&
++        users.some(({ id }) => id === payload.userId),
++      users.length
++    );
++
++    expect(payloads).toHaveLength(users.length);
++    for (const user of users) {
++      const payload = payloads.find(({ userId }) => userId === user.id);
++      expect(payload).toMatchObject({
++        event: 'Organization.UserRoles.Updated',
++        organizationId: organization.id,
++        userId: user.id,
++        removedOrganizationRoleIds: [],
++      });
++      expect(payload?.addedOrganizationRoleIds).toEqual(
++        expect.arrayContaining([roleA.id, roleB.id])
++      );
++    }
++  });
++
++  it('emits organization roles granted by invitation acceptance', async () => {
++    const invitee = generateEmail();
++    const invitation = await invitationApi.create({
++      organizationId: organization.id,
++      invitee,
++      expiresAt: Date.now() + 1_000_000,
++      organizationRoleIds: [roleA.id],
++      messagePayload: false,
++    });
++    const invitedUser = await userApi.create({ primaryEmail: invitee });
++
++    await invitationApi.updateStatus(
++      invitation.id,
++      OrganizationInvitationStatus.Accepted,
++      invitedUser.id
++    );
++
++    const payloads = await waitForHookPayloads<OrganizationUserRolesPayload>(
++      'Organization.UserRoles.Updated',
++      (payload) => payload.organizationId === organization.id && payload.userId === invitedUser.id,
++      1
++    );
++
++    expect(payloads).toHaveLength(1);
++    expect(payloads[0]).toMatchObject({
++      organizationId: organization.id,
++      userId: invitedUser.id,
++      removedOrganizationRoleIds: [],
++    });
++    expect(payloads[0]?.addedOrganizationRoleIds).toEqual([roleA.id]);
++  });
++});
++
++describe('JIT organization role webhooks', () => {
++  const organizationApi = new OrganizationApiTest();
++  const userApi = new UserApiTest();
++  const ssoConnectorApi = new SsoConnectorApi();
++
++  it('emits roles added for an existing member', async () => {
++    const organization = await organizationApi.create({ name: generateName() });
++    const organizationRole = await organizationApi.roleApi.create({ name: generateName() });
++    const domain = `${randomString()}.example.com`;
++    const connector = await ssoConnectorApi.createMockOidcConnector([domain]);
++    const email = `${randomString()}@${domain}`;
++
++    await organizationApi.jit.roles.add(organization.id, [organizationRole.id]);
++    await organizationApi.jit.ssoConnectors.add(organization.id, [connector.id]);
++    await updateSignInExperience({ singleSignOnEnabled: true });
++
++    const user = await userApi.create({ primaryEmail: email });
++    await organizationApi.addUsers(organization.id, [user.id]);
++
++    const signedInUserId = await signInWithEnterpriseSso(connector.id, {
++      sub: randomString(),
++      email,
++      email_verified: true,
++    });
++    expect(signedInUserId).toBe(user.id);
++
++    const payloads = await waitForHookPayloads<OrganizationUserRolesPayload>(
++      'Organization.UserRoles.Updated',
++      (payload) => payload.organizationId === organization.id && payload.userId === user.id,
++      1
++    );
++
++    expect(payloads).toHaveLength(1);
++    expect(payloads[0]).toMatchObject({
++      organizationId: organization.id,
++      userId: user.id,
++      removedOrganizationRoleIds: [],
++    });
++    expect(payloads[0]?.addedOrganizationRoleIds).toEqual([organizationRole.id]);
++
++    await Promise.all([userApi.cleanUp(), organizationApi.cleanUp(), ssoConnectorApi.cleanUp()]);
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/hook/test-cases-organization.ts b/packages/integration-tests/src/tests/api/hook/test-cases-organization.ts
+index cd74fba94584063d07189dc0c565c8d56d7a191b..321d69f76f7586c6443f164e0f30f96844658955 100644
+--- a/packages/integration-tests/src/tests/api/hook/test-cases-organization.ts
++++ b/packages/integration-tests/src/tests/api/hook/test-cases-organization.ts
+@@ -208,6 +208,27 @@ export const organizationRoleDataHookTestCases: TestCase[] = [
+     endpoint: `organization-roles/{organizationRoleId}/scopes/{scopeId}`,
+     payload: {},
+   },
++  {
++    route: 'POST /organization-roles/:id/resource-scopes',
++    event: 'OrganizationRole.Scopes.Updated',
++    method: 'post',
++    endpoint: `organization-roles/{organizationRoleId}/resource-scopes`,
++    payload: { scopeIds: ['{resourceScopeId}'] },
++  },
++  {
++    route: 'PUT /organization-roles/:id/resource-scopes',
++    event: 'OrganizationRole.Scopes.Updated',
++    method: 'put',
++    endpoint: `organization-roles/{organizationRoleId}/resource-scopes`,
++    payload: { scopeIds: ['{resourceScopeId}'] },
++  },
++  {
++    route: 'DELETE /organization-roles/:id/resource-scopes/:scopeId',
++    event: 'OrganizationRole.Scopes.Updated',
++    method: 'delete',
++    endpoint: `organization-roles/{organizationRoleId}/resource-scopes/{resourceScopeId}`,
++    payload: {},
++  },
+   {
+     route: 'DELETE /organization-roles/:id',
+     event: 'OrganizationRole.Deleted',
+diff --git a/packages/schemas/src/foundations/jsonb-types/hooks.ts b/packages/schemas/src/foundations/jsonb-types/hooks.ts
+index c28263451093f7f9efd6ccc001ed8f37d9ae8318..a7cba281e611f90241435f663932fd456876570b 100644
+--- a/packages/schemas/src/foundations/jsonb-types/hooks.ts
++++ b/packages/schemas/src/foundations/jsonb-types/hooks.ts
+@@ -42,8 +42,10 @@ type BasicDataHookEvent = `${DataHookSchema}.${DataHookBasicMutationType}`;
+ type CustomDataHookMutableSchema =
+   | `${Exclude<DataHookSchema, DataHookSchema.TrustedDevice>}.Data`
+   | `${DataHookSchema.User}.SuspensionStatus`
++  | `${DataHookSchema.User}.Roles`
+   | `${DataHookSchema.Role}.Scopes`
+   | `${DataHookSchema.Organization}.Membership`
++  | `${DataHookSchema.Organization}.UserRoles`
+   | `${DataHookSchema.OrganizationRole}.Scopes`;
+ 
+ type DataHookPropertyUpdateEvent =
+@@ -56,6 +58,15 @@ export type ExceptionHookEvent =
+ 
+ export type DataHookEvent = BasicDataHookEvent | DataHookPropertyUpdateEvent;
+ 
++/** Data hook events that are available only while their feature is under development. */
++export const devFeatureHookEvents = Object.freeze([
++  // User role assignment webhooks: tenant user roles and organization user roles.
++  'User.Roles.Updated',
++  'Organization.UserRoles.Updated',
++] as const satisfies readonly DataHookEvent[]);
++
++export type DevFeatureHookEvent = (typeof devFeatureHookEvents)[number];
++
+ /** The hook event values that can be registered. */
+ export const hookEvents = Object.freeze([
+   InteractionHookEvent.PostRegister,
+@@ -68,6 +79,7 @@ export const hookEvents = Object.freeze([
+   'User.SuspensionStatus.Updated',
+   'TrustedDevice.Created',
+   'TrustedDevice.Deleted',
++  ...devFeatureHookEvents,
+   'Role.Created',
+   'Role.Deleted',
+   'Role.Data.Updated',
+@@ -157,4 +169,7 @@ export const managementApiHooksRegistration = Object.freeze({
+   'PUT /organization-roles/:id/scopes': 'OrganizationRole.Scopes.Updated',
+   'POST /organization-roles/:id/scopes': 'OrganizationRole.Scopes.Updated',
+   'DELETE /organization-roles/:id/scopes/:organizationScopeId': 'OrganizationRole.Scopes.Updated',
++  'PUT /organization-roles/:id/resource-scopes': 'OrganizationRole.Scopes.Updated',
++  'POST /organization-roles/:id/resource-scopes': 'OrganizationRole.Scopes.Updated',
++  'DELETE /organization-roles/:id/resource-scopes/:scopeId': 'OrganizationRole.Scopes.Updated',
+ } satisfies Record<`${ApiMethod} ${string}`, DataHookEvent>);

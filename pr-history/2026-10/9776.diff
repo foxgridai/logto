@@ -1,0 +1,4000 @@
+diff --git a/packages/account/src/App.tsx b/packages/account/src/App.tsx
+index a4ee61bf3db88913ae3034f00dd8255634b042b5..a6de4e382cbefaa34c6011a97c829d7542dbd4fc 100644
+--- a/packages/account/src/App.tsx
++++ b/packages/account/src/App.tsx
+@@ -63,6 +63,7 @@ import Security from './pages/Security';
+ import Sessions from './pages/Sessions';
+ import SocialCallback from './pages/SocialCallback';
+ import SocialFlow from './pages/SocialFlow';
++import StepUpFailure from './pages/StepUpFailure';
+ import TotpBinding from './pages/TotpBinding';
+ import UpdateSuccess from './pages/UpdateSuccess';
+ import Username from './pages/Username';
+@@ -70,11 +71,18 @@ import VerifiedAction from './pages/VerifiedAction';
+ import { useAuthRedirect } from './use-auth-redirect';
+ import { accountCenterBasePath, handleAccountCenterRoute } from './utils/account-center-route';
+ import { getAccountTabSettings } from './utils/account-tabs';
++import {
++  discardPendingStepUpOnBackForwardRestore,
++  handlePendingStepUpOnPageLoad,
++} from './utils/step-up';
+ import '@experience/shared/scss/normalized.scss';
+ import './scss/normalized.scss';
+ 
++// Runs before the route restoration, which rewrites the callback URL it inspects.
++const stepUpFailure = handlePendingStepUpOnPageLoad(window.location);
+ handleAccountCenterRoute();
+ void initI18n();
++discardPendingStepUpOnBackForwardRestore();
+ 
+ export const Main = () => {
+   const params = new URLSearchParams(window.location.search);
+@@ -261,7 +269,7 @@ const Layout = () => {
+             >
+               <ErrorBoundary>
+                 <LogtoErrorBoundary>
+-                  <Main />
++                  {stepUpFailure ? <StepUpFailure failure={stepUpFailure} /> : <Main />}
+                 </LogtoErrorBoundary>
+               </ErrorBoundary>
+               {!isFullPage && !hideLogtoBranding && (
+diff --git a/packages/account/src/Callback.test.tsx b/packages/account/src/Callback.test.tsx
+index 58bb92d804d0933d0b38c74ea97edfe47a56d344..11c114ebe17ecd4481bd926c4ab9ad4794ee4629 100644
+--- a/packages/account/src/Callback.test.tsx
++++ b/packages/account/src/Callback.test.tsx
+@@ -3,6 +3,8 @@ import { useHandleSignInCallback, useLogto } from '@logto/react';
+ import Callback from './Callback';
+ import { clearVerificationRecord } from './Providers/PageContextProvider/verification-storage';
+ import renderWithPageContext from './__mocks__/RenderWithPageContext';
++import { accountStorage } from './utils/session-storage';
++import { startPendingStepUp } from './utils/step-up';
+ 
+ jest.mock('@logto/react', () => ({
+   __esModule: true,
+@@ -25,6 +27,7 @@ describe('<Callback />', () => {
+ 
+   afterEach(() => {
+     jest.clearAllMocks();
++    window.sessionStorage.clear();
+   });
+ 
+   it('clears stale tokens and verification record on mount, preserving the cleanup invariant for the silent re-auth callback', () => {
+@@ -41,4 +44,28 @@ describe('<Callback />', () => {
+ 
+     expect(getByText(/couldn't complete the sign in callback/i)).toBeTruthy();
+   });
++
++  it('marks a pending step-up authorized once the callback succeeds', () => {
++    const replace = jest.fn();
++    jest.spyOn(window, 'location', 'get').mockReturnValue({ ...window.location, replace });
++    startPendingStepUp({ type: 'remove-username' }, '/account/security');
++    (useHandleSignInCallback as jest.Mock).mockImplementation((callback: () => void) => {
++      callback();
++      return { error: undefined };
++    });
++
++    renderWithPageContext(<Callback />);
++
++    expect(accountStorage.pendingStepUp.get()).toMatchObject({ phase: 'authorized' });
++    expect(replace).toHaveBeenCalledWith('/account');
++  });
++
++  it('discards a pending step-up when the callback fails', () => {
++    startPendingStepUp({ type: 'remove-username' }, '/account/security');
++    (useHandleSignInCallback as jest.Mock).mockReturnValue({ error: new Error('state mismatch') });
++
++    renderWithPageContext(<Callback />);
++
++    expect(accountStorage.pendingStepUp.get()).toBeUndefined();
++  });
+ });
+diff --git a/packages/account/src/Callback.tsx b/packages/account/src/Callback.tsx
+index 4999493c4364d0d26b383ce353ba9b8fc6614b21..a36e6a45b9c2fbf317effaa72f92b7df21058d0a 100644
+--- a/packages/account/src/Callback.tsx
++++ b/packages/account/src/Callback.tsx
+@@ -3,19 +3,30 @@ import { useEffect } from 'react';
+ 
+ import { clearVerificationRecord } from './Providers/PageContextProvider/verification-storage';
+ import GlobalLoading from './components/GlobalLoading';
++import { completePendingStepUp, discardPendingStepUp } from './utils/step-up';
+ 
+ const Callback = () => {
+   const { clearAllTokens } = useLogto();
+ 
+   useEffect(() => {
++    // Also drops the token set a step-up keeps until its callback, so the provider treats this
++    // page as signed out and the elevated tokens replace the old ones.
+     void clearAllTokens();
+     clearVerificationRecord();
+   }, [clearAllTokens]);
+ 
+   const { error } = useHandleSignInCallback(() => {
++    completePendingStepUp();
+     window.location.replace('/account');
+   });
+ 
++  useEffect(() => {
++    if (error) {
++      // The pending action must not run without the token set this callback failed to obtain.
++      discardPendingStepUp();
++    }
++  }, [error]);
++
+   if (error) {
+     return (
+       <>
+diff --git a/packages/account/src/apis/account.ts b/packages/account/src/apis/account.ts
+index c2efbe0d6456329540861e0819593fc8e061fd0f..d084fce07700813b0283342c4e9a58ca2ce329c6 100644
+--- a/packages/account/src/apis/account.ts
++++ b/packages/account/src/apis/account.ts
+@@ -5,6 +5,13 @@ import { createAuthenticatedKy } from './base-ky';
+ 
+ export const verificationRecordIdHeader = 'logto-verification-id';
+ 
++/**
++ * The legacy identity proof for a sensitive Account API request. Omitted when the access token
++ * carries the proof as its OIDC authentication context.
++ */
++export const getVerificationRecordHeaders = (verificationRecordId: string | undefined) =>
++  verificationRecordId ? { [verificationRecordIdHeader]: verificationRecordId } : undefined;
++
+ export const updatePrimaryEmail = async (
+   accessToken: string,
+   verificationRecordId: string,
+@@ -38,10 +45,13 @@ export const updateUsername = async (
+   });
+ };
+ 
+-export const deleteUsername = async (accessToken: string, verificationRecordId: string) => {
++export const deleteUsername = async (
++  accessToken: string,
++  verificationRecordId: string | undefined
++) => {
+   await createAuthenticatedKy(accessToken).patch('/api/my-account', {
+     json: { username: null },
+-    headers: { [verificationRecordIdHeader]: verificationRecordId },
++    headers: getVerificationRecordHeaders(verificationRecordId),
+   });
+ };
+ 
+@@ -69,15 +79,21 @@ export const updateCustomData = async (accessToken: string, payload: JsonObject)
+   });
+ };
+ 
+-export const deletePrimaryEmail = async (accessToken: string, verificationRecordId: string) => {
++export const deletePrimaryEmail = async (
++  accessToken: string,
++  verificationRecordId: string | undefined
++) => {
+   await createAuthenticatedKy(accessToken).delete('/api/my-account/primary-email', {
+-    headers: { [verificationRecordIdHeader]: verificationRecordId },
++    headers: getVerificationRecordHeaders(verificationRecordId),
+   });
+ };
+ 
+-export const deletePrimaryPhone = async (accessToken: string, verificationRecordId: string) => {
++export const deletePrimaryPhone = async (
++  accessToken: string,
++  verificationRecordId: string | undefined
++) => {
+   await createAuthenticatedKy(accessToken).delete('/api/my-account/primary-phone', {
+-    headers: { [verificationRecordIdHeader]: verificationRecordId },
++    headers: getVerificationRecordHeaders(verificationRecordId),
+   });
+ };
+ 
+diff --git a/packages/account/src/apis/logto-config.ts b/packages/account/src/apis/logto-config.ts
+index c7b2273a503ab3da9a443e3f52f8f584b548d66b..734ad491f308a04c6d4e828f9668fb204bf0a603 100644
+--- a/packages/account/src/apis/logto-config.ts
++++ b/packages/account/src/apis/logto-config.ts
+@@ -1,6 +1,6 @@
+ import { type UserMfaData, type UserPasskeySignInData } from '@logto/schemas';
+ 
+-import { verificationRecordIdHeader } from './account';
++import { getVerificationRecordHeaders } from './account';
+ import { createAuthenticatedKy } from './base-ky';
+ 
+ export type UserLogtoConfigResponse = {
+@@ -22,13 +22,13 @@ export const getLogtoConfig = async (accessToken: string): Promise<UserLogtoConf
+ 
+ export const updateLogtoConfig = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   payload: { mfa?: Omit<UserMfaData, 'required'>; passkeySignIn?: UserPasskeySignInData }
+ ): Promise<UserLogtoConfigResponse> => {
+   return createAuthenticatedKy(accessToken)
+     .patch('/api/my-account/logto-configs', {
+       json: payload,
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+     })
+     .json<UserLogtoConfigResponse>();
+ };
+diff --git a/packages/account/src/apis/mfa.ts b/packages/account/src/apis/mfa.ts
+index 52986e1a4d082894db3b04361cfa18a2fc9ceb03..5f77d31d2660681358bbeeb38305f089eb3c40e1 100644
+--- a/packages/account/src/apis/mfa.ts
++++ b/packages/account/src/apis/mfa.ts
+@@ -6,7 +6,7 @@ import {
+   type BindWebAuthnPayload,
+ } from '@logto/schemas';
+ 
+-import { verificationRecordIdHeader } from './account';
++import { getVerificationRecordHeaders, verificationRecordIdHeader } from './account';
+ import { createAuthenticatedKy } from './base-ky';
+ 
+ export type TotpSecretResponse = {
+@@ -163,13 +163,13 @@ export const getMfaSettings = async (accessToken: string): Promise<UserMfaSettin
+ 
+ export const updateMfaSettings = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   payload: { skipMfaOnSignIn: boolean }
+ ): Promise<UserMfaSettingsResponse> => {
+   return createAuthenticatedKy(accessToken)
+     .patch('/api/my-account/mfa-settings', {
+       json: payload,
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+     })
+     .json<UserMfaSettingsResponse>();
+ };
+diff --git a/packages/account/src/apis/personal-access-tokens.ts b/packages/account/src/apis/personal-access-tokens.ts
+index ee1eaf1db797c83051c4fc41f490b37c517a43b7..7707af726aeed3074012a4db44e807937443ed0f 100644
+--- a/packages/account/src/apis/personal-access-tokens.ts
++++ b/packages/account/src/apis/personal-access-tokens.ts
+@@ -3,7 +3,7 @@ import type {
+   AccountPersonalAccessTokenResponse,
+ } from '@logto/schemas';
+ 
+-import { verificationRecordIdHeader } from './account';
++import { getVerificationRecordHeaders } from './account';
+ import { createAuthenticatedKy } from './base-ky';
+ 
+ export const getPersonalAccessTokens = async (
+@@ -16,37 +16,37 @@ export const getPersonalAccessTokens = async (
+ 
+ export const createPersonalAccessToken = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   payload: { name: string; expiresAt: number }
+ ): Promise<AccountCreatedPersonalAccessTokenResponse> => {
+   return createAuthenticatedKy(accessToken)
+     .post('/api/my-account/personal-access-tokens', {
+       json: payload,
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+     })
+     .json<AccountCreatedPersonalAccessTokenResponse>();
+ };
+ 
+ export const renamePersonalAccessToken = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   payload: { currentName: string; name: string }
+ ): Promise<AccountPersonalAccessTokenResponse> => {
+   return createAuthenticatedKy(accessToken)
+     .patch('/api/my-account/personal-access-tokens', {
+       json: payload,
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+     })
+     .json<AccountPersonalAccessTokenResponse>();
+ };
+ 
+ export const revokePersonalAccessToken = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   name: string
+ ): Promise<void> => {
+   await createAuthenticatedKy(accessToken).post('/api/my-account/personal-access-tokens/delete', {
+     json: { name },
+-    headers: { [verificationRecordIdHeader]: verificationRecordId },
++    headers: getVerificationRecordHeaders(verificationRecordId),
+   });
+ };
+diff --git a/packages/account/src/apis/sessions.ts b/packages/account/src/apis/sessions.ts
+index c040ef4483cf9a0baae4a69430d2de84c56a24b2..0cb133e5c88ca93e9a627ce7e987634988c0975b 100644
+--- a/packages/account/src/apis/sessions.ts
++++ b/packages/account/src/apis/sessions.ts
+@@ -3,38 +3,38 @@ import type {
+   GetUserApplicationGrantsResponse,
+ } from '@logto/schemas';
+ 
+-import { verificationRecordIdHeader } from './account';
++import { getVerificationRecordHeaders } from './account';
+ import { createAuthenticatedKy } from './base-ky';
+ 
+ export const getSessions = async (
+   accessToken: string,
+-  verificationRecordId: string
++  verificationRecordId: string | undefined
+ ): Promise<GetAccountUserSessionsResponse> => {
+   return createAuthenticatedKy(accessToken)
+     .get('/api/my-account/sessions', {
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+     })
+     .json<GetAccountUserSessionsResponse>();
+ };
+ 
+ export const revokeSession = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   sessionId: string
+ ): Promise<void> => {
+   await createAuthenticatedKy(accessToken).delete(`/api/my-account/sessions/${sessionId}`, {
+-    headers: { [verificationRecordIdHeader]: verificationRecordId },
++    headers: getVerificationRecordHeaders(verificationRecordId),
+     searchParams: { revokeGrantsTarget: 'all' },
+   });
+ };
+ 
+ export const getGrants = async (
+   accessToken: string,
+-  verificationRecordId: string
++  verificationRecordId: string | undefined
+ ): Promise<GetUserApplicationGrantsResponse> => {
+   return createAuthenticatedKy(accessToken)
+     .get('/api/my-account/grants', {
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+       searchParams: { appType: 'thirdParty' },
+     })
+     .json<GetUserApplicationGrantsResponse>();
+@@ -42,10 +42,10 @@ export const getGrants = async (
+ 
+ export const revokeGrant = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   grantId: string
+ ): Promise<void> => {
+   await createAuthenticatedKy(accessToken).delete(`/api/my-account/grants/${grantId}`, {
+-    headers: { [verificationRecordIdHeader]: verificationRecordId },
++    headers: getVerificationRecordHeaders(verificationRecordId),
+   });
+ };
+diff --git a/packages/account/src/apis/trusted-devices.ts b/packages/account/src/apis/trusted-devices.ts
+index 8dd07fa95559a8c5e71a27773c361b9342d963b3..245d0f92d66fe52c03a5d93098d4f8c338ef1ca8 100644
+--- a/packages/account/src/apis/trusted-devices.ts
++++ b/packages/account/src/apis/trusted-devices.ts
+@@ -1,28 +1,28 @@
+ import type { AccountTrustedDeviceResponse } from '@logto/schemas';
+ 
+-import { verificationRecordIdHeader } from './account';
++import { getVerificationRecordHeaders } from './account';
+ import { createAuthenticatedKy } from './base-ky';
+ 
+ export const getTrustedDevices = async (
+   accessToken: string,
+-  verificationRecordId: string
++  verificationRecordId: string | undefined
+ ): Promise<AccountTrustedDeviceResponse[]> => {
+   return createAuthenticatedKy(accessToken)
+     .get('/api/my-account/trusted-devices', {
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+     })
+     .json<AccountTrustedDeviceResponse[]>();
+ };
+ 
+ export const removeTrustedDevice = async (
+   accessToken: string,
+-  verificationRecordId: string,
++  verificationRecordId: string | undefined,
+   trustedDeviceId: string
+ ): Promise<void> => {
+   await createAuthenticatedKy(accessToken).delete(
+     `/api/my-account/trusted-devices/${trustedDeviceId}`,
+     {
+-      headers: { [verificationRecordIdHeader]: verificationRecordId },
++      headers: getVerificationRecordHeaders(verificationRecordId),
+     }
+   );
+ };
+diff --git a/packages/account/src/hooks/use-step-up.ts b/packages/account/src/hooks/use-step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c39d61fa9d7384df36f7eaa57d230e41757a1471
+--- /dev/null
++++ b/packages/account/src/hooks/use-step-up.ts
+@@ -0,0 +1,190 @@
++import { useLogto } from '@logto/react';
++import { ExtraParamsKey } from '@logto/schemas';
++import { useCallback, useContext, useEffect, useState } from 'react';
++
++import PageContext from '@ac/Providers/PageContextProvider/PageContext';
++import { isDevFeaturesEnabled } from '@ac/constants/env';
++import {
++  accountCenterBasePath,
++  getUiLocales,
++  setRouteRestore,
++} from '@ac/utils/account-center-route';
++import {
++  getStepUpChallenge,
++  hasFreshFirstFactorAuthentication,
++  proactiveStepUpChallenge,
++  startPendingStepUp,
++  type PendingStepUpAction,
++  type StepUpChallenge,
++} from '@ac/utils/step-up';
++
++const redirectUri = `${window.location.origin}${accountCenterBasePath}`;
++
++type RequestStepUpOptions = {
++  /**
++   * Whether the failed request already ran with the token set of a completed step-up. Such a
++   * request reports the challenge instead of starting another step-up, so a policy the new token
++   * still does not meet cannot loop through the authorization endpoint.
++   */
++  isResumed?: boolean;
++};
++
++export type IdentityProof = {
++  /** Whether the current authentication context can authorize sensitive Account API requests. */
++  isReady: boolean;
++  /** Whether the local ID token is still being inspected for its authentication context. */
++  isChecking: boolean;
++  /** The legacy verification record. Only present when OIDC step-up is disabled. */
++  verificationId?: string;
++  /**
++   * Re-read the ID token at action time. The page may have stayed open long enough for the
++   * context to age out, so the state captured at mount is not enough to decide.
++   */
++  checkIdentityProof: () => Promise<boolean>;
++};
++
++/**
++ * The proof of a recent authentication that a sensitive Account API request carries.
++ *
++ * With OIDC step-up the access token is the only proof: the request is sent without a legacy
++ * verification record, and the local ID token's `acr` and `auth_time` tell Account Center whether
++ * to call the Account API directly or to start a step-up first. Otherwise the request waits for
++ * the verification record the legacy verification flow created.
++ */
++export const useIdentityProof = (): IdentityProof => {
++  const { verificationId } = useContext(PageContext);
++  const { getIdTokenClaims } = useLogto();
++  const [isReady, setIsReady] = useState(false);
++  const [isChecking, setIsChecking] = useState(isDevFeaturesEnabled);
++
++  const checkIdentityProof = useCallback(async () => {
++    if (!isDevFeaturesEnabled) {
++      const ready = Boolean(verificationId);
++      setIsReady(ready);
++      setIsChecking(false);
++      return ready;
++    }
++
++    setIsChecking(true);
++
++    try {
++      const claims = await getIdTokenClaims();
++      const ready = hasFreshFirstFactorAuthentication(claims);
++      setIsReady(ready);
++      return ready;
++    } catch {
++      setIsReady(false);
++      return false;
++    } finally {
++      setIsChecking(false);
++    }
++  }, [getIdTokenClaims, verificationId]);
++
++  useEffect(() => {
++    void checkIdentityProof();
++  }, [checkIdentityProof]);
++
++  if (!isDevFeaturesEnabled) {
++    return {
++      isReady: Boolean(verificationId),
++      isChecking: false,
++      verificationId,
++      checkIdentityProof,
++    };
++  }
++
++  return { isReady, isChecking, checkIdentityProof };
++};
++
++type StepUpController = {
++  /**
++   * Start a step-up when a failed Account API request carries an RFC 9470
++   * `insufficient_user_authentication` challenge. Resolves to whether it did.
++   */
++  requestStepUp: (
++    error: unknown,
++    action: PendingStepUpAction,
++    options?: RequestStepUpOptions
++  ) => Promise<boolean>;
++  /**
++   * Start a step-up before a sensitive request, because the local ID token does not carry a fresh
++   * first-factor context. Resolves to whether it did.
++   */
++  startStepUp: (action: PendingStepUpAction) => Promise<boolean>;
++};
++
++/**
++ * Starts an OIDC step-up and resumes `action` on the current route; see `utils/step-up.ts`.
++ * {@link StepUpController.requestStepUp} handles the RFC 9470 challenge of a request that was
++ * already sent, while {@link StepUpController.startStepUp} avoids sending a request that is known
++ * to be challenged.
++ */
++const useStepUp = (): StepUpController => {
++  const { signIn } = useLogto();
++
++  const beginStepUp = useCallback(
++    async (action: PendingStepUpAction, { acrValues, maxAge }: StepUpChallenge) => {
++      const route = window.location.pathname;
++      const uiLocales = getUiLocales();
++
++      startPendingStepUp(action, route);
++      setRouteRestore(route);
++
++      // The current token set stays until the callback replaces it, so an abandoned or failed
++      // step-up returns to a signed-in page. `prompt=login` is not requested: the authorization
++      // server prompts only when the current session does not satisfy the request.
++      await signIn({
++        redirectUri,
++        clearTokens: false,
++        extraParams: {
++          acr_values: acrValues,
++          max_age: maxAge,
++          ...(uiLocales && { [ExtraParamsKey.UiLocales]: uiLocales }),
++        },
++      });
++    },
++    [signIn]
++  );
++
++  const requestStepUp = useCallback(
++    async (
++      error: unknown,
++      action: PendingStepUpAction,
++      { isResumed = false }: RequestStepUpOptions = {}
++    ) => {
++      // DEV: OIDC step-up authentication in Account Center
++      if (!isDevFeaturesEnabled || isResumed) {
++        return false;
++      }
++
++      const challenge = getStepUpChallenge(error);
++
++      if (!challenge) {
++        return false;
++      }
++
++      await beginStepUp(action, challenge);
++
++      return true;
++    },
++    [beginStepUp]
++  );
++
++  const startStepUp = useCallback(
++    async (action: PendingStepUpAction) => {
++      // DEV: OIDC step-up authentication in Account Center
++      if (!isDevFeaturesEnabled) {
++        return false;
++      }
++
++      await beginStepUp(action, proactiveStepUpChallenge);
++
++      return true;
++    },
++    [beginStepUp]
++  );
++
++  return { requestStepUp, startStepUp };
++};
++
++export default useStepUp;
+diff --git a/packages/account/src/pages/Security/EmailPhoneSection/index.tsx b/packages/account/src/pages/Security/EmailPhoneSection/index.tsx
+index 4086ba5c377eedfae2303fd55c6d5e5e5a71d4e7..849c080e168e18f408a7924124532b10138dc171 100644
+--- a/packages/account/src/pages/Security/EmailPhoneSection/index.tsx
++++ b/packages/account/src/pages/Security/EmailPhoneSection/index.tsx
+@@ -14,8 +14,10 @@ import { layoutClassNames } from '@ac/constants/layout';
+ import { emailRoute, phoneRoute, verifiedActionRoute } from '@ac/constants/routes';
+ import useApi from '@ac/hooks/use-api';
+ import useErrorHandler from '@ac/hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '@ac/hooks/use-step-up';
+ import { getPendingReturn, setPendingReturn } from '@ac/utils/account-center-route';
+ import { sessionStorage } from '@ac/utils/session-storage';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import styles from './index.module.scss';
+ 
+@@ -24,14 +26,10 @@ type RemoveType = 'email' | 'phone';
+ const EmailPhoneSection = () => {
+   const { t } = useTranslation();
+   const navigate = useNavigate();
+-  const {
+-    userInfo,
+-    accountCenterSettings,
+-    verificationId,
+-    setVerificationId,
+-    refreshUserInfo,
+-    setToast,
+-  } = useContext(PageContext);
++  const { userInfo, accountCenterSettings, setVerificationId, refreshUserInfo, setToast } =
++    useContext(PageContext);
++  const { verificationId, checkIdentityProof } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const handleError = useErrorHandler();
+   const deletePrimaryEmailApi = useApi(deletePrimaryEmail);
+   const deletePrimaryPhoneApi = useApi(deletePrimaryPhone);
+@@ -57,11 +55,17 @@ const EmailPhoneSection = () => {
+   );
+ 
+   const removeIdentifier = useCallback(
+-    async (removeType: RemoveType, verifiedId: string) => {
++    async (removeType: RemoveType, verifiedId: string | undefined, isResumed = false) => {
+       const deleteApi = removeType === 'email' ? deletePrimaryEmailApi : deletePrimaryPhoneApi;
+       const [error] = await deleteApi(verifiedId);
+ 
+       if (error) {
++        const action = removeType === 'email' ? 'remove-email' : 'remove-phone';
++
++        if (await requestStepUp(error, { type: action }, { isResumed })) {
++          return;
++        }
++
+         await handleError(error, {
+           'verification_record.permission_denied': async () => {
+             setVerificationId(undefined);
+@@ -85,6 +89,7 @@ const EmailPhoneSection = () => {
+       deletePrimaryPhoneApi,
+       handleError,
+       refreshUserInfo,
++      requestStepUp,
+       setToast,
+       setVerificationId,
+       t,
+@@ -98,16 +103,35 @@ const EmailPhoneSection = () => {
+ 
+     setPendingRemoveType(undefined);
+ 
+-    if (verificationId) {
++    if (await checkIdentityProof()) {
+       await removeIdentifier(pendingRemoveType, verificationId);
+       return;
+     }
+ 
+-    sessionStorage.setPendingVerifiedAction(
+-      pendingRemoveType === 'email' ? 'remove-email' : 'remove-phone'
+-    );
++    const action = pendingRemoveType === 'email' ? 'remove-email' : 'remove-phone';
++
++    if (await startStepUp({ type: action })) {
++      return;
++    }
++
++    sessionStorage.setPendingVerifiedAction(action);
+     navigateTo(verifiedActionRoute);
+-  }, [pendingRemoveType, verificationId, navigateTo, removeIdentifier]);
++  }, [
++    checkIdentityProof,
++    navigateTo,
++    pendingRemoveType,
++    removeIdentifier,
++    startStepUp,
++    verificationId,
++  ]);
++
++  useEffect(() => {
++    const action = consumePendingStepUpAction(['remove-email', 'remove-phone']);
++
++    if (action) {
++      void removeIdentifier(action.type === 'remove-email' ? 'email' : 'phone', undefined, true);
++    }
++  }, [removeIdentifier]);
+ 
+   useEffect(() => {
+     if (!verificationId) {
+diff --git a/packages/account/src/pages/Security/MfaSection/index.tsx b/packages/account/src/pages/Security/MfaSection/index.tsx
+index 0df1fd2cc4dbf79cefc15b83a5604be587f05c72..79ef8bc8141a0f1e6262e80909f69699d753e118 100644
+--- a/packages/account/src/pages/Security/MfaSection/index.tsx
++++ b/packages/account/src/pages/Security/MfaSection/index.tsx
+@@ -15,10 +15,12 @@ import {
+   hasVisibleMfaSection,
+ } from '@ac/utils/security-page';
+ import { sessionStorage } from '@ac/utils/session-storage';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import { getMfaSettings, updateMfaSettings } from '../../../apis/mfa';
+ import useApi from '../../../hooks/use-api';
+ import useErrorHandler from '../../../hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '../../../hooks/use-step-up';
+ import { useMfaVerifications } from '../MfaVerificationsProvider';
+ import SecurityRow from '../components/SecurityRow';
+ import SecuritySection from '../components/SecuritySection';
+@@ -91,8 +93,10 @@ const MfaContent = ({
+ const MfaSection = () => {
+   const { t } = useTranslation();
+   const navigate = useNavigate();
+-  const { accountCenterSettings, experienceSettings, verificationId, setVerificationId, setToast } =
++  const { accountCenterSettings, experienceSettings, setVerificationId, setToast } =
+     useContext(PageContext);
++  const { verificationId, checkIdentityProof } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const {
+     mfaVerifications,
+     isLoading: isLoadingMfaVerifications,
+@@ -153,10 +157,16 @@ const MfaSection = () => {
+   const shouldShowMfaCard = showToggle || rows.length > 0;
+ 
+   const updateSkipMfaOnSignIn = useCallback(
+-    async (verifiedId: string, skipMfaOnSignIn: boolean) => {
++    async (verifiedId: string | undefined, skipMfaOnSignIn: boolean, isResumed = false) => {
+       const [error] = await updateMfaSettingsApi(verifiedId, { skipMfaOnSignIn });
+ 
+       if (error) {
++        const action = skipMfaOnSignIn ? 'disable-mfa' : 'enable-mfa';
++
++        if (await requestStepUp(error, { type: action }, { isResumed })) {
++          return;
++        }
++
+         await handleError(error, {
+           'verification_record.permission_denied': async () => {
+             setVerificationId(undefined);
+@@ -168,7 +178,7 @@ const MfaSection = () => {
+ 
+       setSkipMfaOnSignIn(skipMfaOnSignIn);
+     },
+-    [handleError, setToast, setVerificationId, t, updateMfaSettingsApi]
++    [handleError, requestStepUp, setToast, setVerificationId, t, updateMfaSettingsApi]
+   );
+ 
+   const handleToggleChange = useCallback(
+@@ -180,28 +190,44 @@ const MfaSection = () => {
+         return;
+       }
+ 
+-      if (verificationId) {
++      if (await checkIdentityProof()) {
+         await updateSkipMfaOnSignIn(verificationId, skipMfa);
+         return;
+       }
+ 
++      if (await startStepUp({ type: 'enable-mfa' })) {
++        return;
++      }
++
+       sessionStorage.setPendingVerifiedAction('enable-mfa');
+       navigateTo(verifiedActionRoute);
+     },
+-    [navigateTo, updateSkipMfaOnSignIn, verificationId]
++    [checkIdentityProof, navigateTo, startStepUp, updateSkipMfaOnSignIn, verificationId]
+   );
+ 
+   const handleConfirmDisable = useCallback(async () => {
+     setIsConfirmModalOpen(false);
+ 
+-    if (verificationId) {
++    if (await checkIdentityProof()) {
+       await updateSkipMfaOnSignIn(verificationId, true);
+       return;
+     }
+ 
++    if (await startStepUp({ type: 'disable-mfa' })) {
++      return;
++    }
++
+     sessionStorage.setPendingVerifiedAction('disable-mfa');
+     navigateTo(verifiedActionRoute);
+-  }, [navigateTo, updateSkipMfaOnSignIn, verificationId]);
++  }, [checkIdentityProof, navigateTo, startStepUp, updateSkipMfaOnSignIn, verificationId]);
++
++  useEffect(() => {
++    const action = consumePendingStepUpAction(['enable-mfa', 'disable-mfa']);
++
++    if (action) {
++      void updateSkipMfaOnSignIn(undefined, action.type === 'disable-mfa', true);
++    }
++  }, [updateSkipMfaOnSignIn]);
+ 
+   useEffect(() => {
+     if (!verificationId) {
+diff --git a/packages/account/src/pages/Security/PasskeySection/index.tsx b/packages/account/src/pages/Security/PasskeySection/index.tsx
+index ee472a8f2a2b10aedc27c9a90f7b43f527e6ce17..5a2c666af7d2f5d16e57f801efc238ba1450c762 100644
+--- a/packages/account/src/pages/Security/PasskeySection/index.tsx
++++ b/packages/account/src/pages/Security/PasskeySection/index.tsx
+@@ -15,10 +15,12 @@ import {
+   isEditableField,
+ } from '@ac/utils/security-page';
+ import { sessionStorage } from '@ac/utils/session-storage';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import { getLogtoConfig, updateLogtoConfig } from '../../../apis/logto-config';
+ import useApi from '../../../hooks/use-api';
+ import useErrorHandler from '../../../hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '../../../hooks/use-step-up';
+ import { useMfaVerifications } from '../MfaVerificationsProvider';
+ import SecurityRow, { type SecurityRowData } from '../components/SecurityRow';
+ import SecuritySection from '../components/SecuritySection';
+@@ -29,8 +31,10 @@ import styles from './index.module.scss';
+ const PasskeySection = () => {
+   const { t } = useTranslation();
+   const navigate = useNavigate();
+-  const { accountCenterSettings, experienceSettings, verificationId, setVerificationId, setToast } =
++  const { accountCenterSettings, experienceSettings, setVerificationId, setToast } =
+     useContext(PageContext);
++  const { verificationId, checkIdentityProof } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const { mfaVerifications, isLoading, hasLoaded } = useMfaVerifications();
+   const handleError = useErrorHandler();
+ 
+@@ -78,10 +82,16 @@ const PasskeySection = () => {
+   );
+ 
+   const updatePasskeySignInSkipped = useCallback(
+-    async (verifiedId: string, skipped: boolean) => {
++    async (verifiedId: string | undefined, skipped: boolean, isResumed = false) => {
+       const [error] = await updateLogtoConfigApi(verifiedId, { passkeySignIn: { skipped } });
+ 
+       if (error) {
++        const action = skipped ? 'disable-passkey-prompt' : 'enable-passkey-prompt';
++
++        if (await requestStepUp(error, { type: action }, { isResumed })) {
++          return;
++        }
++
+         await handleError(error, {
+           'verification_record.permission_denied': async () => {
+             setVerificationId(undefined);
+@@ -93,26 +103,38 @@ const PasskeySection = () => {
+ 
+       setPasskeySignInSkipped(skipped);
+     },
+-    [handleError, setToast, setVerificationId, t, updateLogtoConfigApi]
++    [handleError, requestStepUp, setToast, setVerificationId, t, updateLogtoConfigApi]
+   );
+ 
+   const handleToggleChange = useCallback(
+     async (checked: boolean) => {
+       const skipped = !checked;
+ 
+-      if (verificationId) {
++      if (await checkIdentityProof()) {
+         await updatePasskeySignInSkipped(verificationId, skipped);
+         return;
+       }
+ 
+-      sessionStorage.setPendingVerifiedAction(
+-        checked ? 'enable-passkey-prompt' : 'disable-passkey-prompt'
+-      );
++      const action = checked ? 'enable-passkey-prompt' : 'disable-passkey-prompt';
++
++      if (await startStepUp({ type: action })) {
++        return;
++      }
++
++      sessionStorage.setPendingVerifiedAction(action);
+       navigateTo(verifiedActionRoute);
+     },
+-    [navigateTo, updatePasskeySignInSkipped, verificationId]
++    [checkIdentityProof, navigateTo, startStepUp, updatePasskeySignInSkipped, verificationId]
+   );
+ 
++  useEffect(() => {
++    const action = consumePendingStepUpAction(['enable-passkey-prompt', 'disable-passkey-prompt']);
++
++    if (action) {
++      void updatePasskeySignInSkipped(undefined, action.type === 'disable-passkey-prompt', true);
++    }
++  }, [updatePasskeySignInSkipped]);
++
+   useEffect(() => {
+     if (!verificationId) {
+       return;
+diff --git a/packages/account/src/pages/Security/PersonalAccessTokensSection/index.step-up.test.tsx b/packages/account/src/pages/Security/PersonalAccessTokensSection/index.step-up.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..53ec22ec3736022739a58c725fd410f4498f4a72
+--- /dev/null
++++ b/packages/account/src/pages/Security/PersonalAccessTokensSection/index.step-up.test.tsx
+@@ -0,0 +1,280 @@
++import {
++  AccountCenterControlValue,
++  LogtoAcr,
++  type AccountPersonalAccessTokenResponse,
++} from '@logto/schemas';
++import { fireEvent, waitFor } from '@testing-library/react';
++import { HTTPError, type NormalizedOptions } from 'ky';
++import { Route, Routes } from 'react-router-dom';
++
++import renderWithPageContext, {
++  mockAccountCenterSettings,
++} from '@ac/__mocks__/RenderWithPageContext';
++import {
++  createPersonalAccessToken,
++  getPersonalAccessTokens,
++  renamePersonalAccessToken,
++  revokePersonalAccessToken,
++} from '@ac/apis/personal-access-tokens';
++import { securityRoute, verifiedActionRoute } from '@ac/constants/routes';
++import { setupI18nForTesting } from '@ac/jest.setup';
++import { accountStorage } from '@ac/utils/session-storage';
++
++import PersonalAccessTokensSection from '.';
++
++const mockGetAccessToken = jest.fn().mockResolvedValue('access-token');
++const mockGetIdTokenClaims = jest.fn();
++const mockSignIn = jest.fn();
++
++jest.mock('@ac/constants/env', () => ({
++  __esModule: true,
++  isDevFeaturesEnabled: true,
++}));
++
++jest.mock('@logto/react', () => ({
++  useLogto: () => ({
++    getAccessToken: mockGetAccessToken,
++    getIdTokenClaims: mockGetIdTokenClaims,
++    signIn: mockSignIn,
++  }),
++}));
++
++jest.mock('@ac/apis/personal-access-tokens', () => ({
++  getPersonalAccessTokens: jest.fn(),
++  createPersonalAccessToken: jest.fn(),
++  renamePersonalAccessToken: jest.fn(),
++  revokePersonalAccessToken: jest.fn(),
++}));
++
++const mockGetPersonalAccessTokens = getPersonalAccessTokens as jest.MockedFunction<
++  typeof getPersonalAccessTokens
++>;
++const mockCreatePersonalAccessToken = createPersonalAccessToken as jest.MockedFunction<
++  typeof createPersonalAccessToken
++>;
++const mockRenamePersonalAccessToken = renamePersonalAccessToken as jest.MockedFunction<
++  typeof renamePersonalAccessToken
++>;
++const mockRevokePersonalAccessToken = revokePersonalAccessToken as jest.MockedFunction<
++  typeof revokePersonalAccessToken
++>;
++
++const challenge =
++  'Bearer error="insufficient_user_authentication", ' +
++  'error_description="Recent user authentication is required", ' +
++  'acr_values="urn:logto:acr:1fa", max_age="600"';
++
++const createChallengeError = () =>
++  new HTTPError(
++    {
++      status: 401,
++      headers: { get: (name: string) => (name === 'www-authenticate' ? challenge : null) },
++    } as unknown as Response,
++    {} as Request,
++    {} as NormalizedOptions
++  );
++
++const createIdTokenClaims = (authTime = Math.floor(Date.now() / 1000) - 60) => ({
++  acr: LogtoAcr.FirstFactor,
++  auth_time: authTime,
++});
++
++const activeToken = {
++  name: 'ci-runner',
++  createdAt: new Date(2026, 6, 1, 12).getTime(),
++  expiresAt: new Date(2027, 6, 1, 12).getTime(),
++} satisfies AccountPersonalAccessTokenResponse;
++
++const renderSection = () =>
++  renderWithPageContext(
++    <Routes>
++      <Route path={securityRoute} element={<PersonalAccessTokensSection />} />
++      <Route path={verifiedActionRoute} element={<div>verified action page</div>} />
++    </Routes>,
++    {
++      initialEntries: [securityRoute],
++      future: { v7_relativeSplatPath: true, v7_startTransition: true },
++    },
++    {
++      pageContext: {
++        accountCenterSettings: {
++          ...mockAccountCenterSettings,
++          fields: {
++            ...mockAccountCenterSettings.fields,
++            personalAccessToken: AccountCenterControlValue.Edit,
++          },
++        },
++      },
++    }
++  );
++
++describe('<PersonalAccessTokensSection /> OIDC step-up', () => {
++  beforeAll(async () => {
++    await setupI18nForTesting({
++      translation: {
++        action: { cancel: 'Cancel', create: 'Create', save: 'Save' },
++        account_center: {
++          security: {
++            personal_access_tokens: {
++              title: 'Personal access tokens',
++              description: 'Manage personal access tokens.',
++              create: 'Create new token',
++              rename: 'Rename',
++              revoke: 'Revoke',
++              loading: 'Loading...',
++              empty: 'No personal access tokens.',
++              load_failed: 'Failed to load personal access tokens.',
++              retry: 'Try again',
++              create_modal_title: 'Create personal access token',
++              create_modal_description: 'Give your token a name.',
++              token_name: 'Token name',
++              token_name_placeholder: 'My token',
++              expiration: 'Expiration',
++              expiration_days: '{{count}} days',
++              created_modal_title: 'Personal access token created',
++              show_once_warning: 'Copy it now.',
++              copied: 'Copied.',
++              rename_modal_title: 'Rename personal access token',
++              rename_modal_description: 'Enter a new name.',
++              renamed: 'Renamed.',
++              revoke_confirmation_title: 'Revoke personal access token?',
++              revoke_confirmation_description: 'This cannot be undone.',
++              revoked: 'Revoked.',
++            },
++          },
++        },
++      },
++    });
++  });
++
++  beforeEach(() => {
++    jest.resetAllMocks();
++    window.sessionStorage.clear();
++    mockGetAccessToken.mockResolvedValue('access-token');
++    mockGetIdTokenClaims.mockResolvedValue(createIdTokenClaims());
++    mockGetPersonalAccessTokens.mockResolvedValue([activeToken]);
++    mockCreatePersonalAccessToken.mockResolvedValue({
++      name: 'deploy-bot',
++      value: 'pat_secret_123',
++      createdAt: Date.now(),
++      expiresAt: Date.now() + 90 * 24 * 60 * 60 * 1000,
++    });
++    mockRenamePersonalAccessToken.mockResolvedValue({
++      ...activeToken,
++      name: 'ci-runner-renamed',
++    });
++    mockRevokePersonalAccessToken.mockResolvedValue(undefined);
++  });
++
++  it('calls the Account API directly with the access token when the context is fresh', async () => {
++    const { getByPlaceholderText, getByRole, getByText } = renderSection();
++
++    await waitFor(() => {
++      expect(getByText('ci-runner')).not.toBeNull();
++    });
++
++    fireEvent.click(getByRole('button', { name: 'Create new token' }));
++    fireEvent.change(getByPlaceholderText('My token'), { target: { value: 'deploy-bot' } });
++    fireEvent.click(getByText('Create'));
++
++    await waitFor(() => {
++      expect(mockCreatePersonalAccessToken).toHaveBeenCalledWith(
++        'access-token',
++        undefined,
++        expect.objectContaining({ name: 'deploy-bot' })
++      );
++    });
++    expect(mockSignIn).not.toHaveBeenCalled();
++  });
++
++  it('starts a step-up before creating when the context is stale', async () => {
++    mockGetIdTokenClaims.mockResolvedValue(
++      createIdTokenClaims(Math.floor(Date.now() / 1000) - 600)
++    );
++
++    const { getByPlaceholderText, getByRole, getByText } = renderSection();
++
++    await waitFor(() => {
++      expect(getByText('ci-runner')).not.toBeNull();
++    });
++
++    fireEvent.click(getByRole('button', { name: 'Create new token' }));
++    fireEvent.change(getByPlaceholderText('My token'), { target: { value: 'deploy-bot' } });
++    fireEvent.click(getByText('Create'));
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(mockCreatePersonalAccessToken).not.toHaveBeenCalled();
++    expect(mockSignIn).toHaveBeenCalledWith({
++      redirectUri: 'http://localhost/account',
++      clearTokens: false,
++      extraParams: { acr_values: 'urn:logto:acr:1fa', max_age: '540' },
++    });
++    expect(accountStorage.pendingStepUp.get()).toMatchObject({
++      action: { type: 'create-personal-access-token', name: 'deploy-bot', expiryDays: 90 },
++      phase: 'authorizing',
++    });
++  });
++
++  it('keeps the create confirmation loading while the challenge starts a step-up', async () => {
++    mockCreatePersonalAccessToken.mockRejectedValue(createChallengeError());
++
++    const { getByPlaceholderText, getByRole, getByText } = renderSection();
++
++    await waitFor(() => {
++      expect(getByText('ci-runner')).not.toBeNull();
++    });
++
++    fireEvent.click(getByRole('button', { name: 'Create new token' }));
++    fireEvent.change(getByPlaceholderText('My token'), { target: { value: 'deploy-bot' } });
++    fireEvent.click(getByText('Create'));
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(getByText('Create').closest('button')!.disabled).toBe(true);
++  });
++
++  it('keeps the rename confirmation loading while the challenge starts a step-up', async () => {
++    mockRenamePersonalAccessToken.mockRejectedValue(createChallengeError());
++
++    const { getAllByRole, getByDisplayValue, getByText } = renderSection();
++
++    await waitFor(() => {
++      expect(getByText('ci-runner')).not.toBeNull();
++    });
++
++    fireEvent.click(getAllByRole('button', { name: 'Rename' })[0]!);
++    fireEvent.change(getByDisplayValue('ci-runner'), {
++      target: { value: 'ci-runner-renamed' },
++    });
++    fireEvent.click(getByText('Save'));
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(getByText('Save').closest('button')!.disabled).toBe(true);
++  });
++
++  it('keeps the revoke confirmation loading while the challenge starts a step-up', async () => {
++    mockRevokePersonalAccessToken.mockRejectedValue(createChallengeError());
++
++    const { getAllByText, getByText } = renderSection();
++
++    await waitFor(() => {
++      expect(getByText('ci-runner')).not.toBeNull();
++    });
++
++    fireEvent.click(getAllByText('Revoke')[0]!);
++    fireEvent.click(getAllByText('Revoke').at(-1)!);
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++
++    const confirmButton = getAllByText('Revoke').at(-1)?.closest('button');
++
++    expect(confirmButton!.disabled).toBe(true);
++  });
++});
+diff --git a/packages/account/src/pages/Security/PersonalAccessTokensSection/index.test.tsx b/packages/account/src/pages/Security/PersonalAccessTokensSection/index.test.tsx
+index 736f9f4760ae553c48ccc927a7da7361e466d876..cab8953fe409585eb2bfc90f818d6dcbfb7fabe3 100644
+--- a/packages/account/src/pages/Security/PersonalAccessTokensSection/index.test.tsx
++++ b/packages/account/src/pages/Security/PersonalAccessTokensSection/index.test.tsx
+@@ -286,7 +286,9 @@ describe('<PersonalAccessTokensSection />', () => {
+     fireEvent.change(view.getByPlaceholderText('My token'), { target: { value: 'deploy-bot' } });
+     fireEvent.click(view.getByText('Create'));
+ 
+-    expect(view.getByText('verified action page')).toBeTruthy();
++    await waitFor(() => {
++      expect(view.getByText('verified action page')).toBeTruthy();
++    });
+     expect(sessionStorage.getPendingVerifiedAction()).toBe('create-personal-access-token');
+     expect(sessionStorage.getPendingPersonalAccessTokenCreate()).toEqual({
+       name: 'deploy-bot',
+@@ -320,7 +322,9 @@ describe('<PersonalAccessTokensSection />', () => {
+     });
+     fireEvent.click(view.getByText('Save'));
+ 
+-    expect(view.getByText('verified action page')).toBeTruthy();
++    await waitFor(() => {
++      expect(view.getByText('verified action page')).toBeTruthy();
++    });
+     expect(mockRenamePersonalAccessToken).not.toHaveBeenCalled();
+     expect(sessionStorage.getPendingVerifiedAction()).toBe('rename-personal-access-token');
+     expect(sessionStorage.getPendingPersonalAccessTokenRename()).toEqual({
+diff --git a/packages/account/src/pages/Security/PersonalAccessTokensSection/index.tsx b/packages/account/src/pages/Security/PersonalAccessTokensSection/index.tsx
+index 45bb904c1ca781104dc163a8a190f4277b947ea6..9edaae7a9600fb977c798c5968049509b5c29ac2 100644
+--- a/packages/account/src/pages/Security/PersonalAccessTokensSection/index.tsx
++++ b/packages/account/src/pages/Security/PersonalAccessTokensSection/index.tsx
+@@ -19,8 +19,10 @@ import ConfirmModal from '@ac/components/ConfirmModal';
+ import { verifiedActionRoute } from '@ac/constants/routes';
+ import useApi from '@ac/hooks/use-api';
+ import useErrorHandler from '@ac/hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '@ac/hooks/use-step-up';
+ import { getPendingReturn, setPendingReturn } from '@ac/utils/account-center-route';
+ import { sessionStorage } from '@ac/utils/session-storage';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import SecuritySection from '../components/SecuritySection';
+ 
+@@ -39,8 +41,9 @@ const clockSkewMarginMs = 60 * 1000;
+ const PersonalAccessTokensSection = () => {
+   const { t } = useTranslation();
+   const navigate = useNavigate();
+-  const { accountCenterSettings, verificationId, setVerificationId, setToast } =
+-    useContext(PageContext);
++  const { accountCenterSettings, setVerificationId, setToast } = useContext(PageContext);
++  const { verificationId, checkIdentityProof } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const [tokens, setTokens] = useState<AccountPersonalAccessTokenResponse[]>();
+   const [isLoading, setIsLoading] = useState(false);
+   const [hasLoadingError, setHasLoadingError] = useState(false);
+@@ -113,67 +116,104 @@ const PersonalAccessTokensSection = () => {
+   }, [fetchTokens]);
+ 
+   const createToken = useCallback(
+-    async (verifiedId: string, name: string, expiryDays: number) => {
++    async (verifiedId: string | undefined, name: string, expiryDays: number, isResumed = false) => {
+       setIsCreating(true);
+       const expiresAt = Date.now() + expiryDays * dayInMs - clockSkewMarginMs;
+       const [error, result] = await createTokenApi(verifiedId, { name, expiresAt });
+-      setIsCreating(false);
+ 
+       if (error) {
++        if (
++          await requestStepUp(
++            error,
++            { type: 'create-personal-access-token', name, expiryDays },
++            { isResumed }
++          )
++        ) {
++          // Keep the confirmation loading until the full-page step-up starts.
++          return;
++        }
++
++        setIsCreating(false);
+         await handleError(error, {
+           'verification_record.permission_denied': handlePermissionDenied,
+         });
+         return;
+       }
+ 
++      setIsCreating(false);
+       setIsCreateModalOpen(false);
+       setNewTokenName('');
+       setNewTokenExpiryDays(defaultExpiryDays);
+       setCreatedToken(result?.value);
+       await fetchTokens();
+     },
+-    [createTokenApi, fetchTokens, handleError, handlePermissionDenied]
++    [createTokenApi, fetchTokens, handleError, handlePermissionDenied, requestStepUp]
+   );
+ 
+   const renameToken = useCallback(
+-    async (verifiedId: string, currentName: string, name: string) => {
++    async (
++      verifiedId: string | undefined,
++      currentName: string,
++      name: string,
++      isResumed = false
++    ) => {
+       setIsRenaming(true);
+       const [error] = await renameTokenApi(verifiedId, { currentName, name });
+-      setIsRenaming(false);
+ 
+       if (error) {
++        if (
++          await requestStepUp(
++            error,
++            { type: 'rename-personal-access-token', currentName, name },
++            { isResumed }
++          )
++        ) {
++          // Keep the confirmation loading until the full-page step-up starts.
++          return;
++        }
++
++        setIsRenaming(false);
+         await handleError(error, {
+           'verification_record.permission_denied': handlePermissionDenied,
+         });
+         return;
+       }
+ 
++      setIsRenaming(false);
+       setRenameTarget(undefined);
+       setRenameValue('');
+       setToast(t('account_center.security.personal_access_tokens.renamed'));
+       await fetchTokens();
+     },
+-    [fetchTokens, handleError, handlePermissionDenied, renameTokenApi, setToast, t]
++    [fetchTokens, handleError, handlePermissionDenied, renameTokenApi, requestStepUp, setToast, t]
+   );
+ 
+   const revokeToken = useCallback(
+-    async (verifiedId: string, name: string) => {
++    async (verifiedId: string | undefined, name: string, isResumed = false) => {
+       setIsRevoking(true);
+       const [error] = await revokeTokenApi(verifiedId, name);
+-      setIsRevoking(false);
+ 
+       if (error) {
++        if (
++          await requestStepUp(error, { type: 'revoke-personal-access-token', name }, { isResumed })
++        ) {
++          // Keep the confirmation loading until the full-page step-up starts.
++          return;
++        }
++
++        setIsRevoking(false);
+         await handleError(error, {
+           'verification_record.permission_denied': handlePermissionDenied,
+         });
+         return;
+       }
+ 
++      setIsRevoking(false);
+       setTokens((previous) => previous?.filter((token) => token.name !== name));
+       setRevokeTarget(undefined);
+       setToast(t('account_center.security.personal_access_tokens.revoked'));
+     },
+-    [handleError, handlePermissionDenied, revokeTokenApi, setToast, t]
++    [handleError, handlePermissionDenied, requestStepUp, revokeTokenApi, setToast, t]
+   );
+ 
+   useEffect(() => {
+@@ -218,17 +258,51 @@ const PersonalAccessTokensSection = () => {
+     }
+   }, [createToken, renameToken, revokeToken, verificationId]);
+ 
++  useEffect(() => {
++    const action = consumePendingStepUpAction([
++      'create-personal-access-token',
++      'rename-personal-access-token',
++      'revoke-personal-access-token',
++    ]);
++
++    switch (action?.type) {
++      case 'create-personal-access-token': {
++        void createToken(undefined, action.name, action.expiryDays, true);
++        break;
++      }
++      case 'rename-personal-access-token': {
++        void renameToken(undefined, action.currentName, action.name, true);
++        break;
++      }
++      case 'revoke-personal-access-token': {
++        void revokeToken(undefined, action.name, true);
++        break;
++      }
++      default:
++    }
++  }, [createToken, renameToken, revokeToken]);
++
+   const handleCreateSubmit = useCallback(async () => {
+     const trimmedName = newTokenName.trim();
+     if (!trimmedName) {
+       return;
+     }
+ 
+-    if (verificationId) {
++    if (await checkIdentityProof()) {
+       await createToken(verificationId, trimmedName, newTokenExpiryDays);
+       return;
+     }
+ 
++    const action = {
++      type: 'create-personal-access-token' as const,
++      name: trimmedName,
++      expiryDays: newTokenExpiryDays,
++    };
++
++    if (await startStepUp(action)) {
++      return;
++    }
++
+     setIsCreateModalOpen(false);
+     sessionStorage.setPendingPersonalAccessTokenCreate({
+       name: trimmedName,
+@@ -237,7 +311,15 @@ const PersonalAccessTokensSection = () => {
+     sessionStorage.setPendingVerifiedAction('create-personal-access-token');
+     setPendingReturn(getPendingReturn() ?? window.location.href);
+     navigate(verifiedActionRoute);
+-  }, [createToken, navigate, newTokenExpiryDays, newTokenName, verificationId]);
++  }, [
++    checkIdentityProof,
++    createToken,
++    navigate,
++    newTokenExpiryDays,
++    newTokenName,
++    startStepUp,
++    verificationId,
++  ]);
+ 
+   const handleRenameSubmit = useCallback(async () => {
+     const trimmedName = renameValue.trim();
+@@ -245,11 +327,21 @@ const PersonalAccessTokensSection = () => {
+       return;
+     }
+ 
+-    if (verificationId) {
++    if (await checkIdentityProof()) {
+       await renameToken(verificationId, renameTarget.name, trimmedName);
+       return;
+     }
+ 
++    const action = {
++      type: 'rename-personal-access-token' as const,
++      currentName: renameTarget.name,
++      name: trimmedName,
++    };
++
++    if (await startStepUp(action)) {
++      return;
++    }
++
+     setRenameTarget(undefined);
+     sessionStorage.setPendingPersonalAccessTokenRename({
+       currentName: renameTarget.name,
+@@ -258,25 +350,38 @@ const PersonalAccessTokensSection = () => {
+     sessionStorage.setPendingVerifiedAction('rename-personal-access-token');
+     setPendingReturn(getPendingReturn() ?? window.location.href);
+     navigate(verifiedActionRoute);
+-  }, [navigate, renameTarget, renameToken, renameValue, verificationId]);
++  }, [
++    checkIdentityProof,
++    navigate,
++    renameTarget,
++    renameToken,
++    renameValue,
++    startStepUp,
++    verificationId,
++  ]);
+ 
+   const handleConfirmRevoke = useCallback(async () => {
+     if (!revokeTarget) {
+       return;
+     }
+ 
+-    if (verificationId) {
+-      await revokeToken(verificationId, revokeTarget.name);
++    const targetName = revokeTarget.name;
++
++    if (await checkIdentityProof()) {
++      await revokeToken(verificationId, targetName);
++      return;
++    }
++
++    if (await startStepUp({ type: 'revoke-personal-access-token', name: targetName })) {
+       return;
+     }
+ 
+-    const targetName = revokeTarget.name;
+     setRevokeTarget(undefined);
+     sessionStorage.setPendingPersonalAccessTokenRevokeName(targetName);
+     sessionStorage.setPendingVerifiedAction('revoke-personal-access-token');
+     setPendingReturn(getPendingReturn() ?? window.location.href);
+     navigate(verifiedActionRoute);
+-  }, [navigate, revokeTarget, revokeToken, verificationId]);
++  }, [checkIdentityProof, navigate, revokeTarget, revokeToken, startStepUp, verificationId]);
+ 
+   if (!isVisible || isScopeUnavailable) {
+     return null;
+diff --git a/packages/account/src/pages/Security/SocialSection/index.tsx b/packages/account/src/pages/Security/SocialSection/index.tsx
+index 35740db8e9771a7f99cf435ff1b455dd0e544edb..a679c9bc34cebf82bfbf61b105f5d4fd54e9d54f 100644
+--- a/packages/account/src/pages/Security/SocialSection/index.tsx
++++ b/packages/account/src/pages/Security/SocialSection/index.tsx
+@@ -13,6 +13,7 @@ import { layoutClassNames } from '@ac/constants/layout';
+ import { getSocialAddRoute, getSocialChangeRoute, verifiedActionRoute } from '@ac/constants/routes';
+ import useApi from '@ac/hooks/use-api';
+ import useErrorHandler from '@ac/hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '@ac/hooks/use-step-up';
+ import { getPendingReturn, setPendingReturn } from '@ac/utils/account-center-route';
+ import { hasVisibleSocialSection } from '@ac/utils/security-page';
+ import { sessionStorage } from '@ac/utils/session-storage';
+@@ -20,6 +21,7 @@ import {
+   getAvailableSocialConnectors,
+   getLocalizedConnectorName,
+ } from '@ac/utils/social-connector';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import styles from './index.module.scss';
+ 
+@@ -66,11 +68,12 @@ const SocialSection = () => {
+     experienceSettings,
+     theme,
+     userInfo,
+-    verificationId,
+     setVerificationId,
+     refreshUserInfo,
+     setToast,
+   } = useContext(PageContext);
++  const { verificationId, checkIdentityProof } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const handleError = useErrorHandler();
+   const deleteSocialIdentityRequest = useApi(deleteSocialIdentity);
+   const [selectedConnectorId, setSelectedConnectorId] = useState<string>();
+@@ -109,7 +112,7 @@ const SocialSection = () => {
+   );
+ 
+   const removeSocialIdentityForConnector = useCallback(
+-    async (connectorId: string, verifiedId: string) => {
++    async (connectorId: string, verifiedId: string | undefined, isResumed = false) => {
+       const connector = connectors.find(({ id }) => id === connectorId);
+ 
+       if (!connector) {
+@@ -120,6 +123,10 @@ const SocialSection = () => {
+       const [error] = await deleteSocialIdentityRequest(verifiedId, connector.target);
+ 
+       if (error) {
++        if (await requestStepUp(error, { type: 'remove-social', connectorId }, { isResumed })) {
++          return;
++        }
++
+         await handleError(error, {
+           'verification_record.permission_denied': async () => {
+             setVerificationId(undefined);
+@@ -138,6 +145,7 @@ const SocialSection = () => {
+       handleError,
+       language,
+       refreshUserInfo,
++      requestStepUp,
+       setToast,
+       setVerificationId,
+       t,
+@@ -152,15 +160,34 @@ const SocialSection = () => {
+     const connectorId = selectedConnectorId;
+     setSelectedConnectorId(undefined);
+ 
+-    if (verificationId) {
++    if (await checkIdentityProof()) {
+       await removeSocialIdentityForConnector(connectorId, verificationId);
+       return;
+     }
+ 
++    if (await startStepUp({ type: 'remove-social', connectorId })) {
++      return;
++    }
++
+     sessionStorage.setPendingVerifiedAction('remove-social');
+     sessionStorage.setPendingSocialRemoveConnectorId(connectorId);
+     navigateTo(verifiedActionRoute);
+-  }, [navigateTo, removeSocialIdentityForConnector, selectedConnectorId, verificationId]);
++  }, [
++    checkIdentityProof,
++    navigateTo,
++    removeSocialIdentityForConnector,
++    selectedConnectorId,
++    startStepUp,
++    verificationId,
++  ]);
++
++  useEffect(() => {
++    const action = consumePendingStepUpAction(['remove-social']);
++
++    if (action) {
++      void removeSocialIdentityForConnector(action.connectorId, undefined, true);
++    }
++  }, [removeSocialIdentityForConnector]);
+ 
+   useEffect(() => {
+     if (!verificationId) {
+diff --git a/packages/account/src/pages/Security/TrustedDevicesSection/index.step-up.test.tsx b/packages/account/src/pages/Security/TrustedDevicesSection/index.step-up.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..c55d00192ea6233c65e8b11783b493b942625747
+--- /dev/null
++++ b/packages/account/src/pages/Security/TrustedDevicesSection/index.step-up.test.tsx
+@@ -0,0 +1,203 @@
++import {
++  AccountCenterControlValue,
++  LogtoAcr,
++  type AccountTrustedDeviceResponse,
++} from '@logto/schemas';
++import { fireEvent, waitFor } from '@testing-library/react';
++import { HTTPError, type NormalizedOptions } from 'ky';
++import { Route, Routes } from 'react-router-dom';
++
++import renderWithPageContext, {
++  mockAccountCenterSettings,
++} from '@ac/__mocks__/RenderWithPageContext';
++import { getTrustedDevices, removeTrustedDevice } from '@ac/apis/trusted-devices';
++import { securityRoute, verifiedActionRoute } from '@ac/constants/routes';
++import { setupI18nForTesting } from '@ac/jest.setup';
++import { accountStorage } from '@ac/utils/session-storage';
++
++import TrustedDevicesSection from '.';
++
++const mockGetAccessToken = jest.fn().mockResolvedValue('access-token');
++const mockGetIdTokenClaims = jest.fn();
++const mockSignIn = jest.fn();
++
++jest.mock('@ac/constants/env', () => ({
++  __esModule: true,
++  isDevFeaturesEnabled: true,
++}));
++
++jest.mock('@logto/react', () => ({
++  useLogto: () => ({
++    getAccessToken: mockGetAccessToken,
++    getIdTokenClaims: mockGetIdTokenClaims,
++    signIn: mockSignIn,
++  }),
++}));
++
++jest.mock('@ac/apis/trusted-devices', () => ({
++  getTrustedDevices: jest.fn(),
++  removeTrustedDevice: jest.fn(),
++}));
++
++const mockGetTrustedDevices = getTrustedDevices as jest.MockedFunction<typeof getTrustedDevices>;
++const mockRemoveTrustedDevice = removeTrustedDevice as jest.MockedFunction<
++  typeof removeTrustedDevice
++>;
++
++const challenge =
++  'Bearer error="insufficient_user_authentication", ' +
++  'error_description="Recent user authentication is required", ' +
++  'acr_values="urn:logto:acr:1fa", max_age="600"';
++
++const createChallengeError = () =>
++  new HTTPError(
++    {
++      status: 401,
++      headers: { get: (name: string) => (name === 'www-authenticate' ? challenge : null) },
++    } as unknown as Response,
++    {} as Request,
++    {} as NormalizedOptions
++  );
++
++const createIdTokenClaims = (authTime = Math.floor(Date.now() / 1000) - 60) => ({
++  acr: LogtoAcr.FirstFactor,
++  auth_time: authTime,
++});
++
++const trustedDevice = {
++  id: 'trusted-device-id',
++  userAgent:
++    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
++  country: 'China',
++  city: 'Shanghai',
++  createdAt: new Date('2026-07-01T00:00:00.000Z').getTime(),
++  lastUsedAt: new Date('2026-07-20T00:00:00.000Z').getTime(),
++  expiresAt: new Date(2026, 6, 26, 12).getTime(),
++  isCurrent: true,
++} satisfies AccountTrustedDeviceResponse;
++
++const renderTrustedDevices = () =>
++  renderWithPageContext(
++    <Routes>
++      <Route path={securityRoute} element={<TrustedDevicesSection />} />
++      <Route path={verifiedActionRoute} element={<div>verified action page</div>} />
++    </Routes>,
++    {
++      initialEntries: [securityRoute],
++      future: { v7_relativeSplatPath: true, v7_startTransition: true },
++    },
++    {
++      pageContext: {
++        accountCenterSettings: {
++          ...mockAccountCenterSettings,
++          fields: {
++            ...mockAccountCenterSettings.fields,
++            trustedDevice: AccountCenterControlValue.Edit,
++          },
++        },
++      },
++    }
++  );
++
++describe('<TrustedDevicesSection /> OIDC step-up', () => {
++  beforeAll(async () => {
++    await setupI18nForTesting({
++      translation: {
++        action: { cancel: 'Cancel' },
++        account_center: {
++          security: {
++            manage: 'Manage',
++            trusted_devices: {
++              title: 'MFA trusted devices',
++              current_device: 'Current device',
++              expires_on: 'Expire on {{date}}',
++              unknown_location: 'Unknown location',
++              remove: 'Remove',
++              removed: 'Trusted device removed successfully.',
++              loading: 'Loading...',
++              empty: 'No trusted devices.',
++              load_failed: 'Failed to load trusted devices. Please try again.',
++              retry: 'Try again',
++              remove_confirmation_title: 'Remove trusted device?',
++              remove_confirmation_description:
++                "You'll need to complete MFA again on this device the next time you sign in. Your current session will stay active.",
++            },
++          },
++        },
++      },
++    });
++  });
++
++  beforeEach(() => {
++    jest.resetAllMocks();
++    window.sessionStorage.clear();
++    mockGetAccessToken.mockResolvedValue('access-token');
++    mockGetIdTokenClaims.mockResolvedValue(createIdTokenClaims());
++    mockGetTrustedDevices.mockResolvedValue([trustedDevice]);
++    mockRemoveTrustedDevice.mockResolvedValue(undefined);
++  });
++
++  it('loads the protected list on mount when the ID token has a fresh 1fa context', async () => {
++    const { getByText, queryByRole } = renderTrustedDevices();
++
++    await waitFor(() => {
++      expect(mockGetTrustedDevices).toHaveBeenCalledWith('access-token', undefined);
++    });
++    expect(getByText('trusted-device-id')).not.toBeNull();
++    expect(queryByRole('button', { name: 'Manage' })).toBeNull();
++    expect(mockSignIn).not.toHaveBeenCalled();
++  });
++
++  it('starts a step-up from Manage without a throwaway API request when the context is stale', async () => {
++    mockGetIdTokenClaims.mockResolvedValue(
++      createIdTokenClaims(Math.floor(Date.now() / 1000) - 600)
++    );
++
++    const { getByRole } = renderTrustedDevices();
++
++    await waitFor(() => {
++      expect(getByRole('button', { name: 'Manage' })).not.toBeNull();
++    });
++    fireEvent.click(getByRole('button', { name: 'Manage' }));
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(mockGetTrustedDevices).not.toHaveBeenCalled();
++    expect(mockSignIn).toHaveBeenCalledWith({
++      redirectUri: 'http://localhost/account',
++      clearTokens: false,
++      extraParams: { acr_values: 'urn:logto:acr:1fa', max_age: '540' },
++    });
++    expect(accountStorage.pendingStepUp.get()).toMatchObject({
++      action: { type: 'load-trusted-devices' },
++      phase: 'authorizing',
++    });
++  });
++
++  it('keeps the removal confirmation loading while the challenge starts a step-up', async () => {
++    mockRemoveTrustedDevice.mockRejectedValue(createChallengeError());
++
++    const { getAllByText, getByText } = renderTrustedDevices();
++
++    await waitFor(() => {
++      expect(getByText('trusted-device-id')).not.toBeNull();
++    });
++
++    fireEvent.click(getByText('Remove'));
++    fireEvent.click(getAllByText('Remove').at(-1)!);
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(mockRemoveTrustedDevice).toHaveBeenCalledWith(
++      'access-token',
++      undefined,
++      'trusted-device-id'
++    );
++
++    const confirmButton = getAllByText('Remove').at(-1)?.closest('button');
++
++    expect(confirmButton!.disabled).toBe(true);
++  });
++});
+diff --git a/packages/account/src/pages/Security/TrustedDevicesSection/index.test.tsx b/packages/account/src/pages/Security/TrustedDevicesSection/index.test.tsx
+index 1f128567ae6563d2e17179d724c1e1942ede6304..6e63b2edf4d1b3c7d5c2bc1a5cd0959b2d5665f1 100644
+--- a/packages/account/src/pages/Security/TrustedDevicesSection/index.test.tsx
++++ b/packages/account/src/pages/Security/TrustedDevicesSection/index.test.tsx
+@@ -205,12 +205,15 @@ describe('<TrustedDevicesSection />', () => {
+     consoleError.mockRestore();
+   });
+ 
+-  it('starts the independent trusted-device verification action when verification is unavailable', () => {
++  it('starts the independent trusted-device verification action when verification is unavailable', async () => {
+     const { getByRole, getByText } = renderTrustedDevices({ verificationId: undefined });
+ 
+     expect(mockGetTrustedDevices).not.toHaveBeenCalled();
+     fireEvent.click(getByRole('button', { name: 'Manage' }));
+-    expect(getByText('verified action page')).toBeTruthy();
++
++    await waitFor(() => {
++      expect(getByText('verified action page')).toBeTruthy();
++    });
+     expect(sessionStorage.getPendingVerifiedAction()).toBe('load-trusted-devices');
+   });
+ 
+diff --git a/packages/account/src/pages/Security/TrustedDevicesSection/index.tsx b/packages/account/src/pages/Security/TrustedDevicesSection/index.tsx
+index 3e59a0c801b53f8088d0fa376d6d7dddec8b8709..d3fbac4ec75dc0eafdf1a7db269f9c7a0bdc4563 100644
+--- a/packages/account/src/pages/Security/TrustedDevicesSection/index.tsx
++++ b/packages/account/src/pages/Security/TrustedDevicesSection/index.tsx
+@@ -1,6 +1,6 @@
+ import type { AccountTrustedDeviceResponse } from '@logto/schemas';
+ import { AccountCenterControlValue } from '@logto/schemas';
+-import { useCallback, useContext, useEffect, useState } from 'react';
++import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import { useNavigate } from 'react-router-dom';
+ 
+@@ -10,8 +10,10 @@ import ConfirmModal from '@ac/components/ConfirmModal';
+ import { verifiedActionRoute } from '@ac/constants/routes';
+ import useApi from '@ac/hooks/use-api';
+ import useErrorHandler from '@ac/hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '@ac/hooks/use-step-up';
+ import { getPendingReturn, setPendingReturn } from '@ac/utils/account-center-route';
+ import { sessionStorage } from '@ac/utils/session-storage';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import SecuritySection from '../components/SecuritySection';
+ 
+@@ -21,8 +23,14 @@ import styles from './index.module.scss';
+ const TrustedDevicesSection = () => {
+   const { t } = useTranslation();
+   const navigate = useNavigate();
+-  const { accountCenterSettings, verificationId, setVerificationId, setToast } =
+-    useContext(PageContext);
++  const { accountCenterSettings, setVerificationId, setToast } = useContext(PageContext);
++  const {
++    isReady: isIdentityProofReady,
++    isChecking: isCheckingIdentityProof,
++    verificationId,
++    checkIdentityProof,
++  } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const [trustedDevices, setTrustedDevices] = useState<AccountTrustedDeviceResponse[]>();
+   const [isLoading, setIsLoading] = useState(false);
+   const [hasLoadingError, setHasLoadingError] = useState(false);
+@@ -31,12 +39,14 @@ const TrustedDevicesSection = () => {
+   const getTrustedDevicesApi = useApi(getTrustedDevices, { silent: true });
+   const removeTrustedDeviceApi = useApi(removeTrustedDevice, { silent: true });
+   const handleError = useErrorHandler();
++  const hasAutoLoadedRef = useRef(false);
+ 
+   const control = accountCenterSettings?.fields.trustedDevice;
+   const isVisible =
+     control === AccountCenterControlValue.ReadOnly || control === AccountCenterControlValue.Edit;
+   const isEditable = control === AccountCenterControlValue.Edit;
+-  const isInitialLoading = Boolean(verificationId) && !hasLoadingError && !trustedDevices;
++  const isInitialLoading =
++    isCheckingIdentityProof || (isIdentityProofReady && !hasLoadingError && !trustedDevices);
+ 
+   const handlePermissionDenied = useCallback(() => {
+     setHasLoadingError(false);
+@@ -46,54 +56,120 @@ const TrustedDevicesSection = () => {
+     setToast(t('account_center.verification.verification_required'));
+   }, [setToast, setVerificationId, t]);
+ 
+-  const fetchTrustedDevices = useCallback(async () => {
+-    if (!verificationId || !isVisible) {
+-      return;
+-    }
++  const fetchTrustedDevices = useCallback(
++    async (isResumed = false) => {
++      if (!isVisible) {
++        return;
++      }
+ 
+-    setIsLoading(true);
+-    setHasLoadingError(false);
+-    const [error, result] = await getTrustedDevicesApi(verificationId);
++      setIsLoading(true);
++      setHasLoadingError(false);
++      const [error, result] = await getTrustedDevicesApi(verificationId);
+ 
+-    if (error) {
+-      setHasLoadingError(true);
+-      await handleError(error, {
+-        'verification_record.permission_denied': handlePermissionDenied,
+-      });
+-    } else {
+-      setTrustedDevices(result ?? []);
+-    }
++      if (error) {
++        if (await requestStepUp(error, { type: 'load-trusted-devices' }, { isResumed })) {
++          return;
++        }
+ 
+-    setIsLoading(false);
+-  }, [getTrustedDevicesApi, handleError, handlePermissionDenied, isVisible, verificationId]);
++        setHasLoadingError(true);
++        await handleError(error, {
++          'verification_record.permission_denied': handlePermissionDenied,
++        });
++      } else {
++        setTrustedDevices(result ?? []);
++      }
++
++      setIsLoading(false);
++    },
++    [
++      getTrustedDevicesApi,
++      handleError,
++      handlePermissionDenied,
++      isVisible,
++      requestStepUp,
++      verificationId,
++    ]
++  );
+ 
+   useEffect(() => {
+-    if (!verificationId) {
++    if (
++      !isVisible ||
++      !isIdentityProofReady ||
++      isCheckingIdentityProof ||
++      trustedDevices !== undefined ||
++      hasLoadingError ||
++      hasAutoLoadedRef.current
++    ) {
+       return;
+     }
+ 
+-    if (sessionStorage.getPendingVerifiedAction() === 'load-trusted-devices') {
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    hasAutoLoadedRef.current = true;
++
++    if (verificationId && sessionStorage.getPendingVerifiedAction() === 'load-trusted-devices') {
+       sessionStorage.clearPendingVerifiedAction();
+     }
+ 
+     void fetchTrustedDevices();
+-  }, [fetchTrustedDevices, verificationId]);
++  }, [
++    fetchTrustedDevices,
++    hasLoadingError,
++    isCheckingIdentityProof,
++    isIdentityProofReady,
++    isVisible,
++    trustedDevices,
++    verificationId,
++  ]);
++
++  useEffect(() => {
++    if (consumePendingStepUpAction(['load-trusted-devices'])) {
++      // The resumed action owns this page load; do not also auto-load the list.
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      hasAutoLoadedRef.current = true;
++      void fetchTrustedDevices(true);
++    }
++  }, [fetchTrustedDevices]);
++
++  const handleManage = useCallback(async () => {
++    if (await checkIdentityProof()) {
++      await fetchTrustedDevices();
++      return;
++    }
++
++    if (await startStepUp({ type: 'load-trusted-devices' })) {
++      return;
++    }
+ 
+-  const handleManage = useCallback(() => {
+     setPendingReturn(getPendingReturn() ?? window.location.href);
+     sessionStorage.setPendingVerifiedAction('load-trusted-devices');
+     navigate(verifiedActionRoute);
+-  }, [navigate]);
++  }, [checkIdentityProof, fetchTrustedDevices, navigate, startStepUp]);
+ 
+   const handleConfirmRemove = useCallback(async () => {
+-    if (!verificationId || !removeTarget) {
++    if (!removeTarget) {
+       return;
+     }
+ 
+     setIsRemoving(true);
++
++    if (!isIdentityProofReady) {
++      if (await startStepUp({ type: 'load-trusted-devices' })) {
++        return;
++      }
++
++      setIsRemoving(false);
++      return;
++    }
++
+     const [error] = await removeTrustedDeviceApi(verificationId, removeTarget.id);
+ 
+     if (error) {
++      // The removal is not replayed after the step-up; the user confirms it again on the reloaded
++      // list. Keep the confirmation loading until the redirect starts.
++      if (await requestStepUp(error, { type: 'load-trusted-devices' })) {
++        return;
++      }
++
+       await handleError(error, {
+         'verification_record.permission_denied': handlePermissionDenied,
+       });
+@@ -108,8 +184,11 @@ const TrustedDevicesSection = () => {
+   }, [
+     handleError,
+     handlePermissionDenied,
++    isIdentityProofReady,
+     removeTarget,
+     removeTrustedDeviceApi,
++    requestStepUp,
++    startStepUp,
+     setToast,
+     t,
+     verificationId,
+@@ -154,7 +233,13 @@ const TrustedDevicesSection = () => {
+           )
+         ) : (
+           <div className={styles.state}>
+-            <button type="button" className={styles.actionButton} onClick={handleManage}>
++            <button
++              type="button"
++              className={styles.actionButton}
++              onClick={() => {
++                void handleManage();
++              }}
++            >
+               {t('account_center.security.manage')}
+             </button>
+           </div>
+diff --git a/packages/account/src/pages/Security/UsernameSection/index.tsx b/packages/account/src/pages/Security/UsernameSection/index.tsx
+index 15ffc58d6c99919dbd9a5e88f32accebc8ff7e90..f6dab53a51138ea584a5b78623210b44d3731239 100644
+--- a/packages/account/src/pages/Security/UsernameSection/index.tsx
++++ b/packages/account/src/pages/Security/UsernameSection/index.tsx
+@@ -11,22 +11,20 @@ import { layoutClassNames } from '@ac/constants/layout';
+ import { usernameRoute, verifiedActionRoute } from '@ac/constants/routes';
+ import useApi from '@ac/hooks/use-api';
+ import useErrorHandler from '@ac/hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '@ac/hooks/use-step-up';
+ import { getPendingReturn, setPendingReturn } from '@ac/utils/account-center-route';
+ import { sessionStorage } from '@ac/utils/session-storage';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import styles from './index.module.scss';
+ 
+ const UsernameSection = () => {
+   const { t } = useTranslation();
+   const navigate = useNavigate();
+-  const {
+-    userInfo,
+-    accountCenterSettings,
+-    verificationId,
+-    setVerificationId,
+-    refreshUserInfo,
+-    setToast,
+-  } = useContext(PageContext);
++  const { userInfo, accountCenterSettings, setVerificationId, refreshUserInfo, setToast } =
++    useContext(PageContext);
++  const { verificationId, checkIdentityProof } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const handleError = useErrorHandler();
+   const deleteUsernameApi = useApi(deleteUsername);
+ 
+@@ -44,10 +42,14 @@ const UsernameSection = () => {
+   );
+ 
+   const removeUsername = useCallback(
+-    async (verifiedId: string) => {
++    async (verifiedId: string | undefined, isResumed = false) => {
+       const [error] = await deleteUsernameApi(verifiedId);
+ 
+       if (error) {
++        if (await requestStepUp(error, { type: 'remove-username' }, { isResumed })) {
++          return;
++        }
++
+         await handleError(error, {
+           'verification_record.permission_denied': async () => {
+             setVerificationId(undefined);
+@@ -60,20 +62,30 @@ const UsernameSection = () => {
+       await refreshUserInfo();
+       setToast(t('account_center.security.username_removed'));
+     },
+-    [deleteUsernameApi, handleError, refreshUserInfo, setToast, setVerificationId, t]
++    [deleteUsernameApi, handleError, refreshUserInfo, requestStepUp, setToast, setVerificationId, t]
+   );
+ 
+   const handleRemoveConfirm = useCallback(async () => {
+     setIsRemoveModalOpen(false);
+ 
+-    if (verificationId) {
++    if (await checkIdentityProof()) {
+       await removeUsername(verificationId);
+       return;
+     }
+ 
++    if (await startStepUp({ type: 'remove-username' })) {
++      return;
++    }
++
+     sessionStorage.setPendingVerifiedAction('remove-username');
+     navigateTo(verifiedActionRoute);
+-  }, [navigateTo, removeUsername, verificationId]);
++  }, [checkIdentityProof, navigateTo, removeUsername, startStepUp, verificationId]);
++
++  useEffect(() => {
++    if (consumePendingStepUpAction(['remove-username'])) {
++      void removeUsername(undefined, true);
++    }
++  }, [removeUsername]);
+ 
+   useEffect(() => {
+     if (!verificationId || sessionStorage.getPendingVerifiedAction() !== 'remove-username') {
+diff --git a/packages/account/src/pages/Security/index.step-up.test.tsx b/packages/account/src/pages/Security/index.step-up.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..c730e215da2fb43c10686a11bf45530f52d1099b
+--- /dev/null
++++ b/packages/account/src/pages/Security/index.step-up.test.tsx
+@@ -0,0 +1,239 @@
++import { AccountCenterControlValue, LogtoAcr, MfaFactor, MfaPolicy } from '@logto/schemas';
++import { fireEvent, waitFor } from '@testing-library/react';
++import { HTTPError, type NormalizedOptions } from 'ky';
++import { Route, Routes } from 'react-router-dom';
++
++import renderWithPageContext, {
++  mockAccountCenterSettings,
++  mockSignInExperienceSettings,
++} from '@ac/__mocks__/RenderWithPageContext';
++import { securityRoute } from '@ac/constants/routes';
++import { accountStorage } from '@ac/utils/session-storage';
++import {
++  completePendingStepUp,
++  handlePendingStepUpOnPageLoad,
++  startPendingStepUp,
++} from '@ac/utils/step-up';
++
++import { getMfaSettings, getMfaVerifications, updateMfaSettings } from '../../apis/mfa';
++
++import Security from '.';
++
++const mockGetAccessToken = jest.fn();
++const mockGetIdTokenClaims = jest.fn();
++const mockSignIn = jest.fn();
++const mockSetToast = jest.fn();
++
++jest.mock('@ac/constants/env', () => ({
++  __esModule: true,
++  isDevFeaturesEnabled: true,
++}));
++
++jest.mock('@logto/react', () => ({
++  useLogto: () => ({
++    getAccessToken: mockGetAccessToken,
++    getIdTokenClaims: mockGetIdTokenClaims,
++    signIn: mockSignIn,
++  }),
++}));
++
++jest.mock('../../apis/mfa', () => ({
++  getMfaSettings: jest.fn(),
++  getMfaVerifications: jest.fn(),
++  updateMfaSettings: jest.fn(),
++}));
++
++const mockGetMfaSettings = getMfaSettings as jest.MockedFunction<typeof getMfaSettings>;
++const mockGetMfaVerifications = getMfaVerifications as jest.MockedFunction<
++  typeof getMfaVerifications
++>;
++const mockUpdateMfaSettings = updateMfaSettings as jest.MockedFunction<typeof updateMfaSettings>;
++
++const challenge =
++  'Bearer error="insufficient_user_authentication", ' +
++  'error_description="Recent user authentication is required", ' +
++  'acr_values="urn:logto:acr:1fa", max_age="600"';
++
++const createIdTokenClaims = (authTime = Math.floor(Date.now() / 1000) - 60) => ({
++  acr: LogtoAcr.FirstFactor,
++  auth_time: authTime,
++});
++
++const createChallengeError = () =>
++  new HTTPError(
++    {
++      status: 401,
++      headers: { get: (name: string) => (name === 'www-authenticate' ? challenge : null) },
++      json: async () => ({
++        code: 'verification_record.permission_denied',
++        message: 'Permission denied, please re-authenticate.',
++      }),
++    } as unknown as Response,
++    {} as Request,
++    {} as NormalizedOptions
++  );
++
++const renderMfaSection = () =>
++  renderWithPageContext(
++    <Routes>
++      <Route path={securityRoute} element={<Security />} />
++    </Routes>,
++    {
++      initialEntries: [securityRoute],
++      future: { v7_relativeSplatPath: true, v7_startTransition: true },
++    },
++    {
++      pageContext: {
++        accountCenterSettings: {
++          ...mockAccountCenterSettings,
++          deleteAccountUrl: null,
++          fields: {
++            mfa: AccountCenterControlValue.Edit,
++          },
++        },
++        experienceSettings: {
++          ...mockSignInExperienceSettings,
++          socialConnectors: [],
++          mfa: {
++            ...mockSignInExperienceSettings.mfa,
++            factors: [MfaFactor.TOTP],
++            policy: MfaPolicy.PromptAtSignInAndSignUp,
++          },
++        },
++        // A record the legacy flow cached; the step-up path must not send it.
++        verificationId: 'legacy-verification-record-id',
++        setToast: mockSetToast,
++      },
++    }
++  );
++
++/** The state the restored route sees after a successful step-up callback. */
++const prepareResumableStepUp = (type: 'enable-mfa' | 'disable-mfa') => {
++  startPendingStepUp({ type }, '/account/security');
++  handlePendingStepUpOnPageLoad({ pathname: '/account', search: '?code=code&state=state' });
++  completePendingStepUp();
++  handlePendingStepUpOnPageLoad({ pathname: '/account', search: '' });
++};
++
++describe('<Security /> OIDC step-up', () => {
++  beforeEach(() => {
++    jest.resetAllMocks();
++    window.sessionStorage.clear();
++    mockGetAccessToken.mockResolvedValue('access-token');
++    mockGetIdTokenClaims.mockResolvedValue(createIdTokenClaims());
++    mockGetMfaSettings.mockResolvedValue({ skipMfaOnSignIn: true });
++    mockGetMfaVerifications.mockResolvedValue([]);
++  });
++
++  it('sends the request with the access token only and steps up on the challenge', async () => {
++    mockUpdateMfaSettings.mockRejectedValue(createChallengeError());
++
++    const { getByLabelText } = renderMfaSection();
++
++    await waitFor(() => {
++      expect(getByLabelText('Toggle switch')).not.toBeNull();
++    });
++    fireEvent.click(getByLabelText('Toggle switch'));
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(mockUpdateMfaSettings).toHaveBeenCalledWith('access-token', undefined, {
++      skipMfaOnSignIn: false,
++    });
++    expect(mockSignIn).toHaveBeenCalledWith({
++      redirectUri: 'http://localhost/account',
++      clearTokens: false,
++      extraParams: { acr_values: 'urn:logto:acr:1fa', max_age: '600' },
++    });
++    expect(accountStorage.pendingStepUp.get()).toMatchObject({
++      action: { type: 'enable-mfa' },
++      phase: 'authorizing',
++    });
++  });
++
++  it('calls the Account API directly when the ID token has a fresh 1fa context', async () => {
++    mockUpdateMfaSettings.mockResolvedValue({ skipMfaOnSignIn: false });
++
++    const { getByLabelText } = renderMfaSection();
++
++    await waitFor(() => {
++      expect(getByLabelText('Toggle switch')).not.toBeNull();
++    });
++    fireEvent.click(getByLabelText('Toggle switch'));
++
++    await waitFor(() => {
++      expect(mockUpdateMfaSettings).toHaveBeenCalledWith('access-token', undefined, {
++        skipMfaOnSignIn: false,
++      });
++    });
++    expect(mockSignIn).not.toHaveBeenCalled();
++  });
++
++  it('starts a step-up before the request when the ID token context is stale', async () => {
++    mockGetIdTokenClaims.mockResolvedValue(
++      createIdTokenClaims(Math.floor(Date.now() / 1000) - 600)
++    );
++
++    const { getByLabelText } = renderMfaSection();
++
++    await waitFor(() => {
++      expect(getByLabelText('Toggle switch')).not.toBeNull();
++    });
++    fireEvent.click(getByLabelText('Toggle switch'));
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(mockUpdateMfaSettings).not.toHaveBeenCalled();
++    expect(mockSignIn).toHaveBeenCalledWith({
++      redirectUri: 'http://localhost/account',
++      clearTokens: false,
++      extraParams: { acr_values: 'urn:logto:acr:1fa', max_age: '540' },
++    });
++    expect(accountStorage.pendingStepUp.get()).toMatchObject({
++      action: { type: 'enable-mfa' },
++      phase: 'authorizing',
++    });
++  });
++
++  it('runs the resumed action once with the elevated token', async () => {
++    mockUpdateMfaSettings.mockResolvedValue({ skipMfaOnSignIn: true });
++    prepareResumableStepUp('disable-mfa');
++
++    const { getByLabelText, unmount } = renderMfaSection();
++
++    await waitFor(() => {
++      expect(mockUpdateMfaSettings).toHaveBeenCalledWith('access-token', undefined, {
++        skipMfaOnSignIn: true,
++      });
++    });
++    await waitFor(() => {
++      expect(getByLabelText('Toggle switch')).not.toBeNull();
++    });
++
++    // A second mount, as after a refresh of the restored route, does not run it again.
++    unmount();
++    renderMfaSection();
++    await waitFor(() => {
++      expect(mockGetMfaSettings).toHaveBeenCalledTimes(2);
++    });
++
++    expect(mockUpdateMfaSettings).toHaveBeenCalledTimes(1);
++    expect(mockSignIn).not.toHaveBeenCalled();
++  });
++
++  it('reports a challenge on the resumed action instead of stepping up again', async () => {
++    mockUpdateMfaSettings.mockRejectedValue(createChallengeError());
++    prepareResumableStepUp('enable-mfa');
++
++    renderMfaSection();
++
++    await waitFor(() => {
++      expect(mockSetToast).toHaveBeenCalled();
++    });
++    expect(mockUpdateMfaSettings).toHaveBeenCalledTimes(1);
++    expect(mockSignIn).not.toHaveBeenCalled();
++    expect(accountStorage.pendingStepUp.get()).toBeUndefined();
++  });
++});
+diff --git a/packages/account/src/pages/Security/index.test.tsx b/packages/account/src/pages/Security/index.test.tsx
+index 261b55fb0ca893082a281f937dff09dbf6631233..a6058fcacbec1d7f7f1e276d1adc1a08c35d48ac 100644
+--- a/packages/account/src/pages/Security/index.test.tsx
++++ b/packages/account/src/pages/Security/index.test.tsx
+@@ -541,7 +541,9 @@ describe('<Security />', () => {
+ 
+     fireEvent.click(getByLabelText('Toggle switch'));
+ 
+-    expect(getByText('verified action page')).not.toBeNull();
++    await waitFor(() => {
++      expect(getByText('verified action page')).not.toBeNull();
++    });
+     expect(sessionStorage.getPendingVerifiedAction()).toBe('enable-mfa');
+     expect(mockUpdateMfaSettings).not.toHaveBeenCalled();
+   });
+@@ -616,7 +618,9 @@ describe('<Security />', () => {
+ 
+     fireEvent.click(getByText('account_center.security.disable_2_step_verification'));
+ 
+-    expect(getByText('verified action page')).not.toBeNull();
++    await waitFor(() => {
++      expect(getByText('verified action page')).not.toBeNull();
++    });
+     expect(sessionStorage.getPendingVerifiedAction()).toBe('disable-mfa');
+     expect(mockUpdateMfaSettings).not.toHaveBeenCalled();
+   });
+diff --git a/packages/account/src/pages/Sessions/index.step-up.test.tsx b/packages/account/src/pages/Sessions/index.step-up.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..303f625156bc2972ba05c7eb47bd7e862e095863
+--- /dev/null
++++ b/packages/account/src/pages/Sessions/index.step-up.test.tsx
+@@ -0,0 +1,118 @@
++import { LogtoAcr } from '@logto/schemas';
++import { fireEvent, waitFor } from '@testing-library/react';
++import { Route, Routes } from 'react-router-dom';
++
++import renderWithPageContext from '@ac/__mocks__/RenderWithPageContext';
++import { getGrants, getSessions } from '@ac/apis/sessions';
++import { sessionsRoute, verifiedActionRoute } from '@ac/constants/routes';
++import { setupI18nForTesting } from '@ac/jest.setup';
++import { accountStorage } from '@ac/utils/session-storage';
++
++import Sessions from '.';
++
++const mockGetAccessToken = jest.fn().mockResolvedValue('access-token');
++const mockGetIdTokenClaims = jest.fn();
++const mockSignIn = jest.fn();
++
++jest.mock('@ac/constants/env', () => ({
++  __esModule: true,
++  isDevFeaturesEnabled: true,
++}));
++
++jest.mock('@logto/react', () => ({
++  useLogto: () => ({
++    getAccessToken: mockGetAccessToken,
++    getIdTokenClaims: mockGetIdTokenClaims,
++    signIn: mockSignIn,
++  }),
++}));
++
++jest.mock('@ac/apis/sessions', () => ({
++  getSessions: jest.fn(),
++  revokeSession: jest.fn(),
++  getGrants: jest.fn(),
++  revokeGrant: jest.fn(),
++}));
++
++const mockGetSessions = getSessions as jest.MockedFunction<typeof getSessions>;
++const mockGetGrants = getGrants as jest.MockedFunction<typeof getGrants>;
++
++const createIdTokenClaims = (authTime = Math.floor(Date.now() / 1000) - 60) => ({
++  acr: LogtoAcr.FirstFactor,
++  auth_time: authTime,
++});
++
++const renderSessions = () =>
++  renderWithPageContext(
++    <Routes>
++      <Route path={sessionsRoute} element={<Sessions />} />
++      <Route path={verifiedActionRoute} element={<div>verified action page</div>} />
++    </Routes>,
++    {
++      initialEntries: [sessionsRoute],
++      future: { v7_relativeSplatPath: true, v7_startTransition: true },
++    }
++  );
++
++describe('<Sessions /> OIDC step-up', () => {
++  beforeAll(async () => {
++    await setupI18nForTesting({
++      translation: {
++        account_center: {
++          security: { manage: 'Manage' },
++          sessions: {
++            loading: 'Loading...',
++          },
++        },
++      },
++    });
++  });
++
++  beforeEach(() => {
++    jest.resetAllMocks();
++    window.sessionStorage.clear();
++    mockGetAccessToken.mockResolvedValue('access-token');
++    mockGetIdTokenClaims.mockResolvedValue(createIdTokenClaims());
++    mockGetSessions.mockResolvedValue({ sessions: [] });
++    mockGetGrants.mockResolvedValue({ grants: [] });
++  });
++
++  it('loads the protected lists on mount when the ID token has a fresh 1fa context', async () => {
++    const { queryByRole } = renderSessions();
++
++    await waitFor(() => {
++      expect(mockGetSessions).toHaveBeenCalledWith('access-token', undefined);
++      expect(mockGetGrants).toHaveBeenCalledWith('access-token', undefined);
++    });
++    expect(queryByRole('button', { name: 'Manage' })).toBeNull();
++    expect(mockSignIn).not.toHaveBeenCalled();
++  });
++
++  it('starts a step-up from Manage without a throwaway API request when the context is stale', async () => {
++    mockGetIdTokenClaims.mockResolvedValue(
++      createIdTokenClaims(Math.floor(Date.now() / 1000) - 600)
++    );
++
++    const { getByRole } = renderSessions();
++
++    await waitFor(() => {
++      expect(getByRole('button', { name: 'Manage' })).not.toBeNull();
++    });
++    fireEvent.click(getByRole('button', { name: 'Manage' }));
++
++    await waitFor(() => {
++      expect(mockSignIn).toHaveBeenCalledTimes(1);
++    });
++    expect(mockGetSessions).not.toHaveBeenCalled();
++    expect(mockGetGrants).not.toHaveBeenCalled();
++    expect(mockSignIn).toHaveBeenCalledWith({
++      redirectUri: 'http://localhost/account',
++      clearTokens: false,
++      extraParams: { acr_values: 'urn:logto:acr:1fa', max_age: '540' },
++    });
++    expect(accountStorage.pendingStepUp.get()).toMatchObject({
++      action: { type: 'load-sessions' },
++      phase: 'authorizing',
++    });
++  });
++});
+diff --git a/packages/account/src/pages/Sessions/index.tsx b/packages/account/src/pages/Sessions/index.tsx
+index 2cea944c5a18e15b456c2aa31bb562ba261aacbf..bc4b2b7adb216cf1be635aa2b9bc30453d187cfe 100644
+--- a/packages/account/src/pages/Sessions/index.tsx
++++ b/packages/account/src/pages/Sessions/index.tsx
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- Sessions and third-party grants share their loading and step-up state on this page. */
+ import classNames from 'classnames';
+ import { HTTPError } from 'ky';
+ import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+@@ -13,10 +14,12 @@ import { verifiedActionRoute } from '@ac/constants/routes';
+ import { getPendingReturn, setPendingReturn } from '@ac/utils/account-center-route';
+ import { isEditableField } from '@ac/utils/security-page';
+ import { sessionStorage } from '@ac/utils/session-storage';
++import { consumePendingStepUpAction } from '@ac/utils/step-up';
+ 
+ import { getSessions, revokeSession, getGrants, revokeGrant } from '../../apis/sessions';
+ import useApi from '../../hooks/use-api';
+ import useErrorHandler from '../../hooks/use-error-handler';
++import useStepUp, { useIdentityProof } from '../../hooks/use-step-up';
+ import homeStyles from '../Home/index.module.scss';
+ 
+ import GrantRow from './GrantRow';
+@@ -27,8 +30,14 @@ import { normalizeGrantRows, type AccountSession, type GrantedAppRow } from './u
+ const Sessions = () => {
+   const { t } = useTranslation();
+   const navigate = useNavigate();
+-  const { accountCenterSettings, verificationId, setVerificationId, setToast } =
+-    useContext(PageContext);
++  const { accountCenterSettings, setVerificationId, setToast } = useContext(PageContext);
++  const {
++    isReady: isIdentityProofReady,
++    isChecking: isCheckingIdentityProof,
++    verificationId,
++    checkIdentityProof,
++  } = useIdentityProof();
++  const { requestStepUp, startStepUp } = useStepUp();
+   const [sessions, setSessions] = useState<AccountSession[]>();
+   const [grantRows, setGrantRows] = useState<GrantedAppRow[]>();
+   const [hasGrantLoadingError, setHasGrantLoadingError] = useState(false);
+@@ -39,6 +48,7 @@ const Sessions = () => {
+   const [removingAppId, setRemovingAppId] = useState<string>();
+   const handleError = useErrorHandler();
+   const isFetchingRef = useRef(false);
++  const hasAutoLoadedRef = useRef(false);
+ 
+   const getSessionsApi = useApi(getSessions, { silent: true });
+   const revokeSessionApi = useApi(revokeSession);
+@@ -54,7 +64,7 @@ const Sessions = () => {
+   }, [setVerificationId, setToast, t]);
+ 
+   const fetchData = useCallback(
+-    async (verifiedId: string) => {
++    async (verifiedId: string | undefined, isResumed = false) => {
+       if (isFetchingRef.current) {
+         return;
+       }
+@@ -72,6 +82,10 @@ const Sessions = () => {
+       const [grantError, grantResult] = grantResponse;
+ 
+       if (sessionError) {
++        if (await requestStepUp(sessionError, { type: 'load-sessions' }, { isResumed })) {
++          return;
++        }
++
+         await handleError(sessionError, {
+           'verification_record.permission_denied': handlePermissionDenied,
+         });
+@@ -86,6 +100,10 @@ const Sessions = () => {
+       }
+ 
+       if (grantError) {
++        if (await requestStepUp(grantError, { type: 'load-sessions' }, { isResumed })) {
++          return;
++        }
++
+         await handleError(grantError, {
+           'verification_record.permission_denied': handlePermissionDenied,
+         });
+@@ -100,23 +118,49 @@ const Sessions = () => {
+       // eslint-disable-next-line @silverhand/fp/no-mutation
+       isFetchingRef.current = false;
+     },
+-    [getSessionsApi, getGrantsApi, handleError, handlePermissionDenied]
++    [getSessionsApi, getGrantsApi, handleError, handlePermissionDenied, requestStepUp]
+   );
+ 
+   useEffect(() => {
+-    if (!verificationId || hasLoaded || isLoading) {
++    if (
++      !isIdentityProofReady ||
++      isCheckingIdentityProof ||
++      hasLoaded ||
++      isLoading ||
++      hasAutoLoadedRef.current
++    ) {
+       return;
+     }
+ 
+-    const pendingAction = sessionStorage.getPendingVerifiedAction();
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    hasAutoLoadedRef.current = true;
++
++    if (verificationId) {
++      const pendingAction = sessionStorage.getPendingVerifiedAction();
+ 
+-    if (pendingAction === 'load-sessions') {
+-      sessionStorage.clearPendingVerifiedAction();
++      if (pendingAction === 'load-sessions') {
++        sessionStorage.clearPendingVerifiedAction();
++      }
+     }
+ 
+     void fetchData(verificationId);
+-    // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [verificationId]);
++  }, [
++    fetchData,
++    hasLoaded,
++    isCheckingIdentityProof,
++    isIdentityProofReady,
++    isLoading,
++    verificationId,
++  ]);
++
++  useEffect(() => {
++    if (consumePendingStepUpAction(['load-sessions'])) {
++      // The resumed action owns this page load; do not also auto-load the list.
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      hasAutoLoadedRef.current = true;
++      void fetchData(undefined, true);
++    }
++  }, [fetchData]);
+ 
+   const navigateTo = useCallback(
+     (route: string) => {
+@@ -126,24 +170,35 @@ const Sessions = () => {
+     [navigate]
+   );
+ 
+-  const handleManage = useCallback(() => {
+-    if (verificationId) {
+-      void fetchData(verificationId);
++  const handleManage = useCallback(async () => {
++    if (await checkIdentityProof()) {
++      await fetchData(verificationId);
++      return;
++    }
++
++    if (await startStepUp({ type: 'load-sessions' })) {
+       return;
+     }
+ 
+     sessionStorage.setPendingVerifiedAction('load-sessions');
+     navigateTo(verifiedActionRoute);
+-  }, [verificationId, fetchData, navigateTo]);
++  }, [checkIdentityProof, verificationId, fetchData, startStepUp, navigateTo]);
+ 
+   const handleRevoke = useCallback(
+     async (session: AccountSession) => {
+-      if (!verificationId) {
++      if (!isIdentityProofReady) {
++        await startStepUp({ type: 'load-sessions' });
+         return;
+       }
+ 
+       const [error] = await revokeSessionApi(verificationId, session.payload.uid);
+       if (error) {
++        // The revocation is not replayed after the step-up; the user confirms it again on the
++        // reloaded list.
++        if (await requestStepUp(error, { type: 'load-sessions' })) {
++          return;
++        }
++
+         await handleError(error, {
+           'verification_record.permission_denied': async () => {
+             setVerificationId(undefined);
+@@ -158,7 +213,17 @@ const Sessions = () => {
+         previous?.filter((item) => item.payload.uid !== session.payload.uid)
+       );
+     },
+-    [verificationId, revokeSessionApi, handleError, setVerificationId, setToast, t]
++    [
++      isIdentityProofReady,
++      verificationId,
++      revokeSessionApi,
++      handleError,
++      requestStepUp,
++      startStepUp,
++      setVerificationId,
++      setToast,
++      t,
++    ]
+   );
+ 
+   const handleConfirmRevoke = useCallback(async () => {
+@@ -171,7 +236,8 @@ const Sessions = () => {
+ 
+   const handleRevokeGrant = useCallback(
+     async (app: GrantedAppRow) => {
+-      if (!verificationId) {
++      if (!isIdentityProofReady) {
++        await startStepUp({ type: 'load-sessions' });
+         return;
+       }
+ 
+@@ -188,6 +254,10 @@ const Sessions = () => {
+ 
+       const failure = results.find((result) => result.status === 'rejected');
+       if (failure) {
++        if (await requestStepUp(failure.reason, { type: 'load-sessions' })) {
++          return;
++        }
++
+         if (failure.reason instanceof HTTPError) {
+           await handleError(failure.reason);
+         } else {
+@@ -202,7 +272,16 @@ const Sessions = () => {
+       );
+       setRemovingAppId(undefined);
+     },
+-    [verificationId, revokeGrantApi, handleError, setToast, t]
++    [
++      isIdentityProofReady,
++      verificationId,
++      revokeGrantApi,
++      handleError,
++      requestStepUp,
++      startStepUp,
++      setToast,
++      t,
++    ]
+   );
+ 
+   const handleConfirmRevokeGrant = useCallback(async () => {
+@@ -253,10 +332,16 @@ const Sessions = () => {
+               ) : (
+                 <div className={classNames(styles.row, layoutClassNames.row)}>
+                   <div className={styles.sessionInfo}>
+-                    {isLoading ? (
++                    {isLoading || isCheckingIdentityProof ? (
+                       <div className={styles.meta}>{t('account_center.sessions.loading')}</div>
+                     ) : (
+-                      <button type="button" className={styles.actionButton} onClick={handleManage}>
++                      <button
++                        type="button"
++                        className={styles.actionButton}
++                        onClick={() => {
++                          void handleManage();
++                        }}
++                      >
+                         {t('account_center.security.manage')}
+                       </button>
+                     )}
+@@ -336,3 +421,4 @@ const Sessions = () => {
+ };
+ 
+ export default Sessions;
++/* eslint-enable max-lines */
+diff --git a/packages/account/src/pages/StepUpFailure/index.tsx b/packages/account/src/pages/StepUpFailure/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9d61bd0a647140651f68de7fcb651c3536efe92
+--- /dev/null
++++ b/packages/account/src/pages/StepUpFailure/index.tsx
+@@ -0,0 +1,48 @@
++import { useContext } from 'react';
++
++import PageContext from '@ac/Providers/PageContextProvider/PageContext';
++import ErrorPage from '@ac/components/ErrorPage';
++import GlobalLoading from '@ac/components/GlobalLoading';
++import {
++  type StepUpFailure as StepUpFailureType,
++  unmetAuthenticationRequirementsError,
++} from '@ac/utils/step-up';
++
++type Props = {
++  readonly failure: StepUpFailureType;
++};
++
++/**
++ * Shown instead of the app when the authorization endpoint answers a step-up with an OIDC error.
++ * The pending action is already discarded; the user goes back to the page the step-up started
++ * from, which still has the token set from before the step-up, and no other verification is
++ * offered.
++ */
++const StepUpFailure = ({ failure: { error, route } }: Props) => {
++  const { isLoadingExperience } = useContext(PageContext);
++  const isUnmet = error === unmetAuthenticationRequirementsError;
++
++  // Wait for the sign-in experience, which loads the phrases in the user's language.
++  if (isLoadingExperience) {
++    return <GlobalLoading />;
++  }
++
++  return (
++    <ErrorPage
++      titleKey={isUnmet ? 'step_up.no_method_available' : 'error.something_went_wrong'}
++      messageKey={
++        isUnmet
++          ? 'step_up.no_method_available_description'
++          : 'account_center.verification.step_up_not_completed'
++      }
++      action={{
++        titleKey: 'action.back',
++        onClick: () => {
++          window.location.replace(route);
++        },
++      }}
++    />
++  );
++};
++
++export default StepUpFailure;
+diff --git a/packages/account/src/utils/session-storage.ts b/packages/account/src/utils/session-storage.ts
+index 338a69f5617372c66eb44dd4246991197a74e919..634f130575717307dd0e50910a74e5e46efd4778 100644
+--- a/packages/account/src/utils/session-storage.ts
++++ b/packages/account/src/utils/session-storage.ts
+@@ -4,6 +4,8 @@ import * as s from 'superstruct';
+ const storagePrefix = 'logto:account-center:';
+ const pendingReturnTtl = 10 * 60 * 1000;
+ const routeRestoreTtl = 10 * 60 * 1000;
++/** A step-up left unfinished for longer than this is treated as abandoned. */
++const pendingStepUpTtl = 10 * 60 * 1000;
+ 
+ const storageKeys = Object.freeze({
+   routeRestore: `${storagePrefix}route-restore`,
+@@ -14,6 +16,7 @@ const storageKeys = Object.freeze({
+   socialFlow: `${storagePrefix}social-verification`,
+   pendingReturn: `${storagePrefix}pending-return`,
+   pendingVerifiedAction: `${storagePrefix}pending-verified-action`,
++  pendingStepUp: `${storagePrefix}pending-step-up`,
+   pendingSocialRemoveConnectorId: `${storagePrefix}pending-social-remove-connector-id`,
+   pendingPersonalAccessTokenCreate: `${storagePrefix}pending-personal-access-token-create`,
+   pendingPersonalAccessTokenRename: `${storagePrefix}pending-personal-access-token-rename`,
+@@ -35,6 +38,47 @@ export type StoredPendingPersonalAccessTokenRename = {
+   name: string;
+ };
+ 
++const pendingStepUpActionsWithoutInput = Object.freeze([
++  'enable-mfa',
++  'disable-mfa',
++  'enable-passkey-prompt',
++  'disable-passkey-prompt',
++  'remove-username',
++  'remove-email',
++  'remove-phone',
++  'load-sessions',
++  'load-trusted-devices',
++] as const);
++
++type PendingStepUpActionWithoutInput = (typeof pendingStepUpActionsWithoutInput)[number];
++
++/**
++ * A sensitive Account Center action that is waiting for an OIDC step-up. It carries only the input
++ * needed to run the action again: never a credential, a one-time code, a WebAuthn payload, or a
++ * token.
++ */
++export type PendingStepUpAction =
++  | { [Type in PendingStepUpActionWithoutInput]: { type: Type } }[PendingStepUpActionWithoutInput]
++  | { type: 'remove-social'; connectorId: string }
++  | { type: 'create-personal-access-token'; name: string; expiryDays: number }
++  | { type: 'rename-personal-access-token'; currentName: string; name: string }
++  | { type: 'revoke-personal-access-token'; name: string };
++
++/**
++ * - `authorizing`: Account Center redirected to the authorization endpoint for the step-up.
++ * - `authorized`: the callback exchanged the code, and the elevated token set replaced the old one.
++ * - `resumable`: the page that loaded after the callback may run the action, once.
++ */
++export type PendingStepUpPhase = 'authorizing' | 'authorized' | 'resumable';
++
++export type StoredPendingStepUp = {
++  action: PendingStepUpAction;
++  /** The Account Center pathname to return to, including the base path. */
++  route: string;
++  phase: PendingStepUpPhase;
++  createdAt: number;
++};
++
+ type StoredPathState = {
+   path: string;
+   createdAt: number;
+@@ -106,6 +150,29 @@ const storedSocialFlowRecordGuard = s.union([
+   }),
+ ]);
+ 
++const pendingStepUpActionGuard = s.union([
++  s.object({ type: s.enums(pendingStepUpActionsWithoutInput) }),
++  s.object({ type: s.literal('remove-social'), connectorId: s.string() }),
++  s.object({
++    type: s.literal('create-personal-access-token'),
++    name: s.string(),
++    expiryDays: s.number(),
++  }),
++  s.object({
++    type: s.literal('rename-personal-access-token'),
++    currentName: s.string(),
++    name: s.string(),
++  }),
++  s.object({ type: s.literal('revoke-personal-access-token'), name: s.string() }),
++]);
++
++const storedPendingStepUpGuard = s.object({
++  action: pendingStepUpActionGuard,
++  route: s.string(),
++  phase: s.enums(['authorizing', 'authorized', 'resumable']),
++  createdAt: s.number(),
++});
++
+ const pendingVerifiedActions = Object.freeze([
+   'enable-mfa',
+   'disable-mfa',
+@@ -303,6 +370,29 @@ export const accountStorage = Object.freeze({
+       removeItem(storageKeys.pendingVerifiedAction, 'session');
+     },
+   },
++  /** The action waiting for an OIDC step-up; see `utils/step-up.ts`. TTL: 10min. */
++  pendingStepUp: {
++    get: (): StoredPendingStepUp | undefined => {
++      const record = getStructuredValue(
++        storageKeys.pendingStepUp,
++        storedPendingStepUpGuard,
++        'session'
++      );
++
++      if (!record || !isWithinTtl(record.createdAt, pendingStepUpTtl)) {
++        removeItem(storageKeys.pendingStepUp, 'session');
++        return;
++      }
++
++      return record;
++    },
++    set: (record: StoredPendingStepUp) => {
++      setStructuredValue(storageKeys.pendingStepUp, record, 'session');
++    },
++    clear: () => {
++      removeItem(storageKeys.pendingStepUp, 'session');
++    },
++  },
+   pendingSocialRemoveConnectorId: {
+     get: (): string | undefined => getString(storageKeys.pendingSocialRemoveConnectorId, 'session'),
+     set: (connectorId: string) => {
+diff --git a/packages/account/src/utils/step-up.test.ts b/packages/account/src/utils/step-up.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7777372440dada4c64cba71a6c44fa7a4a73187
+--- /dev/null
++++ b/packages/account/src/utils/step-up.test.ts
+@@ -0,0 +1,273 @@
++import { LogtoAcr } from '@logto/schemas';
++import { HTTPError, type NormalizedOptions } from 'ky';
++
++import { accountStorage, sessionStorage as accountSessionStorage } from './session-storage';
++import {
++  accountApiStepUpChallenge,
++  authenticationFreshnessMaxAgeSeconds,
++  completePendingStepUp,
++  consumePendingStepUpAction,
++  getStepUpChallenge,
++  handlePendingStepUpOnPageLoad,
++  hasFreshFirstFactorAuthentication,
++  parseStepUpChallenge,
++  proactiveStepUpChallenge,
++  startPendingStepUp,
++} from './step-up';
++
++const securityPath = '/account/security';
++const pageLoad = (pathname: string, search = '') =>
++  handlePendingStepUpOnPageLoad({ pathname, search });
++
++/** The page loads a step-up goes through until the restored route runs the action. */
++const completeStepUp = () => {
++  // The authorization endpoint redirects back with a code.
++  expect(pageLoad('/account', '?code=code&state=state')).toBeUndefined();
++  // The callback exchanged the code, then replaced the location with the account root.
++  completePendingStepUp();
++  expect(pageLoad('/account')).toBeUndefined();
++};
++
++const createHttpError = (status: number, headers: Record<string, string> = {}) =>
++  new HTTPError(
++    {
++      status,
++      headers: {
++        get: (name: string) => headers[name.toLowerCase()] ?? null,
++      },
++    } as unknown as Response,
++    {} as Request,
++    {} as NormalizedOptions
++  );
++
++describe('parseStepUpChallenge', () => {
++  it('reads the requirement from an Account API challenge', () => {
++    expect(
++      parseStepUpChallenge(
++        'Bearer error="insufficient_user_authentication", error_description="Recent user authentication is required", acr_values="urn:logto:acr:mfa urn:logto:acr:1fa", max_age="300"'
++      )
++    ).toEqual({ acrValues: 'urn:logto:acr:mfa urn:logto:acr:1fa', maxAge: '300' });
++  });
++
++  it('unescapes quoted-strings and accepts token values', () => {
++    expect(
++      parseStepUpChallenge(
++        'bearer error=insufficient_user_authentication, error_description="a \\"quoted\\", value", max_age=0'
++      )
++    ).toEqual({ acrValues: 'urn:logto:acr:1fa', maxAge: '0' });
++  });
++
++  it('falls back to the Account API policy for missing or malformed parameters', () => {
++    expect(
++      parseStepUpChallenge('Bearer error="insufficient_user_authentication", max_age="-1"')
++    ).toEqual({ acrValues: 'urn:logto:acr:1fa', maxAge: '600' });
++  });
++
++  it.each([
++    undefined,
++    '',
++    'Bearer',
++    'Bearer error="invalid_token"',
++    'Basic error="insufficient_user_authentication"',
++    'Bearer error_description="insufficient_user_authentication"',
++  ])('ignores %p', (header) => {
++    expect(parseStepUpChallenge(header)).toBeUndefined();
++  });
++});
++
++describe('getStepUpChallenge', () => {
++  const challenge =
++    'Bearer error="insufficient_user_authentication", acr_values="urn:logto:acr:1fa"';
++
++  it('reads the challenge of a 401 response', () => {
++    expect(getStepUpChallenge(createHttpError(401, { 'www-authenticate': challenge }))).toEqual({
++      acrValues: 'urn:logto:acr:1fa',
++      maxAge: '600',
++    });
++  });
++
++  it('ignores other statuses, a 401 without the challenge, and non-HTTP errors', () => {
++    expect(
++      getStepUpChallenge(createHttpError(403, { 'www-authenticate': challenge }))
++    ).toBeUndefined();
++    expect(getStepUpChallenge(createHttpError(401))).toBeUndefined();
++    expect(getStepUpChallenge(new Error(challenge))).toBeUndefined();
++  });
++});
++
++describe('hasFreshFirstFactorAuthentication', () => {
++  const now = 1_800_000_000_000;
++  const authTimeOfAge = (ageSeconds: number) => now / 1000 - ageSeconds;
++
++  it.each([undefined, {}, { acr: 'unsupported' }])(
++    'rejects a missing or unsupported acr: %p',
++    (claims) => {
++      expect(hasFreshFirstFactorAuthentication(claims, now)).toBe(false);
++    }
++  );
++
++  it.each([
++    [0, true],
++    [60, true],
++    [540, true],
++    [541, false],
++    [600, false],
++    [-30, true],
++    [-61, false],
++  ])('checks an auth_time age of %p seconds', (age, expected) => {
++    expect(
++      hasFreshFirstFactorAuthentication(
++        { acr: LogtoAcr.FirstFactor, auth_time: authTimeOfAge(age) },
++        now
++      )
++    ).toBe(expected);
++  });
++
++  it('accepts an mfa context, which also satisfies 1fa', () => {
++    expect(
++      hasFreshFirstFactorAuthentication({ acr: LogtoAcr.Mfa, auth_time: authTimeOfAge(60) }, now)
++    ).toBe(true);
++  });
++
++  it('rejects a non-numeric auth_time', () => {
++    expect(
++      hasFreshFirstFactorAuthentication(
++        { acr: LogtoAcr.FirstFactor, auth_time: String(authTimeOfAge(60)) },
++        now
++      )
++    ).toBe(false);
++  });
++});
++
++describe('step-up challenges', () => {
++  it('aligns the proactive max_age with the client freshness threshold', () => {
++    expect(authenticationFreshnessMaxAgeSeconds).toBe(540);
++    expect(proactiveStepUpChallenge).toEqual({
++      acrValues: LogtoAcr.FirstFactor,
++      maxAge: String(authenticationFreshnessMaxAgeSeconds),
++    });
++  });
++
++  it('keeps the Account API policy for the challenge fallback', () => {
++    expect(accountApiStepUpChallenge).toEqual({
++      acrValues: LogtoAcr.FirstFactor,
++      maxAge: '600',
++    });
++  });
++});
++
++describe('pending step-up', () => {
++  beforeEach(() => {
++    sessionStorage.clear();
++    localStorage.clear();
++  });
++
++  afterEach(() => {
++    jest.restoreAllMocks();
++  });
++
++  it('resumes the action once after the step-up callback', () => {
++    startPendingStepUp({ type: 'remove-social', connectorId: 'google' }, securityPath);
++    completeStepUp();
++
++    expect(consumePendingStepUpAction(['remove-username'])).toBeUndefined();
++    expect(consumePendingStepUpAction(['remove-social'])).toEqual({
++      type: 'remove-social',
++      connectorId: 'google',
++    });
++    expect(consumePendingStepUpAction(['remove-social'])).toBeUndefined();
++  });
++
++  it('does not resume before the restored route loads', () => {
++    startPendingStepUp({ type: 'enable-mfa' }, securityPath);
++    expect(consumePendingStepUpAction(['enable-mfa'])).toBeUndefined();
++
++    pageLoad('/account', '?code=code&state=state');
++    completePendingStepUp();
++    expect(consumePendingStepUpAction(['enable-mfa'])).toBeUndefined();
++  });
++
++  it('discards an action the restored route did not run on the next page load', () => {
++    startPendingStepUp({ type: 'enable-mfa' }, securityPath);
++    completeStepUp();
++
++    pageLoad(securityPath);
++
++    expect(consumePendingStepUpAction(['enable-mfa'])).toBeUndefined();
++    expect(accountStorage.pendingStepUp.get()).toBeUndefined();
++  });
++
++  it.each([
++    ['a refresh or browser back', securityPath, ''],
++    ['the account root without a callback', '/account', ''],
++    ['a callback on another path', securityPath, '?code=code&state=state'],
++  ])('discards an abandoned step-up on %s', (_, pathname, search) => {
++    startPendingStepUp({ type: 'remove-username' }, securityPath);
++
++    expect(pageLoad(pathname, search)).toBeUndefined();
++
++    completePendingStepUp();
++    pageLoad('/account');
++    expect(consumePendingStepUpAction(['remove-username'])).toBeUndefined();
++  });
++
++  it('returns the OIDC error, restores nothing, and never runs the action', () => {
++    startPendingStepUp({ type: 'disable-mfa' }, securityPath);
++    accountSessionStorage.setRouteRestore(securityPath);
++
++    expect(pageLoad('/account', '?error=unmet_authentication_requirements&state=state')).toEqual({
++      error: 'unmet_authentication_requirements',
++      route: securityPath,
++    });
++    expect(accountSessionStorage.getRouteRestore()).toBeUndefined();
++
++    // A later callback or reload cannot bring the action back.
++    completePendingStepUp();
++    pageLoad('/account');
++    expect(consumePendingStepUpAction(['disable-mfa'])).toBeUndefined();
++    expect(pageLoad('/account', '?error=access_denied')).toBeUndefined();
++  });
++
++  it('does not report an OIDC error to a page that has no step-up waiting for its callback', () => {
++    expect(pageLoad('/account', '?error=access_denied')).toBeUndefined();
++
++    startPendingStepUp({ type: 'disable-mfa' }, securityPath);
++    completeStepUp();
++    expect(pageLoad('/account', '?error=access_denied')).toBeUndefined();
++  });
++
++  it('returns to the account root when the stored route is outside Account Center', () => {
++    startPendingStepUp({ type: 'disable-mfa' }, 'https://example.com/account/security');
++
++    expect(pageLoad('/account', '?error=access_denied')).toEqual({
++      error: 'access_denied',
++      route: '/account',
++    });
++  });
++
++  it('does not replay an action when the callback page loads again', () => {
++    startPendingStepUp({ type: 'revoke-personal-access-token', name: 'ci' }, securityPath);
++    pageLoad('/account', '?code=code&state=state');
++    completePendingStepUp();
++
++    // The callback URL is loaded a second time, before or after the action ran.
++    pageLoad('/account', '?code=code&state=state');
++    completePendingStepUp();
++    pageLoad('/account');
++
++    expect(consumePendingStepUpAction(['revoke-personal-access-token'])).toBeUndefined();
++  });
++
++  it('discards a step-up that has been pending for more than 10 minutes', () => {
++    const now = Date.now();
++    jest.spyOn(Date, 'now').mockReturnValue(now);
++    startPendingStepUp({ type: 'load-sessions' }, '/account/sessions');
++    pageLoad('/account', '?code=code&state=state');
++    completePendingStepUp();
++
++    jest.spyOn(Date, 'now').mockReturnValue(now + 10 * 60 * 1000 + 1);
++    pageLoad('/account');
++
++    expect(consumePendingStepUpAction(['load-sessions'])).toBeUndefined();
++  });
++});
+diff --git a/packages/account/src/utils/step-up.ts b/packages/account/src/utils/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e2b50a49a50ead178d08a66ae67a3ea7de454d6
+--- /dev/null
++++ b/packages/account/src/utils/step-up.ts
+@@ -0,0 +1,259 @@
++/**
++ * @file Account Center's OIDC step-up: when the Account API answers a sensitive request with an
++ * RFC 9470 `insufficient_user_authentication` challenge, Account Center persists the action, asks
++ * the authorization endpoint for the required authentication context, and runs the action again,
++ * exactly once, with the elevated token set the callback returns.
++ *
++ * The pending action moves through `authorizing` → `authorized` → `resumable` and is consumed by
++ * the section that owns it. Any page load that does not continue this sequence (a refresh, browser
++ * back, an abandoned authorization, or an OIDC error) discards it, so a mutation is never replayed.
++ *
++ * @see {@link https://www.rfc-editor.org/rfc/rfc9470.html | RFC 9470 OAuth 2.0 Step Up Authentication Challenge Protocol}
++ */
++import { LogtoAcr, acrSatisfies } from '@logto/schemas';
++import { HTTPError } from 'ky';
++
++import { accountCenterBasePath } from './account-center-internal-route';
++import {
++  accountStorage,
++  sessionStorage,
++  type PendingStepUpAction,
++  type StoredPendingStepUp,
++} from './session-storage';
++
++export type { PendingStepUpAction } from './session-storage';
++
++/** The OIDC error a step-up returns when the user can neither verify nor establish a method. */
++export const unmetAuthenticationRequirementsError = 'unmet_authentication_requirements';
++
++export type StepUpChallenge = {
++  /** Space-separated ACR values, in the order the resource server prefers them. */
++  acrValues: string;
++  /** The maximum authentication age in seconds. */
++  maxAge: string;
++};
++
++/** The Account API accepts an authentication context for this many seconds. */
++const accountApiAuthenticationMaxAgeSeconds = 600;
++
++/**
++ * Treat a context as stale this many seconds early. The client clock may run ahead of the server,
++ * and a request still takes time to reach it, so a context that only just fits the server's
++ * 600-second window is not safe to reuse.
++ */
++const authenticationFreshnessMarginSeconds = 60;
++
++/**
++ * The maximum age Account Center reuses without a step-up. Kept below the Account API window for
++ * clock skew, and used as the proactive `max_age` so the provider prompts exactly when Account
++ * Center considers the context stale.
++ */
++export const authenticationFreshnessMaxAgeSeconds =
++  accountApiAuthenticationMaxAgeSeconds - authenticationFreshnessMarginSeconds;
++
++/**
++ * The Account API policy. Used when the challenge omits a parameter, which RFC 9470 allows; the
++ * Account API sends both.
++ */
++export const accountApiStepUpChallenge: StepUpChallenge = Object.freeze({
++  acrValues: LogtoAcr.FirstFactor,
++  maxAge: String(accountApiAuthenticationMaxAgeSeconds),
++});
++
++/**
++ * The proactive request. Its `max_age` matches the client freshness threshold, so a context that
++ * Account Center considers stale also fails the provider's `max_age` check and triggers a prompt
++ * instead of being silently reused.
++ */
++export const proactiveStepUpChallenge: StepUpChallenge = Object.freeze({
++  acrValues: LogtoAcr.FirstFactor,
++  maxAge: String(authenticationFreshnessMaxAgeSeconds),
++});
++
++/**
++ * Whether the ID token carries a first-factor authentication context recent enough for the Account
++ * API. The access token stays opaque; the ID token is the client's local source for coordinating
++ * the UX before a sensitive request.
++ */
++export const hasFreshFirstFactorAuthentication = (
++  claims: Record<string, unknown> | undefined,
++  now = Date.now()
++): boolean => {
++  if (!claims || !acrSatisfies(claims.acr, LogtoAcr.FirstFactor)) {
++    return false;
++  }
++
++  const { auth_time: authTime } = claims;
++
++  if (typeof authTime !== 'number' || !Number.isFinite(authTime)) {
++    return false;
++  }
++
++  const ageSeconds = now / 1000 - authTime;
++
++  return (
++    ageSeconds >= -authenticationFreshnessMarginSeconds &&
++    ageSeconds <= authenticationFreshnessMaxAgeSeconds
++  );
++};
++
++const authParameterPattern =
++  /([\w!#$%&'*+.^`|~-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([\w!#$%&'*+.^`|~-]+))/g;
++
++/**
++ * Parse a `WWW-Authenticate` header value and return the step-up requirement when it is a Bearer
++ * `insufficient_user_authentication` challenge.
++ */
++export const parseStepUpChallenge = (header: string | undefined): StepUpChallenge | undefined => {
++  const [, scheme, parameterList] = /^\s*(\S+)\s+([\S\s]*)$/.exec(header ?? '') ?? [];
++
++  if (scheme?.toLowerCase() !== 'bearer' || !parameterList) {
++    return;
++  }
++
++  const parameters = new Map<string, string>();
++
++  for (const [, key = '', quotedValue, tokenValue = ''] of parameterList.matchAll(
++    authParameterPattern
++  )) {
++    parameters.set(key.toLowerCase(), quotedValue?.replaceAll(/\\(.)/g, '$1') ?? tokenValue);
++  }
++
++  if (parameters.get('error') !== 'insufficient_user_authentication') {
++    return;
++  }
++
++  const acrValues = parameters.get('acr_values')?.trim();
++  const maxAge = parameters.get('max_age');
++
++  return {
++    acrValues:
++      acrValues === undefined || acrValues === '' ? accountApiStepUpChallenge.acrValues : acrValues,
++    maxAge: maxAge && /^\d+$/.test(maxAge) ? maxAge : accountApiStepUpChallenge.maxAge,
++  };
++};
++
++/** The step-up requirement carried by a failed Account API request, if any. */
++export const getStepUpChallenge = (error: unknown): StepUpChallenge | undefined => {
++  if (!(error instanceof HTTPError) || error.response.status !== 401) {
++    return;
++  }
++
++  return parseStepUpChallenge(error.response.headers.get('www-authenticate') ?? undefined);
++};
++
++/** Persist the action before redirecting to the authorization endpoint for a step-up. */
++export const startPendingStepUp = (action: PendingStepUpAction, route: string) => {
++  accountStorage.pendingStepUp.set({ action, route, phase: 'authorizing', createdAt: Date.now() });
++};
++
++/**
++ * Mark the step-up authorized once the callback has exchanged its code. Only a step-up that is
++ * still waiting for its callback advances, so a stale or replayed callback cannot revive an action.
++ */
++export const completePendingStepUp = () => {
++  const record = accountStorage.pendingStepUp.get();
++
++  if (record?.phase !== 'authorizing') {
++    accountStorage.pendingStepUp.clear();
++    return;
++  }
++
++  accountStorage.pendingStepUp.set({ ...record, phase: 'authorized' });
++};
++
++export const discardPendingStepUp = () => {
++  accountStorage.pendingStepUp.clear();
++};
++
++/**
++ * Discard a step-up that a page restored from the back-forward cache left behind, so a later
++ * callback cannot resume an action the user navigated away from.
++ */
++export const discardPendingStepUpOnBackForwardRestore = () => {
++  window.addEventListener('pageshow', (event) => {
++    if (event.persisted) {
++      discardPendingStepUp();
++    }
++  });
++};
++
++/** The authorization endpoint answered a step-up with an OIDC error instead of a code. */
++export type StepUpFailure = {
++  error: string;
++  /** The Account Center pathname, including the base path, the step-up started from. */
++  route: string;
++};
++
++/**
++ * Advance or discard the pending step-up for the page that is loading. Call once per page load,
++ * before Account Center restores the stored route.
++ *
++ * - The authorization callback (`code`) keeps an `authorizing` step-up for the callback page.
++ * - An OIDC error (`error`) discards it and returns the failure for Account Center to explain.
++ * - The first load after the callback makes an `authorized` step-up `resumable`.
++ * - Every other load discards it: the user refreshed, navigated back, or abandoned the step-up.
++ */
++export const handlePendingStepUpOnPageLoad = ({
++  pathname,
++  search,
++}: Pick<Location, 'pathname' | 'search'>): StepUpFailure | undefined => {
++  const record = accountStorage.pendingStepUp.get();
++
++  if (!record) {
++    return;
++  }
++
++  const isAccountRoot =
++    pathname === accountCenterBasePath || pathname === `${accountCenterBasePath}/`;
++  const parameters = new URLSearchParams(search);
++  const error = isAccountRoot ? parameters.get('error') : undefined;
++
++  if (isAccountRoot && parameters.has('code') && record.phase === 'authorizing') {
++    return;
++  }
++
++  accountStorage.pendingStepUp.clear();
++
++  if (error && record.phase === 'authorizing') {
++    // The route was stored for the success path; the failure page returns to it explicitly.
++    sessionStorage.clearRouteRestore();
++    return {
++      error,
++      route: record.route.startsWith(`${accountCenterBasePath}/`)
++        ? record.route
++        : accountCenterBasePath,
++    };
++  }
++
++  if (!error && record.phase === 'authorized') {
++    accountStorage.pendingStepUp.set({ ...record, phase: 'resumable' });
++  }
++};
++
++type PendingStepUpActionType = PendingStepUpAction['type'];
++
++/**
++ * Take the resumable action if it is one of `types`. The action is removed before it is returned,
++ * so it runs at most once.
++ */
++export const consumePendingStepUpAction = <Type extends PendingStepUpActionType>(
++  types: readonly Type[]
++): Extract<PendingStepUpAction, { type: Type }> | undefined => {
++  const record: StoredPendingStepUp | undefined = accountStorage.pendingStepUp.get();
++
++  if (record?.phase !== 'resumable' || !isActionOfType(record.action, types)) {
++    return;
++  }
++
++  accountStorage.pendingStepUp.clear();
++
++  return record.action;
++};
++
++const isActionOfType = <Type extends PendingStepUpActionType>(
++  action: PendingStepUpAction,
++  types: readonly Type[]
++): action is Extract<PendingStepUpAction, { type: Type }> =>
++  // eslint-disable-next-line no-restricted-syntax -- widen the literal tuple to test any action type
++  (types as readonly string[]).includes(action.type);
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index 588e8ba2775c67490e4f7919141a5e16ba823da1..aa533bca46c22fca74135f58d81d7742c0d959d6 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -448,7 +448,7 @@
+             "description": "The request would remove the user's last identifier."
+           },
+           "401": {
+-            "description": "Permission denied, recent user authentication is required."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           },
+           "404": {
+             "description": "The identity does not exist."
+diff --git a/packages/core/src/routes/experience/index.test.ts b/packages/core/src/routes/experience/index.test.ts
+index 7ade3a8bca31b1eeb87f0c6b62603b03444cd2d4..1bb3175ceda938e78e4cb2cbebfa1c1f72fa7e13 100644
+--- a/packages/core/src/routes/experience/index.test.ts
++++ b/packages/core/src/routes/experience/index.test.ts
+@@ -1879,14 +1879,8 @@ describe('POST /experience/abort', () => {
+ });
+ 
+ describe('GET /experience/interaction/direct-sign-in', () => {
+-  const originalIsDevFeaturesEnabled = EnvSet.values.isDevFeaturesEnabled;
+-  const setDevFeaturesEnabled = (enabled: boolean) => {
+-    // eslint-disable-next-line @silverhand/fp/no-mutation -- Exercise route behavior in the selected feature environment.
+-    (EnvSet.values as { isDevFeaturesEnabled: boolean }).isDevFeaturesEnabled = enabled;
+-  };
+-
+   afterEach(() => {
+-    setDevFeaturesEnabled(originalIsDevFeaturesEnabled);
++    resetDevFeaturesEnabled();
+   });
+ 
+   it('should return the direct sign-in target from the interaction params', async () => {
+diff --git a/packages/integration-tests/src/tests/experience/account-center-step-up.test.ts b/packages/integration-tests/src/tests/experience/account-center-step-up.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9d122d378885987d8546254ddfd6849bb6508a3
+--- /dev/null
++++ b/packages/integration-tests/src/tests/experience/account-center-step-up.test.ts
+@@ -0,0 +1,190 @@
++import { ConnectorType } from '@logto/connector-kit';
++import {
++  accountCenterApplicationId,
++  MfaPolicy,
++  SignInIdentifier,
++  SignInMode,
++} from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { appendPath } from '@silverhand/essentials';
++
++import { enableAllAccountCenterFields } from '#src/api/account-center.js';
++import { createUser, deleteUser, getUser, postUserIdentity } from '#src/api/admin-user.js';
++import { updateSignInExperience } from '#src/api/sign-in-experience.js';
++import { logtoUrl } from '#src/constants.js';
++import { clearConnectorsByTypes, setSocialConnector } from '#src/helpers/connector.js';
++import { createDefaultTenantUserWithPassword } from '#src/helpers/profile.js';
++import ExpectExperience from '#src/ui-helpers/expect-experience.js';
++import { devFeatureTest, generateUsername, waitFor } from '#src/utils.js';
++
++const accountUrl = (pathname: string) => appendPath(new URL(logtoUrl), 'account', pathname);
++
++const waitForUsernameRemoval = async (userId: string) => {
++  const deadline = Date.now() + 10_000;
++
++  // eslint-disable-next-line @silverhand/fp/no-let
++  let user = await getUser(userId);
++
++  while (user.username !== null && Date.now() < deadline) {
++    // eslint-disable-next-line no-await-in-loop
++    await waitFor(200);
++    // eslint-disable-next-line no-await-in-loop, @silverhand/fp/no-mutation
++    user = await getUser(userId);
++  }
++
++  return user;
++};
++
++/**
++ * Account Center reads `acr` and `auth_time` from its ID token. A social sign-in carries no `acr`,
++ * so it starts a step-up before every sensitive operation instead of sending a request that is
++ * known to be challenged. A fresh password sign-in can use the Account API directly.
++ */
++devFeatureTest.describe('Account Center OIDC step-up', () => {
++  // eslint-disable-next-line @silverhand/fp/no-let
++  let socialConnectorId: string;
++
++  beforeAll(async () => {
++    await clearConnectorsByTypes([ConnectorType.Social]);
++    const { id } = await setSocialConnector();
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    socialConnectorId = id;
++    await enableAllAccountCenterFields();
++  });
++
++  afterAll(async () => {
++    await clearConnectorsByTypes([ConnectorType.Social]);
++  });
++
++  const signInWithSocial = async (
++    experience: ExpectExperience,
++    pathname: string,
++    userId: string
++  ) => {
++    const socialUserId = generateStandardId();
++    await postUserIdentity(userId, socialConnectorId, {
++      code: 'fake_code',
++      userId: socialUserId,
++      redirectUri: 'http://localhost:3000',
++    });
++
++    await experience.startWith(accountUrl(pathname), 'sign-in');
++    await experience.toProcessSocialSignIn({ socialUserId });
++    await experience.waitForUrl(accountUrl(pathname));
++  };
++
++  it('resumes the pending action once after the step-up', async () => {
++    await updateSignInExperience({
++      signInMode: SignInMode.SignIn,
++      signIn: {
++        methods: [
++          {
++            identifier: SignInIdentifier.Username,
++            password: true,
++            verificationCode: false,
++            isPasswordPrimary: true,
++          },
++        ],
++      },
++      socialSignInConnectorTargets: ['mock-social'],
++      mfa: { factors: [], policy: MfaPolicy.UserControlled },
++    });
++    const { user, password } = await createDefaultTenantUserWithPassword();
++    const experience = new ExpectExperience(await browser.newPage());
++
++    try {
++      await signInWithSocial(experience, 'security', user.id);
++
++      // The username section renders before the social section, so this is its "Remove".
++      await experience.toClickButton('Remove', false);
++      await experience.toClick('[role=dialog] button', 'Remove', false);
++
++      // The missing context sends the user to the step-up for the account they are signed in with.
++      await experience.waitForPathname('step-up/password', undefined, accountCenterApplicationId);
++      await experience.toFillInput('password', password, { submit: true, shouldNavigate: false });
++
++      await experience.waitForUrl(accountUrl('security'));
++      await expect(waitForUsernameRemoval(user.id)).resolves.toHaveProperty('username', null);
++    } finally {
++      await experience.page.close();
++      await deleteUser(user.id);
++    }
++  });
++
++  it('loads sessions directly after a fresh password sign-in', async () => {
++    await updateSignInExperience({
++      signInMode: SignInMode.SignIn,
++      signIn: {
++        methods: [
++          {
++            identifier: SignInIdentifier.Username,
++            password: true,
++            verificationCode: false,
++            isPasswordPrimary: true,
++          },
++        ],
++      },
++      socialSignInConnectorTargets: [],
++      mfa: { factors: [], policy: MfaPolicy.UserControlled },
++    });
++    const { user, username, password } = await createDefaultTenantUserWithPassword();
++    const context = await browser.createBrowserContext();
++    const experience = new ExpectExperience(await context.newPage());
++
++    try {
++      await experience.startWith(accountUrl('sessions'), 'sign-in');
++      await experience.toFillForm(
++        { identifier: username, password },
++        { submit: true, shouldNavigate: false }
++      );
++      await experience.waitForUrl(accountUrl('sessions'));
++
++      // The fresh `1fa` context loads the protected list without a Manage click.
++      await expect(experience.page).toMatchElement('span', { text: 'Current session' });
++      await expect(experience.page).not.toMatchElement('button', { text: 'Manage' });
++    } finally {
++      await context.close();
++      await deleteUser(user.id);
++    }
++  });
++
++  it('explains unmet authentication requirements and drops the action', async () => {
++    // Nothing the user could verify or establish: social sign-in only.
++    await updateSignInExperience({
++      signInMode: SignInMode.SignIn,
++      signIn: { methods: [] },
++      socialSignInConnectorTargets: ['mock-social'],
++      mfa: { factors: [], policy: MfaPolicy.UserControlled },
++    });
++    // A username keeps the shared sign-up configuration from prompting for one; it is not a
++    // verification method, so the user still has nothing to satisfy the step-up.
++    const user = await createUser({ name: 'social-only', username: generateUsername() });
++    const context = await browser.createBrowserContext();
++    const experience = new ExpectExperience(await context.newPage());
++
++    try {
++      await signInWithSocial(experience, 'sessions', user.id);
++
++      await experience.toClickButton('Manage', false);
++
++      // The authorization endpoint answers the step-up with the OIDC error.
++      await experience.page.waitForFunction(
++        () =>
++          new URLSearchParams(window.location.search).get('error') ===
++          'unmet_authentication_requirements',
++        { timeout: 20_000 }
++      );
++      await expect(experience.page).toMatchElement('div', {
++        text: 'No verification method available',
++      });
++      await experience.toClickButton('Go back', false);
++
++      // Back on the page, still signed in, with the sessions not loaded.
++      await experience.waitForUrl(accountUrl('sessions'));
++      await expect(experience.page).toMatchElement('button', { text: 'Manage' });
++    } finally {
++      await context.close();
++      await deleteUser(user.id);
++    }
++  });
++});
+diff --git a/packages/phrases-experience/src/locales/ar/account-center.ts b/packages/phrases-experience/src/locales/ar/account-center.ts
+index 99bf96db5c1d25e9d317e84c6f6144a92d7123c7..d09d38214794d3af2f6d48e240a34df6bf9a8859 100644
+--- a/packages/phrases-experience/src/locales/ar/account-center.ts
++++ b/packages/phrases-experience/src/locales/ar/account-center.ts
+@@ -25,6 +25,7 @@ const account_center = {
+     error_invalid_code: 'رمز التحقق غير صالح أو منتهي الصلاحية.',
+     error_verify_failed: 'فشل التحقق. يرجى إدخال الرمز مرة أخرى.',
+     verification_required: 'انتهت صلاحية التحقق. يرجى التحقق من هويتك مرة أخرى.',
++    step_up_not_completed: 'لم يكتمل التحقق من الهوية. لم يتم إجراء أي تغييرات على حسابك.',
+     try_another_method: 'جرّب طريقة أخرى للتحقق',
+     no_available_methods_title: 'لا توجد طرق تحقق متاحة',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/cs/account-center.ts b/packages/phrases-experience/src/locales/cs/account-center.ts
+index 4ebff4d8388438ef2bd595174d89912b5f23b2eb..53ec1abe74fc877ee7003022a19e7b3998bba476 100644
+--- a/packages/phrases-experience/src/locales/cs/account-center.ts
++++ b/packages/phrases-experience/src/locales/cs/account-center.ts
+@@ -25,6 +25,8 @@ const account_center = {
+     error_invalid_code: 'Ověřovací kód je neplatný nebo vypršel.',
+     error_verify_failed: 'Ověření se nezdařilo. Zadej kód znovu.',
+     verification_required: 'Ověření vypršelo. Prosím ověř svou identitu znovu.',
++    step_up_not_completed:
++      'Ověření identity nebylo dokončeno. Na tvém účtu nebyly provedeny žádné změny.',
+     try_another_method: 'Vyzkoušej jinou metodu ověření',
+     no_available_methods_title: 'Nejsou k dispozici žádné metody ověření',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/de/account-center.ts b/packages/phrases-experience/src/locales/de/account-center.ts
+index 3a6cbe2ecaadddb53aae9713ecb885d2e1318386..c3774c51209cd0d8ac4377d665dedbc3824a0ca5 100644
+--- a/packages/phrases-experience/src/locales/de/account-center.ts
++++ b/packages/phrases-experience/src/locales/de/account-center.ts
+@@ -27,6 +27,8 @@ const account_center = {
+     error_invalid_code: 'Der Bestätigungscode ist ungültig oder abgelaufen.',
+     error_verify_failed: 'Verifizierung fehlgeschlagen. Bitte gib den Code erneut ein.',
+     verification_required: 'Verifizierung abgelaufen. Bitte bestätige deine Identität erneut.',
++    step_up_not_completed:
++      'Die Identitätsverifizierung wurde nicht abgeschlossen. An deinem Konto wurden keine Änderungen vorgenommen.',
+     try_another_method: 'Versuche eine andere Verifizierungsmethode',
+     no_available_methods_title: 'Keine Verifizierungsmethoden verfügbar',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/en/account-center.ts b/packages/phrases-experience/src/locales/en/account-center.ts
+index bcd898b6f1c3cba218932b0c35787fc6cbe55e54..bb41e0d840f0c10b9e9face2cc3feb0b228409af 100644
+--- a/packages/phrases-experience/src/locales/en/account-center.ts
++++ b/packages/phrases-experience/src/locales/en/account-center.ts
+@@ -25,6 +25,8 @@ const account_center = {
+     error_invalid_code: 'The verification code is invalid or has expired.',
+     error_verify_failed: 'Verification failed. Please enter the code again.',
+     verification_required: 'Verification expired. Please verify your identity again.',
++    step_up_not_completed:
++      'Identity verification was not completed. No changes were made to your account.',
+     try_another_method: 'Try another method to verify',
+     no_available_methods_title: 'No verification methods available',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/es-mx/account-center.ts b/packages/phrases-experience/src/locales/es-mx/account-center.ts
+index f669d90124e624695648086cb12cd2ad6c794d1b..037a93ef6bdd13a4ab13baa7df3c5134694cdf8b 100644
+--- a/packages/phrases-experience/src/locales/es-mx/account-center.ts
++++ b/packages/phrases-experience/src/locales/es-mx/account-center.ts
+@@ -25,6 +25,8 @@ const account_center = {
+     error_invalid_code: 'El código de verificación no es válido o ha expirado.',
+     error_verify_failed: 'La verificación falló. Ingresa el código nuevamente.',
+     verification_required: 'La verificación expiró. Vuelve a comprobar tu identidad.',
++    step_up_not_completed:
++      'La verificación de identidad no se completó. No se realizaron cambios en tu cuenta.',
+     try_another_method: 'Prueba otro método de verificación',
+     no_available_methods_title: 'No hay métodos de verificación disponibles',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/es/account-center.ts b/packages/phrases-experience/src/locales/es/account-center.ts
+index 7793350ef2901659d4500ad29f0a80d4affb305f..4141e2fdb1c0e5ff68011c712d6706133d9f14a1 100644
+--- a/packages/phrases-experience/src/locales/es/account-center.ts
++++ b/packages/phrases-experience/src/locales/es/account-center.ts
+@@ -25,6 +25,8 @@ const account_center = {
+     error_invalid_code: 'El código de verificación no es válido o ha expirado.',
+     error_verify_failed: 'La verificación falló. Ingresa el código nuevamente.',
+     verification_required: 'La verificación expiró. Vuelve a comprobar tu identidad.',
++    step_up_not_completed:
++      'La verificación de identidad no se completó. No se realizaron cambios en tu cuenta.',
+     try_another_method: 'Prueba otro método de verificación',
+     no_available_methods_title: 'No hay métodos de verificación disponibles',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/fa-ir/account-center.ts b/packages/phrases-experience/src/locales/fa-ir/account-center.ts
+index 5bd5790f2db2378c1ac0b207400813f60ba625f7..df6eaed72c53f73636477df7e46bc8cf68fd6090 100644
+--- a/packages/phrases-experience/src/locales/fa-ir/account-center.ts
++++ b/packages/phrases-experience/src/locales/fa-ir/account-center.ts
+@@ -25,6 +25,7 @@ const account_center = {
+     error_invalid_code: 'کد تأیید نامعتبر است یا منقضی شده است.',
+     error_verify_failed: 'تأیید ناموفق بود. لطفاً کد را دوباره وارد کنید.',
+     verification_required: 'تأیید منقضی شد. لطفاً هویت خود را دوباره تأیید کنید.',
++    step_up_not_completed: 'تأیید هویت تکمیل نشد. هیچ تغییری در حساب شما ایجاد نشد.',
+     try_another_method: 'روش دیگری برای تأیید امتحان کنید',
+     no_available_methods_title: 'هیچ روش تأییدی در دسترس نیست',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/fr/account-center.ts b/packages/phrases-experience/src/locales/fr/account-center.ts
+index 8309cf9a964989c44564ef2eb12007f6b7e68752..4908e63dfeb710a74d3be1126b61370781ea43d2 100644
+--- a/packages/phrases-experience/src/locales/fr/account-center.ts
++++ b/packages/phrases-experience/src/locales/fr/account-center.ts
+@@ -26,6 +26,8 @@ const account_center = {
+     error_invalid_code: 'Le code de vérification est invalide ou a expiré.',
+     error_verify_failed: 'Échec de la vérification. Veuillez saisir le code à nouveau.',
+     verification_required: 'La vérification a expiré. Veuillez confirmer à nouveau votre identité.',
++    step_up_not_completed:
++      "La vérification d'identité n'a pas été effectuée. Aucune modification n'a été apportée à votre compte.",
+     try_another_method: 'Essayez une autre méthode de vérification',
+     no_available_methods_title: 'Aucune méthode de vérification disponible',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/it/account-center.ts b/packages/phrases-experience/src/locales/it/account-center.ts
+index a5e81e5856bd9cad0b15c155aac297cedb1049b5..cdaffac27cbf0e64ff256575f07f44b81dce7840 100644
+--- a/packages/phrases-experience/src/locales/it/account-center.ts
++++ b/packages/phrases-experience/src/locales/it/account-center.ts
+@@ -26,6 +26,8 @@ const account_center = {
+     error_invalid_code: 'Il codice di verifica non è valido o è scaduto.',
+     error_verify_failed: 'Verifica non riuscita. Inserisci di nuovo il codice.',
+     verification_required: 'Verifica scaduta. Conferma di nuovo la tua identità.',
++    step_up_not_completed:
++      "La verifica dell'identità non è stata completata. Non è stata apportata alcuna modifica al tuo account.",
+     try_another_method: 'Prova un altro metodo di verifica',
+     no_available_methods_title: 'Nessun metodo di verifica disponibile',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/ja/account-center.ts b/packages/phrases-experience/src/locales/ja/account-center.ts
+index 37a06c48c2a70851bc0ca7220e48f12c2f20d134..0087b03df9d88243d0ff8ae3936ee105d336e152 100644
+--- a/packages/phrases-experience/src/locales/ja/account-center.ts
++++ b/packages/phrases-experience/src/locales/ja/account-center.ts
+@@ -25,6 +25,7 @@ const account_center = {
+     error_invalid_code: '認証コードが無効か、有効期限が切れています。',
+     error_verify_failed: '認証に失敗しました。もう一度コードを入力してください。',
+     verification_required: '認証の有効期限が切れました。もう一度本人確認を行ってください。',
++    step_up_not_completed: '本人確認が完了しませんでした。アカウントは変更されていません。',
+     try_another_method: '別の方法で確認する',
+     no_available_methods_title: '利用可能な認証方法がありません',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/ko/account-center.ts b/packages/phrases-experience/src/locales/ko/account-center.ts
+index b514a42c0ac179e7889e4e0ab9b89fbca0b0c3f4..da40c3c6d885189321d7590cbe3481b16968c0f4 100644
+--- a/packages/phrases-experience/src/locales/ko/account-center.ts
++++ b/packages/phrases-experience/src/locales/ko/account-center.ts
+@@ -24,6 +24,8 @@ const account_center = {
+     error_invalid_code: '인증 코드가 잘못되었거나 만료되었습니다.',
+     error_verify_failed: '인증에 실패했습니다. 코드를 다시 입력해주세요.',
+     verification_required: '인증이 만료되었습니다. 다시 신원을 확인해주세요.',
++    step_up_not_completed:
++      '본인 확인이 완료되지 않았습니다. 계정에 변경 사항이 적용되지 않았습니다.',
+     try_another_method: '다른 방법으로 인증하기',
+     no_available_methods_title: '사용 가능한 인증 방법이 없습니다',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/pl-pl/account-center.ts b/packages/phrases-experience/src/locales/pl-pl/account-center.ts
+index 9a90aa59b20c94336d158271a65fd04aca7da251..3334f3e87f185ff2616d3b5fe9f2429f5555afa2 100644
+--- a/packages/phrases-experience/src/locales/pl-pl/account-center.ts
++++ b/packages/phrases-experience/src/locales/pl-pl/account-center.ts
+@@ -26,6 +26,8 @@ const account_center = {
+     error_invalid_code: 'Kod weryfikacyjny jest nieprawidłowy lub wygasł.',
+     error_verify_failed: 'Weryfikacja nie powiodła się. Wprowadź kod ponownie.',
+     verification_required: 'Weryfikacja wygasła. Zweryfikuj swoją tożsamość ponownie.',
++    step_up_not_completed:
++      'Weryfikacja tożsamości nie została ukończona. Na Twoim koncie nie wprowadzono żadnych zmian.',
+     try_another_method: 'Wypróbuj inny sposób weryfikacji',
+     no_available_methods_title: 'Brak dostępnych metod weryfikacji',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/pt-br/account-center.ts b/packages/phrases-experience/src/locales/pt-br/account-center.ts
+index d5352b6f48e0fbf41234d09614fef48f0e04a343..2ab8eae7c70c0942b289d6cda3cc1423c7389fe2 100644
+--- a/packages/phrases-experience/src/locales/pt-br/account-center.ts
++++ b/packages/phrases-experience/src/locales/pt-br/account-center.ts
+@@ -26,6 +26,8 @@ const account_center = {
+     error_invalid_code: 'O código de verificação é inválido ou expirou.',
+     error_verify_failed: 'Falha na verificação. Digite o código novamente.',
+     verification_required: 'A verificação expirou. Confirme sua identidade novamente.',
++    step_up_not_completed:
++      'A verificação de identidade não foi concluída. Nenhuma alteração foi feita na sua conta.',
+     try_another_method: 'Tente outro método para verificar',
+     no_available_methods_title: 'Nenhum método de verificação disponível',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/pt-pt/account-center.ts b/packages/phrases-experience/src/locales/pt-pt/account-center.ts
+index aa78f1b5cab17e254c3f36384e0e565a72d05104..5979acfedc07807bf3b0b9f7ae1d2dae9f475b7e 100644
+--- a/packages/phrases-experience/src/locales/pt-pt/account-center.ts
++++ b/packages/phrases-experience/src/locales/pt-pt/account-center.ts
+@@ -25,6 +25,8 @@ const account_center = {
+     error_invalid_code: 'O código de verificação é inválido ou expirou.',
+     error_verify_failed: 'Falha na verificação. Introduza novamente o código.',
+     verification_required: 'A verificação expirou. Confirme novamente a sua identidade.',
++    step_up_not_completed:
++      'A verificação de identidade não foi concluída. Não foram feitas alterações à sua conta.',
+     try_another_method: 'Tente outro método para verificar',
+     no_available_methods_title: 'Não há métodos de verificação disponíveis',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/ru/account-center.ts b/packages/phrases-experience/src/locales/ru/account-center.ts
+index df12b3f7b2e39d69ce2b3d3ece442171734810e2..907f75c7c533dfbfb2c85b8ffa0645bf04b17a7e 100644
+--- a/packages/phrases-experience/src/locales/ru/account-center.ts
++++ b/packages/phrases-experience/src/locales/ru/account-center.ts
+@@ -25,6 +25,8 @@ const account_center = {
+     error_invalid_code: 'Код подтверждения недействителен или истёк.',
+     error_verify_failed: 'Не удалось подтвердить. Введите код ещё раз.',
+     verification_required: 'Срок действия проверки истёк. Подтвердите личность ещё раз.',
++    step_up_not_completed:
++      'Подтверждение личности не завершено. В ваш аккаунт не внесено никаких изменений.',
+     try_another_method: 'Попробовать другой способ подтверждения',
+     no_available_methods_title: 'Нет доступных способов подтверждения',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/th/account-center.ts b/packages/phrases-experience/src/locales/th/account-center.ts
+index a40b82543fb92656263109e447c05f919a39c371..1ba8795e517b3a70991c52170ace26ffecc75792 100644
+--- a/packages/phrases-experience/src/locales/th/account-center.ts
++++ b/packages/phrases-experience/src/locales/th/account-center.ts
+@@ -25,6 +25,7 @@ const account_center = {
+     error_invalid_code: 'รหัสยืนยันไม่ถูกต้องหรือหมดอายุแล้ว',
+     error_verify_failed: 'ยืนยันไม่สำเร็จ กรุณากรอกรหัสอีกครั้ง',
+     verification_required: 'การยืนยันหมดอายุ โปรดยืนยันตัวตนอีกครั้ง',
++    step_up_not_completed: 'การยืนยันตัวตนไม่เสร็จสมบูรณ์ ไม่มีการเปลี่ยนแปลงใดๆ กับบัญชีของคุณ',
+     try_another_method: 'ลองใช้วิธีอื่นเพื่อยืนยันตัวตน',
+     no_available_methods_title: 'ไม่มีวิธีการยืนยันตัวตนที่พร้อมใช้งาน',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/tr-tr/account-center.ts b/packages/phrases-experience/src/locales/tr-tr/account-center.ts
+index 8c23c63bf7cc476106a38d9249da29b6fad3af1e..3291eaa30ac5019ae11df0a496b65f083173e496 100644
+--- a/packages/phrases-experience/src/locales/tr-tr/account-center.ts
++++ b/packages/phrases-experience/src/locales/tr-tr/account-center.ts
+@@ -26,6 +26,8 @@ const account_center = {
+     error_invalid_code: 'Doğrulama kodu geçersiz veya süresi dolmuş.',
+     error_verify_failed: 'Doğrulama başarısız. Lütfen kodu tekrar gir.',
+     verification_required: 'Doğrulama süresi doldu. Lütfen kimliğini yeniden doğrula.',
++    step_up_not_completed:
++      'Kimlik doğrulaması tamamlanmadı. Hesabınızda herhangi bir değişiklik yapılmadı.',
+     try_another_method: 'Başka bir doğrulama yöntemi deneyin',
+     no_available_methods_title: 'Kullanılabilir doğrulama yöntemi yok',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/uk-ua/account-center.ts b/packages/phrases-experience/src/locales/uk-ua/account-center.ts
+index 981a3e75ddf4e1a78a0ea4ed8b707de913cce71c..cb4b944730dab53518060a0eb2b5f3e60e6dd411 100644
+--- a/packages/phrases-experience/src/locales/uk-ua/account-center.ts
++++ b/packages/phrases-experience/src/locales/uk-ua/account-center.ts
+@@ -25,6 +25,8 @@ const account_center = {
+     error_invalid_code: 'Код підтвердження недійсний або строк його дії минув.',
+     error_verify_failed: 'Не вдалося підтвердити. Будь ласка, введіть код ще раз.',
+     verification_required: 'Термін перевірки минув. Підтвердіть свою особу ще раз.',
++    step_up_not_completed:
++      'Підтвердження особи не завершено. До вашого облікового запису не внесено жодних змін.',
+     try_another_method: 'Спробуйте інший спосіб підтвердження',
+     no_available_methods_title: 'Немає доступних способів підтвердження',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/zh-cn/account-center.ts b/packages/phrases-experience/src/locales/zh-cn/account-center.ts
+index 11525958c7f692816d03030209f6800f4e7c8e38..05060b426fea580137d02df04b4d70f337ab42e9 100644
+--- a/packages/phrases-experience/src/locales/zh-cn/account-center.ts
++++ b/packages/phrases-experience/src/locales/zh-cn/account-center.ts
+@@ -24,6 +24,7 @@ const account_center = {
+     error_invalid_code: '验证码无效或已过期。',
+     error_verify_failed: '验证失败，请重新输入验证码。',
+     verification_required: '验证已失效，请重新验证身份。',
++    step_up_not_completed: '身份验证未完成，你的账户未做任何更改。',
+     try_another_method: '尝试其他验证方式',
+     no_available_methods_title: '没有可用的验证方式',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/zh-hk/account-center.ts b/packages/phrases-experience/src/locales/zh-hk/account-center.ts
+index e9ac95d0812dd234fa9042056fb1d941cb318e9a..e620df9b62e2e2b54a5406a4e2ed9b3ade495392 100644
+--- a/packages/phrases-experience/src/locales/zh-hk/account-center.ts
++++ b/packages/phrases-experience/src/locales/zh-hk/account-center.ts
+@@ -24,6 +24,7 @@ const account_center = {
+     error_invalid_code: '驗證碼無效或已過期。',
+     error_verify_failed: '驗證失敗，請重新輸入驗證碼。',
+     verification_required: '驗證已失效，請再次驗證你的身份。',
++    step_up_not_completed: '身份驗證未完成，你的帳戶未有任何更改。',
+     try_another_method: '嘗試其他驗證方式',
+     no_available_methods_title: '沒有可用的驗證方式',
+     no_available_methods_description:
+diff --git a/packages/phrases-experience/src/locales/zh-tw/account-center.ts b/packages/phrases-experience/src/locales/zh-tw/account-center.ts
+index 82c4e771cf175a046ddbdc8c0e26d26fff3f5945..a698d0c99c29cef2e37b4e468112d55df0bdb960 100644
+--- a/packages/phrases-experience/src/locales/zh-tw/account-center.ts
++++ b/packages/phrases-experience/src/locales/zh-tw/account-center.ts
+@@ -24,6 +24,7 @@ const account_center = {
+     error_invalid_code: '驗證碼無效或已過期。',
+     error_verify_failed: '驗證失敗，請重新輸入驗證碼。',
+     verification_required: '驗證已失效，請再次驗證您的身分。',
++    step_up_not_completed: '身分驗證未完成，您的帳戶未做任何變更。',
+     try_another_method: '嘗試其他驗證方式',
+     no_available_methods_title: '沒有可用的驗證方式',
+     no_available_methods_description:

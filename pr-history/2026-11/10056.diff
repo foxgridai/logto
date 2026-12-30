@@ -1,0 +1,3090 @@
+diff --git a/packages/core/src/job-queue/index.test.ts b/packages/core/src/job-queue/index.test.ts
+index a7832d4b34706c27efc0df86fd125e00a49e0156..cc002c5bdbd0b042ef89adcb3751709816d78125 100644
+--- a/packages/core/src/job-queue/index.test.ts
++++ b/packages/core/src/job-queue/index.test.ts
+@@ -2,6 +2,7 @@ import { appInsights } from '@logto/app-insights/node';
+ import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
+ 
+ import { CoreJobQueue, jobQueueMetricNames } from './index.js';
++import { webhookJobType } from './webhook-handler.js';
+ 
+ const { jest } = import.meta;
+ 
+@@ -75,4 +76,58 @@ describe('CoreJobQueue', () => {
+     expect(inserted.mock.calls).toEqual([['before drain'], ['while closing']]);
+     expect(stop).toHaveBeenCalledTimes(1);
+   });
++
++  it('tracks pre-insert enqueue tasks through drain and counts recorded failures', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stub the shared client
++    appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
++    const queue = new CoreJobQueue();
++    const recordStep = jest.fn();
++
++    // eslint-disable-next-line @silverhand/fp/no-let
++    let releaseLookup: (() => void) | undefined;
++    const lookupBlocked = new Promise<void>((resolve) => {
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      releaseLookup = resolve;
++    });
++
++    void queue.trackEnqueue(async () => {
++      await lookupBlocked;
++      recordStep('lookup-finished');
++      throw new Error('lookup failed');
++    });
++
++    const draining = queue.drain(
++      (async () => {
++        recordStep('servers-closed');
++        releaseLookup?.();
++      })()
++    );
++    await draining;
++
++    queue.recordFailedEnqueue(new Error('slot unavailable'));
++    await queue.reportMetrics(async () => gauges);
++
++    expect(recordStep.mock.calls).toEqual([['servers-closed'], ['lookup-finished']]);
++    expect(trackMetric.mock.calls.map(([metric]) => metric)).toEqual([
++      { name: jobQueueMetricNames.depth, value: 7 },
++      { name: jobQueueMetricNames.oldestWaitingAgeMs, value: 1200 },
++      { name: jobQueueMetricNames.failedEnqueues, value: 2 },
++    ]);
++  });
++
++  it('registers the webhook handler when starting the worker', async () => {
++    const query = jest.fn(async () => createMockQueryResult([]));
++    const queue = new CoreJobQueue();
++    const worker = queue.start(createMockPool({ query }));
++
++    // A claim query includes the registered `webhook` type in its SQL parameters.
++    await new Promise((resolve) => {
++      setTimeout(resolve, 10);
++    });
++    const claimCall = query.mock.calls[0] as [string, unknown[]] | undefined;
++    expect(claimCall?.[1]?.flat()).toContain(webhookJobType);
++
++    await queue.drain();
++    expect(worker.inFlightCount).toBe(0);
++  });
+ });
+diff --git a/packages/core/src/job-queue/index.ts b/packages/core/src/job-queue/index.ts
+index 31183193e9fa250f46dbf91e0379d6f1682e3a2b..bb80c771d398e7953b1c2fce311af26f0cb043af 100644
+--- a/packages/core/src/job-queue/index.ts
++++ b/packages/core/src/job-queue/index.ts
+@@ -5,9 +5,16 @@ import { trySafe } from '@silverhand/essentials';
+ import type { CommonQueryMethods } from '@silverhand/slonik';
+ import chalk from 'chalk';
+ 
+-import { createJobQueueQueries, type JobQueueGauges } from '#src/queries/job-queue.js';
++import {
++  type CoreJobSettlementMeta,
++  createJobQueueQueries,
++  type JobQueueGauges,
++} from '#src/queries/job-queue.js';
++
++import { createWebhookJobHandler } from './webhook-handler.js';
+ 
+ const jobQueueMetricsIntervalMs = 60_000;
++const maxConcurrentJobsPerInstance = 100;
+ 
+ export const jobQueueMetricNames = Object.freeze({
+   depth: 'job_queue.depth',
+@@ -22,23 +29,27 @@ const consoleLog = new ConsoleLog(chalk.magenta('job-queue'));
+  * enqueues still in flight, and the queue metrics.
+  */
+ export class CoreJobQueue {
+-  #worker?: JobQueueWorker;
++  #worker?: JobQueueWorker<CoreJobSettlementMeta>;
+   #metricsTimer?: NodeJS.Timeout;
+   #failedEnqueues = 0;
+   readonly #pendingEnqueues = new Set<Promise<void>>();
+ 
+-  get worker(): JobQueueWorker | undefined {
++  get worker(): JobQueueWorker<CoreJobSettlementMeta> | undefined {
+     return this.#worker;
+   }
+ 
+   /** Start claiming due jobs and reporting metrics. Handlers registered later are picked up. */
+-  start(pool: CommonQueryMethods): JobQueueWorker {
++  start(pool: CommonQueryMethods): JobQueueWorker<CoreJobSettlementMeta> {
+     if (this.#worker) {
+       return this.#worker;
+     }
+ 
+     const queries = createJobQueueQueries(pool);
+-    const worker = new JobQueueWorker(queries, { log: consoleLog });
++    const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries, {
++      log: consoleLog,
++      maxConcurrency: maxConcurrentJobsPerInstance,
++    });
++    worker.register(createWebhookJobHandler(queries));
+ 
+     this.#worker = worker;
+     worker.start();
+@@ -51,19 +62,23 @@ export class CoreJobQueue {
+     return worker;
+   }
+ 
++  /** Log and count an enqueue failure (either a pre-insert lookup or the insert itself). */
++  recordFailedEnqueue(error: unknown): void {
++    this.#failedEnqueues += 1;
++    consoleLog.error('Failed to enqueue job.');
++    consoleLog.error(error);
++  }
++
+   /**
+-   * Run a fire-and-forget insert into `jobs`. Shutdown waits for it before closing pools, and a
+-   * failure is logged and counted instead of thrown. Wakes the local worker once the row exists.
++   * Track an async enqueue workflow in `#pendingEnqueues` synchronously before its first `await`,
++   * so graceful shutdown waits for pre-insert lookups as well as the `jobs` insert itself.
+    */
+-  async enqueue(insert: () => Promise<unknown>): Promise<void> {
++  async trackEnqueue(task: () => Promise<void>): Promise<void> {
+     const pending = (async () => {
+       try {
+-        await insert();
+-        this.#worker?.wake();
++        await task();
+       } catch (error: unknown) {
+-        this.#failedEnqueues += 1;
+-        consoleLog.error('Failed to enqueue job.');
+-        consoleLog.error(error);
++        this.recordFailedEnqueue(error);
+       }
+     })();
+ 
+@@ -76,6 +91,17 @@ export class CoreJobQueue {
+     }
+   }
+ 
++  /**
++   * Run a fire-and-forget insert into `jobs`. Shutdown waits for it before closing pools, and a
++   * failure is logged and counted instead of thrown. Wakes the local worker once the row exists.
++   */
++  async enqueue(insert: () => Promise<unknown>): Promise<void> {
++    return this.trackEnqueue(async () => {
++      await insert();
++      this.#worker?.wake();
++    });
++  }
++
+   /**
+    * Stop claiming and wait for in-flight jobs, then release what is still claimed. Enqueues are
+    * awaited once `serversClosed` settles, since requests still running can start new ones.
+diff --git a/packages/core/src/job-queue/webhook-handler.test.ts b/packages/core/src/job-queue/webhook-handler.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdc09606dcb4d1114809364fc5491827fc5c17d6
+--- /dev/null
++++ b/packages/core/src/job-queue/webhook-handler.test.ts
+@@ -0,0 +1,203 @@
++import { type ClaimedJob } from '@logto/job-queue';
++import { InteractionHookEvent, LogResult } from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++import { type Nullable } from '@silverhand/essentials';
++import { HTTPError, type NormalizedOptions } from 'ky';
++
++import { type WebhookDeliveryHook } from '#src/queries/job-queue.js';
++
++import { type WebhookJobPayload } from './webhook-handler.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const sendWebhookRequest = jest.fn();
++
++await mockEsmWithActual('#src/libraries/hook/utils.js', () => ({
++  sendWebhookRequest,
++}));
++
++const {
++  createWebhookJobHandler,
++  parseWebhookJobPayload,
++  webhookDeliveryTimeoutMs,
++  webhookJobLeaseMs,
++  webhookJobType,
++} = await import('./webhook-handler.js');
++
++const createHookRecord = (overrides?: Partial<WebhookDeliveryHook>): WebhookDeliveryHook => ({
++  id: 'hook-1',
++  config: { url: 'https://example.com/hook', headers: { 'x-test': '1' } },
++  signingKey: 'live-signing-key',
++  enabled: true,
++  ...overrides,
++});
++
++const rawPayload = JSON.stringify({
++  event: InteractionHookEvent.PostSignIn,
++  createdAt: '2026-11-20T00:00:00.000Z',
++  hookId: 'hook-1',
++  deliveryId: 'delivery-1',
++  userId: 'user-1',
++});
++
++const createClaimedJob = (
++  overrides?: Partial<ClaimedJob<WebhookJobPayload>>
++): ClaimedJob<WebhookJobPayload> => ({
++  tenantId: 'tenant-1',
++  id: 'delivery-1',
++  type: webhookJobType,
++  groupKey: 'hook-1',
++  dedupeKey: 'delivery-1',
++  rawPayload,
++  payload: parseWebhookJobPayload(rawPayload),
++  attempts: 1,
++  nextAttemptAt: Date.now() + webhookJobLeaseMs,
++  claimedBy: 'worker-1',
++  createdAt: Date.now(),
++  ...overrides,
++});
++
++describe('webhook job handler', () => {
++  const findHookForDelivery = jest.fn<
++    Promise<Nullable<WebhookDeliveryHook>>,
++    [tenantId: string, hookId: string]
++  >();
++
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('registers the expected lease and concurrency limits', () => {
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++
++    expect(handler.type).toBe(webhookJobType);
++    expect(handler.leaseMs).toBe(webhookJobLeaseMs);
++    expect(webhookDeliveryTimeoutMs).toBeLessThan(webhookJobLeaseMs);
++    expect(handler.limits).toEqual({
++      perTenantConcurrency: 20,
++      perGroupConcurrency: 5,
++    });
++  });
++
++  it('parses valid webhook payloads while preserving custom keys and rejecting invalid payloads', () => {
++    const parsed = parseWebhookJobPayload(rawPayload);
++    expect(parsed).toEqual({
++      event: InteractionHookEvent.PostSignIn,
++      body: {
++        event: InteractionHookEvent.PostSignIn,
++        createdAt: '2026-11-20T00:00:00.000Z',
++        hookId: 'hook-1',
++        deliveryId: 'delivery-1',
++        userId: 'user-1',
++      },
++    });
++
++    expect(() => parseWebhookJobPayload('not-json')).toThrow();
++    expect(() => parseWebhookJobPayload(JSON.stringify({ event: 'Unknown.Event' }))).toThrow();
++  });
++
++  it('reads fresh hook config and signing key at execution time and sends rawPayload', async () => {
++    const hook = createHookRecord();
++    findHookForDelivery.mockResolvedValueOnce(hook);
++    sendWebhookRequest.mockResolvedValueOnce({
++      status: 200,
++      text: async () => '{"ok":true}',
++    });
++
++    const expectedBody: unknown = JSON.parse(rawPayload);
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++    const result = await handler.handle(createClaimedJob());
++
++    expect(findHookForDelivery).toHaveBeenCalledWith('tenant-1', 'hook-1');
++    expect(sendWebhookRequest).toHaveBeenCalledWith({
++      hookConfig: hook.config,
++      body: rawPayload,
++      signingKey: hook.signingKey,
++      signal: expect.any(AbortSignal) as AbortSignal,
++    });
++    expect(result.status).toBe('done');
++    expect(result.meta?.log?.key).toBe(`TriggerHook.${InteractionHookEvent.PostSignIn}`);
++    expect(result.meta?.log?.payload).toMatchObject({
++      key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++      result: LogResult.Success,
++      hookId: 'hook-1',
++      hookRequest: { body: expectedBody },
++      response: { statusCode: 200, body: { ok: true } },
++    });
++  });
++
++  it('records HTTP error responses in settlement log metadata and returns fail', async () => {
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    const httpError = new HTTPError(
++      new Response('{"message":"upstream error"}', { status: 502 }),
++      new Request('https://example.com/hook', { method: 'POST' }),
++
++      {} as NormalizedOptions
++    );
++    sendWebhookRequest.mockRejectedValueOnce(httpError);
++
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++    const result = await handler.handle(createClaimedJob());
++
++    expect(result.status).toBe('fail');
++    expect(result.meta?.log?.key).toBe(`TriggerHook.${InteractionHookEvent.PostSignIn}`);
++    expect(result.meta?.log?.payload).toMatchObject({
++      result: LogResult.Error,
++      hookId: 'hook-1',
++      response: { statusCode: 502, body: { message: 'upstream error' } },
++    });
++    expect(result.meta?.log?.payload.error).toContain('502');
++  });
++
++  it('records network or invalid-URL errors without response metadata and returns fail', async () => {
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    sendWebhookRequest.mockRejectedValueOnce(new TypeError('Failed to parse URL from bad-url'));
++
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++    const result = await handler.handle(createClaimedJob());
++
++    expect(result.status).toBe('fail');
++    expect(result.meta?.log?.payload).toMatchObject({
++      result: LogResult.Error,
++      hookId: 'hook-1',
++    });
++    expect(result.meta?.log?.payload.error).toContain('Failed to parse URL from bad-url');
++    expect(result.meta?.log?.payload).not.toHaveProperty('response');
++  });
++
++  it('drops pending deliveries without logging when the hook is deleted or disabled', async () => {
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++
++    findHookForDelivery.mockResolvedValueOnce(null);
++    await expect(handler.handle(createClaimedJob())).resolves.toEqual({ status: 'done' });
++
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord({ enabled: false }));
++    await expect(handler.handle(createClaimedJob())).resolves.toEqual({ status: 'done' });
++
++    expect(sendWebhookRequest).not.toHaveBeenCalled();
++  });
++
++  it('fails without log metadata when tenantId is absent and propagates unexpected DB errors', async () => {
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++
++    await expect(handler.handle(createClaimedJob({ tenantId: undefined }))).resolves.toEqual({
++      status: 'fail',
++    });
++    expect(findHookForDelivery).not.toHaveBeenCalled();
++
++    findHookForDelivery.mockRejectedValueOnce(new Error('connection reset'));
++    await expect(handler.handle(createClaimedJob())).rejects.toThrow('connection reset');
++  });
++
++  it('aborts the delivery signal once the attempt ends', async () => {
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    sendWebhookRequest.mockRejectedValueOnce(new Error('Request timed out'));
++
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++    await handler.handle(createClaimedJob());
++
++    const sentRequest = sendWebhookRequest.mock.calls[0]?.[0] as { signal?: AbortSignal };
++    expect(sentRequest.signal?.aborted).toBe(true);
++  });
++});
+diff --git a/packages/core/src/job-queue/webhook-handler.timeout.test.ts b/packages/core/src/job-queue/webhook-handler.timeout.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..58d76b73c9308ecea9bbc6fe19f3fc21a1a63213
+--- /dev/null
++++ b/packages/core/src/job-queue/webhook-handler.timeout.test.ts
+@@ -0,0 +1,269 @@
++/* eslint-disable @silverhand/fp/no-mutation, @silverhand/fp/no-mutating-methods -- local HTTP fixture tracks per-request counters and active timers */
++import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
++import { type AddressInfo } from 'node:net';
++
++import { type ClaimedJob } from '@logto/job-queue';
++import { InteractionHookEvent, LogResult } from '@logto/schemas';
++import Sinon from 'sinon';
++
++import { EnvSet } from '#src/env-set/index.js';
++import { type WebhookDeliveryHook } from '#src/queries/job-queue.js';
++
++import {
++  createWebhookJobHandler,
++  parseWebhookJobPayload,
++  webhookJobLeaseMs,
++  webhookJobType,
++  type WebhookJobPayload,
++} from './webhook-handler.js';
++
++const { jest } = import.meta;
++
++type TimeoutServerFixture = {
++  endpoint: string;
++  getAttempts: () => number;
++  waitForClosedConnections: (expectedCount: number) => Promise<number>;
++};
++
++const listen = async (server: Server) =>
++  new Promise<number>((resolve) => {
++    server.listen(0, '127.0.0.1', () => {
++      resolve((server.address() as AddressInfo).port);
++    });
++  });
++
++const close = async (server: Server) =>
++  new Promise<void>((resolve, reject) => {
++    server.closeAllConnections();
++    server.close((error) => {
++      if (error) {
++        reject(error);
++        return;
++      }
++      resolve();
++    });
++  });
++
++const withHttpServer = async (
++  onRequest: (
++    request: IncomingMessage,
++    response: ServerResponse,
++    attempt: number,
++    trackTimer: (timer: ReturnType<typeof setInterval>) => void
++  ) => void,
++  run: (fixture: TimeoutServerFixture) => Promise<void>
++) => {
++  const state = {
++    attempts: 0,
++    closed: 0,
++    waiters: [] as Array<() => void>,
++    timers: new Set<ReturnType<typeof setInterval>>(),
++  };
++
++  const trackTimer = (timer: ReturnType<typeof setInterval>) => {
++    state.timers.add(timer);
++  };
++
++  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
++    state.attempts += 1;
++    response.on('close', () => {
++      state.closed += 1;
++      for (const notify of state.waiters) {
++        notify();
++      }
++    });
++    onRequest(request, response, state.attempts, trackTimer);
++  });
++
++  const port = await listen(server);
++
++  const waitForClosedConnections = async (expectedCount: number): Promise<number> => {
++    if (state.closed >= expectedCount) {
++      return state.closed;
++    }
++
++    await new Promise<void>((resolve) => {
++      const safetyTimer = setTimeout(resolve, 1000);
++      const check = () => {
++        if (state.closed >= expectedCount) {
++          clearTimeout(safetyTimer);
++          resolve();
++        }
++      };
++      state.waiters.push(check);
++    });
++
++    return state.closed;
++  };
++
++  try {
++    await run({
++      endpoint: `http://127.0.0.1:${port}`,
++      getAttempts: () => state.attempts,
++      waitForClosedConnections,
++    });
++  } finally {
++    for (const timer of state.timers) {
++      clearInterval(timer);
++      clearTimeout(timer);
++    }
++    await close(server);
++  }
++};
++
++const rawPayload = JSON.stringify({
++  event: InteractionHookEvent.PostSignIn,
++  createdAt: '2026-11-20T00:00:00.000Z',
++  hookId: 'hook-1',
++  deliveryId: 'delivery-1',
++  userId: 'user-1',
++});
++
++const createClaimedJob = (): ClaimedJob<WebhookJobPayload> => ({
++  tenantId: 'tenant-1',
++  id: 'delivery-1',
++  type: webhookJobType,
++  groupKey: 'hook-1',
++  dedupeKey: 'delivery-1',
++  rawPayload,
++  payload: parseWebhookJobPayload(rawPayload),
++  attempts: 1,
++  nextAttemptAt: Date.now() + webhookJobLeaseMs,
++  claimedBy: 'worker-1',
++  createdAt: Date.now(),
++});
++
++const createHook = (url: string, retries?: number): WebhookDeliveryHook => ({
++  id: 'hook-1',
++  config: { url, ...(retries === undefined ? {} : { retries }) },
++  signingKey: 'live-signing-key',
++  enabled: true,
++});
++
++describe('webhook job handler delivery deadline', () => {
++  beforeEach(() => {
++    // Loopback test servers intentionally use local addresses guarded in production by SSRF checks.
++    Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      isSsrfProtectionEnabled: false,
++    });
++  });
++
++  afterEach(() => {
++    Sinon.restore();
++    jest.clearAllMocks();
++  });
++
++  it('aborts and fails when 200 headers arrive immediately but body stalls', async () => {
++    await withHttpServer(
++      (_request, response) => {
++        response.writeHead(200, { 'content-type': 'text/plain' });
++        response.write('partial ');
++      },
++      async ({ endpoint, waitForClosedConnections }) => {
++        const handler = createWebhookJobHandler(
++          { findHookForDelivery: async () => createHook(endpoint, 0) },
++          { deliveryTimeoutMs: 150 }
++        );
++        const result = await handler.handle(createClaimedJob());
++
++        expect(result.status).toBe('fail');
++        expect(result.meta?.log?.payload).toMatchObject({
++          result: LogResult.Error,
++          hookId: 'hook-1',
++        });
++        expect(result.meta?.log?.payload.error).toContain('Webhook delivery timed out after 150ms');
++        expect(result.meta?.log?.payload).not.toHaveProperty('response');
++        await expect(waitForClosedConnections(1)).resolves.toBeGreaterThanOrEqual(1);
++      }
++    );
++  });
++
++  it('aborts and fails when 200 response continuously trickles bytes', async () => {
++    await withHttpServer(
++      (_request, response, _attempt, trackTimer) => {
++        response.writeHead(200, { 'content-type': 'text/plain' });
++        const interval = setInterval(() => {
++          if (!response.destroyed) {
++            response.write('x');
++          }
++        }, 20);
++        trackTimer(interval);
++        response.on('close', () => {
++          clearInterval(interval);
++        });
++      },
++      async ({ endpoint, waitForClosedConnections }) => {
++        const handler = createWebhookJobHandler(
++          { findHookForDelivery: async () => createHook(endpoint, 0) },
++          { deliveryTimeoutMs: 150 }
++        );
++        const result = await handler.handle(createClaimedJob());
++
++        expect(result.status).toBe('fail');
++        expect(result.meta?.log?.payload.error).toContain('Webhook delivery timed out after 150ms');
++        expect(result.meta?.log?.payload).not.toHaveProperty('response');
++        await expect(waitForClosedConnections(1)).resolves.toBeGreaterThanOrEqual(1);
++      }
++    );
++  });
++
++  it('aborts stalled error body read on HTTPError without hanging', async () => {
++    await withHttpServer(
++      (_request, response) => {
++        response.writeHead(500, { 'content-type': 'text/plain' });
++        response.write('upstream ');
++      },
++      async ({ endpoint, waitForClosedConnections }) => {
++        const handler = createWebhookJobHandler(
++          { findHookForDelivery: async () => createHook(endpoint, 0) },
++          { deliveryTimeoutMs: 150 }
++        );
++        const result = await handler.handle(createClaimedJob());
++
++        expect(result.status).toBe('fail');
++        expect(result.meta?.log?.payload).toMatchObject({
++          result: LogResult.Error,
++          hookId: 'hook-1',
++        });
++        expect(result.meta?.log?.payload.error).toContain('500');
++        expect(result.meta?.log?.payload).not.toHaveProperty('response');
++        await expect(waitForClosedConnections(1)).resolves.toBeGreaterThanOrEqual(1);
++      }
++    );
++  });
++
++  it('aborts slow 500 retry sequences at the overall deliveryTimeoutMs', async () => {
++    await withHttpServer(
++      (_request, response, _attempt, trackTimer) => {
++        const timer = setTimeout(() => {
++          if (!response.destroyed) {
++            response.writeHead(500);
++            response.end('retry later');
++          }
++        }, 150);
++        trackTimer(timer);
++        response.on('close', () => {
++          clearTimeout(timer);
++        });
++      },
++      async ({ endpoint, getAttempts, waitForClosedConnections }) => {
++        const handler = createWebhookJobHandler(
++          { findHookForDelivery: async () => createHook(endpoint, 3) },
++          { deliveryTimeoutMs: 350 }
++        );
++        const result = await handler.handle(createClaimedJob());
++
++        expect(getAttempts()).toBeLessThan(4);
++        expect(result.status).toBe('fail');
++        expect(result.meta?.log?.payload.error).toContain('Webhook delivery timed out after 350ms');
++        expect(result.meta?.log?.payload).not.toHaveProperty('response');
++        await expect(waitForClosedConnections(getAttempts())).resolves.toBeGreaterThanOrEqual(
++          getAttempts()
++        );
++      }
++    );
++  });
++});
++
++/* eslint-enable @silverhand/fp/no-mutation, @silverhand/fp/no-mutating-methods */
+diff --git a/packages/core/src/job-queue/webhook-handler.ts b/packages/core/src/job-queue/webhook-handler.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..23316972ff46a37ebc1b64494dbfef227dd05d6d
+--- /dev/null
++++ b/packages/core/src/job-queue/webhook-handler.ts
+@@ -0,0 +1,134 @@
++import { createExponentialBackoff, defineJobHandler } from '@logto/job-queue';
++import { hookEventGuard, LogResult, type HookEvent } from '@logto/schemas';
++import { ConsoleLog, normalizeError } from '@logto/shared';
++import { conditional, trySafe } from '@silverhand/essentials';
++import chalk from 'chalk';
++import { HTTPError } from 'ky';
++import { z } from 'zod';
++
++import { parseResponse, sendWebhookRequest } from '#src/libraries/hook/utils.js';
++import { LogEntry } from '#src/middleware/koa-audit-log.js';
++import { type CoreJobSettlementMeta, type createJobQueueQueries } from '#src/queries/job-queue.js';
++
++export const webhookJobType = 'webhook';
++export const webhookJobLeaseMs = 60_000;
++/** Total wall-clock budget for headers, in-call retries, and body read, well below `webhookJobLeaseMs`. */
++export const webhookDeliveryTimeoutMs = 45_000;
++export const webhookPerTenantConcurrency = 20;
++export const webhookPerHookConcurrency = 5;
++
++const consoleLog = new ConsoleLog(chalk.magenta('webhook-job'));
++
++export type WebhookJobPayload = {
++  event: HookEvent;
++  body: Record<string, unknown>;
++};
++
++const webhookJobBodyGuard = z
++  .object({
++    event: hookEventGuard,
++  })
++  .passthrough();
++
++/** Parse the pre-serialized webhook request body stored in `jobs.payload`. */
++export const parseWebhookJobPayload = (raw: string): WebhookJobPayload => {
++  const parsed: unknown = JSON.parse(raw);
++  const body = webhookJobBodyGuard.parse(parsed);
++  return { event: body.event, body };
++};
++
++type CreateWebhookJobHandlerOptions = {
++  deliveryTimeoutMs?: number;
++};
++
++/**
++ * Create the `webhook` job handler for Core's worker.
++ *
++ * Reads hook configuration and signing key at execution time via explicit-tenant queries on
++ * `EnvSet.sharedPool` so secrets never sit in `jobs.payload` and disabled/deleted hooks stop
++ * pending deliveries. M1 keeps the existing in-call 5xx retry behavior and settles in one attempt.
++ */
++export const createWebhookJobHandler = (
++  queries: Pick<ReturnType<typeof createJobQueueQueries>, 'findHookForDelivery'>,
++  options?: CreateWebhookJobHandlerOptions
++) => {
++  const { deliveryTimeoutMs = webhookDeliveryTimeoutMs } = options ?? {};
++
++  return defineJobHandler<WebhookJobPayload, CoreJobSettlementMeta>({
++    type: webhookJobType,
++    parsePayload: parseWebhookJobPayload,
++    leaseMs: webhookJobLeaseMs,
++    limits: {
++      perTenantConcurrency: webhookPerTenantConcurrency,
++      perGroupConcurrency: webhookPerHookConcurrency,
++    },
++    retry: {
++      backoffMs: createExponentialBackoff({
++        baseMs: 10_000,
++        maxMs: 4 * 60 * 60 * 1000,
++      }),
++      // Do not set `maxAttempts: 1` here: reclaimed rows (after lease expiry or shutdown hand-back)
++      // arrive with `attempts >= 2` and would be dropped before `handle()` runs.
++      maxAgeMs: 24 * 60 * 60 * 1000,
++    },
++    handle: async (job) => {
++      if (!job.tenantId) {
++        consoleLog.error(`Webhook job ${job.id} is missing tenantId.`);
++        return { status: 'fail' };
++      }
++
++      const hook = await queries.findHookForDelivery(job.tenantId, job.groupKey);
++
++      if (!hook?.enabled) {
++        return { status: 'done' };
++      }
++
++      consoleLog.info(`\tTriggering hook ${job.groupKey} due to ${job.payload.event} event`);
++
++      const logEntry = new LogEntry(`TriggerHook.${job.payload.event}`);
++      logEntry.append({ hookId: job.groupKey, hookRequest: { body: job.payload.body } });
++
++      const abortController = new AbortController();
++      const deliveryTimer = setTimeout(() => {
++        abortController.abort(new Error(`Webhook delivery timed out after ${deliveryTimeoutMs}ms`));
++      }, deliveryTimeoutMs);
++
++      try {
++        const response = await sendWebhookRequest({
++          hookConfig: hook.config,
++          body: job.rawPayload,
++          signingKey: hook.signingKey,
++          signal: abortController.signal,
++        });
++
++        logEntry.append({
++          response: await parseResponse(response),
++        });
++        consoleLog.info(`\tHook ${job.groupKey} succeeded`);
++
++        return {
++          status: 'done',
++          meta: { log: { key: logEntry.key, payload: logEntry.payload } },
++        };
++      } catch (error: unknown) {
++        logEntry.append({
++          result: LogResult.Error,
++          response: conditional(
++            error instanceof HTTPError && (await trySafe(parseResponse(error.response)))
++          ),
++          error: String(normalizeError(error)),
++        });
++        consoleLog.info(`\tHook ${job.groupKey} failed`);
++
++        return {
++          status: 'fail',
++          meta: { log: { key: logEntry.key, payload: logEntry.payload } },
++        };
++      } finally {
++        clearTimeout(deliveryTimer);
++        // Close whatever the attempt left open, such as a request ky gave up on after its timeout.
++        abortController.abort();
++      }
++    },
++  });
++};
+diff --git a/packages/core/src/libraries/hook/delivery.ts b/packages/core/src/libraries/hook/delivery.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c52022680d4f85d6a567c4b83dc6fb348f5f51a
+--- /dev/null
++++ b/packages/core/src/libraries/hook/delivery.ts
+@@ -0,0 +1,157 @@
++import { LogResult, type BetterOmit, type Hook, type HookEventPayload } from '@logto/schemas';
++import { generateStandardId, normalizeError, type ConsoleLog } from '@logto/shared';
++import { conditional } from '@silverhand/essentials';
++import { HTTPError } from 'ky';
++import pMap from 'p-map';
++
++import { EnvSet } from '#src/env-set/index.js';
++import { type CoreJobQueue } from '#src/job-queue/index.js';
++import { webhookJobType } from '#src/job-queue/webhook-handler.js';
++import { LogEntry } from '#src/middleware/koa-audit-log.js';
++import type Queries from '#src/tenants/Queries.js';
++
++import { parseResponse, sendWebhookRequest } from './utils.js';
++
++/** A payload before `sendWebhook` stamps it with the hook id and the delivery id. */
++type HookEventPayloadWithoutHookId = BetterOmit<HookEventPayload, 'hookId' | 'deliveryId'>;
++
++export type TenantRequestSlot = {
++  retainRequestSlot: () => boolean;
++  releaseRequestSlot: () => void;
++};
++
++type CreateWebhookDispatcherInput = {
++  insertLog: Queries['logs']['insertLog'];
++  enqueueJob: Queries['jobs']['enqueueJob'];
++  queue: CoreJobQueue;
++  requestSlot?: TenantRequestSlot;
++};
++
++/**
++ * Create the webhook delivery and job-queue enqueue dispatcher used by {@link createHookLibrary}.
++ */
++export const createWebhookDispatcher = ({
++  insertLog,
++  enqueueJob,
++  queue,
++  requestSlot,
++}: CreateWebhookDispatcherInput) => {
++  const sendWebhook = async (
++    hook: Hook,
++    payload: HookEventPayloadWithoutHookId,
++    consoleLog: ConsoleLog
++  ) => {
++    const { id, config, signingKey } = hook;
++    consoleLog.info(`\tTriggering hook ${id} due to ${payload.event} event`);
++
++    // One delivery = one request (ky retries included) = one audit log entry: the same id for both.
++    const deliveryId = generateStandardId();
++    const json: HookEventPayload = { ...payload, hookId: id, deliveryId };
++    const logEntry = new LogEntry(`TriggerHook.${payload.event}`);
++
++    logEntry.append({ hookId: id, hookRequest: { body: json } });
++
++    try {
++      const response = await sendWebhookRequest({
++        hookConfig: config,
++        payload: json,
++        signingKey,
++      });
++
++      logEntry.append({
++        response: await parseResponse(response),
++      });
++    } catch (error: unknown) {
++      logEntry.append({
++        result: LogResult.Error,
++        response: conditional(error instanceof HTTPError && (await parseResponse(error.response))),
++        error: String(normalizeError(error)),
++      });
++    }
++
++    consoleLog.info(
++      `\tHook ${id} ${logEntry.payload.result === LogResult.Success ? 'succeeded' : 'failed'}`
++    );
++
++    await insertLog({
++      id: deliveryId,
++      key: logEntry.key,
++      payload: logEntry.payload,
++    });
++  };
++
++  const enqueueWebhook = async (
++    hook: Hook,
++    payload: HookEventPayloadWithoutHookId,
++    consoleLog: ConsoleLog
++  ) => {
++    const { id } = hook;
++    consoleLog.info(`\tEnqueueing hook ${id} due to ${payload.event} event`);
++
++    const deliveryId = generateStandardId();
++    const json: HookEventPayload = { ...payload, hookId: id, deliveryId };
++    // Pre-serialize once so `jobs.payload` preserves the exact JSON key order for HMAC signing.
++    const serializedBody = JSON.stringify(json);
++
++    await queue.enqueue(async () =>
++      enqueueJob({
++        id: deliveryId,
++        type: webhookJobType,
++        groupKey: id,
++        dedupeKey: deliveryId,
++        payload: serializedBody,
++      })
++    );
++  };
++
++  const dispatchWebhooks = async <T extends HookEventPayloadWithoutHookId>(
++    webhooks: Array<{ hook: Hook; payload: T }>,
++    consoleLog: ConsoleLog,
++    useJobQueue: boolean
++  ) => {
++    if (webhooks.length === 0) {
++      return;
++    }
++
++    await pMap(
++      webhooks,
++      async ({ hook, payload }) =>
++        useJobQueue
++          ? enqueueWebhook(hook, payload, consoleLog)
++          : sendWebhook(hook, payload, consoleLog),
++      { concurrency: 10 }
++    );
++  };
++
++  /**
++   * Hold a tenant request slot and register the full fire-and-forget enqueue workflow in
++   * `CoreJobQueue` before any `await`, so tenant eviction and graceful shutdown wait for both
++   * pre-insert lookups and `enqueueJob` calls.
++   */
++  const runWithTriggerLifecycle = async (task: (useJobQueue: boolean) => Promise<void>) => {
++    // Durable job queue: enqueue webhook deliveries instead of sending inline when dev features are enabled.
++    const useJobQueue = EnvSet.values.isDevFeaturesEnabled;
++
++    if (!useJobQueue) {
++      await task(false);
++      return;
++    }
++
++    if (requestSlot && !requestSlot.retainRequestSlot()) {
++      queue.recordFailedEnqueue(
++        new Error('Skipped webhook enqueue because the tenant database pool is closing.')
++      );
++      return;
++    }
++
++    await queue.trackEnqueue(async () => {
++      try {
++        await task(true);
++      } finally {
++        requestSlot?.releaseRequestSlot();
++      }
++    });
++  };
++
++  return { dispatchWebhooks, runWithTriggerLifecycle };
++};
+diff --git a/packages/core/src/libraries/hook/index.delivery-id.test.ts b/packages/core/src/libraries/hook/index.delivery-id.test.ts
+index 726c2be4baaf661aec5de60b8a3c011236cec038..24aa920a0884af836606870baa0f9e296d18e6b3 100644
+--- a/packages/core/src/libraries/hook/index.delivery-id.test.ts
++++ b/packages/core/src/libraries/hook/index.delivery-id.test.ts
+@@ -3,18 +3,18 @@ import { InteractionEvent, InteractionHookEvent } from '@logto/schemas';
+ import { ConsoleLog } from '@logto/shared';
+ import { createMockUtils } from '@logto/shared/esm';
+ 
++import { CoreJobQueue } from '#src/job-queue/index.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++
+ import { generateHookTestPayload, parseResponse } from './utils.js';
+ 
+ const { jest } = import.meta;
+ const { mockEsm, mockEsmWithActual } = createMockUtils(jest);
+ 
+ // Distinct ids, unlike `mockIdGenerators()`: the point here is to tell deliveries apart.
++const generateStandardId = jest.fn();
+ await mockEsmWithActual('@logto/shared', () => ({
+-  generateStandardId: jest
+-    .fn()
+-    .mockReturnValueOnce('delivery-1')
+-    .mockReturnValueOnce('delivery-2')
+-    .mockReturnValue('delivery-unexpected'),
++  generateStandardId,
+ }));
+ 
+ mockEsm('#src/utils/sign.js', () => ({
+@@ -44,6 +44,7 @@ const createHook = (id: string): Hook => ({
+ });
+ 
+ const insertLog = jest.fn();
++const enqueueJob = jest.fn();
+ const findAllHooks = jest.fn().mockResolvedValue([createHook('first'), createHook('second')]);
+ 
+ const { createHookLibrary } = await import('./index.js');
+@@ -53,7 +54,9 @@ const { triggerInteractionHooks } = createHookLibrary(
+     applications: { findApplicationById: jest.fn().mockResolvedValue({ id: 'app_id' }) },
+     logs: { insertLog, getHookExecutionStatsByHookId: jest.fn() },
+     hooks: { findAllHooks, findHookById: jest.fn() },
+-  })
++    jobs: { enqueueJob },
++  }),
++  { jobQueue: new CoreJobQueue() }
+ );
+ 
+ const { InteractionHookContextManager } = await import('./context-manager.js');
+@@ -61,11 +64,25 @@ const { InteractionHookContextManager } = await import('./context-manager.js');
+ type SentPayload = { hookId: string; deliveryId: string };
+ 
+ describe('webhook delivery id', () => {
++  beforeEach(() => {
++    generateStandardId
++      .mockReset()
++      .mockReturnValueOnce('delivery-1')
++      .mockReturnValueOnce('delivery-2')
++      .mockReturnValue('delivery-unexpected');
++  });
++
+   afterEach(() => {
+     jest.clearAllMocks();
+   });
+ 
+-  it('should give each hook its own delivery id and record it as the audit log id', async () => {
++  afterAll(() => {
++    resetDevFeaturesEnabled();
++  });
++
++  it('should give each hook its own delivery id and record it as the audit log id when dev features are disabled', async () => {
++    setDevFeaturesEnabled(false);
++
+     const interactionHookContext = new InteractionHookContextManager({
+       interactionEvent: InteractionEvent.SignIn,
+       applicationId: 'app_id',
+@@ -79,6 +96,7 @@ describe('webhook delivery id', () => {
+     );
+ 
+     expect(sendWebhookRequest).toHaveBeenCalledTimes(2);
++    expect(enqueueJob).not.toHaveBeenCalled();
+     const sent = sendWebhookRequest.mock.calls.map(
+       ([{ payload }]: [{ payload: SentPayload }]) => payload
+     );
+@@ -92,4 +110,39 @@ describe('webhook delivery id', () => {
+     const logged = insertLog.mock.calls.map(([entry]: [{ id: string }]) => entry.id);
+     expect(logged.slice().sort()).toEqual(['delivery-1', 'delivery-2']);
+   });
++
++  it('should give each queued hook its own delivery id as job id, dedupeKey, and serialized payload when dev features are enabled', async () => {
++    setDevFeaturesEnabled(true);
++
++    const interactionHookContext = new InteractionHookContextManager({
++      interactionEvent: InteractionEvent.SignIn,
++      applicationId: 'app_id',
++      sessionId: 'session_id',
++    });
++    interactionHookContext.assignReleaseOnSuccessInteractionHookResult({ userId: 'user_id' });
++
++    await triggerInteractionHooks(
++      new ConsoleLog(),
++      interactionHookContext.getReleaseOnSuccessDispatchContext()
++    );
++
++    expect(sendWebhookRequest).not.toHaveBeenCalled();
++    expect(insertLog).not.toHaveBeenCalled();
++    expect(enqueueJob).toHaveBeenCalledTimes(2);
++
++    const enqueued = enqueueJob.mock.calls.map(
++      ([row]: [{ id: string; groupKey: string; dedupeKey: string; payload: string }]) => ({
++        id: row.id,
++        groupKey: row.groupKey,
++        dedupeKey: row.dedupeKey,
++        parsed: JSON.parse(row.payload) as SentPayload,
++      })
++    );
++
++    expect(enqueued.map(({ groupKey }) => groupKey)).toEqual(['first', 'second']);
++    expect(enqueued.map(({ id }) => id)).toEqual(['delivery-1', 'delivery-2']);
++    expect(enqueued.map(({ dedupeKey }) => dedupeKey)).toEqual(['delivery-1', 'delivery-2']);
++    expect(enqueued.map(({ parsed }) => parsed.hookId)).toEqual(['first', 'second']);
++    expect(enqueued.map(({ parsed }) => parsed.deliveryId)).toEqual(['delivery-1', 'delivery-2']);
++  });
+ });
+diff --git a/packages/core/src/libraries/hook/index.job-queue.test.ts b/packages/core/src/libraries/hook/index.job-queue.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cea3d9939e4086a5bf576a8ad1a63a0ba577ebd
+--- /dev/null
++++ b/packages/core/src/libraries/hook/index.job-queue.test.ts
+@@ -0,0 +1,342 @@
++import { appInsights } from '@logto/app-insights/node';
++import {
++  InteractionEvent,
++  InteractionHookEvent,
++  LogResult,
++  type Hook,
++  type HookEvent,
++} from '@logto/schemas';
++import { ConsoleLog } from '@logto/shared';
++import { createMockUtils } from '@logto/shared/esm';
++
++import { CoreJobQueue, jobQueueMetricNames } from '#src/job-queue/index.js';
++import { webhookJobType } from '#src/job-queue/webhook-handler.js';
++import type Queries from '#src/tenants/Queries.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++import { mockId, mockIdGenerators } from '#src/test-utils/nanoid.js';
++
++import { generateHookTestPayload, parseResponse } from './utils.js';
++
++const { jest } = import.meta;
++const { mockEsm, mockEsmWithActual } = createMockUtils(jest);
++
++await mockIdGenerators();
++
++mockEsm('#src/utils/sign.js', () => ({
++  sign: () => 'mockSignature',
++}));
++
++const { sendWebhookRequest } = await mockEsmWithActual('./utils.js', () => ({
++  sendWebhookRequest: jest
++    .fn()
++    .mockResolvedValue({ status: 200, text: async () => '{"message":"ok"}' }),
++  generateHookTestPayload,
++  parseResponse,
++}));
++
++const { MockQueries } = await import('#src/test-utils/tenant.js');
++const { createHookLibrary } = await import('./index.js');
++const { HookContextManager, InteractionHookContextManager } = await import('./context-manager.js');
++
++const makeHook = (id: string, events: HookEvent[]): Hook => ({
++  tenantId: 'tenant-1',
++  id,
++  name: `hook-${id}`,
++  event: null,
++  events,
++  signingKey: `secret-signing-key-${id}`,
++  enabled: true,
++  config: {
++    url: `https://${id}.example.com/webhook`,
++    headers: { authorization: 'Bearer top-secret' },
++  },
++  createdAt: Date.now() / 1000,
++});
++
++describe('createHookLibrary job queue integration', () => {
++  const originalClient = appInsights.client;
++  const trackMetric = jest.fn();
++
++  const findAllHooks = jest.fn();
++  const findHookById = jest.fn();
++  const findApplicationById = jest.fn();
++  const findUserById = jest.fn();
++  const insertLog = jest.fn();
++  const enqueueJob = jest.fn<Promise<void>, Parameters<Queries['jobs']['enqueueJob']>>();
++
++  const retainRequestSlot = jest.fn<boolean, never[]>();
++  const releaseRequestSlot = jest.fn<void, never[]>();
++
++  const setup = () => {
++    const queue = new CoreJobQueue();
++    const queries = new MockQueries({
++      hooks: { findAllHooks, findHookById },
++      applications: { findApplicationById },
++      users: { findUserById },
++      logs: { insertLog },
++      jobs: { enqueueJob },
++    });
++
++    return {
++      queue,
++      library: createHookLibrary(queries, {
++        jobQueue: queue,
++        requestSlot: { retainRequestSlot, releaseRequestSlot },
++      }),
++    };
++  };
++
++  beforeEach(() => {
++    setDevFeaturesEnabled(true);
++    retainRequestSlot.mockReturnValue(true);
++    findApplicationById.mockResolvedValue({ id: 'app-1', name: 'App 1' });
++    findUserById.mockResolvedValue({ id: 'user-1', username: 'alice' });
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stub the shared client
++    appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
++  });
++
++  afterEach(() => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- restore the shared client
++    appInsights.client = originalClient;
++    jest.clearAllMocks();
++    jest.useRealTimers();
++  });
++
++  afterAll(() => {
++    resetDevFeaturesEnabled();
++  });
++
++  it('enqueues data, exception, interaction, and OIDC events without sending inline', async () => {
++    const dataHook = makeHook('hook-data', ['Role.Created']);
++    const exceptionHook = makeHook('hook-exception', ['Identifier.Lockout']);
++    const interactionHook = makeHook('hook-interaction', [InteractionHookEvent.PostSignIn]);
++    const grantHook = makeHook('hook-grant', ['Grant.LimitExceeded']);
++    findAllHooks.mockResolvedValue([dataHook, exceptionHook, interactionHook, grantHook]);
++
++    const { library } = setup();
++
++    // 1. Data hook (with non-lexicographic custom key order to verify pre-serialized preservation)
++    const dataContext = new HookContextManager({ ip: '1.2.3.4', userAgent: 'ua' });
++    dataContext.appendDataHookContext('Role.Created', {
++      path: '/roles',
++      method: 'POST',
++      zKey: 'first',
++      aKey: 'second',
++    });
++    await library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    // 2. Exception hook
++    const exceptionContext = new HookContextManager({ ip: '1.2.3.4', userAgent: 'ua' });
++    exceptionContext.appendExceptionHookContext('Identifier.Lockout', {
++      data: { identifier: 'alice' },
++    });
++    await library.triggerExceptionHooks(new ConsoleLog(), exceptionContext);
++
++    // 3. Interaction hook
++    const interactionContext = new InteractionHookContextManager({
++      interactionEvent: InteractionEvent.SignIn,
++      applicationId: 'app-1',
++      sessionId: 'session-1',
++      userIp: '1.2.3.4',
++      userAgent: 'ua',
++    });
++    interactionContext.assignReleaseOnSuccessInteractionHookResult({ userId: 'user-1' });
++    await library.triggerInteractionHooks(
++      new ConsoleLog(),
++      interactionContext.getReleaseOnSuccessDispatchContext()
++    );
++
++    // 4. OIDC triggerEvent
++    await library.triggerEvent(
++      new ConsoleLog(),
++      'Grant.LimitExceeded',
++      {
++        userId: 'user-1',
++        applicationId: 'app-1',
++        revokedGrantIds: ['grant-1'],
++        maxAllowedGrants: 1,
++        preRevocationActiveGrantCount: 2,
++      },
++      { ip: '1.2.3.4', userAgent: 'ua' }
++    );
++
++    expect(sendWebhookRequest).not.toHaveBeenCalled();
++    expect(insertLog).not.toHaveBeenCalled();
++    expect(enqueueJob).toHaveBeenCalledTimes(4);
++
++    const rows = enqueueJob.mock.calls.map(([row]) => row);
++
++    expect(rows.map(({ groupKey }) => groupKey)).toEqual([
++      'hook-data',
++      'hook-exception',
++      'hook-interaction',
++      'hook-grant',
++    ]);
++
++    for (const row of rows) {
++      expect(row.type).toBe(webhookJobType);
++      expect(row.id).toBe(mockId);
++      expect(row.dedupeKey).toBe(mockId);
++
++      const parsed = JSON.parse(row.payload ?? '') as Record<string, unknown>;
++      expect(parsed.deliveryId).toBe(row.id);
++      expect(parsed.hookId).toBe(row.groupKey);
++      expect(parsed).not.toHaveProperty('signingKey');
++      expect(parsed).not.toHaveProperty('config');
++      expect(parsed).not.toHaveProperty('headers');
++      expect(parsed).not.toHaveProperty('url');
++    }
++
++    // Verify exact JSON key order is preserved in the stored text payload.
++    expect(rows[0]!.payload!.indexOf('"zKey"')).toBeLessThan(rows[0]!.payload!.indexOf('"aKey"'));
++    expect(retainRequestSlot).toHaveBeenCalledTimes(4);
++    expect(releaseRequestSlot).toHaveBeenCalledTimes(4);
++  });
++
++  it('keeps triggerTestHook synchronous even when dev features are enabled', async () => {
++    const testHook = makeHook('hook-test', [InteractionHookEvent.PostSignIn]);
++    findHookById.mockResolvedValueOnce(testHook);
++
++    const { library } = setup();
++    await library.triggerTestHook(testHook.id, [InteractionHookEvent.PostSignIn], testHook.config);
++
++    expect(sendWebhookRequest).toHaveBeenCalledTimes(1);
++    expect(enqueueJob).not.toHaveBeenCalled();
++    expect(retainRequestSlot).not.toHaveBeenCalled();
++  });
++
++  it('retains a request slot synchronously before awaiting hooks and releases it on error', async () => {
++    const recordEvent = jest.fn();
++    // eslint-disable-next-line @silverhand/fp/no-let
++    let resolveHooks: ((hooks: Hook[]) => void) | undefined;
++
++    retainRequestSlot.mockImplementation(() => {
++      recordEvent('retain');
++      return true;
++    });
++    releaseRequestSlot.mockImplementation(() => {
++      recordEvent('release');
++    });
++    findAllHooks.mockImplementationOnce(
++      async () =>
++        new Promise<Hook[]>((resolve) => {
++          // eslint-disable-next-line @silverhand/fp/no-mutation
++          resolveHooks = resolve;
++        })
++    );
++
++    const { queue, library } = setup();
++    const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++    dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++
++    const pending = library.triggerDataHooks(new ConsoleLog(), dataContext);
++    expect(recordEvent.mock.calls).toEqual([['retain']]);
++
++    // Force an error after retainRequestSlot succeeded to verify releaseRequestSlot runs in finally.
++    findAllHooks.mockRejectedValueOnce(new Error('db read error'));
++    const failedPending = library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    resolveHooks?.([]);
++    await Promise.all([pending, failedPending]);
++
++    expect(releaseRequestSlot).toHaveBeenCalledTimes(2);
++    await queue.reportMetrics(async () => ({ depth: 0, oldestWaitingAgeMs: 0 }));
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.failedEnqueues,
++      value: 1,
++    });
++  });
++
++  it('skips DB lookups and counts failedEnqueues when the tenant pool is already closing', async () => {
++    retainRequestSlot.mockReturnValueOnce(false);
++
++    const { queue, library } = setup();
++    const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++    dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++
++    await library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    expect(findAllHooks).not.toHaveBeenCalled();
++    expect(releaseRequestSlot).not.toHaveBeenCalled();
++    await queue.reportMetrics(async () => ({ depth: 0, oldestWaitingAgeMs: 0 }));
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.failedEnqueues,
++      value: 1,
++    });
++  });
++
++  it('drains in-flight pre-insert lookups during graceful shutdown', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-let
++    let resolveHooks: ((hooks: Hook[]) => void) | undefined;
++    findAllHooks.mockImplementationOnce(
++      async () =>
++        new Promise<Hook[]>((resolve) => {
++          // eslint-disable-next-line @silverhand/fp/no-mutation
++          resolveHooks = resolve;
++        })
++    );
++
++    const { queue, library } = setup();
++    const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++    dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++
++    const hook = makeHook('hook-1', ['Role.Created']);
++    void library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    const draining = queue.drain(
++      (async () => {
++        await new Promise((resolve) => {
++          setTimeout(resolve, 10);
++        });
++        resolveHooks?.([hook]);
++      })()
++    );
++
++    await draining;
++
++    expect(enqueueJob).toHaveBeenCalledTimes(1);
++    expect(releaseRequestSlot).toHaveBeenCalledTimes(1);
++  });
++
++  it('counts failed enqueueJob calls per hook without aborting remaining matching hooks', async () => {
++    findAllHooks.mockResolvedValueOnce([
++      makeHook('hook-1', ['Role.Created']),
++      makeHook('hook-2', ['Role.Created']),
++    ]);
++    enqueueJob.mockRejectedValueOnce(new Error('unique violation'));
++
++    const { queue, library } = setup();
++    const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++    dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++
++    await library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    expect(enqueueJob).toHaveBeenCalledTimes(2);
++    await queue.reportMetrics(async () => ({ depth: 0, oldestWaitingAgeMs: 0 }));
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.failedEnqueues,
++      value: 1,
++    });
++  });
++
++  it('falls back to inline send and insertLog when dev features are disabled', async () => {
++    setDevFeaturesEnabled(false);
++    findAllHooks.mockResolvedValueOnce([makeHook('hook-1', ['Role.Created'])]);
++
++    const { library } = setup();
++    const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++    dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++
++    await library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    expect(sendWebhookRequest).toHaveBeenCalledTimes(1);
++    expect(insertLog).toHaveBeenCalledTimes(1);
++    expect(insertLog.mock.calls[0]?.[0]).toMatchObject({
++      id: mockId,
++      key: 'TriggerHook.Role.Created',
++      payload: { result: LogResult.Success },
++    });
++    expect(enqueueJob).not.toHaveBeenCalled();
++    expect(retainRequestSlot).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/core/src/libraries/hook/index.test.ts b/packages/core/src/libraries/hook/index.test.ts
+index 066386aed41dde269eec541a143a698529bdbdef..cd94d1fd9843884404b2d16aa2d4a6358dd65368 100644
+--- a/packages/core/src/libraries/hook/index.test.ts
++++ b/packages/core/src/libraries/hook/index.test.ts
+@@ -4,6 +4,7 @@ import { ConsoleLog } from '@logto/shared';
+ import { createMockUtils } from '@logto/shared/esm';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
+ import { mockId, mockIdGenerators } from '#src/test-utils/nanoid.js';
+ 
+ import { generateHookTestPayload, parseResponse } from './utils.js';
+@@ -83,10 +84,18 @@ const { triggerInteractionHooks, triggerTestHook, triggerDataHooks } = createHoo
+ const { HookContextManager, InteractionHookContextManager } = await import('./context-manager.js');
+ 
+ describe('triggerInteractionHooks()', () => {
++  beforeEach(() => {
++    setDevFeaturesEnabled(false);
++  });
++
+   afterEach(() => {
+     jest.clearAllMocks();
+   });
+ 
++  afterAll(() => {
++    resetDevFeaturesEnabled();
++  });
++
+   it('should set correct payload when hook triggered', async () => {
+     jest.useFakeTimers().setSystemTime(100_000);
+ 
+@@ -303,10 +312,18 @@ describe('triggerTestHook', () => {
+ });
+ 
+ describe('triggerDataHooks()', () => {
++  beforeEach(() => {
++    setDevFeaturesEnabled(false);
++  });
++
+   afterEach(() => {
+     jest.clearAllMocks();
+   });
+ 
++  afterAll(() => {
++    resetDevFeaturesEnabled();
++  });
++
+   it('should set correct payload when hook triggered by management API', async () => {
+     jest.useFakeTimers().setSystemTime(100_000);
+ 
+diff --git a/packages/core/src/libraries/hook/index.ts b/packages/core/src/libraries/hook/index.ts
+index 38c56d5ded57818cadaa0507ada8b3f94689357a..6af8364a64b5c27742fe488fe7fa62e103ff8219 100644
+--- a/packages/core/src/libraries/hook/index.ts
++++ b/packages/core/src/libraries/hook/index.ts
+@@ -1,5 +1,4 @@
+ import {
+-  LogResult,
+   userInfoSelectFields,
+   type BetterOmit,
+   type ExceptionHookEventPayload,
+@@ -7,17 +6,15 @@ import {
+   type Hook,
+   type HookConfig,
+   type HookEvent,
+-  type HookEventPayload,
+   type HookTestErrorResponseData,
+   type InteractionHookEventPayload,
+ } from '@logto/schemas';
+-import { generateStandardId, normalizeError, type ConsoleLog } from '@logto/shared';
++import { type ConsoleLog } from '@logto/shared';
+ import { conditional, deduplicate, type Optional, pick, trySafe } from '@silverhand/essentials';
+ import { HTTPError } from 'ky';
+-import pMap from 'p-map';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+-import { LogEntry } from '#src/middleware/koa-audit-log.js';
++import { type CoreJobQueue, jobQueue } from '#src/job-queue/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+ 
+ import {
+@@ -26,78 +23,30 @@ import {
+   type HookMetadata,
+   type HookContext,
+ } from './context-manager.js';
+-import { generateHookTestPayload, parseResponse, sendWebhookRequest } from './utils.js';
++import { createWebhookDispatcher, type TenantRequestSlot } from './delivery.js';
++import { generateHookTestPayload, sendWebhookRequest } from './utils.js';
+ 
+-/** A payload before `sendWebhook` stamps it with the hook id and the delivery id. */
+-type HookEventPayloadWithoutHookId = BetterOmit<HookEventPayload, 'hookId' | 'deliveryId'>;
++type CreateHookLibraryOptions = {
++  requestSlot?: TenantRequestSlot;
++  jobQueue?: CoreJobQueue;
++};
+ 
+-export const createHookLibrary = (queries: Queries) => {
++export const createHookLibrary = (queries: Queries, options?: CreateHookLibraryOptions) => {
+   const {
+     applications: { findApplicationById },
+     logs: { insertLog },
+     // TODO: @gao should we use the library function thus we can pass full userinfo to the payload?
+     users: { findUserById },
+     hooks: { findAllHooks, findHookById },
++    jobs: { enqueueJob },
+   } = queries;
+ 
+-  /**
+-   * Trigger web hook with the given payload and create a log entry for the request and response.
+-   */
+-  const sendWebhook = async (
+-    hook: Hook,
+-    payload: HookEventPayloadWithoutHookId,
+-    consoleLog: ConsoleLog
+-  ) => {
+-    const { id, config, signingKey } = hook;
+-    consoleLog.info(`\tTriggering hook ${id} due to ${payload.event} event`);
+-
+-    // One delivery = one request (ky retries included) = one audit log entry: the same id for both.
+-    const deliveryId = generateStandardId();
+-    const json: HookEventPayload = { ...payload, hookId: id, deliveryId };
+-    const logEntry = new LogEntry(`TriggerHook.${payload.event}`);
+-
+-    logEntry.append({ hookId: id, hookRequest: { body: json } });
+-
+-    // Trigger web hook and log response
+-    try {
+-      const response = await sendWebhookRequest({
+-        hookConfig: config,
+-        payload: json,
+-        signingKey,
+-      });
+-
+-      logEntry.append({
+-        response: await parseResponse(response),
+-      });
+-    } catch (error: unknown) {
+-      logEntry.append({
+-        result: LogResult.Error,
+-        response: conditional(error instanceof HTTPError && (await parseResponse(error.response))),
+-        error: String(normalizeError(error)),
+-      });
+-    }
+-
+-    consoleLog.info(
+-      `\tHook ${id} ${logEntry.payload.result === LogResult.Success ? 'succeeded' : 'failed'}`
+-    );
+-
+-    await insertLog({
+-      id: deliveryId,
+-      key: logEntry.key,
+-      payload: logEntry.payload,
+-    });
+-  };
+-
+-  /**
+-   * Trigger multiple web hooks with concurrency control.
+-   */
+-  const sendWebhooks = async <T extends HookEventPayloadWithoutHookId>(
+-    webhooks: Array<{ hook: Hook; payload: T }>,
+-    consoleLog: ConsoleLog
+-  ) =>
+-    pMap(webhooks, async ({ hook, payload }) => sendWebhook(hook, payload, consoleLog), {
+-      concurrency: 10,
+-    });
++  const { dispatchWebhooks, runWithTriggerLifecycle } = createWebhookDispatcher({
++    insertLog,
++    enqueueJob,
++    queue: options?.jobQueue ?? jobQueue,
++    requestSlot: options?.requestSlot,
++  });
+ 
+   const fetchInteractionHookUsersById = async (
+     interactionHookResults: InteractionHookDispatchContext['interactionHookResults']
+@@ -127,65 +76,65 @@ export const createHookLibrary = (queries: Queries) => {
+       return;
+     }
+ 
+-    const { interactionEvent, sessionId, applicationId, cimdClientId, userIp, userAgent } =
+-      metadata;
+-
+-    const found = await findAllHooks();
+-
+-    if (found.length === 0) {
+-      return;
+-    }
++    await runWithTriggerLifecycle(async (useJobQueue) => {
++      const { interactionEvent, sessionId, applicationId, cimdClientId, userIp, userAgent } =
++        metadata;
+ 
+-    const [application, usersById] = await Promise.all([
+-      trySafe(async () => conditional(applicationId && (await findApplicationById(applicationId)))),
+-      fetchInteractionHookUsersById(interactionHookResults),
+-    ]);
+-
+-    const webhooks: Array<{
+-      hook: Hook;
+-      payload: BetterOmit<InteractionHookEventPayload, 'hookId' | 'deliveryId'>;
+-    }> = [];
+-
+-    for (const interactionHookResult of interactionHookResults) {
+-      const { userId, event } = interactionHookResult;
+-      const customPayload =
+-        'payload' in interactionHookResult ? interactionHookResult.payload : undefined;
+-      const hookEvent = event ?? defaultHookEvent;
+-
+-      const hooks = found.filter(
+-        ({ event, events, enabled }) =>
+-          enabled && (events.length > 0 ? events.includes(hookEvent) : event === hookEvent) // For backward compatibility
+-      );
++      const found = await findAllHooks();
+ 
+-      if (hooks.length === 0) {
+-        continue;
++      if (found.length === 0) {
++        return;
+       }
+ 
+-      const user = usersById.get(userId);
+-
+-      const payload = {
+-        ...customPayload,
+-        event: hookEvent,
+-        interactionEvent,
+-        createdAt: new Date().toISOString(),
+-        sessionId,
+-        userAgent,
+-        userId,
+-        userIp,
+-        user: user && pick(user, ...userInfoSelectFields),
+-        application: application && pick(application, 'id', 'type', 'name', 'description'),
+-        cimdClientId,
+-      } satisfies BetterOmit<InteractionHookEventPayload, 'hookId' | 'deliveryId'>;
+-
+-      // eslint-disable-next-line @silverhand/fp/no-mutating-methods
+-      webhooks.push(...hooks.map((hook) => ({ hook, payload })));
+-    }
++      const [application, usersById] = await Promise.all([
++        trySafe(async () =>
++          conditional(applicationId && (await findApplicationById(applicationId)))
++        ),
++        fetchInteractionHookUsersById(interactionHookResults),
++      ]);
++
++      const webhooks: Array<{
++        hook: Hook;
++        payload: BetterOmit<InteractionHookEventPayload, 'hookId' | 'deliveryId'>;
++      }> = [];
++
++      for (const interactionHookResult of interactionHookResults) {
++        const { userId, event } = interactionHookResult;
++        const customPayload =
++          'payload' in interactionHookResult ? interactionHookResult.payload : undefined;
++        const hookEvent = event ?? defaultHookEvent;
++
++        const hooks = found.filter(
++          ({ event, events, enabled }) =>
++            enabled && (events.length > 0 ? events.includes(hookEvent) : event === hookEvent) // For backward compatibility
++        );
+ 
+-    if (webhooks.length === 0) {
+-      return;
+-    }
++        if (hooks.length === 0) {
++          continue;
++        }
++
++        const user = usersById.get(userId);
++
++        const payload = {
++          ...customPayload,
++          event: hookEvent,
++          interactionEvent,
++          createdAt: new Date().toISOString(),
++          sessionId,
++          userAgent,
++          userId,
++          userIp,
++          user: user && pick(user, ...userInfoSelectFields),
++          application: application && pick(application, 'id', 'type', 'name', 'description'),
++          cimdClientId,
++        } satisfies BetterOmit<InteractionHookEventPayload, 'hookId' | 'deliveryId'>;
++
++        // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++        webhooks.push(...hooks.map((hook) => ({ hook, payload })));
++      }
+ 
+-    await sendWebhooks(webhooks, consoleLog);
++      await dispatchWebhooks(webhooks, consoleLog, useJobQueue);
++    });
+   };
+ 
+   /**
+@@ -196,10 +145,12 @@ export const createHookLibrary = (queries: Queries) => {
+       return;
+     }
+ 
+-    const { dataHookContextArray: contextArray, metadata } = contextManager;
++    await runWithTriggerLifecycle(async (useJobQueue) => {
++      const { dataHookContextArray: contextArray, metadata } = contextManager;
+ 
+-    const webhooks = await buildWebhooks({ contextArray, metadata });
+-    await sendWebhooks(webhooks, consoleLog);
++      const webhooks = await buildWebhooks({ contextArray, metadata });
++      await dispatchWebhooks(webhooks, consoleLog, useJobQueue);
++    });
+   };
+ 
+   /**
+@@ -213,10 +164,12 @@ export const createHookLibrary = (queries: Queries) => {
+       return;
+     }
+ 
+-    const { exceptionHookContextArray: contextArray, metadata } = contextManager;
++    await runWithTriggerLifecycle(async (useJobQueue) => {
++      const { exceptionHookContextArray: contextArray, metadata } = contextManager;
+ 
+-    const webhooks = await buildWebhooks({ contextArray, metadata });
+-    await sendWebhooks(webhooks, consoleLog);
++      const webhooks = await buildWebhooks({ contextArray, metadata });
++      await dispatchWebhooks(webhooks, consoleLog, useJobQueue);
++    });
+   };
+ 
+   const triggerTestHook = async (hookId: string, events: HookEvent[], config: HookConfig) => {
+@@ -314,36 +267,38 @@ export const createHookLibrary = (queries: Queries) => {
+     payload: GrantLimitExceededEventData,
+     metadata?: { ip?: string; userAgent?: string }
+   ) => {
+-    const hooks = await findAllHooks();
+-    const matchingHooks = hooks.filter(
+-      ({ event: hookEvent, events, enabled }) =>
+-        enabled && (events.length > 0 ? events.includes(event) : event === hookEvent)
+-    );
+-
+-    if (matchingHooks.length === 0) {
+-      return;
+-    }
++    await runWithTriggerLifecycle(async (useJobQueue) => {
++      const hooks = await findAllHooks();
++      const matchingHooks = hooks.filter(
++        ({ event: hookEvent, events, enabled }) =>
++          enabled && (events.length > 0 ? events.includes(event) : event === hookEvent)
++      );
+ 
+-    const { applicationId } = payload;
+-    /** A CIMD-attributed payload carries no registered application id to enrich with. */
+-    const application = conditional(
+-      applicationId && (await trySafe(async () => findApplicationById(applicationId)))
+-    );
++      if (matchingHooks.length === 0) {
++        return;
++      }
+ 
+-    const webhookPayloads = matchingHooks.map((hook) => ({
+-      hook,
+-      payload: {
+-        event,
+-        createdAt: new Date().toISOString(),
+-        ...metadata,
+-        ...conditional(
+-          application && { application: pick(application, 'id', 'type', 'name', 'description') }
+-        ),
+-        ...payload,
+-      } satisfies BetterOmit<ExceptionHookEventPayload, 'hookId' | 'deliveryId'>,
+-    }));
++      const { applicationId } = payload;
++      /** A CIMD-attributed payload carries no registered application id to enrich with. */
++      const application = conditional(
++        applicationId && (await trySafe(async () => findApplicationById(applicationId)))
++      );
+ 
+-    await sendWebhooks(webhookPayloads, consoleLog);
++      const webhookPayloads = matchingHooks.map((hook) => ({
++        hook,
++        payload: {
++          event,
++          createdAt: new Date().toISOString(),
++          ...metadata,
++          ...conditional(
++            application && { application: pick(application, 'id', 'type', 'name', 'description') }
++          ),
++          ...payload,
++        } satisfies BetterOmit<ExceptionHookEventPayload, 'hookId' | 'deliveryId'>,
++      }));
++
++      await dispatchWebhooks(webhookPayloads, consoleLog, useJobQueue);
++    });
+   };
+ 
+   return {
+diff --git a/packages/core/src/libraries/hook/utils.test.ts b/packages/core/src/libraries/hook/utils.test.ts
+index 480e7a19219fa87dfa7a5a4e90dcca77d4297b78..a52977a443087f342a55aff16bfc708203a78690 100644
+--- a/packages/core/src/libraries/hook/utils.test.ts
++++ b/packages/core/src/libraries/hook/utils.test.ts
+@@ -2,8 +2,6 @@ import { type HookEvent, InteractionHookEvent } from '@logto/schemas';
+ import { createMockUtils } from '@logto/shared/esm';
+ import ky from 'ky';
+ 
+-import { ssrfProtectedFetch } from '#src/utils/outbound-request.js';
+-
+ const { jest } = import.meta;
+ 
+ const { mockEsm } = createMockUtils(jest);
+@@ -14,8 +12,16 @@ const post = jest
+   .mockImplementation(jest.fn(async () => ({ statusCode: 200, body: '{"message":"ok"}' })));
+ 
+ const mockSignature = 'mockSignature';
++const sign = jest.fn(() => mockSignature);
+ mockEsm('#src/utils/sign.js', () => ({
+-  sign: () => mockSignature,
++  sign,
++}));
++
++const ssrfProtectedFetch = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(
++  async () => new Response()
++);
++mockEsm('#src/utils/outbound-request.js', () => ({
++  ssrfProtectedFetch,
+ }));
+ 
+ const {
+@@ -104,6 +110,77 @@ describe('sendWebhookRequest', () => {
+       })
+     );
+   });
++
++  it('sends and signs a pre-serialized body string with default content-type', async () => {
++    const rawBody = '{"b":1,"a":2}';
++
++    await sendWebhookRequest({
++      hookConfig: {
++        url: 'https://logto.gg',
++        headers: { foo: 'bar' },
++      },
++      body: rawBody,
++      signingKey: 'mockSigningKey',
++    });
++
++    expect(sign).toHaveBeenLastCalledWith('mockSigningKey', rawBody);
++    expect(post.mock.lastCall?.[1]).toMatchObject({
++      body: rawBody,
++      headers: {
++        'user-agent': 'Logto (https://logto.io/)',
++        'content-type': 'application/json',
++        foo: 'bar',
++        'logto-signature-sha-256': mockSignature,
++      },
++    });
++    expect(post.mock.lastCall?.[1]).not.toHaveProperty('json');
++  });
++
++  it('preserves a custom Content-Type header when sending a raw body string', async () => {
++    const rawBody = '{"b":1,"a":2}';
++
++    await sendWebhookRequest({
++      hookConfig: {
++        url: 'https://logto.gg',
++        headers: { 'Content-Type': 'application/cloudevents+json' },
++      },
++      body: rawBody,
++      signingKey: 'mockSigningKey',
++    });
++
++    const requestOptions = post.mock.lastCall?.[1] as { headers?: Record<string, string> };
++    expect(requestOptions.headers).toEqual({
++      'user-agent': 'Logto (https://logto.io/)',
++      'Content-Type': 'application/cloudevents+json',
++      'logto-signature-sha-256': mockSignature,
++    });
++    expect(requestOptions.headers).not.toHaveProperty('content-type');
++  });
++
++  it('hands the signal to both ky and fetch when supplied and omits it otherwise', async () => {
++    await sendWebhookRequest({
++      hookConfig: { url: 'https://logto.gg' },
++      body: '{"ok":true}',
++      signingKey: 'mockSigningKey',
++    });
++    expect(post.mock.lastCall?.[1]).not.toHaveProperty('signal');
++    expect(post.mock.lastCall?.[1]?.fetch).toBe(ssrfProtectedFetch);
++
++    const { signal } = new AbortController();
++    await sendWebhookRequest({
++      hookConfig: { url: 'https://logto.gg' },
++      body: '{"ok":true}',
++      signingKey: 'mockSigningKey',
++      signal,
++    });
++    expect(post.mock.lastCall?.[1]).toMatchObject({ signal });
++
++    await post.mock.lastCall?.[1]?.fetch?.('https://logto.gg', { method: 'POST' });
++    expect(ssrfProtectedFetch).toHaveBeenLastCalledWith('https://logto.gg', {
++      method: 'POST',
++      signal,
++    });
++  });
+ });
+ 
+ describe('truncateMembershipDelta', () => {
+diff --git a/packages/core/src/libraries/hook/utils.ts b/packages/core/src/libraries/hook/utils.ts
+index 1cd10dcbc281f2f8b043dcf6a4e7ee2f1e9f7d3a..bcf87abcae96a56b46b61ce98a05aacbadc9ac3a 100644
+--- a/packages/core/src/libraries/hook/utils.ts
++++ b/packages/core/src/libraries/hook/utils.ts
+@@ -28,14 +28,15 @@ export const parseResponse = async (response: KyResponse) => {
+ 
+ type SendWebhookRequest = {
+   hookConfig: HookConfig;
+-  payload: HookEventPayload;
+   signingKey: string;
+-};
++  signal?: AbortSignal;
++} & ({ payload: HookEventPayload; body?: never } | { body: string; payload?: never });
+ 
+ const rangeInclusive = (start: number, end: number) =>
+   Array.from({ length: end - start + 1 }, (_, index) => start + index);
+ 
+ const webhookRetryLimit = 3;
++const webhookRequestTimeoutMs = 10_000;
+ /** Ky only accepts `statusCodes` as a number list; HTTP 5xx class is 500–599. */
+ const webhookRetryStatusCodes = rangeInclusive(500, 599);
+ 
+@@ -84,22 +85,33 @@ const abortRetryOnNonHttpError = ({ error }: { error: Error }) => {
+   }
+ };
+ 
+-export const sendWebhookRequest = async ({
+-  hookConfig,
+-  payload,
+-  signingKey,
+-}: SendWebhookRequest) => {
++export const sendWebhookRequest = async (request: SendWebhookRequest) => {
++  const { hookConfig, signingKey, signal } = request;
+   const { url, headers, retries } = hookConfig;
++  const hasContentType = Object.keys(headers ?? {}).some(
++    (key) => key.toLowerCase() === 'content-type'
++  );
++  const rawOrObjectPayload = request.body ?? request.payload;
+ 
+   return ky.post(url, {
+     headers: {
+       'user-agent': 'Logto (https://logto.io/)',
++      ...conditional(
++        request.body !== undefined && !hasContentType && { 'content-type': 'application/json' }
++      ),
+       ...headers,
+-      ...conditional(signingKey && { 'logto-signature-sha-256': sign(signingKey, payload) }),
++      ...conditional(
++        signingKey && { 'logto-signature-sha-256': sign(signingKey, rawOrObjectPayload) }
++      ),
+     },
+-    json: payload,
++    ...(request.body === undefined ? { json: request.payload } : { body: request.body }),
+     // The hook URL is tenant-supplied; keep delivery off the deployment's private network.
+-    fetch: ssrfProtectedFetch,
++    // Ky only links `signal` to the request it clones for `fetch`, and some supported Node.js
++    // versions lose that link, so the abort would never reach the socket. Hand it over directly.
++    fetch: signal
++      ? async (input, init) => ssrfProtectedFetch(input, { ...init, signal })
++      : ssrfProtectedFetch,
++    ...conditional(signal && { signal }),
+     // Public webhook delivery contract: retry POST requests on HTTP 5xx only.
+     // 408 and 429 are intentionally excluded so receivers cannot control this short retry window.
+     retry: {
+@@ -108,7 +120,7 @@ export const sendWebhookRequest = async ({
+       statusCodes: webhookRetryStatusCodes,
+       // `afterStatusCodes: []` is ignored on ky 1.2.3; see dropRetryAfterHeader.
+     },
+-    timeout: 10_000,
++    timeout: webhookRequestTimeoutMs,
+     hooks: {
+       afterResponse: [dropRetryAfterHeader],
+       beforeRetry: [abortRetryOnNonHttpError],
+diff --git a/packages/core/src/queries/job-queue.database.test.ts b/packages/core/src/queries/job-queue.database.test.ts
+index dde440534db154f6c15b896848ec878cef300b77..3ca760e25ec780a0145b5f606d42efadda87c86f 100644
+--- a/packages/core/src/queries/job-queue.database.test.ts
++++ b/packages/core/src/queries/job-queue.database.test.ts
+@@ -1,10 +1,20 @@
++/* eslint-disable max-lines -- all Postgres job-queue tests share one test database and must run sequentially in one file */
+ /**
+  * Query tests for the `jobs` adapters against a seeded Postgres database (`logto db seed --test`).
+  * They run only when `JOB_QUEUE_TEST_DB_URL` points to such a database, and they delete every
+  * row in its `jobs` table.
+  */
+-import { type ClaimDueInput, type ClaimedJobRow } from '@logto/job-queue';
+-import { adminTenantId, defaultTenantId } from '@logto/schemas';
++import { createHmac } from 'node:crypto';
++import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
++import { type AddressInfo } from 'node:net';
++
++import {
++  JobQueueWorker,
++  withTimeout,
++  type ClaimDueInput,
++  type ClaimedJobRow,
++} from '@logto/job-queue';
++import { InteractionHookEvent, LogResult, adminTenantId, defaultTenantId } from '@logto/schemas';
+ import { assert, type Nullable } from '@silverhand/essentials';
+ import {
+   createInterceptorsPreset,
+@@ -13,8 +23,12 @@ import {
+   type CommonQueryMethods,
+   type DatabasePool,
+ } from '@silverhand/slonik';
++import Sinon from 'sinon';
++
++import { EnvSet } from '#src/env-set/index.js';
++import { createWebhookJobHandler, webhookJobType } from '#src/job-queue/webhook-handler.js';
+ 
+-import { createJobQueueQueries } from './job-queue.js';
++import { createJobQueueQueries, type CoreJobSettlementMeta } from './job-queue.js';
+ import { createJobQueries } from './jobs.js';
+ 
+ const databaseUrl = process.env.JOB_QUEUE_TEST_DB_URL;
+@@ -70,6 +84,22 @@ const runAsTenant = async <T>(
+     return step(transaction);
+   });
+ 
++const logMeta = (
++  hookId: string,
++  result: LogResult,
++  extra?: Record<string, unknown>
++): CoreJobSettlementMeta => ({
++  log: {
++    key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++    payload: {
++      key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++      result,
++      hookId,
++      ...extra,
++    },
++  },
++});
++
+ describeWithDatabase('job queue queries on Postgres', () => {
+   /* eslint-disable @silverhand/fp/no-let -- pool handle assigned in beforeAll */
+   let pool: DatabasePool;
+@@ -116,6 +146,50 @@ describeWithDatabase('job queue queries on Postgres', () => {
+   const expireLease = async (id: string) =>
+     pool.query(sql`update jobs set next_attempt_at = now() - interval '1 second' where id = ${id}`);
+ 
++  const seedHook = async ({
++    id,
++    tenantId = defaultTenantId,
++    url = 'https://example.com/webhook',
++    signingKey = 'secret-key',
++    enabled = true,
++  }: {
++    id: string;
++    tenantId?: string;
++    url?: string;
++    signingKey?: string;
++    enabled?: boolean;
++  }) =>
++    pool.query(sql`
++      insert into hooks (tenant_id, id, name, events, config, signing_key, enabled)
++      values (
++        ${tenantId},
++        ${id},
++        ${id},
++        ${JSON.stringify([InteractionHookEvent.PostSignIn])}::jsonb,
++        ${JSON.stringify({ url })}::jsonb,
++        ${signingKey},
++        ${enabled}
++      )
++    `);
++
++  const findLog = async (id: string) =>
++    pool.maybeOne<{
++      tenantId: string;
++      id: string;
++      key: string;
++      payload: Record<string, unknown>;
++      createdAt: number;
++      payloadHookId: Nullable<string>;
++    }>(
++      sql`select tenant_id, id, key, payload, created_at, payload_hook_id from logs where id = ${id}`
++    );
++
++  const cleanupTestRows = async () => {
++    await pool.query(sql`delete from jobs`);
++    await pool.query(sql`delete from logs where id like 'jq-%' or id = 'shared-log-id'`);
++    await pool.query(sql`delete from hooks where id like 'jq-%'`);
++  };
++
+   beforeAll(async () => {
+     assert(databaseUrl, new Error('JOB_QUEUE_TEST_DB_URL is required'));
+     // eslint-disable-next-line @silverhand/fp/no-mutation -- pool handle assigned in beforeAll
+@@ -123,11 +197,11 @@ describeWithDatabase('job queue queries on Postgres', () => {
+   });
+ 
+   beforeEach(async () => {
+-    await pool.query(sql`delete from jobs`);
++    await cleanupTestRows();
+   });
+ 
+   afterAll(async () => {
+-    await pool.query(sql`delete from jobs`);
++    await cleanupTestRows();
+     await pool.end();
+   });
+ 
+@@ -462,4 +536,400 @@ describeWithDatabase('job queue queries on Postgres', () => {
+       await expect(enqueue(defaultTenantId, 'redelivery', 'delivery-1')).resolves.toBeUndefined();
+     });
+   });
++
++  describe('findHookForDelivery() cross-tenant isolation', () => {
++    it('reads only hooks belonging to the explicit tenantId under sharedPool', async () => {
++      await seedHook({
++        id: 'jq-default-hook',
++        tenantId: defaultTenantId,
++        url: 'https://default.example.com',
++        signingKey: 'default-secret',
++        enabled: true,
++      });
++      await seedHook({
++        id: 'jq-admin-hook',
++        tenantId: adminTenantId,
++        url: 'https://admin.example.com',
++        signingKey: 'admin-secret',
++        enabled: false,
++      });
++
++      await expect(
++        queries().findHookForDelivery(adminTenantId, 'jq-default-hook')
++      ).resolves.toBeNull();
++      await expect(
++        queries().findHookForDelivery(defaultTenantId, 'jq-admin-hook')
++      ).resolves.toBeNull();
++
++      await expect(
++        queries().findHookForDelivery(defaultTenantId, 'jq-default-hook')
++      ).resolves.toEqual({
++        id: 'jq-default-hook',
++        config: { url: 'https://default.example.com' },
++        signingKey: 'default-secret',
++        enabled: true,
++      });
++      await expect(queries().findHookForDelivery(adminTenantId, 'jq-admin-hook')).resolves.toEqual({
++        id: 'jq-admin-hook',
++        config: { url: 'https://admin.example.com' },
++        signingKey: 'admin-secret',
++        enabled: false,
++      });
++    });
++  });
++
++  describe('settle() atomic logs CTE and cross-tenant isolation', () => {
++    it('atomically deletes jobs and inserts tenant-scoped logs on terminal outcomes', async () => {
++      await seed([
++        { id: 'jq-log-done', tenantId: defaultTenantId, groupKey: 'jq-hook-1' },
++        { id: 'jq-log-fail', tenantId: adminTenantId, groupKey: 'jq-hook-2' },
++      ]);
++      const claimed = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      const doneJob = claimed.find(({ id }) => id === 'jq-log-done');
++      const failJob = claimed.find(({ id }) => id === 'jq-log-fail');
++      assert(doneJob && failJob, new Error('Expected both claimed jobs'));
++
++      await expect(
++        queries().settle({
++          job: doneJob,
++          workerId: 'worker-1',
++          resolution: { status: 'done' },
++          meta: logMeta('jq-hook-1', LogResult.Success),
++        })
++      ).resolves.toBe('settled');
++
++      await expect(
++        queries().settle({
++          job: failJob,
++          workerId: 'worker-1',
++          resolution: { status: 'fail' },
++          meta: logMeta('jq-hook-2', LogResult.Error, { error: '400 Bad Request' }),
++        })
++      ).resolves.toBe('settled');
++
++      await expect(findJob('jq-log-done')).resolves.toBeNull();
++      await expect(findJob('jq-log-fail')).resolves.toBeNull();
++
++      await expect(findLog('jq-log-done')).resolves.toMatchObject({
++        tenantId: defaultTenantId,
++        key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++        payloadHookId: 'jq-hook-1',
++        payload: { result: LogResult.Success, hookId: 'jq-hook-1' },
++      });
++      await expect(findLog('jq-log-fail')).resolves.toMatchObject({
++        tenantId: adminTenantId,
++        key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++        payloadHookId: 'jq-hook-2',
++        payload: { result: LogResult.Error, hookId: 'jq-hook-2', error: '400 Bad Request' },
++      });
++
++      // Verify RLS visibility for each tenant role.
++      await expect(
++        runAsTenant(pool, defaultTenantId, async (connection) =>
++          connection.anyFirst<string>(sql`select id from logs where id like 'jq-log-%'`)
++        )
++      ).resolves.toEqual(['jq-log-done']);
++      await expect(
++        runAsTenant(pool, adminTenantId, async (connection) =>
++          connection.anyFirst<string>(sql`select id from logs where id like 'jq-log-%'`)
++        )
++      ).resolves.toEqual(['jq-log-fail']);
++    });
++
++    it('updates the single log row in place across retry and final success', async () => {
++      await seed([{ id: 'jq-log-retry', tenantId: defaultTenantId, groupKey: 'jq-hook-r' }]);
++      const [firstClaim] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(firstClaim, new Error('Expected first claim'));
++
++      const nextAttemptAt = Date.now() + 5000;
++      await expect(
++        queries().settle({
++          job: firstClaim,
++          workerId: 'worker-1',
++          resolution: { status: 'retry', delayMs: 5000, nextAttemptAt },
++          meta: logMeta('jq-hook-r', LogResult.Error, { attempts: 1 }),
++        })
++      ).resolves.toBe('settled');
++
++      const retryLog = await findLog('jq-log-retry');
++      expect(retryLog).toMatchObject({
++        payloadHookId: 'jq-hook-r',
++        payload: { result: LogResult.Error, attempts: 1, nextAttemptAt },
++      });
++
++      await expireLease('jq-log-retry');
++      const [secondClaim] = await queries().claimDue(claimInput({ workerId: 'worker-2' }));
++      assert(secondClaim, new Error('Expected second claim'));
++
++      await expect(
++        queries().settle({
++          job: secondClaim,
++          workerId: 'worker-2',
++          resolution: { status: 'done' },
++          meta: logMeta('jq-hook-r', LogResult.Success, { attempts: 2 }),
++        })
++      ).resolves.toBe('settled');
++
++      await expect(findJob('jq-log-retry')).resolves.toBeNull();
++      const settledLog = await findLog('jq-log-retry');
++      expect(settledLog?.createdAt).toBe(retryLog?.createdAt);
++      expect(settledLog?.payload).toMatchObject({
++        result: LogResult.Success,
++        attempts: 2,
++      });
++      expect(settledLog?.payload).not.toHaveProperty('nextAttemptAt');
++    });
++
++    it('rejects stale writers without inserting or overwriting logs', async () => {
++      await seed([{ id: 'jq-log-stale', tenantId: defaultTenantId, groupKey: 'jq-hook-s' }]);
++      const [first] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(first, new Error('Expected claimed job'));
++      await expireLease('jq-log-stale');
++      const [second] = await queries().claimDue(claimInput({ workerId: 'worker-2' }));
++      assert(second, new Error('Expected reclaimed job'));
++
++      await expect(
++        queries().settle({
++          job: first,
++          workerId: 'worker-1',
++          resolution: { status: 'fail' },
++          meta: logMeta('jq-hook-s', LogResult.Error),
++        })
++      ).resolves.toBe('stale');
++      await expect(findLog('jq-log-stale')).resolves.toBeNull();
++
++      await expect(
++        queries().settle({
++          job: second,
++          workerId: 'worker-2',
++          resolution: { status: 'done' },
++          meta: logMeta('jq-hook-s', LogResult.Success),
++        })
++      ).resolves.toBe('settled');
++
++      await expect(
++        queries().settle({
++          job: first,
++          workerId: 'worker-1',
++          resolution: { status: 'fail' },
++          meta: logMeta('jq-hook-s', LogResult.Error),
++        })
++      ).resolves.toBe('stale');
++      await expect(findLog('jq-log-stale')).resolves.toMatchObject({
++        payload: { result: LogResult.Success },
++      });
++    });
++
++    it('settles jobs without writing logs when meta is omitted', async () => {
++      await seed([{ id: 'jq-log-absent', tenantId: defaultTenantId, groupKey: 'jq-hook-a' }]);
++      const [job] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(job, new Error('Expected claimed job'));
++
++      await expect(
++        queries().settle({
++          job,
++          workerId: 'worker-1',
++          resolution: { status: 'done' },
++        })
++      ).resolves.toBe('settled');
++
++      await expect(findJob('jq-log-absent')).resolves.toBeNull();
++      await expect(findLog('jq-log-absent')).resolves.toBeNull();
++    });
++
++    it('settles jobs without the log when Postgres rejects its payload', async () => {
++      await seed([{ id: 'jq-log-invalid', tenantId: defaultTenantId, groupKey: 'jq-hook-i' }]);
++      const [job] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(job, new Error('Expected claimed job'));
++
++      await expect(
++        queries().settle({
++          job,
++          workerId: 'worker-1',
++          resolution: { status: 'fail' },
++          // A lone surrogate, which `jsonb` rejects.
++          meta: logMeta('jq-hook-i', LogResult.Error, { response: { body: '\uD83D' } }),
++        })
++      ).resolves.toBe('settled');
++
++      await expect(findJob('jq-log-invalid')).resolves.toBeNull();
++      await expect(findLog('jq-log-invalid')).resolves.toBeNull();
++    });
++
++    it('never overwrites another tenant log on a conflicting log id', async () => {
++      await pool.query(sql`
++        insert into logs (tenant_id, id, key, payload)
++        values (
++          ${adminTenantId},
++          'shared-log-id',
++          'TriggerHook.PostSignIn',
++          ${JSON.stringify({ key: 'TriggerHook.PostSignIn', result: LogResult.Success, owner: 'admin' })}::jsonb
++        )
++      `);
++      await seed([{ id: 'shared-log-id', tenantId: defaultTenantId, groupKey: 'jq-hook-c' }]);
++      const [job] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(job, new Error('Expected claimed job'));
++
++      await expect(
++        queries().settle({
++          job,
++          workerId: 'worker-1',
++          resolution: { status: 'fail' },
++          meta: logMeta('jq-hook-c', LogResult.Error, { owner: 'default' }),
++        })
++      ).resolves.toBe('settled');
++
++      await expect(findJob('shared-log-id')).resolves.toBeNull();
++      await expect(findLog('shared-log-id')).resolves.toMatchObject({
++        tenantId: adminTenantId,
++        payload: { result: LogResult.Success, owner: 'admin' },
++      });
++    });
++  });
++
++  describe('shutdown hand-back and multi-worker delivery', () => {
++    it('hands back an in-flight delivery within 5s so a second worker completes it with exact raw body', async () => {
++      Sinon.stub(EnvSet, 'values').value({
++        ...EnvSet.values,
++        isSsrfProtectionEnabled: false,
++      });
++
++      const receivedRequests: Array<{ rawBody: string; signature: string | undefined }> = [];
++      const openSockets: Array<IncomingMessage['socket']> = [];
++      // eslint-disable-next-line @silverhand/fp/no-let
++      let markFirstRequestReceived: (() => void) | undefined;
++      const firstRequestReceived = new Promise<void>((resolve) => {
++        // eslint-disable-next-line @silverhand/fp/no-mutation
++        markFirstRequestReceived = resolve;
++      });
++      // eslint-disable-next-line @silverhand/fp/no-let
++      let markSecondRequestReceived: (() => void) | undefined;
++      const secondRequestReceived = new Promise<void>((resolve) => {
++        // eslint-disable-next-line @silverhand/fp/no-mutation
++        markSecondRequestReceived = resolve;
++      });
++
++      const server: Server = createServer((request: IncomingMessage, response: ServerResponse) => {
++        const chunks: Uint8Array[] = [];
++        request.on('data', (chunk: Uint8Array) => {
++          // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++          chunks.push(chunk);
++        });
++        request.on('end', () => {
++          const rawBody = Buffer.concat(chunks).toString();
++          const signatureHeader = request.headers['logto-signature-sha-256'];
++          const signature = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
++          // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++          receivedRequests.push({ rawBody, signature });
++
++          if (receivedRequests.length === 1) {
++            // Keep the first attempt open past worker 1's drain budget.
++            // eslint-disable-next-line @silverhand/fp/no-mutating-methods
++            openSockets.push(request.socket);
++            markFirstRequestReceived?.();
++            return;
++          }
++
++          response.writeHead(200, { 'Content-Type': 'application/json' });
++          response.end('{"received":true}');
++          markSecondRequestReceived?.();
++        });
++      });
++
++      await new Promise<void>((resolve) => {
++        server.listen(0, '127.0.0.1', resolve);
++      });
++
++      const { port } = server.address() as AddressInfo;
++      const hookId = 'jq-shutdown-hook';
++      const deliveryId = 'jq-shutdown-delivery';
++      const signingKey = 'shutdown-signing-key';
++      // Non-sorted keys prove `jobs.payload` text preserves the exact pre-serialized wire order.
++      const rawBody = JSON.stringify({
++        event: InteractionHookEvent.PostSignIn,
++        zField: 'z-first',
++        aField: 'a-second',
++        hookId,
++        deliveryId,
++      });
++
++      const worker1 = new JobQueueWorker<CoreJobSettlementMeta>(queries(), { pollIntervalMs: 50 });
++      const worker2 = new JobQueueWorker<CoreJobSettlementMeta>(queries(), { pollIntervalMs: 50 });
++      // eslint-disable-next-line @silverhand/fp/no-let
++      let worker1Stopping: Promise<number> | undefined;
++
++      try {
++        await seedHook({
++          id: hookId,
++          tenantId: defaultTenantId,
++          url: `http://127.0.0.1:${port}/hook`,
++          signingKey,
++          enabled: true,
++        });
++
++        await runAsTenant(pool, defaultTenantId, async (connection) =>
++          createJobQueries(connection).enqueueJob({
++            id: deliveryId,
++            type: webhookJobType,
++            groupKey: hookId,
++            dedupeKey: deliveryId,
++            payload: rawBody,
++          })
++        );
++
++        worker1.register(createWebhookJobHandler(queries()));
++        worker1.start();
++
++        await firstRequestReceived;
++
++        const shutdownStart = Date.now();
++        // eslint-disable-next-line @silverhand/fp/no-mutation
++        worker1Stopping = worker1.stop();
++        await expect(withTimeout(worker1Stopping, 200, 'drain timeout')).rejects.toThrow(
++          'drain timeout'
++        );
++        await expect(worker1.releaseClaimed()).resolves.toBe(1);
++        expect(Date.now() - shutdownStart).toBeLessThan(5000);
++
++        const handedBack = await findJob(deliveryId);
++        expect(handedBack).toMatchObject({ claimedBy: null, attempts: 1 });
++        expect(handedBack!.nextAttemptAt).toBeLessThanOrEqual(Date.now() + 1000);
++
++        worker2.register(createWebhookJobHandler(queries()));
++        worker2.start();
++
++        await secondRequestReceived;
++        await worker2.stop();
++
++        const expectedSignature = createHmac('sha256', signingKey).update(rawBody).digest('hex');
++        expect(receivedRequests).toHaveLength(2);
++        expect(receivedRequests[1]).toEqual({ rawBody, signature: expectedSignature });
++
++        await expect(findJob(deliveryId)).resolves.toBeNull();
++        await expect(findLog(deliveryId)).resolves.toMatchObject({
++          tenantId: defaultTenantId,
++          id: deliveryId,
++          key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++          payloadHookId: hookId,
++          payload: {
++            result: LogResult.Success,
++            hookId,
++            response: { statusCode: 200, body: { received: true } },
++          },
++        });
++      } finally {
++        for (const socket of openSockets) {
++          socket.destroy();
++        }
++        await Promise.allSettled([worker1Stopping, worker2.stop()]);
++        await new Promise<void>((resolve) => {
++          server.close(() => {
++            resolve();
++          });
++        });
++        Sinon.restore();
++      }
++    }, 15_000);
++  });
+ });
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/queries/job-queue.ts b/packages/core/src/queries/job-queue.ts
+index 5f5aa3ac95fb3959daa39fb243277bbe574d749e..3c444b6ef1dc804a385b8780c8d857f6ef4f7e00 100644
+--- a/packages/core/src/queries/job-queue.ts
++++ b/packages/core/src/queries/job-queue.ts
+@@ -6,8 +6,20 @@ import {
+   type SettleJobInput,
+   type SettleOutcome,
+ } from '@logto/job-queue';
+-import { type Job } from '@logto/schemas';
+-import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++import { type Hook, type Job, type LogContextPayload, type LogKey } from '@logto/schemas';
++import { type Nullable } from '@silverhand/essentials';
++import { InvalidInputError, sql, type CommonQueryMethods } from '@silverhand/slonik';
++
++type JobLogUpsert = {
++  key: LogKey;
++  payload: LogContextPayload;
++};
++
++export type CoreJobSettlementMeta = {
++  log?: JobLogUpsert;
++};
++
++export type WebhookDeliveryHook = Pick<Hook, 'id' | 'config' | 'signingKey' | 'enabled'>;
+ 
+ export type JobQueueGauges = {
+   /** Rows in `jobs`, waiting or claimed. */
+@@ -43,8 +55,11 @@ const fenceClaimedJob = (job: ClaimedJobRow, workerId: string) => sql`
+  */
+ export const createJobQueueQueries = (
+   pool: CommonQueryMethods
+-): Required<Pick<JobQueueQueries, 'claimDue' | 'settle' | 'releaseClaimed'>> & {
++): Required<
++  Pick<JobQueueQueries<CoreJobSettlementMeta>, 'claimDue' | 'settle' | 'releaseClaimed'>
++> & {
+   getGauges: () => Promise<JobQueueGauges>;
++  findHookForDelivery: (tenantId: string, hookId: string) => Promise<Nullable<WebhookDeliveryHook>>;
+ } => {
+   /**
+    * Claim up to `limit` due rows, oldest first. Rows of saturated tenants and groups are skipped,
+@@ -199,24 +214,93 @@ export const createJobQueueQueries = (
+     `);
+   };
+ 
++  /**
++   * Read delivery config and signing secret explicitly by `(tenant_id, id)` on `EnvSet.sharedPool`.
++   * Never uses RLS-scoped `Queries` or `tenantPool.get()`.
++   */
++  const findHookForDelivery = async (
++    tenantId: string,
++    hookId: string
++  ): Promise<Nullable<WebhookDeliveryHook>> =>
++    pool.maybeOne<WebhookDeliveryHook>(sql`
++      select id, config, signing_key, enabled
++      from hooks
++      where tenant_id = ${tenantId}
++        and id = ${hookId}
++    `);
++
+   /**
+    * Delete the row when the job ends, or hand it back with its next due time on retry. Returns
+-   * `stale` when the lease was lost, so a slow worker never touches a reclaimed row.
++   * `stale` when the lease was lost, so a slow worker never touches a reclaimed row. When `meta.log`
++   * is provided, upsert the corresponding `logs` row in the same fenced CTE. A log Postgres rejects
++   * is dropped rather than left to block the settlement, or the lease would redeliver forever.
+    */
+-  const settle = async ({ job, workerId, resolution }: SettleJobInput): Promise<SettleOutcome> => {
+-    const { rowCount } =
++  const settle = async ({
++    job,
++    workerId,
++    resolution,
++    meta,
++  }: SettleJobInput<CoreJobSettlementMeta>): Promise<SettleOutcome> => {
++    if (!meta?.log) {
++      const { rowCount } =
++        resolution.status === 'retry'
++          ? await pool.query(sql`
++              update jobs
++              set claimed_by = null, next_attempt_at = ${toTimestamp(resolution.nextAttemptAt)}
++              where ${fenceClaimedJob(job, workerId)}
++            `)
++          : await pool.query(sql`
++              delete from jobs
++              where ${fenceClaimedJob(job, workerId)}
++            `);
++
++      return rowCount > 0 ? 'settled' : 'stale';
++    }
++
++    const logPayload =
+       resolution.status === 'retry'
+-        ? await pool.query(sql`
++        ? { ...meta.log.payload, nextAttemptAt: resolution.nextAttemptAt }
++        : meta.log.payload;
++
++    const settledCte =
++      resolution.status === 'retry'
++        ? sql`
+             update jobs
+             set claimed_by = null, next_attempt_at = ${toTimestamp(resolution.nextAttemptAt)}
+             where ${fenceClaimedJob(job, workerId)}
+-          `)
+-        : await pool.query(sql`
++            returning tenant_id
++          `
++        : sql`
+             delete from jobs
+             where ${fenceClaimedJob(job, workerId)}
+-          `);
++            returning tenant_id
++          `;
++
++    try {
++      const { count } = await pool.one<{ count: number }>(sql`
++        with settled as (
++          ${settledCte}
++        ),
++        logged as (
++          insert into logs (tenant_id, id, key, payload)
++          select tenant_id, ${job.id}, ${meta.log.key}, ${JSON.stringify(logPayload)}::jsonb
++          from settled
++          on conflict (id) do update
++            set payload = excluded.payload
++            where logs.tenant_id = excluded.tenant_id
++        )
++        select count(*)::int4 as count from settled
++      `);
+ 
+-    return rowCount > 0 ? 'settled' : 'stale';
++      return count > 0 ? 'settled' : 'stale';
++    } catch (error: unknown) {
++      // `jsonb` rejects some strings `JSON.stringify` emits, such as a lone surrogate.
++      if (!(error instanceof InvalidInputError)) {
++        throw error;
++      }
++
++      return settle({ job, workerId, resolution });
++    }
+   };
+ 
+   /** Hand claimed rows back as due now in one statement, such as when the worker shuts down. */
+@@ -262,5 +346,5 @@ export const createJobQueueQueries = (
+       from jobs
+     `);
+ 
+-  return { claimDue, settle, releaseClaimed, getGauges };
++  return { claimDue, settle, releaseClaimed, getGauges, findHookForDelivery };
+ };
+diff --git a/packages/core/src/tenants/Libraries.ts b/packages/core/src/tenants/Libraries.ts
+index 6b6fb9f2f6c8008c1aa997fc2ac17f37115a4c03..27e701168e255b27990047d426eeb94f09a81502 100644
+--- a/packages/core/src/tenants/Libraries.ts
++++ b/packages/core/src/tenants/Libraries.ts
+@@ -5,6 +5,7 @@ import { type CloudConnectionLibrary } from '#src/libraries/cloud-connection.js'
+ import type { ConnectorLibrary } from '#src/libraries/connector.js';
+ import { createCustomProfileFieldsLibrary } from '#src/libraries/custom-profile-fields/index.js';
+ import { createDomainLibrary } from '#src/libraries/domain.js';
++import { type TenantRequestSlot } from '#src/libraries/hook/delivery.js';
+ import { createHookLibrary } from '#src/libraries/hook/index.js';
+ import { JwtCustomizerLibrary } from '#src/libraries/jwt-customizer.js';
+ import type { LogtoConfigLibrary } from '#src/libraries/logto-config.js';
+@@ -34,7 +35,7 @@ import type Queries from './Queries.js';
+ export default class Libraries {
+   users = createUserLibrary(this.tenantId, this.queries);
+   phrases = createPhraseLibrary(this.queries);
+-  hooks = createHookLibrary(this.queries);
++  hooks = createHookLibrary(this.queries, { requestSlot: this.requestSlot });
+   actions = new ActionLibrary(
+     this.tenantId,
+     this.logtoConfigs,
+@@ -102,6 +103,7 @@ export default class Libraries {
+ 
+   session = createSessionLibrary(this.queries);
+ 
++  // eslint-disable-next-line max-params -- tenant-scoped library container accepts optional request slot for background webhook enqueues
+   constructor(
+     public readonly tenantId: string,
+     private readonly queries: Queries,
+@@ -109,6 +111,7 @@ export default class Libraries {
+     private readonly connectors: ConnectorLibrary,
+     private readonly cloudConnection: CloudConnectionLibrary,
+     private readonly logtoConfigs: LogtoConfigLibrary,
+-    private readonly subscription: SubscriptionLibrary
++    private readonly subscription: SubscriptionLibrary,
++    private readonly requestSlot?: TenantRequestSlot
+   ) {}
+ }
+diff --git a/packages/core/src/tenants/Tenant.test.ts b/packages/core/src/tenants/Tenant.test.ts
+index 198a5ceaeb0cb4b075d3bd258d27d36f3c21b4db..c44180d5ddc5ea8c1e5c807160fc28d65bbe5169 100644
+--- a/packages/core/src/tenants/Tenant.test.ts
++++ b/packages/core/src/tenants/Tenant.test.ts
+@@ -122,6 +122,56 @@ describe('Tenant request lifecycle and disposal', () => {
+     expect(end.calledOnce).toBe(true);
+     // The instance must not serve new requests after disposal.
+     expect(tenant.requestStart()).toBe(false);
++    expect(tenant.retainRequestSlot()).toBe(false);
++  });
++
++  it('allows retaining a slot while an active request drains and blocks once the pool ends', async () => {
++    const tenant = await Tenant.create({
++      id: defaultTenantId,
++      redisCache: new RedisCache(),
++      withDefaultTenant,
++    });
++    const end = Sinon.stub(tenant.envSet, 'end').resolves();
++
++    expect(tenant.retainRequestSlot()).toBe(true);
++    expect(tenant.requestStart()).toBe(true);
++
++    const disposed = tenant.dispose();
++    await Promise.resolve();
++
++    // New requests are rejected once disposing, while an active request can still retain a slot.
++    expect(tenant.requestStart()).toBe(false);
++    expect(tenant.retainRequestSlot()).toBe(true);
++
++    tenant.requestEnd();
++    tenant.requestEnd();
++    await Promise.resolve();
++    expect(end.called).toBe(false);
++
++    tenant.requestEnd();
++    expect(await disposed).toBe(true);
++    expect(end.calledOnce).toBe(true);
++    expect(tenant.retainRequestSlot()).toBe(false);
++  });
++
++  it('rejects retainRequestSlot after the disposal drain timeout ends the pool', async () => {
++    const tenant = await Tenant.create({
++      id: defaultTenantId,
++      redisCache: new RedisCache(),
++      withDefaultTenant,
++    });
++    const end = Sinon.stub(tenant.envSet, 'end').resolves();
++
++    expect(tenant.requestStart()).toBe(true);
++
++    jest.useFakeTimers();
++    const disposed = tenant.dispose();
++    await Promise.resolve();
++
++    jest.advanceTimersByTime(130_000);
++    await expect(disposed).resolves.toBe('timeout');
++    expect(end.calledOnce).toBe(true);
++    expect(tenant.retainRequestSlot()).toBe(false);
+   });
+ 
+   it('waits for in-flight requests before ending the database pool', async () => {
+diff --git a/packages/core/src/tenants/Tenant.ts b/packages/core/src/tenants/Tenant.ts
+index e2e6f02e66dc05bea9ce8352c22616560870a9d9..cd375cded6190546525620df9b91ab6ad53f315f 100644
+--- a/packages/core/src/tenants/Tenant.ts
++++ b/packages/core/src/tenants/Tenant.ts
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- Tenant mounts all per-tenant apps and owns its request-slot lifecycle; retaining background slots pushed it slightly over the limit */
+ import { adminTenantId, experience } from '@logto/schemas';
+ import { ConsoleLog } from '@logto/shared';
+ import { once } from '@silverhand/essentials';
+@@ -102,6 +103,7 @@ export default class Tenant implements TenantContext {
+ 
+   public readonly provider: Provider;
+   public readonly run: MiddlewareType;
++  public readonly libraries: Libraries;
+ 
+   private readonly app: Koa;
+ 
+@@ -113,6 +115,7 @@ export default class Tenant implements TenantContext {
+    * {@link dispose}. Once `true`, the instance must not serve new requests.
+    */
+   #disposed = false;
++  #poolEnding = false;
+ 
+   // eslint-disable-next-line max-params
+   private constructor(
+@@ -131,16 +134,23 @@ export default class Tenant implements TenantContext {
+       cloudConnection,
+       redisCache
+     ),
+-    public readonly libraries = new Libraries(
++    public readonly sentinel = new BasicSentinel(envSet.pool, queries)
++  ) {
++    this.libraries = new Libraries(
+       id,
+       queries,
+       connectors,
+       cloudConnection,
+       logtoConfigs,
+-      subscription
+-    ),
+-    public readonly sentinel = new BasicSentinel(envSet.pool, queries)
+-  ) {
++      subscription,
++      {
++        retainRequestSlot: () => this.retainRequestSlot(),
++        releaseRequestSlot: () => {
++          this.requestEnd();
++        },
++      }
++    );
++
+     const isAdminTenant = id === adminTenantId;
+     const mountedApps = [
+       ...Object.values(UserApps),
+@@ -161,7 +171,7 @@ export default class Tenant implements TenantContext {
+     app.use(koaSecurityHeaders(mountedApps, id));
+ 
+     // Mount OIDC
+-    const provider = initOidc(id, envSet, queries, libraries, logtoConfigs, subscription);
++    const provider = initOidc(id, envSet, queries, this.libraries, logtoConfigs, subscription);
+ 
+     app.use(koaDeviceFlowShortcut());
+     app.use(mount('/oidc', provider));
+@@ -174,7 +184,7 @@ export default class Tenant implements TenantContext {
+       logtoConfigs,
+       cloudConnection,
+       connectors,
+-      libraries,
++      libraries: this.libraries,
+       envSet,
+       sentinel,
+       subscription,
+@@ -262,7 +272,7 @@ export default class Tenant implements TenantContext {
+       mount(
+         '/' + UserApps.AccountCenter,
+         compose([
+-          koaAccountCenterSsr(libraries),
++          koaAccountCenterSsr(this.libraries),
+           koaSpaProxy({
+             mountedApps,
+             queries,
+@@ -278,14 +288,14 @@ export default class Tenant implements TenantContext {
+     app.use(
+       compose([
+         koaExperienceSecurityHeaders(id, queries, mountedApps),
+-        koaExperienceSsr(libraries, queries),
++        koaExperienceSsr(this.libraries, queries),
+         koaSpaSessionGuard(provider, queries),
+         mount(
+           `/${experience.routes.consent}`,
+           compose([
+             koaInteractionDetails(provider),
+-            koaConsentGuard(libraries, queries),
+-            koaAutoConsent(provider, envSet, queries, libraries),
++            koaConsentGuard(this.libraries, queries),
++            koaAutoConsent(provider, envSet, queries, this.libraries),
+           ])
+         ),
+         koaSpaProxy({ mountedApps, queries }),
+@@ -325,6 +335,21 @@ export default class Tenant implements TenantContext {
+     return true;
+   }
+ 
++  /**
++   * Hold the tenant database pool open for background work (such as fire-and-forget webhook
++   * enqueues) spawned by an already-active request. Unlike {@link requestStart}, this still
++   * succeeds while a disposed tenant is draining active requests, and fails only once the pool
++   * has begun closing.
++   */
++  public retainRequestSlot(): boolean {
++    if (this.#poolEnding || (this.#disposed && this.#requestCount <= 0)) {
++      return false;
++    }
++
++    this.#requestCount += 1;
++    return true;
++  }
++
+   public requestEnd() {
+     if (this.#requestCount > 0) {
+       this.#requestCount -= 1;
+@@ -349,6 +374,7 @@ export default class Tenant implements TenantContext {
+     this.#disposed = true;
+ 
+     if (this.#requestCount <= 0) {
++      this.#poolEnding = true;
+       await this.envSet.end();
+ 
+       return true;
+@@ -357,6 +383,7 @@ export default class Tenant implements TenantContext {
+     return new Promise<true | 'timeout'>((resolve, reject) => {
+       const endEnvSet = once((result: true | 'timeout', timeout: ReturnType<typeof setTimeout>) => {
+         this.#onRequestEmpty = undefined;
++        this.#poolEnding = true;
+         clearTimeout(timeout);
+ 
+         void (async () => {
+@@ -414,3 +441,4 @@ export default class Tenant implements TenantContext {
+     return isTenantHealthy(this.#createdAt, signingKeyRotationState);
+   }
+ }
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/utils/sign.test.ts b/packages/core/src/utils/sign.test.ts
+index 591e556659fca78eddd6519b5b1c4b4efd09cfee..f9050a48a0d9f877199e1c45a4b307fc5c49ae8c 100644
+--- a/packages/core/src/utils/sign.test.ts
++++ b/packages/core/src/utils/sign.test.ts
+@@ -1,3 +1,5 @@
++import { createHmac } from 'node:crypto';
++
+ import { sign } from './sign.js';
+ 
+ describe('sign', () => {
+@@ -20,4 +22,15 @@ describe('sign', () => {
+     const expectedResult = 'c76356efa19d219d1d7e08ccb20b1d26db53b143156f406c99dcb8e0876d6c55';
+     expect(signature).toBe(expectedResult);
+   });
++
++  it('should sign the exact bytes when given a pre-serialized payload string', () => {
++    const signingKey = 'foo';
++    const rawPayload = '{"b":1,"a":2}';
++    const reorderedPayload = '{"a":2,"b":1}';
++
++    const expected = createHmac('sha256', signingKey).update(rawPayload).digest('hex');
++
++    expect(sign(signingKey, rawPayload)).toBe(expected);
++    expect(sign(signingKey, rawPayload)).not.toBe(sign(signingKey, reorderedPayload));
++  });
+ });
+diff --git a/packages/core/src/utils/sign.ts b/packages/core/src/utils/sign.ts
+index eaa97360a801084661bcb6e95b708cdf2bf6fc77..d1980211c2a1bd60570a65f9871d836d1f881115 100644
+--- a/packages/core/src/utils/sign.ts
++++ b/packages/core/src/utils/sign.ts
+@@ -1,8 +1,8 @@
+ import { createHmac } from 'node:crypto';
+ 
+-export const sign = (signingKey: string, payload: Record<string, unknown>) => {
++export const sign = (signingKey: string, payload: Record<string, unknown> | string) => {
+   const hmac = createHmac('sha256', signingKey);
+-  const payloadString = JSON.stringify(payload);
++  const payloadString = typeof payload === 'string' ? payload : JSON.stringify(payload);
+   hmac.update(payloadString);
+   return hmac.digest('hex');
+ };
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.stats.test.ts b/packages/integration-tests/src/tests/api/hook/hook.stats.test.ts
+index 599a464136e64e1de8ef2d6280fe6a953f28b4a7..982c50d4cd045d512dff84bbc9ab2c0e6d5c1760 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.stats.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.stats.test.ts
+@@ -15,6 +15,7 @@ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.
+ import { generateNewUserProfile } from '#src/helpers/user.js';
+ 
+ import WebhookMockServer from './WebhookMockServer.js';
++import { assertHookLogResult } from './utils.js';
+ 
+ describe('hook logs', () => {
+   const mockServer = new WebhookMockServer(9999);
+@@ -42,6 +43,8 @@ describe('hook logs', () => {
+     const { username, password } = generateNewUserProfile({ username: true, password: true });
+     const userId = await registerNewUserUsernamePassword(username, password);
+ 
++    await assertHookLogResult(createdHook, InteractionHookEvent.PostRegister, {});
++
+     const logs = await authedAdminApi
+       .get(`hooks/${createdHook.id}/recent-logs?page_size=100`)
+       .json<LogResponse[]>();
+@@ -75,6 +78,8 @@ describe('hook logs', () => {
+     const { username, password } = generateNewUserProfile({ username: true, password: true });
+     const userId = await registerNewUserUsernamePassword(username, password);
+ 
++    await assertHookLogResult(createdHook, InteractionHookEvent.PostRegister, {});
++
+     const hookWithExecutionStats = await authedAdminApi
+       .get(`hooks/${createdHook.id}?includeExecutionStats=true`)
+       .json<HookResponse>();
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.adaptive-mfa.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.adaptive-mfa.test.ts
+index 4b87a79422e983ac69fe51d25b4a1a202df5e0b0..8c8ba2ab40551d13ddf70cd575721187670012ee 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.adaptive-mfa.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.adaptive-mfa.test.ts
+@@ -128,11 +128,6 @@ describe('adaptive MFA experience hook trigger', () => {
+       await processSession(client, redirectTo);
+       await logoutClient(client);
+ 
+-      expect(
+-        await getHookLogs(adaptiveHook.id, InteractionHookEvent.PostSignInAdaptiveMfaTriggered)
+-      ).toHaveLength(1);
+-      expect(await getHookLogs(postSignInHook.id, InteractionHookEvent.PostSignIn)).toHaveLength(1);
+-
+       await assertHookLogResult(postSignInHook, InteractionHookEvent.PostSignIn, {
+         hookPayload: {
+           event: InteractionHookEvent.PostSignIn,
+@@ -141,6 +136,11 @@ describe('adaptive MFA experience hook trigger', () => {
+           user: expect.objectContaining({ id: user.id, username }),
+         },
+       });
++
++      expect(
++        await getHookLogs(adaptiveHook.id, InteractionHookEvent.PostSignInAdaptiveMfaTriggered)
++      ).toHaveLength(1);
++      expect(await getHookLogs(postSignInHook.id, InteractionHookEvent.PostSignIn)).toHaveLength(1);
+     } finally {
+       await updateSignInExperience({
+         mfa: {
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.test.ts
+index b421e58b8370173c66eeeb28280b619d01c58ca8..55c93fcd52fe43a44812e23e3f3f6689a27e543f 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.experience.test.ts
+@@ -256,10 +256,6 @@ describe('experience api hook trigger', () => {
+       await processSession(client, redirectTo);
+       await logoutClient(client);
+ 
+-      expect(await getHookLogs(interactionHook.id, InteractionHookEvent.PostSignIn)).toHaveLength(
+-        1
+-      );
+-
+       await assertHookLogResult(interactionHook, InteractionHookEvent.PostSignIn, {
+         hookPayload: {
+           event: InteractionHookEvent.PostSignIn,
+@@ -268,6 +264,10 @@ describe('experience api hook trigger', () => {
+           user: expect.objectContaining({ id: user.id, username }),
+         },
+       });
++
++      expect(await getHookLogs(interactionHook.id, InteractionHookEvent.PostSignIn)).toHaveLength(
++        1
++      );
+     } finally {
+       await updateSignInExperience({
+         mfa: {
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
+index 92f2f79034087fbfc142b8a7106c59a691909f80..46b931515affcd53487737c4aeaedd149a43ffdc 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
+@@ -86,6 +86,9 @@ describe('organization data hook events', () => {
+         await setup(setupContext);
+       }
+ 
++      // Clear prior deliveries for the same route key so consecutive cases wait for the fresh event.
++      webhookResults.delete(route);
++
+       await authedAdminApi[method](
+         endpoint
+           .replace('{organizationId}', organizationId)
+diff --git a/packages/integration-tests/src/tests/api/hook/webhook-fixtures.ts b/packages/integration-tests/src/tests/api/hook/webhook-fixtures.ts
+index 5fb113640413ef92f87574a9e9f8b2a3bcb236e3..8c9a8080b93f73e6b8a03d72cc4dc738780229f5 100644
+--- a/packages/integration-tests/src/tests/api/hook/webhook-fixtures.ts
++++ b/packages/integration-tests/src/tests/api/hook/webhook-fixtures.ts
+@@ -60,10 +60,19 @@ export const createDataHookFixture = (port: number, hookName: string): DataHookF
+     }
+   };
+ 
+-  /** Webhook delivery is async; sleeps 100ms before reading to let the request land. */
+-  const getWebhookResult = async (key: string) => {
++  /** Poll for async webhook delivery so queued jobs do not flake under load. */
++  const getWebhookResult = async (
++    key: string,
++    retriesLeft = 50
++  ): Promise<MockHookResponse | undefined> => {
++    const result = webhookResults.get(key);
++
++    if (result !== undefined || retriesLeft <= 1) {
++      return result;
++    }
++
+     await waitFor(100);
+-    return webhookResults.get(key);
++    return getWebhookResult(key, retriesLeft - 1);
+   };
+ 
+   const webhookServer = new WebhookMockServer(port, webhookResponseHandler);

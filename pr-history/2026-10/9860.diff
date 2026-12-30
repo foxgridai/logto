@@ -1,0 +1,172 @@
+diff --git a/.changeset/quiet-guards-stop.md b/.changeset/quiet-guards-stop.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce549ffd1a07f846f4674cfaf6b847c13973cb7a
+--- /dev/null
++++ b/.changeset/quiet-guards-stop.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": patch
++---
++
++list at most 100 issues in request validation errors
++
++A `guard.invalid_input` error response now lists only the first 100 validation issues instead of every issue in an oversized invalid payload.
+diff --git a/packages/core/src/middleware/koa-guard.test.ts b/packages/core/src/middleware/koa-guard.test.ts
+index 8cc2b8a3c2f5b80d1d49f5bc06edce259b67fa45..3b4b9c54bf755ddd5568f9496b06dd6cb8d97e91 100644
+--- a/packages/core/src/middleware/koa-guard.test.ts
++++ b/packages/core/src/middleware/koa-guard.test.ts
+@@ -66,6 +66,75 @@ describe('koaGuardMiddleware', () => {
+       await expect(koaGuard({ body: FooGuard })(ctx, next)).rejects.toThrow();
+     });
+ 
++    it('should report every issue when under the cap', async () => {
++      const guard = z.object({ foo: z.string().min(3), bar: z.number().min(3) }).strict();
++      const body = { foo: 'a', bar: 1, baz: true };
++      const ctx = {
++        ...baseCtx,
++        request: { ...baseCtx.request, body },
++        params: {},
++        guard: { ...defaultGuard, body: { foo: '1', bar: 3 } },
++      };
++
++      await expect(koaGuard({ body: guard })(ctx, next)).rejects.toMatchObject({
++        code: 'guard.invalid_input',
++        data: { issues: guard.safeParse(body).error?.issues },
++      });
++    });
++
++    it('should stop parsing after the first 100 issues', async () => {
++      const isValidId = jest.fn(() => false);
++      const guard = z.object({ ids: z.unknown().refine(isValidId, 'invalid id').array() });
++      const body = { ids: Array.from({ length: 10_000 }, () => 1) };
++      const expectedIssues = guard.safeParse(body).error?.issues.slice(0, 100);
++      isValidId.mockClear();
++      const ctx = {
++        ...baseCtx,
++        request: { ...baseCtx.request, body },
++        params: {},
++        guard: { ...defaultGuard, body: { ids: [] } },
++      };
++
++      await expect(koaGuard({ body: guard })(ctx, next)).rejects.toMatchObject({
++        code: 'guard.invalid_input',
++        data: { issues: expectedIssues },
++      });
++      expect(isValidId).toHaveBeenCalledTimes(101);
++    });
++
++    it('should count every issue a union branch reports at once', async () => {
++      const guard = z.object({
++        foo: z.string(),
++        values: z.union([z.string().min(5).email(), z.number()]).array(),
++      });
++      const body = { foo: 1, values: Array.from({ length: 60 }, () => 'ab') };
++      const ctx = {
++        ...baseCtx,
++        request: { ...baseCtx.request, body },
++        params: {},
++        guard: { ...defaultGuard, body: { foo: '1', values: [] } },
++      };
++
++      await expect(koaGuard({ body: guard })(ctx, next)).rejects.toMatchObject({
++        code: 'guard.invalid_input',
++        data: { issues: guard.safeParse(body).error?.issues.slice(0, 100) },
++      });
++    });
++
++    it('should not count failed union branches toward the cap', async () => {
++      const guard = z.object({ values: z.union([z.string(), z.number()]).array() });
++      const body = { values: Array.from({ length: 1000 }, (_, index) => index) };
++      const ctx = {
++        ...baseCtx,
++        request: { ...baseCtx.request, body },
++        params: {},
++        guard: { ...defaultGuard, body: { values: [] } },
++      };
++
++      await koaGuard({ body: guard })(ctx, next);
++      expect(ctx.guard.body).toEqual(body);
++    });
++
+     it('should throw when query type is invalid', async () => {
+       const ctx = {
+         ...baseCtx,
+diff --git a/packages/core/src/middleware/koa-guard.ts b/packages/core/src/middleware/koa-guard.ts
+index 588550ad85ff007af53997e337fb35158da8badb..618c46e22ef6b8bd83eaa0e6b79d72a9fa2411af 100644
+--- a/packages/core/src/middleware/koa-guard.ts
++++ b/packages/core/src/middleware/koa-guard.ts
+@@ -4,7 +4,15 @@ import { has } from '@silverhand/essentials';
+ import type { MiddlewareType } from 'koa';
+ import { koaBody, type ScalarOrArrayFiles } from 'koa-body';
+ import type { IMiddleware, IRouterParamContext } from 'koa-router';
+-import type { ZodType, ZodTypeDef } from 'zod';
++import {
++  ZodError,
++  getParsedType,
++  isValid,
++  type ParseContext,
++  type ZodIssue,
++  type ZodType,
++  type ZodTypeDef,
++} from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+@@ -95,6 +103,48 @@ export const isGuardMiddleware = <Type extends IMiddleware>(
+ ): function_ is WithGuardConfig<Type> =>
+   function_.name === 'guardMiddleware' && has(function_, 'config');
+ 
++const maxGuardIssues = 100;
++
++/**
++ * Same as `guard.parse(data)`, except that it throws a `ZodError` with the first
++ * {@link maxGuardIssues} issues as soon as parsing reports one more, instead of collecting one
++ * issue per failing element. zod 3 has no option to stop a parse after N issues, so this repeats
++ * the steps of `safeParse` with a root issue list that throws once it overflows. Issues inside a
++ * `z.union` branch or `.catch()` go to their own lists and are not capped.
++ */
++const parseWithIssueCap = <Output, Definition extends ZodTypeDef, Input>(
++  guard: ZodType<Output, Definition, Input>,
++  data: unknown
++): Output => {
++  const issues: ZodIssue[] = [];
++  // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- intercept the push zod uses to add issues to this list
++  Object.defineProperty(issues, 'push', {
++    value: (...items: ZodIssue[]) => {
++      if (issues.length + items.length > maxGuardIssues) {
++        throw new ZodError([...issues, ...items].slice(0, maxGuardIssues));
++      }
++
++      return Array.prototype.push.call(issues, ...items);
++    },
++  });
++
++  const context: ParseContext = {
++    common: { issues, async: false },
++    path: [],
++    schemaErrorMap: guard._def.errorMap,
++    parent: null,
++    data,
++    parsedType: getParsedType(data),
++  };
++  const result = guard._parseSync({ data, path: context.path, parent: context });
++
++  if (isValid(result)) {
++    return result.value;
++  }
++
++  throw new ZodError([...issues]);
++};
++
+ /**
+  * Previous `tryParse` function's output type was `Output | undefined`.
+  * It can not properly infer the output type to be `Output` even if the guard is provided,
+@@ -106,7 +156,7 @@ export const parse = <Output, Definition extends ZodTypeDef, Input>(
+   data: unknown
+ ) => {
+   try {
+-    return guard.parse(data);
++    return parseWithIssueCap(guard, data);
+   } catch (error: unknown) {
+     throw new RequestError({ code: 'guard.invalid_input', type }, error);
+   }

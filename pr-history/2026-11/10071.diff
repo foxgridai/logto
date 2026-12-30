@@ -1,0 +1,637 @@
+diff --git a/.changeset/log-lookup-key-columns.md b/.changeset/log-lookup-key-columns.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..80878ece2935c5a9dfe778b3a053d6257c46c47a
+--- /dev/null
++++ b/.changeset/log-lookup-key-columns.md
+@@ -0,0 +1,10 @@
++---
++"@logto/core": patch
++"@logto/schemas": patch
++---
++
++make audit log filtering by user or application, and webhook recent logs and execution stats, use indexes so they stay fast for tenants with many logs
++
++Core queries each tenant's data as that tenant's database role under row-level security, where expressions such as `payload->>'userId'` can never be index conditions. These `logs` lookups now compare the trigger-kept `payload_user_id`, `payload_application_id` and `payload_hook_id` columns instead.
++
++Upgrade note: the database alteration counts `logs` rows whose lookup columns are still empty, fills them in batches of 1,000, and fails if any fillable rows remain. It reads the whole `logs` table, so on large tables it can take a while and generates write-ahead log when rows need filling. It is safe to rerun if interrupted. Rows with a `userId` over 128 characters, a `hookId` over 21 characters or an `applicationId` over 2,600 bytes are skipped and counted in the output, and none of these lookups match them.
+diff --git a/packages/core/src/queries/log.test.ts b/packages/core/src/queries/log.test.ts
+index 0f23f2de74d3c8e67574b6cd6b54c8a4550d3e1e..3b84c45799747c4d766c538589e320d94a1369c9 100644
+--- a/packages/core/src/queries/log.test.ts
++++ b/packages/core/src/queries/log.test.ts
+@@ -1,3 +1,4 @@
++import { interaction, token } from '@logto/schemas';
+ import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
+ 
+ import type { QueryType } from '#src/utils/test-utils.js';
+@@ -10,7 +11,101 @@ const pool = createMockPool({
+ });
+ 
+ const { createLogQueries } = await import('./log.js');
+-const { deleteLogsInRange } = createLogQueries(pool);
++const { countLogs, findLogs, deleteLogsInRange, getHookExecutionStatsByHookId } =
++  createLogQueries(pool);
++
++beforeEach(() => {
++  mockQuery.mockReset();
++});
++
++describe('findLogs()', () => {
++  it('filters the payload keys by their columns', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('"payload_user_id"=$1');
++      expect(statement).toContain('"payload_application_id"=$2');
++      expect(statement).toContain('"payload_hook_id"=$3');
++      expect(statement).not.toContain('->>');
++      expect(values).toEqual(['user-1', 'application-1', 'hook-1', 20, 0]);
++
++      return createMockQueryResult([]);
++    });
++
++    await findLogs(20, 0, {
++      payload: { userId: 'user-1', applicationId: 'application-1', hookId: 'hook-1' },
++    });
++    expect(mockQuery).toHaveBeenCalledTimes(1);
++  });
++
++  it('keeps the key prefix filter next to the column', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('("key" like $1 or "key" like $2)');
++      expect(statement).toContain('"payload_user_id"=$3');
++      expect(values).toEqual(['ExchangeTokenBy%', 'Interaction%', 'user-1', 20, 0]);
++
++      return createMockQueryResult([]);
++    });
++
++    await findLogs(20, 0, {
++      payload: { userId: 'user-1' },
++      includeKeyPrefix: [token.Type.ExchangeTokenBy, interaction.prefix],
++    });
++    expect(mockQuery).toHaveBeenCalledTimes(1);
++  });
++
++  it('skips payload keys without a value', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      expect(String(query)).not.toContain('where');
++      expect(values).toEqual([20, 0]);
++
++      return createMockQueryResult([]);
++    });
++
++    await findLogs(20, 0, { payload: { userId: undefined, applicationId: '' } });
++    expect(mockQuery).toHaveBeenCalledTimes(1);
++  });
++});
++
++describe('countLogs()', () => {
++  it('caps the count filtered by a column', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('"payload_hook_id"=$1');
++      expect(statement).toContain('limit $2');
++      expect(values).toEqual(['hook-1', 10_001]);
++
++      return createMockQueryResult([{ count: '10001' }]);
++    });
++
++    await expect(countLogs({ payload: { hookId: 'hook-1' } }, { capped: true })).resolves.toEqual({
++      count: 10_001,
++      isCapped: true,
++    });
++  });
++});
++
++describe('getHookExecutionStatsByHookId()', () => {
++  it('filters by the hook id column', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('"payload_hook_id" = $2');
++      expect(statement).not.toContain(`->>'hookId'`);
++      expect(values).toEqual([expect.any(Number), 'hook-1']);
++
++      return createMockQueryResult([{ requestCount: 1, successCount: 1 }]);
++    });
++
++    await expect(getHookExecutionStatsByHookId('hook-1')).resolves.toEqual({
++      requestCount: 1,
++      successCount: 1,
++    });
++  });
++});
+ 
+ describe('deleteLogsInRange()', () => {
+   beforeEach(() => {
+diff --git a/packages/core/src/queries/log.ts b/packages/core/src/queries/log.ts
+index 24bdfa98fdccc0e7683f6370de3fbda5ba27335b..59287b707847b5aa709affb1abc02141c952ac1f 100644
+--- a/packages/core/src/queries/log.ts
++++ b/packages/core/src/queries/log.ts
+@@ -5,7 +5,7 @@ import {
+   type Log,
+   type WebhookLogPrefix,
+ } from '@logto/schemas';
+-import { conditional, conditionalArray } from '@silverhand/essentials';
++import { conditional } from '@silverhand/essentials';
+ import { sql } from '@silverhand/slonik';
+ import type { CommonQueryMethods } from '@silverhand/slonik';
+ import { subDays } from 'date-fns';
+@@ -58,12 +58,12 @@ const buildLogConditionSql = (logCondition: LogCondition) =>
+         keyPrefixFilter,
+         (keyPrefixFilter) => sql`(${sql.join(keyPrefixFilter, sql` or `)})`
+       ),
+-      ...conditionalArray(
+-        payload &&
+-          Object.entries(payload).map(([key, value]) =>
+-            value ? sql`${fields.payload}->>${key}=${value}` : sql``
+-          )
++      conditionalSql(payload?.userId, (userId) => sql`${fields.payloadUserId}=${userId}`),
++      conditionalSql(
++        payload?.applicationId,
++        (applicationId) => sql`${fields.payloadApplicationId}=${applicationId}`
+       ),
++      conditionalSql(payload?.hookId, (hookId) => sql`${fields.payloadHookId}=${hookId}`),
+       conditionalSql(logKey, (logKey) => sql`${fields.key}=${logKey}`),
+       // Use `!== undefined` (not `conditionalSql`) so a legitimate `start_time=0`
+       // or `end_time=0` window still applies — `conditionalSql` treats `0` as
+@@ -200,7 +200,7 @@ export const createLogQueries = (pool: CommonQueryMethods) => {
+       count(case when ${fields.payload}->>'result' = 'Success' then 1 end) as success_count
+       from ${table}
+       where ${fields.createdAt} > to_timestamp(${startTimeExclusive}::double precision / 1000)
+-      and ${fields.payload}->>'hookId' = ${hookId}
++      and ${fields.payloadHookId} = ${hookId}
+     `);
+   };
+ 
+diff --git a/packages/integration-tests/src/tests/api/audit-logs/payload-filters.test.ts b/packages/integration-tests/src/tests/api/audit-logs/payload-filters.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..39b0ab168c7015e07377720cf1de4c8edc0000e8
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/audit-logs/payload-filters.test.ts
+@@ -0,0 +1,99 @@
++import {
++  type Hook,
++  type HookResponse,
++  type LogResponse,
++  InteractionHookEvent,
++  LogKeyUnknown,
++  LogResult,
++  defaultTenantId,
++  hook,
++} from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++
++import { authedAdminApi } from '#src/api/api.js';
++import { getAuditLogs, getAuditLogsResponse, getWebhookRecentLogs } from '#src/api/logs.js';
++import { getHookCreationPayload } from '#src/helpers/hook.js';
++
++describe('log payload filters', () => {
++  const userId = generateStandardId();
++  const applicationId = generateStandardId();
++  const userLogId = generateStandardId();
++  const applicationLogId = generateStandardId();
++  const hookLogId = generateStandardId();
++  const otherHookLogId = generateStandardId();
++  const hookLogKey = `${hook.Type.TriggerHook}.${InteractionHookEvent.PostRegister}`;
++
++  /* eslint-disable @silverhand/fp/no-let -- Jest lifecycle initializes the pool and the hook */
++  let pool: DatabasePool;
++  let createdHook: Hook;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  const insertLog = async (id: string, key: string, payload: Record<string, string>) =>
++    pool.query(sql`
++      insert into logs (tenant_id, id, key, payload)
++      values (${defaultTenantId}, ${id}, ${key}, ${sql.jsonb({
++        key,
++        result: LogResult.Success,
++        ...payload,
++      })})
++    `);
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation -- Jest lifecycle initializes the pool and the hook */
++    pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    createdHook = await authedAdminApi
++      .post('hooks', { json: getHookCreationPayload(InteractionHookEvent.PostRegister) })
++      .json<Hook>();
++    /* eslint-enable @silverhand/fp/no-mutation */
++
++    // The user and application rows each carry the other's key with a value that matches nothing.
++    await insertLog(userLogId, LogKeyUnknown, { userId, applicationId: generateStandardId() });
++    await insertLog(applicationLogId, LogKeyUnknown, {
++      userId: generateStandardId(),
++      applicationId,
++    });
++    await insertLog(hookLogId, hookLogKey, { hookId: createdHook.id });
++    await insertLog(otherHookLogId, hookLogKey, { hookId: generateStandardId() });
++  });
++
++  afterAll(async () => {
++    await pool.query(sql`
++      delete from logs
++      where id in (${userLogId}, ${applicationLogId}, ${hookLogId}, ${otherHookLogId})
++    `);
++    await pool.end();
++    await authedAdminApi.delete(`hooks/${createdHook.id}`);
++  });
++
++  it('filters audit logs by user id', async () => {
++    const response = await getAuditLogsResponse(new URLSearchParams({ userId }));
++    const logs = await response.json<LogResponse[]>();
++
++    expect(logs.map(({ id }) => id)).toEqual([userLogId]);
++    expect(response.headers.get('total-number')).toBe('1');
++  });
++
++  it('filters audit logs by application id', async () => {
++    const logs = await getAuditLogs(new URLSearchParams({ applicationId }));
++
++    expect(logs.map(({ id }) => id)).toEqual([applicationLogId]);
++  });
++
++  it('returns only the recent logs of the hook', async () => {
++    const logs = await getWebhookRecentLogs(createdHook.id);
++
++    expect(logs.map(({ id }) => id)).toEqual([hookLogId]);
++  });
++
++  it('counts the hook executions by hook id', async () => {
++    const { executionStats } = await authedAdminApi
++      .get(`hooks/${createdHook.id}?includeExecutionStats=true`)
++      .json<HookResponse>();
++
++    expect(executionStats).toEqual({ requestCount: 1, successCount: 1 });
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/query-plan/logs.test.ts b/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
+index d129d91d09afc2f6c9fa6fc934b95070538c4e59..6ba16e5fdaf182ff6dff55fc428e011a9b72b335 100644
+--- a/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
++++ b/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
+@@ -55,7 +55,7 @@ describe('logs query plans under the tenant role', () => {
+     await pool.end();
+   });
+ 
+-  // The shape `findLogs` runs once it filters on the column: one key, newest first.
++  // Mirrors `findLogs` with one payload filter: newest first.
+   it.each([
+     ['user', 'payload_user_id', 'query-plan-seed-user-1'],
+     ['application', 'payload_application_id', 'query-plan-seed-app-1'],
+@@ -90,7 +90,7 @@ describe('logs query plans under the tenant role', () => {
+   });
+ 
+   it('seeks the webhook execution stats by hook id and time', async () => {
+-    // The shape `getHookExecutionStatsByHookId` runs once it filters on the column.
++    // Mirrors the query in `getHookExecutionStatsByHookId`.
+     const startTimeExclusive = Date.now() - 24 * 60 * 60 * 1000;
+     const plan = await explain(sql`
+       select count(*) as request_count,
+diff --git a/packages/schemas/alterations/next-1795403636-backfill-logs-keys.ts b/packages/schemas/alterations/next-1795403636-backfill-logs-keys.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a31bb60185e0277e43f4448d321d42f3be947b0b
+--- /dev/null
++++ b/packages/schemas/alterations/next-1795403636-backfill-logs-keys.ts
+@@ -0,0 +1,19 @@
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++import { withoutStatementTimeout } from './utils/1792569975-statement-timeout.js';
++import { backfillLogsKeys } from './utils/1795403636-backfill-logs-keys.js';
++
++/** Fill the `payload_*` key columns of `logs` rows written before their trigger existed. */
++const alteration: AlterationScript = {
++  beforeUp: async (pool) => {
++    await withoutStatementTimeout(pool, backfillLogsKeys);
++  },
++  up: async () => {
++    /** Batches commit one by one, so the fill cannot run in this transaction. */
++  },
++  down: async () => {
++    /** Filled columns match the trigger's output, so there is nothing to revert. */
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.test.ts b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc324a3ac32231ee6263a67085e5149bf79de9f6
+--- /dev/null
++++ b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.test.ts
+@@ -0,0 +1,163 @@
++import { setTimeout as sleep } from 'node:timers/promises';
++
++import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { backfillLogsKeys } from './1795403636-backfill-logs-keys.js';
++
++vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn() }));
++
++type Count = { tenantId: string; needed: number; overLong: number };
++type Batch = { lastBatchId: string | null; scanned: number; filled: number };
++
++const createPool = ({ counts, batches }: { counts: Count[][]; batches: Batch[] }) => {
++  const countResults = counts.values();
++  const batchResults = batches.values();
++  const query = vi.fn(async (statement: string, _values: readonly unknown[]) => {
++    if (statement.includes('group by tenant_id')) {
++      return createMockQueryResult(countResults.next().value ?? []);
++    }
++
++    const { value: batch } = batchResults.next();
++
++    if (!batch) {
++      throw new Error('The walk asked for more batches than the fixture has.');
++    }
++
++    return createMockQueryResult([batch]);
++  });
++  const statements = (marker: string) =>
++    query.mock.calls.filter(([statement]) => statement.includes(marker));
++
++  return {
++    pool: createMockPool({ query }),
++    countStatements: () => statements('group by tenant_id').map(([statement]) => statement),
++    fillStatements: () => statements('for no key update').map(([statement]) => statement),
++    fillCursors: () => statements('for no key update').map(([, values]) => values[0]),
++  };
++};
++
++describe('backfillLogsKeys()', () => {
++  beforeEach(() => {
++    vi.spyOn(console, 'log').mockImplementation(vi.fn());
++    vi.mocked(sleep).mockClear();
++  });
++
++  afterEach(() => {
++    vi.restoreAllMocks();
++  });
++
++  it('writes nothing when every row is filled', async () => {
++    const { pool, countStatements, fillCursors } = createPool({ counts: [[]], batches: [] });
++
++    await backfillLogsKeys(pool);
++
++    expect(countStatements()).toHaveLength(1);
++    expect(fillCursors()).toEqual([]);
++  });
++
++  it('only reports over-long rows when nothing else needs a fill', async () => {
++    const warn = vi.spyOn(console, 'warn').mockImplementation(vi.fn());
++    const { pool, fillCursors } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 0, overLong: 2 }]],
++      batches: [],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual([]);
++    expect(warn).toHaveBeenCalledWith(expect.stringContaining('tenant-a: 2'));
++  });
++
++  // Two rows fit; one has a `userId` over 128 characters and one an `applicationId` over 2600 bytes.
++  it('fills the rows that fit and reports the over-long ones', async () => {
++    const warn = vi.spyOn(console, 'warn').mockImplementation(vi.fn());
++    const { pool, fillCursors } = createPool({
++      counts: [
++        [{ tenantId: 'tenant-a', needed: 2, overLong: 2 }],
++        [{ tenantId: 'tenant-a', needed: 0, overLong: 2 }],
++      ],
++      batches: [{ lastBatchId: 'id-4', scanned: 4, filled: 2 }],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual(['']);
++    expect(warn).toHaveBeenCalledWith(expect.stringContaining('tenant-a: 2'));
++  });
++
++  it('fills a row only when every key fits, whatever its log key', async () => {
++    const { pool, countStatements, fillStatements } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1, overLong: 0 }], []],
++      batches: [{ lastBatchId: 'id-1', scanned: 1, filled: 1 }],
++    });
++
++    await backfillLogsKeys(pool);
++
++    for (const statement of [...countStatements(), ...fillStatements()]) {
++      expect(statement).toContain('payload_user_id is null');
++      expect(statement).toContain(`payload->>'userId' is not null`);
++      expect(statement).toContain(`coalesce(length(payload->>'userId'), 0) <= 128`);
++      expect(statement).toContain(`coalesce(length(payload->>'hookId'), 0) <= 21`);
++      expect(statement).toContain(`coalesce(octet_length(payload->>'applicationId'), 0) <= 2600`);
++      expect(statement.replace('for no key update', '')).not.toMatch(/\bkey\b/);
++    }
++
++    expect(countStatements()[0]).toContain('filter (where not (');
++  });
++
++  it('walks the table in keyset batches', async () => {
++    const { pool, fillCursors } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1500, overLong: 0 }], []],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 1000 },
++        { lastBatchId: 'id-1500', scanned: 500, filled: 500 },
++      ],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual(['', 'id-1000']);
++  });
++
++  it('pauses only after a batch that wrote rows', async () => {
++    const { pool } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1, overLong: 0 }], []],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 0 },
++        { lastBatchId: 'id-2000', scanned: 1000, filled: 1 },
++        { lastBatchId: null, scanned: 0, filled: 0 },
++      ],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(sleep).toHaveBeenCalledTimes(1);
++  });
++
++  it('stops at an empty batch', async () => {
++    const { pool, fillCursors } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1, overLong: 0 }], []],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 1000 },
++        { lastBatchId: null, scanned: 0, filled: 0 },
++      ],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual(['', 'id-1000']);
++  });
++
++  it('throws when rows are still unfilled after the fill', async () => {
++    const { pool } = createPool({
++      counts: [
++        [{ tenantId: 'tenant-a', needed: 2, overLong: 0 }],
++        [{ tenantId: 'tenant-a', needed: 1, overLong: 0 }],
++      ],
++      batches: [{ lastBatchId: 'id-2', scanned: 2, filled: 1 }],
++    });
++
++    await expect(backfillLogsKeys(pool)).rejects.toThrow('tenant-a: 1');
++  });
++});
+diff --git a/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.ts b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..406cd84418027cb9850ef561f049da97c9fec903
+--- /dev/null
++++ b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.ts
+@@ -0,0 +1,142 @@
++import { setTimeout as sleep } from 'node:timers/promises';
++
++import { type CommonQueryMethods, sql } from '@silverhand/slonik';
++
++const batchSize = 1000;
++const batchDelayMs = 50;
++
++// The trigger fills the columns on insert, so a row it has seen with any key fails the null checks
++// before `payload`, which may be stored out of line, is read.
++const needsFill = sql`(
++  payload_user_id is null
++  and payload_application_id is null
++  and payload_hook_id is null
++  and (
++    payload->>'userId' is not null
++    or payload->>'applicationId' is not null
++    or payload->>'hookId' is not null
++  )
++)`;
++
++// The fill writes all three keys in one statement, so one that does not fit fails the whole batch:
++// `payload_user_id` is `varchar(128)`, `payload_hook_id` is `varchar(21)`, and a btree entry is
++// capped at 2704 bytes, which `payload_application_id` shares with `tenant_id` and `created_at` in
++// its index.
++const fits = sql`(
++  coalesce(length(payload->>'userId'), 0) <= 128
++  and coalesce(length(payload->>'hookId'), 0) <= 21
++  and coalesce(octet_length(payload->>'applicationId'), 0) <= 2600
++)`;
++
++type UnfilledCount = {
++  tenantId: string;
++  needed: number;
++  overLong: number;
++};
++
++/**
++ * Counts rows with a `payload` key but empty `payload_*` columns, split by whether they fit, in one
++ * scan of the table.
++ */
++const countUnfilled = async (connection: CommonQueryMethods) =>
++  connection.any<UnfilledCount>(sql`
++    select
++      tenant_id,
++      count(*) filter (where ${fits}) as needed,
++      count(*) filter (where not ${fits}) as over_long
++    from logs
++    where ${needsFill}
++    group by tenant_id
++  `);
++
++const fill = async (connection: CommonQueryMethods) => {
++  /* eslint-disable @silverhand/fp/no-let, @silverhand/fp/no-mutation -- keyset cursor and running total */
++  let lastId = '';
++  let filledCount = 0;
++
++  for (;;) {
++    // eslint-disable-next-line no-await-in-loop -- each batch starts after the previous one's last id
++    const { lastBatchId, scanned, filled } = await connection.one<{
++      lastBatchId: string | null;
++      scanned: number;
++      filled: number;
++    }>(sql`
++      with batch as (
++        select id from logs
++        where id > ${lastId}
++        order by id
++        limit ${batchSize}
++      ),
++      locked as (
++        select target.id from logs as target
++        join batch on batch.id = target.id
++        where ${needsFill}
++          and ${fits}
++        for no key update of target skip locked
++      ),
++      filled as (
++        update logs as target set
++          payload_user_id = target.payload->>'userId',
++          payload_application_id = target.payload->>'applicationId',
++          payload_hook_id = target.payload->>'hookId'
++        from locked
++        where target.id = locked.id
++        returning 1
++      )
++      select
++        (select max(id) from batch) as last_batch_id,
++        (select count(*) from batch) as scanned,
++        (select count(*) from filled) as filled
++    `);
++
++    filledCount += filled;
++
++    if (!lastBatchId || scanned < batchSize) {
++      break;
++    }
++
++    lastId = lastBatchId;
++
++    if (filled > 0) {
++      // eslint-disable-next-line no-await-in-loop -- pause after writes to spare live traffic
++      await sleep(batchDelayMs);
++    }
++  }
++  /* eslint-enable @silverhand/fp/no-let, @silverhand/fp/no-mutation */
++
++  console.log(`Filled ${filledCount} logs rows.`);
++};
++
++const formatCounts = (counts: readonly UnfilledCount[], key: 'needed' | 'overLong') =>
++  counts.map((count) => `${count.tenantId}: ${count[key]}`).join(', ');
++
++/**
++ * Fills the `payload_*` key columns of `logs` rows written before their trigger existed. Rows with
++ * a key too long for its column or index are reported and left unfilled.
++ *
++ * @throws If rows that fit their columns are still unfilled after the fill.
++ */
++export const backfillLogsKeys = async (connection: CommonQueryMethods) => {
++  const initialCounts = await countUnfilled(connection);
++  const hasPending = initialCounts.some(({ needed }) => needed > 0);
++
++  if (hasPending) {
++    await fill(connection);
++  }
++
++  const counts = hasPending ? await countUnfilled(connection) : initialCounts;
++  const overLong = counts.filter(({ overLong }) => overLong > 0);
++  const unfilled = counts.filter(({ needed }) => needed > 0);
++
++  if (overLong.length > 0) {
++    console.warn(
++      `logs rows with a payload key too long for its column or index were left unfilled and match no user, application or hook filter (tenant: rows): ${formatCounts(overLong, 'overLong')}`
++    );
++  }
++
++  if (unfilled.length > 0) {
++    throw new Error(
++      `logs rows still have unfilled payload_* columns (tenant: rows): ${formatCounts(unfilled, 'needed')}. Deploy again to retry.`
++    );
++  }
++};

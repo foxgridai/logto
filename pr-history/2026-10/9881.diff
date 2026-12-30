@@ -1,0 +1,305 @@
+diff --git a/.changeset/patient-hosts-resolve.md b/.changeset/patient-hosts-resolve.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..30f28c7e86603ab922aa1950a0c8bbd86b2f30ab
+--- /dev/null
++++ b/.changeset/patient-hosts-resolve.md
+@@ -0,0 +1,8 @@
++---
++"@logto/core": patch
++"@logto/cli": patch
++---
++
++retry the database connection at startup when the host name cannot be resolved
++
++Core now retries the database connection at startup when the host name cannot be resolved (`ENOTFOUND`, `EAI_AGAIN`), instead of exiting immediately. The CLI database commands (`db seed`, `db alteration deploy`…) now retry transient connection errors the same way core does, DNS failures included: they usually run right before `npm start` in the same container and used to exit on the first failed attempt.
+diff --git a/packages/cli/src/database.ts b/packages/cli/src/database.ts
+index fe4e35343b42c234dd9083b5d531e2104b4d2424..040b7dc478ea6f3898955bcf81cd911d19e61433 100644
+--- a/packages/cli/src/database.ts
++++ b/packages/cli/src/database.ts
+@@ -11,6 +11,7 @@ import {
+ import decamelize from 'decamelize';
+ import { DatabaseError } from 'pg-protocol';
+ 
++import { createPoolWithRetry } from './pool-retry.js';
+ import { convertToPrimitiveOrSql } from './sql.js';
+ import { ConfigKey, consoleLog, getCliConfigWithPrompt } from './utils.js';
+ 
+@@ -29,12 +30,16 @@ export const createPoolFromConfig = async () => {
+   const databaseUrl = await getDatabaseUrlFromConfig();
+   assert(parseDsn(databaseUrl).databaseName, new Error('Database name is required in URL'));
+ 
+-  return createPool(databaseUrl, {
+-    interceptors: createInterceptorsPreset(),
+-    ...conditional(
+-      databaseStatementTimeout !== undefined && { statementTimeout: databaseStatementTimeout }
+-    ),
+-  });
++  // `db seed` and `db alteration deploy` usually run right before `npm start` in the same
++  // container, so they meet the same not-ready database or resolver as core does at startup.
++  return createPoolWithRetry(async () =>
++    createPool(databaseUrl, {
++      interceptors: createInterceptorsPreset(),
++      ...conditional(
++        databaseStatementTimeout !== undefined && { statementTimeout: databaseStatementTimeout }
++      ),
++    })
++  );
+ };
+ 
+ /**
+diff --git a/packages/cli/src/pool-retry.test.ts b/packages/cli/src/pool-retry.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0adc5de7e2206d7645e3f160f21cb785603ec22f
+--- /dev/null
++++ b/packages/cli/src/pool-retry.test.ts
+@@ -0,0 +1,88 @@
++import { type DatabasePool } from '@silverhand/slonik';
++import { describe, expect, it, vi } from 'vitest';
++
++import { createPoolWithRetry, isTransientConnectionError } from './pool-retry.js';
++
++/** What Node throws when the database host name cannot be resolved. */
++class DnsError extends Error {
++  code = 'ENOTFOUND';
++  syscall = 'getaddrinfo';
++
++  constructor(public hostname: string) {
++    super(`getaddrinfo ENOTFOUND ${hostname}`);
++  }
++}
++
++/** What `pg` throws when the database does not exist. */
++class MissingDatabaseError extends Error {
++  code = '3D000';
++}
++
++const noDelay = { minTimeout: 0, maxTimeout: 0, factor: 0 };
++
++type TestPool = Pick<DatabasePool, 'query' | 'end'>;
++
++const createTestPool = (
++  query: TestPool['query'] = vi.fn(async () => ({})) as unknown as TestPool['query']
++): TestPool => ({
++  query,
++  end: vi.fn(async () => {
++    // Nothing to close
++  }),
++});
++
++describe('createPoolWithRetry()', () => {
++  it('should retry a failed DNS resolution of the database host', async () => {
++    const readyPool = createTestPool();
++    const factory = vi
++      .fn()
++      .mockRejectedValueOnce(new DnsError('db.example.com'))
++      .mockResolvedValueOnce(readyPool);
++
++    await expect(createPoolWithRetry(factory, 1, noDelay)).resolves.toBe(readyPool);
++    expect(factory).toHaveBeenCalledTimes(2);
++  });
++
++  it('should retry a readiness query that fails on a transient error and close that pool', async () => {
++    const failingPool = createTestPool(
++      vi.fn().mockRejectedValue(new DnsError('db.example.com')) as unknown as TestPool['query']
++    );
++    const readyPool = createTestPool();
++    const factory = vi.fn().mockResolvedValueOnce(failingPool).mockResolvedValueOnce(readyPool);
++
++    await expect(createPoolWithRetry(factory, 1, noDelay)).resolves.toBe(readyPool);
++    expect(failingPool.end).toHaveBeenCalledTimes(1);
++  });
++
++  it('should rethrow a non-transient error untouched after the first attempt', async () => {
++    const error = new MissingDatabaseError('database "logto" does not exist');
++    const factory = vi
++      .fn()
++      .mockResolvedValue(
++        createTestPool(vi.fn().mockRejectedValue(error) as unknown as TestPool['query'])
++      );
++
++    await expect(createPoolWithRetry(factory, 3, noDelay)).rejects.toBe(error);
++    expect(factory).toHaveBeenCalledTimes(1);
++  });
++
++  it('should rethrow the last transient error after exhausting retries', async () => {
++    const error = new DnsError('db.example.com');
++    const factory = vi.fn().mockRejectedValue(error);
++
++    await expect(createPoolWithRetry(factory, 2, noDelay)).rejects.toBe(error);
++    expect(factory).toHaveBeenCalledTimes(3);
++  });
++});
++
++describe('isTransientConnectionError()', () => {
++  it('should identify transient connection errors by code or timeout message', () => {
++    expect(isTransientConnectionError({ code: 'ECONNREFUSED' })).toBe(true);
++    expect(isTransientConnectionError({ code: 'ENOTFOUND' })).toBe(true);
++    expect(isTransientConnectionError({ code: 'EAI_AGAIN' })).toBe(true);
++    expect(isTransientConnectionError(new Error('timeout expired'))).toBe(true);
++    expect(isTransientConnectionError({ code: '3D000' })).toBe(false);
++    expect(isTransientConnectionError(new Error('password authentication failed'))).toBe(false);
++    expect(isTransientConnectionError()).toBe(false);
++  });
++});
+diff --git a/packages/cli/src/pool-retry.ts b/packages/cli/src/pool-retry.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1aad3b7b3522b30a3b7a3a87fc06212ec97f3e0
+--- /dev/null
++++ b/packages/cli/src/pool-retry.ts
+@@ -0,0 +1,92 @@
++import { type DatabasePool, sql } from '@silverhand/slonik';
++import pRetry, { AbortError } from 'p-retry';
++
++const databaseConnectionRetries = 5;
++
++/**
++ * The connection errors worth retrying at startup. Mirrors the list core uses for its own pool
++ * (`packages/core/src/env-set/create-pool.ts`): the database or the network is not ready yet.
++ * `ENOTFOUND` / `EAI_AGAIN` are DNS resolution failures of the database host, frequent on a
++ * container platform where the resolver is not ready when the process starts.
++ */
++const transientConnectionErrorCodes = new Set([
++  'ETIMEDOUT',
++  'ECONNREFUSED',
++  'ECONNRESET',
++  'EHOSTUNREACH',
++  'EPIPE',
++  'ENOTFOUND',
++  'EAI_AGAIN',
++]);
++
++type PoolLike = Pick<DatabasePool, 'query' | 'end'>;
++
++const isErrorWithConnectionMetadata = (
++  error: unknown
++): error is {
++  code?: string;
++  message?: string;
++} => typeof error === 'object' && error !== null;
++
++export const isTransientConnectionError = (error?: unknown) => {
++  if (!isErrorWithConnectionMetadata(error)) {
++    return false;
++  }
++
++  const { code, message } = error;
++
++  if (typeof code === 'string' && transientConnectionErrorCodes.has(code)) {
++    return true;
++  }
++
++  return typeof message === 'string' && message.toLowerCase().includes('timeout');
++};
++
++type RetryOptions = { minTimeout?: number; maxTimeout?: number; factor?: number };
++
++/**
++ * Create a pool and verify it with a lightweight readiness query, retrying transient connection errors with
++ * an exponential backoff. Any other error, including "database does not exist" (`3D000`) that
++ * callers handle themselves, is rethrown untouched after the first attempt.
++ */
++export const createPoolWithRetry = async <T extends PoolLike>(
++  factory: () => Promise<T> | T,
++  retries = databaseConnectionRetries,
++  options: RetryOptions = {}
++) =>
++  pRetry(
++    async () => {
++      const pool = await (async () => {
++        try {
++          return await factory();
++        } catch (error: unknown) {
++          if (!isTransientConnectionError(error)) {
++            throw new AbortError(error instanceof Error ? error : new Error(String(error)));
++          }
++
++          throw error;
++        }
++      })();
++
++      try {
++        await pool.query(sql`select 1`);
++        return pool;
++      } catch (error: unknown) {
++        try {
++          await pool.end();
++        } catch {}
++
++        if (!isTransientConnectionError(error)) {
++          throw new AbortError(error instanceof Error ? error : new Error(String(error)));
++        }
++
++        throw error;
++      }
++    },
++    {
++      retries,
++      minTimeout: 500,
++      maxTimeout: 5000,
++      ...options,
++    }
++  );
+diff --git a/packages/core/src/env-set/create-pool.test.ts b/packages/core/src/env-set/create-pool.test.ts
+index 857a4c990d7d065bea4cfe70f87acfa501f63a01..89327b9403f0e77d4007c40de3795e4554220530 100644
+--- a/packages/core/src/env-set/create-pool.test.ts
++++ b/packages/core/src/env-set/create-pool.test.ts
+@@ -35,6 +35,16 @@ const createTestPool = (options?: {
+   return { query, end };
+ };
+ 
++/** What Node throws when the database host name cannot be resolved. */
++class DnsError extends Error {
++  code = 'ENOTFOUND';
++  syscall = 'getaddrinfo';
++
++  constructor(public hostname: string) {
++    super(`getaddrinfo ENOTFOUND ${hostname}`);
++  }
++}
++
+ describe('create-pool', () => {
+   afterEach(() => {
+     jest.clearAllMocks();
+@@ -63,6 +73,17 @@ describe('create-pool', () => {
+     expect(readyPool.end).not.toBeCalled();
+   });
+ 
++  it('should retry a failed DNS resolution of the database host', async () => {
++    const readyPool = createTestPool();
++    const factory = jest
++      .fn()
++      .mockRejectedValueOnce(new DnsError('db.example.com'))
++      .mockResolvedValueOnce(readyPool);
++
++    await expect(createPoolWithRetry(factory, 1)).resolves.toBe(readyPool);
++    expect(factory).toBeCalledTimes(2);
++  });
++
+   it('should not retry non-transient connection errors', async () => {
+     const error = new Error('password authentication failed');
+     const failedPool = createTestPool({
+@@ -112,6 +133,8 @@ describe('create-pool', () => {
+ 
+   it('should identify transient connection errors by code or timeout message', () => {
+     expect(isTransientConnectionError({ code: 'ECONNREFUSED' })).toBe(true);
++    expect(isTransientConnectionError({ code: 'ENOTFOUND' })).toBe(true);
++    expect(isTransientConnectionError({ code: 'EAI_AGAIN' })).toBe(true);
+     expect(isTransientConnectionError(new Error('timeout expired'))).toBe(true);
+     expect(isTransientConnectionError({ code: 500, message: 123 })).toBe(false);
+     expect(isTransientConnectionError(new Error('password authentication failed'))).toBe(false);
+diff --git a/packages/core/src/env-set/create-pool.ts b/packages/core/src/env-set/create-pool.ts
+index 089a9e1b81f93fb5e788e80d5274ab5bc736d0a0..6f50ad8eddbac257b66f3d9b80f90c77af07c195 100644
+--- a/packages/core/src/env-set/create-pool.ts
++++ b/packages/core/src/env-set/create-pool.ts
+@@ -17,6 +17,11 @@ const transientConnectionErrorCodes = new Set([
+   'ECONNRESET',
+   'EHOSTUNREACH',
+   'EPIPE',
++  // DNS resolution of the database host failed (`getaddrinfo`). In a container platform the
++  // resolver is often not ready yet when the process starts, and a transient outage of the
++  // resolver answers `ENOTFOUND` as well as `EAI_AGAIN`: the host exists, retry.
++  'ENOTFOUND',
++  'EAI_AGAIN',
+ ]);
+ 
+ type PoolLike = Pick<DatabasePool, 'query' | 'end'>;

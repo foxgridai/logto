@@ -1,0 +1,806 @@
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index d2e1845a147bbff72049cf99b1fa258660f7dfb8..cb3d99e0d01cdb2a61e60f09451ce3a3c3a163f1 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -44,6 +44,14 @@ jobs:
+         run: |
+           : "${LOGTO_OSS_SURVEY_ENDPOINT:?LOGTO_OSS_SURVEY_ENDPOINT is required for release builds}"
+ 
++      # Pass the key as a file so multi-line PEM and JSON JWK values survive the `secrets` list parsing
++      - name: Prepare build manifest signing key
++        env:
++          BUILD_MANIFEST_SIGNING_KEY: ${{ secrets.BUILD_MANIFEST_SIGNING_KEY }}
++        run: |
++          : "${BUILD_MANIFEST_SIGNING_KEY:?BUILD_MANIFEST_SIGNING_KEY is required for release builds}"
++          (umask 077 && printf '%s' "$BUILD_MANIFEST_SIGNING_KEY" > "$RUNNER_TEMP/build-manifest-signing-key")
++
+       - name: Set up Docker Buildx
+         uses: docker/setup-buildx-action@v3
+ 
+@@ -55,6 +63,8 @@ jobs:
+           tags: ${{ env.OSS_VALIDATION_IMAGE }}
+           build-args: |
+             logto_oss_survey_endpoint=${{ env.LOGTO_OSS_SURVEY_ENDPOINT }}
++          secret-files: |
++            build_manifest_signing_key=${{ runner.temp }}/build-manifest-signing-key
+ 
+       - name: Verify injected OSS survey endpoint
+         run: |
+@@ -72,6 +82,17 @@ jobs:
+               grep -R -F -- "$LOGTO_OSS_SURVEY_ENDPOINT" /etc/logto/packages/console/dist >/dev/null
+             '
+ 
++      # Verify against the public key Core trusts, not one derived from the signing key
++      - name: Verify build manifest in OSS validation image
++        run: |
++          set -euo pipefail
++          docker run --rm \
++            -v "$PWD/.scripts/build-manifest.js:/tmp/build-manifest.js:ro" \
++            -v "$PWD/packages/core/src/build-integrity/public-key.json:/tmp/build-manifest-public-key.json:ro" \
++            --entrypoint node \
++            "$OSS_VALIDATION_IMAGE" \
++            /tmp/build-manifest.js verify --root /etc/logto --public-key-file /tmp/build-manifest-public-key.json
++
+       - name: Login to DockerHub
+         uses: docker/login-action@v3
+         with:
+@@ -97,6 +118,8 @@ jobs:
+           push: true
+           build-args: |
+             logto_oss_survey_endpoint=${{ env.LOGTO_OSS_SURVEY_ENDPOINT }}
++          secret-files: |
++            build_manifest_signing_key=${{ runner.temp }}/build-manifest-signing-key
+           tags: ${{ steps.meta.outputs.tags }}
+           labels: ${{ steps.meta.outputs.labels }}
+ 
+@@ -207,8 +230,28 @@ jobs:
+       - name: Build
+         run: pnpm -r build
+ 
++      - name: Sign build manifest
++        env:
++          BUILD_MANIFEST_SIGNING_KEY: ${{ secrets.BUILD_MANIFEST_SIGNING_KEY }}
++        run: |
++          : "${BUILD_MANIFEST_SIGNING_KEY:?BUILD_MANIFEST_SIGNING_KEY is required for release builds}"
++          node .scripts/build-manifest.js sign --key-env BUILD_MANIFEST_SIGNING_KEY
++
++      # `package.sh` removes `.scripts` and `src`, so keep the verifier and Core's public key for the next step
+       - name: Package
+-        run: ./.scripts/package.sh
++        run: |
++          cp .scripts/build-manifest.js "$RUNNER_TEMP/build-manifest.mjs"
++          cp packages/core/src/build-integrity/public-key.json "$RUNNER_TEMP/build-manifest-public-key.json"
++          ./.scripts/package.sh
++
++      - name: Verify build manifest in release tarball
++        run: |
++          set -euo pipefail
++          tmp_dir="$(mktemp -d)"
++          trap 'rm -rf "$tmp_dir"' EXIT
++          tar -xzf /tmp/logto.tar.gz -C "$tmp_dir"
++          node "$RUNNER_TEMP/build-manifest.mjs" verify --root "$tmp_dir/logto" \
++            --public-key-file "$RUNNER_TEMP/build-manifest-public-key.json"
+ 
+       - name: Release
+         uses: softprops/action-gh-release@v2
+diff --git a/.scripts/build-manifest.js b/.scripts/build-manifest.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf6de3d8db86a09ea356aff60e8e2ff0990ce77a
+--- /dev/null
++++ b/.scripts/build-manifest.js
+@@ -0,0 +1,442 @@
++import {
++  createHash,
++  createPrivateKey,
++  createPublicKey,
++  sign as cryptoSign,
++  verify as cryptoVerify,
++} from 'node:crypto';
++import { realpathSync } from 'node:fs';
++import fs from 'node:fs/promises';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++export const manifestFileName = 'build-manifest.json';
++export const manifestSignatureFileName = 'build-manifest.sig';
++export const buildManifestFormatVersion = 1;
++
++/**
++ * Runtime build output directories covered by the official release manifest.
++ * Excludes `packages/core/connectors`, `packages/connectors/*`, `packages/cli/alteration-scripts`,
++ * `node_modules`, and runtime config files so operators can manage connectors or mount `.env`.
++ */
++export const buildManifestRoots = Object.freeze([
++  'packages/account/dist',
++  'packages/app-insights/lib',
++  'packages/cli/lib',
++  'packages/console/dist',
++  'packages/core/build',
++  'packages/demo-app/dist',
++  'packages/device-demo-app/dist',
++  'packages/experience/dist',
++  'packages/job-queue/lib',
++  'packages/phrases-experience/lib',
++  'packages/phrases/lib',
++  'packages/schemas/lib',
++  'packages/shared/lib',
++  'packages/toolkit/connector-kit/lib',
++  'packages/toolkit/core-kit/lib',
++  'packages/toolkit/language-kit/lib',
++]);
++
++const sha256Pattern = /^[0-9a-f]{64}$/;
++
++const toPosixPath = (value) => value.split(path.sep).join('/');
++
++const isSafeRelativePath = (value) => {
++  if (typeof value !== 'string' || value.length === 0 || value.includes('\0')) {
++    return false;
++  }
++
++  if (path.posix.isAbsolute(value) || path.win32.isAbsolute(value)) {
++    return false;
++  }
++
++  const normalized = path.posix.normalize(value);
++  return normalized === value && normalized !== '.' && !normalized.startsWith('..');
++};
++
++/**
++ * Parse a private ES256 key from either PKCS#8 PEM or private JWK JSON.
++ */
++export const parsePrivateKey = (raw) => {
++  const trimmed = raw.trim();
++
++  if (trimmed.startsWith('{')) {
++    return createPrivateKey({ key: JSON.parse(trimmed), format: 'jwk' });
++  }
++
++  return createPrivateKey(trimmed);
++};
++
++const parsePublicKey = (raw) => {
++  const jwk = JSON.parse(raw);
++  if (jwk?.kty !== 'EC' || jwk?.crv !== 'P-256' || typeof jwk?.x !== 'string' || typeof jwk?.y !== 'string') {
++    throw new TypeError('Invalid build manifest public key: expected an ES256 public JWK.');
++  }
++
++  return createPublicKey({
++    key: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
++    format: 'jwk',
++  });
++};
++
++/**
++ * Derive the compact ES256 public JWK JSON string from a private key PEM or JWK.
++ */
++export const derivePublicKeyJwk = (privateKeyRaw) => {
++  const privateKey = parsePrivateKey(privateKeyRaw);
++  const { kty, crv, x, y } = createPublicKey(privateKey).export({ format: 'jwk' });
++
++  if (kty !== 'EC' || crv !== 'P-256' || typeof x !== 'string' || typeof y !== 'string') {
++    throw new TypeError('Invalid build manifest private key: expected an ES256 (P-256) key.');
++  }
++
++  return JSON.stringify({ kty, crv, x, y });
++};
++
++/**
++ * The public key Core trusts, relative to the repository root. Release signing and verification
++ * both use it, so a signing key Core would reject fails the release instead of shipping.
++ */
++export const trustedPublicKeyPath = 'packages/core/src/build-integrity/public-key.json';
++
++/**
++ * @throws {Error} When `privateKeyRaw` is not the private half of `trustedPublicKeyRaw`.
++ */
++export const assertSigningKeyTrusted = (privateKeyRaw, trustedPublicKeyRaw) => {
++  const { kty, crv, x, y } = parsePublicKey(trustedPublicKeyRaw).export({ format: 'jwk' });
++
++  if (derivePublicKeyJwk(privateKeyRaw) !== JSON.stringify({ kty, crv, x, y })) {
++    throw new Error(
++      `Build manifest signing key does not match the public key Core trusts (${trustedPublicKeyPath}).`
++    );
++  }
++};
++
++const hashFile = async (filePath) => {
++  const contents = await fs.readFile(filePath);
++  return createHash('sha256').update(contents).digest('hex');
++};
++
++const walkDirectory = async (rootDir, relativeDir, output) => {
++  const fullDir = path.join(rootDir, relativeDir);
++  const entries = await fs.readdir(fullDir, { withFileTypes: true });
++  entries.sort((left, right) => left.name.localeCompare(right.name));
++
++  for (const entry of entries) {
++    if (entry.isSymbolicLink()) {
++      continue;
++    }
++
++    const relativeEntry = toPosixPath(path.posix.join(relativeDir, entry.name));
++
++    if (entry.isDirectory()) {
++      await walkDirectory(rootDir, relativeEntry, output);
++    } else if (entry.isFile()) {
++      output.push([relativeEntry, await hashFile(path.join(rootDir, relativeEntry))]);
++    }
++  }
++};
++
++/**
++ * Walk every covered build output directory and compute SHA-256 digests for all regular files.
++ */
++export const collectFiles = async (rootDir, roots = buildManifestRoots) => {
++  const entries = [];
++
++  for (const relativeRoot of [...roots].sort()) {
++    if (!isSafeRelativePath(relativeRoot)) {
++      throw new Error(`Invalid build manifest root path: ${relativeRoot}`);
++    }
++
++    const fullRoot = path.join(rootDir, relativeRoot);
++    const stat = await fs.stat(fullRoot).catch(() => undefined);
++
++    if (!stat?.isDirectory()) {
++      throw new Error(`Missing build output directory: ${relativeRoot}`);
++    }
++
++    const rootEntries = [];
++    await walkDirectory(rootDir, relativeRoot, rootEntries);
++
++    if (rootEntries.length === 0) {
++      throw new Error(`Build output directory is empty: ${relativeRoot}`);
++    }
++
++    entries.push(...rootEntries);
++  }
++
++  entries.sort(([left], [right]) => left.localeCompare(right));
++  return Object.fromEntries(entries);
++};
++
++const readCoreVersion = async (rootDir) => {
++  const raw = await fs.readFile(path.join(rootDir, 'packages/core/package.json'), 'utf8');
++  const parsed = JSON.parse(raw);
++
++  if (typeof parsed?.version !== 'string' || parsed.version.length === 0) {
++    throw new Error('Unable to read version from packages/core/package.json.');
++  }
++
++  return parsed.version;
++};
++
++/**
++ * Generate and sign `build-manifest.json` + `build-manifest.sig` in `rootDir`.
++ */
++export const signBuildManifest = async ({
++  rootDir,
++  privateKeyRaw,
++  roots = buildManifestRoots,
++}) => {
++  const privateKey = parsePrivateKey(privateKeyRaw);
++  const sortedRoots = [...roots].sort();
++  const [logtoVersion, files] = await Promise.all([
++    readCoreVersion(rootDir),
++    collectFiles(rootDir, sortedRoots),
++  ]);
++
++  const manifest = {
++    formatVersion: buildManifestFormatVersion,
++    logtoVersion,
++    roots: sortedRoots,
++    files,
++  };
++  const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
++  const manifestBytes = Buffer.from(manifestText, 'utf8');
++  const signature = cryptoSign('sha256', manifestBytes, {
++    key: privateKey,
++    dsaEncoding: 'ieee-p1363',
++  }).toString('base64url');
++
++  await Promise.all([
++    fs.writeFile(path.join(rootDir, manifestFileName), manifestText, 'utf8'),
++    fs.writeFile(path.join(rootDir, manifestSignatureFileName), `${signature}\n`, 'utf8'),
++  ]);
++
++  return {
++    logtoVersion,
++    fileCount: Object.keys(files).length,
++  };
++};
++
++/**
++ * Verify `build-manifest.json` and `build-manifest.sig` in `rootDir` against `publicKeyRaw`.
++ * Returns `{ status: 'official' | 'modified' | 'unofficial', reason?: string }`.
++ */
++export const verifyBuildManifest = async ({ rootDir, publicKeyRaw }) => {
++  let publicKey;
++  try {
++    publicKey = parsePublicKey(publicKeyRaw);
++  } catch (error) {
++    return {
++      status: 'unofficial',
++      reason: error instanceof Error ? error.message : 'Invalid public key.',
++    };
++  }
++
++  let manifestBytes;
++  let signatureText;
++  try {
++    [manifestBytes, signatureText] = await Promise.all([
++      fs.readFile(path.join(rootDir, manifestFileName)),
++      fs.readFile(path.join(rootDir, manifestSignatureFileName), 'utf8'),
++    ]);
++  } catch {
++    return { status: 'unofficial', reason: 'Build manifest or signature is missing.' };
++  }
++
++  const trimmedSignature = signatureText.trim();
++  if (!trimmedSignature) {
++    return { status: 'unofficial', reason: 'Build manifest signature is empty.' };
++  }
++
++  const signatureValid = cryptoVerify(
++    'sha256',
++    manifestBytes,
++    { key: publicKey, dsaEncoding: 'ieee-p1363' },
++    Buffer.from(trimmedSignature, 'base64url')
++  );
++
++  if (!signatureValid) {
++    return { status: 'unofficial', reason: 'Build manifest signature verification failed.' };
++  }
++
++  let manifest;
++  try {
++    manifest = JSON.parse(manifestBytes.toString('utf8'));
++  } catch {
++    return { status: 'unofficial', reason: 'Build manifest is not valid JSON.' };
++  }
++
++  if (
++    !manifest ||
++    typeof manifest !== 'object' ||
++    manifest.formatVersion !== buildManifestFormatVersion ||
++    typeof manifest.logtoVersion !== 'string' ||
++    !Array.isArray(manifest.roots) ||
++    manifest.roots.length === 0 ||
++    !manifest.roots.includes('packages/core/build') ||
++    !manifest.roots.every((root) => isSafeRelativePath(root)) ||
++    !manifest.files ||
++    typeof manifest.files !== 'object' ||
++    Array.isArray(manifest.files)
++  ) {
++    return { status: 'unofficial', reason: 'Build manifest has an invalid structure.' };
++  }
++
++  let expectedVersion;
++  try {
++    expectedVersion = await readCoreVersion(rootDir);
++  } catch {
++    return { status: 'unofficial', reason: 'Unable to read packages/core/package.json version.' };
++  }
++
++  if (manifest.logtoVersion !== expectedVersion) {
++    return {
++      status: 'unofficial',
++      reason: `Build manifest version (${manifest.logtoVersion}) does not match Core (${expectedVersion}).`,
++    };
++  }
++
++  const expectedFiles = Object.entries(manifest.files);
++  for (const [relativePath, digest] of expectedFiles) {
++    if (
++      !isSafeRelativePath(relativePath) ||
++      typeof digest !== 'string' ||
++      !sha256Pattern.test(digest) ||
++      !manifest.roots.some((root) => relativePath.startsWith(`${root}/`))
++    ) {
++      return { status: 'unofficial', reason: `Invalid manifest entry: ${relativePath}` };
++    }
++  }
++
++  const expectedMap = new Map(expectedFiles);
++  let matchedCount = 0;
++
++  for (const relativeRoot of manifest.roots) {
++    const fullRoot = path.join(rootDir, relativeRoot);
++    const stat = await fs.stat(fullRoot).catch(() => undefined);
++
++    if (!stat?.isDirectory()) {
++      return { status: 'modified', reason: `Missing covered directory: ${relativeRoot}` };
++    }
++
++    const actualEntries = [];
++    await walkDirectory(rootDir, relativeRoot, actualEntries);
++
++    for (const [relativePath, actualDigest] of actualEntries) {
++      const expectedDigest = expectedMap.get(relativePath);
++      if (expectedDigest === undefined) {
++        return { status: 'modified', reason: `Unexpected file in build output: ${relativePath}` };
++      }
++
++      if (expectedDigest !== actualDigest) {
++        return { status: 'modified', reason: `Hash mismatch for ${relativePath}` };
++      }
++
++      matchedCount += 1;
++    }
++  }
++
++  if (matchedCount !== expectedMap.size) {
++    return { status: 'modified', reason: 'One or more covered build files are missing.' };
++  }
++
++  return { status: 'official' };
++};
++
++const parseCliArgs = (argv) => {
++  const [command, ...rest] = argv;
++  const options = {};
++
++  for (let index = 0; index < rest.length; index += 1) {
++    const flag = rest[index];
++    const value = rest[index + 1];
++
++    if (!flag?.startsWith('--') || value === undefined) {
++      throw new Error(`Invalid CLI argument near: ${flag ?? ''}`);
++    }
++
++    options[flag.slice(2)] = value;
++    index += 1;
++  }
++
++  return { command, options };
++};
++
++const readOptionalInput = async ({ filePath, envName }) => {
++  if (filePath) {
++    try {
++      const raw = await fs.readFile(filePath, 'utf8');
++      return raw.trim() || undefined;
++    } catch (error) {
++      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
++        return undefined;
++      }
++
++      throw error;
++    }
++  }
++
++  if (envName) {
++    const raw = process.env[envName];
++    return raw?.trim() || undefined;
++  }
++
++  return undefined;
++};
++
++const runCli = async () => {
++  const { command, options } = parseCliArgs(process.argv.slice(2));
++  const rootDir = path.resolve(options.root ?? process.cwd());
++
++  if (command === 'sign') {
++    const privateKeyRaw = await readOptionalInput({
++      filePath: options['key-file'],
++      envName: options['key-env'],
++    });
++
++    if (!privateKeyRaw) {
++      console.log('Skipping build manifest signing: signing key secret is not provided.');
++      return;
++    }
++
++    assertSigningKeyTrusted(
++      privateKeyRaw,
++      await fs.readFile(path.join(rootDir, trustedPublicKeyPath), 'utf8')
++    );
++
++    const { logtoVersion, fileCount } = await signBuildManifest({ rootDir, privateKeyRaw });
++    console.log(`Signed build manifest for Logto v${logtoVersion} (${fileCount} files).`);
++    return;
++  }
++
++  if (command === 'verify') {
++    const publicKeyRaw = await readOptionalInput({
++      filePath: options['public-key-file'],
++    });
++
++    if (!publicKeyRaw) {
++      console.error('Missing build manifest public key.');
++      process.exitCode = 1;
++      return;
++    }
++
++    const result = await verifyBuildManifest({ rootDir, publicKeyRaw });
++    if (result.status !== 'official') {
++      console.error(`Build manifest verification failed (${result.status}): ${result.reason}`);
++      process.exitCode = 1;
++      return;
++    }
++
++    console.log('Build manifest verified (official).');
++    return;
++  }
++
++  throw new Error(`Unknown command: ${command ?? '(none)'}`);
++};
++
++if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
++  await runCli();
++}
+diff --git a/.scripts/build-manifest.test.js b/.scripts/build-manifest.test.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..cab226beddc9c0f803ea31911a107389e024464e
+--- /dev/null
++++ b/.scripts/build-manifest.test.js
+@@ -0,0 +1,227 @@
++import assert from 'node:assert';
++import { execFileSync, spawnSync } from 'node:child_process';
++import { generateKeyPairSync } from 'node:crypto';
++import fs from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++import {
++  buildManifestRoots,
++  derivePublicKeyJwk,
++  manifestFileName,
++  manifestSignatureFileName,
++  signBuildManifest,
++  trustedPublicKeyPath,
++  verifyBuildManifest,
++} from './build-manifest.js';
++
++const runTest = async (name, fn) => {
++  try {
++    await fn();
++    console.log(name);
++  } catch (error) {
++    console.error(`${name}: ${error instanceof Error ? error.stack : String(error)}`);
++    process.exit(1);
++  }
++};
++
++const createTestKeyPair = () => {
++  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
++  const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
++  const privateJwk = JSON.stringify(privateKey.export({ format: 'jwk' }));
++  const { kty, crv, x, y } = publicKey.export({ format: 'jwk' });
++  const publicJwk = JSON.stringify({ kty, crv, x, y });
++
++  return { privatePem, privateJwk, publicJwk };
++};
++
++const createFakeReleaseTree = async (version = '1.46.0') => {
++  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'logto-build-manifest-'));
++
++  await fs.mkdir(path.join(rootDir, 'packages/core'), { recursive: true });
++  await fs.writeFile(
++    path.join(rootDir, 'packages/core/package.json'),
++    JSON.stringify({ name: '@logto/core', version })
++  );
++
++  for (const relativeRoot of buildManifestRoots) {
++    const dir = path.join(rootDir, relativeRoot);
++    await fs.mkdir(dir, { recursive: true });
++    await fs.writeFile(path.join(dir, 'index.js'), `export const root = '${relativeRoot}';\n`);
++  }
++
++  return rootDir;
++};
++
++const withTempTree = async (fn, version) => {
++  const rootDir = await createFakeReleaseTree(version);
++  try {
++    await fn(rootDir);
++  } finally {
++    await fs.rm(rootDir, { recursive: true, force: true });
++  }
++};
++
++const keys = createTestKeyPair();
++
++await runTest('derivePublicKeyJwk extracts compact ES256 public JWK from PEM and JWK', () => {
++  assert.strictEqual(derivePublicKeyJwk(keys.privatePem), keys.publicJwk);
++  assert.strictEqual(derivePublicKeyJwk(keys.privateJwk), keys.publicJwk);
++});
++
++await runTest('signBuildManifest + verifyBuildManifest returns official for PEM and JWK', async () => {
++  await withTempTree(async (rootDir) => {
++    const signed = await signBuildManifest({ rootDir, privateKeyRaw: keys.privatePem });
++    assert.strictEqual(signed.logtoVersion, '1.46.0');
++    assert.strictEqual(signed.fileCount, buildManifestRoots.length);
++
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.deepStrictEqual(verified, { status: 'official' });
++  });
++
++  await withTempTree(async (rootDir) => {
++    await signBuildManifest({ rootDir, privateKeyRaw: keys.privateJwk });
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.deepStrictEqual(verified, { status: 'official' });
++  });
++});
++
++await runTest('verifyBuildManifest returns modified when a covered file changes', async () => {
++  await withTempTree(async (rootDir) => {
++    await signBuildManifest({ rootDir, privateKeyRaw: keys.privatePem });
++    await fs.writeFile(path.join(rootDir, 'packages/core/build/index.js'), 'tampered();\n');
++
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.strictEqual(verified.status, 'modified');
++  });
++});
++
++await runTest('verifyBuildManifest returns modified when a covered file is deleted', async () => {
++  await withTempTree(async (rootDir) => {
++    await signBuildManifest({ rootDir, privateKeyRaw: keys.privatePem });
++    await fs.rm(path.join(rootDir, 'packages/console/dist/index.js'));
++
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.strictEqual(verified.status, 'modified');
++  });
++});
++
++await runTest('verifyBuildManifest returns modified when an extra file is added under a root', async () => {
++  await withTempTree(async (rootDir) => {
++    await signBuildManifest({ rootDir, privateKeyRaw: keys.privatePem });
++    await fs.writeFile(path.join(rootDir, 'packages/experience/dist/extra.js'), 'extra();\n');
++
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.strictEqual(verified.status, 'modified');
++  });
++});
++
++await runTest('verifyBuildManifest ignores files outside covered roots', async () => {
++  await withTempTree(async (rootDir) => {
++    await signBuildManifest({ rootDir, privateKeyRaw: keys.privatePem });
++    await fs.writeFile(path.join(rootDir, '.env'), 'PORT=3001\n');
++    await fs.mkdir(path.join(rootDir, 'packages/core/connectors/custom'), { recursive: true });
++    await fs.writeFile(path.join(rootDir, 'packages/core/connectors/custom/index.js'), 'export {};\n');
++
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.deepStrictEqual(verified, { status: 'official' });
++  });
++});
++
++await runTest('verifyBuildManifest returns unofficial when manifest or signature is missing or invalid', async () => {
++  await withTempTree(async (rootDir) => {
++    const missing = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.strictEqual(missing.status, 'unofficial');
++
++    await signBuildManifest({ rootDir, privateKeyRaw: keys.privatePem });
++
++    const otherKeys = createTestKeyPair();
++    const wrongKey = await verifyBuildManifest({ rootDir, publicKeyRaw: otherKeys.publicJwk });
++    assert.strictEqual(wrongKey.status, 'unofficial');
++
++    await fs.writeFile(path.join(rootDir, manifestSignatureFileName), 'not-a-valid-signature\n');
++    const badSig = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.strictEqual(badSig.status, 'unofficial');
++
++    await fs.rm(path.join(rootDir, manifestFileName));
++    const missingManifest = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.strictEqual(missingManifest.status, 'unofficial');
++  });
++});
++
++await runTest('verifyBuildManifest returns unofficial when Core version mismatches manifest version', async () => {
++  await withTempTree(async (rootDir) => {
++    await signBuildManifest({ rootDir, privateKeyRaw: keys.privatePem });
++    await fs.writeFile(
++      path.join(rootDir, 'packages/core/package.json'),
++      JSON.stringify({ name: '@logto/core', version: '1.46.1' })
++    );
++
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.strictEqual(verified.status, 'unofficial');
++  });
++});
++
++await runTest('CLI verify rejects an unsigned build when invoked through a symlink', async () => {
++  await withTempTree(async (rootDir) => {
++    const scriptLink = path.join(rootDir, 'build-manifest.js');
++    const publicKeyFile = path.join(rootDir, 'public-key.json');
++    await fs.symlink(fileURLToPath(new URL('./build-manifest.js', import.meta.url)), scriptLink);
++    await fs.writeFile(publicKeyFile, keys.publicJwk);
++
++    const result = spawnSync(
++      process.execPath,
++      [scriptLink, 'verify', '--root', rootDir, '--public-key-file', publicKeyFile],
++      { encoding: 'utf8' }
++    );
++    assert.strictEqual(result.status, 1);
++    assert.match(result.stderr, /Build manifest or signature is missing/);
++  });
++});
++
++await runTest('CLI sign skips cleanly with exit code 0 when secret is missing or empty', async () => {
++  await withTempTree(async (rootDir) => {
++    const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'build-manifest.js');
++    const emptyKeyFile = path.join(rootDir, 'empty.key');
++    await fs.writeFile(emptyKeyFile, '   \n');
++
++    execFileSync('node', [scriptPath, 'sign', '--root', rootDir, '--key-file', emptyKeyFile], {
++      stdio: 'pipe',
++    });
++    execFileSync(
++      'node',
++      [scriptPath, 'sign', '--root', rootDir, '--key-file', path.join(rootDir, 'missing.key')],
++      { stdio: 'pipe' }
++    );
++
++    await assert.rejects(fs.access(path.join(rootDir, manifestFileName)));
++  });
++});
++
++await runTest('CLI sign refuses a signing key that Core does not trust', async () => {
++  await withTempTree(async (rootDir) => {
++    const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'build-manifest.js');
++    const keyFile = path.join(rootDir, 'signing.key');
++    await fs.writeFile(keyFile, keys.privatePem);
++    await fs.mkdir(path.dirname(path.join(rootDir, trustedPublicKeyPath)), { recursive: true });
++    await fs.writeFile(path.join(rootDir, trustedPublicKeyPath), createTestKeyPair().publicJwk);
++
++    assert.throws(
++      () =>
++        execFileSync('node', [scriptPath, 'sign', '--root', rootDir, '--key-file', keyFile], {
++          stdio: 'pipe',
++        }),
++      /does not match the public key Core trusts/
++    );
++    await assert.rejects(fs.access(path.join(rootDir, manifestFileName)));
++
++    await fs.writeFile(path.join(rootDir, trustedPublicKeyPath), keys.publicJwk);
++    execFileSync('node', [scriptPath, 'sign', '--root', rootDir, '--key-file', keyFile], {
++      stdio: 'pipe',
++    });
++
++    const verified = await verifyBuildManifest({ rootDir, publicKeyRaw: keys.publicJwk });
++    assert.deepStrictEqual(verified, { status: 'official' });
++  });
++});
+diff --git a/Dockerfile b/Dockerfile
+index 8030f9c832f7b78c892de97ccd5e1f418c36b51b..04494fb708e7ff7d1881a62f193467b9bc17f346 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -49,6 +49,10 @@ RUN test ! -e node_modules/husky \
+   && cd packages/core \
+   && node --input-type=module -e "await import('@logto/connector-kit')"
+ 
++### Sign build manifest (skipped when signing key secret is absent) ###
++RUN --mount=type=secret,id=build_manifest_signing_key \
++  node .scripts/build-manifest.js sign --key-file /run/secrets/build_manifest_signing_key
++
+ ### Clean up ###
+ RUN rm -rf .scripts pnpm-*.yaml packages/cloud packages/integration-tests packages/create
+ 
+diff --git a/package.json b/package.json
+index 28da7755c7ae3292ca524b1afbfcf7d57ee4f84b..21e1f7bb8d5188e51112fb502570618380439f64 100644
+--- a/package.json
++++ b/package.json
+@@ -23,7 +23,7 @@
+     "ci:lint": "pnpm -r --no-sort --workspace-concurrency=0 lint",
+     "ci:stylelint": "pnpm -r --no-sort --workspace-concurrency=0 stylelint",
+     "ci:test": "pnpm -r --no-sort --workspace-concurrency=0 test:ci && pnpm test:scripts",
+-    "test:scripts": "node .scripts/compare-database.test.js",
++    "test:scripts": "node .scripts/compare-database.test.js && node .scripts/build-manifest.test.js",
+     "test:integration": "./.scripts/integration/run.sh"
+   },
+   "devDependencies": {
+diff --git a/packages/core/src/build-integrity/public-key.json b/packages/core/src/build-integrity/public-key.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..abc8cfe86c92fa3dde0f6a6081c92eccb0794eb5
+--- /dev/null
++++ b/packages/core/src/build-integrity/public-key.json
+@@ -0,0 +1,6 @@
++{
++  "kty": "EC",
++  "crv": "P-256",
++  "x": "BD48y_a_4fqpxSlLiZUsy-XkYatNJuQnB5t4VvuH9qM",
++  "y": "O5s0UmCzWEwSe9pa29DAA93VbKLe9jj4eKJbRo0oa9o"
++}

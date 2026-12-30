@@ -1,0 +1,1452 @@
+diff --git a/packages/core/src/job-queue/index.test.ts b/packages/core/src/job-queue/index.test.ts
+index 1479a0799dbeba44b2f68f25ed3a496a6f5e3ea7..66f2f4d591ae65a38d9f6e3ae1058387a01fcc0b 100644
+--- a/packages/core/src/job-queue/index.test.ts
++++ b/packages/core/src/job-queue/index.test.ts
+@@ -24,14 +24,21 @@ describe('CoreJobQueue', () => {
+     appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
+     const queue = new CoreJobQueue();
+ 
+-    await queue.enqueue(async () => {
++    const succeeded = jest.fn();
++
++    await queue.trackEnqueue(async () => {
+       throw new Error('insert failed');
+     });
+-    await queue.enqueue(async () => {
++    await queue.trackEnqueue(async () => {
+       throw new Error('insert failed');
+     });
+-    await queue.enqueue(async () => 'inserted');
++    await queue.trackEnqueue(async () => {
++      succeeded();
++    });
++    expect(succeeded).toHaveBeenCalledTimes(1);
+     queue.recordExhaustedDeliveries(3);
++    queue.recordDroppedAtCap('group', 2);
++    queue.recordDroppedAtCap('tenant', 4);
+     await queue.reportMetrics(async () => gauges);
+ 
+     expect(trackMetric.mock.calls.map(([metric]) => metric)).toEqual([
+@@ -40,6 +47,8 @@ describe('CoreJobQueue', () => {
+       { name: jobQueueMetricNames.openCircuits, value: 0 },
+       { name: jobQueueMetricNames.failedEnqueues, value: 2 },
+       { name: jobQueueMetricNames.exhaustedDeliveries, value: 3 },
++      { name: jobQueueMetricNames.droppedAtGroupCap, value: 2 },
++      { name: jobQueueMetricNames.droppedAtTenantCap, value: 4 },
+     ]);
+ 
+     trackMetric.mockReset();
+@@ -51,6 +60,8 @@ describe('CoreJobQueue', () => {
+       { name: jobQueueMetricNames.openCircuits, value: 0 },
+       { name: jobQueueMetricNames.failedEnqueues, value: 0 },
+       { name: jobQueueMetricNames.exhaustedDeliveries, value: 0 },
++      { name: jobQueueMetricNames.droppedAtGroupCap, value: 0 },
++      { name: jobQueueMetricNames.droppedAtTenantCap, value: 0 },
+     ]);
+   });
+ 
+@@ -85,14 +96,14 @@ describe('CoreJobQueue', () => {
+       inserted(name);
+     };
+ 
+-    void queue.enqueue(async () => slowInsert('before drain'));
++    void queue.trackEnqueue(async () => slowInsert('before drain'));
+     const draining = queue.drain(
+       // A request still running while its server closes enqueues after the drain began.
+       (async () => {
+         await new Promise((resolve) => {
+           setTimeout(resolve, 10);
+         });
+-        void queue.enqueue(async () => slowInsert('while closing'));
++        void queue.trackEnqueue(async () => slowInsert('while closing'));
+       })()
+     );
+     await draining;
+@@ -138,6 +149,8 @@ describe('CoreJobQueue', () => {
+       { name: jobQueueMetricNames.openCircuits, value: 0 },
+       { name: jobQueueMetricNames.failedEnqueues, value: 2 },
+       { name: jobQueueMetricNames.exhaustedDeliveries, value: 0 },
++      { name: jobQueueMetricNames.droppedAtGroupCap, value: 0 },
++      { name: jobQueueMetricNames.droppedAtTenantCap, value: 0 },
+     ]);
+   });
+ 
+diff --git a/packages/core/src/job-queue/index.ts b/packages/core/src/job-queue/index.ts
+index ba461e4b98515c268edf2e6acf84371839609e75..c0d34f98ae08c784a7f91beabf5ebf391acff79f 100644
+--- a/packages/core/src/job-queue/index.ts
++++ b/packages/core/src/job-queue/index.ts
+@@ -11,6 +11,12 @@ import {
+   type JobQueueGauges,
+ } from '#src/queries/job-queue.js';
+ 
++import {
++  WaitingRowCapCache,
++  type WaitingRowCapCheckInput,
++  type WaitingRowCapScope,
++  type WaitingRowReservation,
++} from './waiting-row-cap-cache.js';
+ import { buildExpiredWebhookLog, createWebhookJobHandler } from './webhook-handler.js';
+ 
+ const jobQueueMetricsIntervalMs = 60_000;
+@@ -22,10 +28,16 @@ export const jobQueueMetricNames = Object.freeze({
+   openCircuits: 'job_queue.open_circuits',
+   failedEnqueues: 'job_queue.failed_enqueues',
+   exhaustedDeliveries: 'job_queue.exhausted_deliveries',
++  droppedAtGroupCap: 'job_queue.dropped_at_group_cap',
++  droppedAtTenantCap: 'job_queue.dropped_at_tenant_cap',
+ } as const);
+ 
+ const consoleLog = new ConsoleLog(chalk.magenta('job-queue'));
+ 
++type CoreJobQueueOptions = {
++  waitingRowCapCache?: WaitingRowCapCache;
++};
++
+ /**
+  * The process-wide job queue: one worker per Core instance over `EnvSet.sharedPool`, the
+  * enqueues still in flight, and the queue metrics.
+@@ -35,8 +47,15 @@ export class CoreJobQueue {
+   #metricsTimer?: NodeJS.Timeout;
+   #failedEnqueues = 0;
+   #exhaustedDeliveries = 0;
++  #droppedAtGroupCap = 0;
++  #droppedAtTenantCap = 0;
++  readonly #waitingRowCapCache: WaitingRowCapCache;
+   readonly #pendingEnqueues = new Set<Promise<void>>();
+ 
++  constructor(options?: CoreJobQueueOptions) {
++    this.#waitingRowCapCache = options?.waitingRowCapCache ?? new WaitingRowCapCache();
++  }
++
+   get worker(): JobQueueWorker<CoreJobSettlementMeta> | undefined {
+     return this.#worker;
+   }
+@@ -88,6 +107,26 @@ export class CoreJobQueue {
+     this.#exhaustedDeliveries += count;
+   }
+ 
++  /** Count deliveries dropped because the per-group or per-tenant waiting-row cap was reached. */
++  recordDroppedAtCap(scope: WaitingRowCapScope, count = 1): void {
++    if (scope === 'group') {
++      this.#droppedAtGroupCap += count;
++      return;
++    }
++
++    this.#droppedAtTenantCap += count;
++  }
++
++  /** Check per-group and per-tenant waiting-row caps and reserve a cached slot if below both. */
++  async tryReserveWaitingRow(input: WaitingRowCapCheckInput): Promise<WaitingRowReservation> {
++    return this.#waitingRowCapCache.tryReserve(input);
++  }
++
++  /** Wake the local worker after an enqueue commits. */
++  wake(): void {
++    this.#worker?.wake();
++  }
++
+   /**
+    * Track an async enqueue workflow in `#pendingEnqueues` synchronously before its first `await`,
+    * so graceful shutdown waits for pre-insert lookups as well as the `jobs` insert itself.
+@@ -110,17 +149,6 @@ export class CoreJobQueue {
+     }
+   }
+ 
+-  /**
+-   * Run a fire-and-forget insert into `jobs`. Shutdown waits for it before closing pools, and a
+-   * failure is logged and counted instead of thrown. Wakes the local worker once the row exists.
+-   */
+-  async enqueue(insert: () => Promise<unknown>): Promise<void> {
+-    return this.trackEnqueue(async () => {
+-      await insert();
+-      this.#worker?.wake();
+-    });
+-  }
+-
+   /**
+    * Stop claiming and wait for in-flight jobs, then release what is still claimed. Enqueues are
+    * awaited once `serversClosed` settles, since requests still running can start new ones.
+@@ -155,6 +183,10 @@ export class CoreJobQueue {
+     this.#failedEnqueues = 0;
+     const exhaustedDeliveries = this.#exhaustedDeliveries;
+     this.#exhaustedDeliveries = 0;
++    const droppedAtGroupCap = this.#droppedAtGroupCap;
++    this.#droppedAtGroupCap = 0;
++    const droppedAtTenantCap = this.#droppedAtTenantCap;
++    this.#droppedAtTenantCap = 0;
+ 
+     const metrics: Record<string, number> = {
+       ...(gauges && {
+@@ -164,6 +196,8 @@ export class CoreJobQueue {
+       [jobQueueMetricNames.openCircuits]: this.#worker?.openCircuitCount ?? 0,
+       [jobQueueMetricNames.failedEnqueues]: failedEnqueues,
+       [jobQueueMetricNames.exhaustedDeliveries]: exhaustedDeliveries,
++      [jobQueueMetricNames.droppedAtGroupCap]: droppedAtGroupCap,
++      [jobQueueMetricNames.droppedAtTenantCap]: droppedAtTenantCap,
+     };
+ 
+     const { client } = appInsights;
+diff --git a/packages/core/src/job-queue/waiting-row-cap-cache.test.ts b/packages/core/src/job-queue/waiting-row-cap-cache.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e1e1e8e034b065e4e65fcf583b9bfcc5ca24cbb
+--- /dev/null
++++ b/packages/core/src/job-queue/waiting-row-cap-cache.test.ts
+@@ -0,0 +1,223 @@
++import { WaitingRowCapCache } from './waiting-row-cap-cache.js';
++
++const { jest } = import.meta;
++
++describe('WaitingRowCapCache', () => {
++  it('queries bounded counts once within TTL and increments locally until hitting group cap', async () => {
++    const now = jest.fn(() => 1000);
++    const cache = new WaitingRowCapCache({ ttlMs: 5000, now });
++    const countByGroup = jest.fn(async () => 1);
++    const countByType = jest.fn(async () => 2);
++
++    const first = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 10,
++      countByGroup,
++      countByType,
++    });
++    expect(first.allowed).toBe(true);
++    expect(countByGroup).toHaveBeenCalledWith(3);
++    expect(countByType).toHaveBeenCalledWith(10);
++
++    // Second enqueue within TTL uses local incremented count (group: 2, tenant: 3).
++    now.mockReturnValue(2000);
++    const second = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 10,
++      countByGroup,
++      countByType,
++    });
++    expect(second.allowed).toBe(true);
++    expect(countByGroup).toHaveBeenCalledTimes(1);
++    expect(countByType).toHaveBeenCalledTimes(1);
++
++    // Third enqueue within TTL sees cached group count = 3 >= 3 and drops without querying DB.
++    now.mockReturnValue(3000);
++    const third = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 10,
++      countByGroup,
++      countByType,
++    });
++    expect(third).toEqual({ allowed: false, scope: 'group' });
++    expect(countByGroup).toHaveBeenCalledTimes(1);
++    expect(countByType).toHaveBeenCalledTimes(1);
++  });
++
++  it('does not extend TTL on local increments and refreshes counts after expiry', async () => {
++    const now = jest.fn(() => 1000);
++    const cache = new WaitingRowCapCache({ ttlMs: 5000, now });
++    const countByGroup = jest.fn().mockResolvedValueOnce(2).mockResolvedValueOnce(0);
++    const countByType = jest.fn().mockResolvedValueOnce(2).mockResolvedValueOnce(0);
++
++    const first = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 10,
++      countByGroup,
++      countByType,
++    });
++    expect(first.allowed).toBe(true);
++
++    // Advance close to TTL (still < 6000) — local increment does NOT push expiresAt past 6000.
++    now.mockReturnValue(5500);
++    const blocked = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 10,
++      countByGroup,
++      countByType,
++    });
++    expect(blocked).toEqual({ allowed: false, scope: 'group' });
++
++    // Once initial 5s TTL expires at 6000, the next check re-queries DB and sees drained rows.
++    now.mockReturnValue(6000);
++    const refreshed = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 10,
++      countByGroup,
++      countByType,
++    });
++    expect(refreshed.allowed).toBe(true);
++    expect(countByGroup).toHaveBeenCalledTimes(2);
++    expect(countByType).toHaveBeenCalledTimes(2);
++  });
++
++  it('enforces per-tenant cap across hooks and short-circuits unseen hooks via tenant fast path', async () => {
++    const now = jest.fn(() => 1000);
++    const cache = new WaitingRowCapCache({ ttlMs: 5000, now });
++    const countByGroup = jest.fn(async () => 0);
++    const countByType = jest.fn(async () => 2);
++
++    const hook1 = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-1',
++      maxWaitingRowsPerGroup: 5,
++      maxWaitingRowsPerTenant: 3,
++      countByGroup,
++      countByType,
++    });
++    expect(hook1.allowed).toBe(true);
++    expect(countByGroup).toHaveBeenCalledTimes(1);
++    expect(countByType).toHaveBeenCalledTimes(1);
++
++    // Unseen hook-2 is immediately rejected by cached tenant count = 3 without querying countByGroup.
++    const hook2 = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'hook-2',
++      maxWaitingRowsPerGroup: 5,
++      maxWaitingRowsPerTenant: 3,
++      countByGroup,
++      countByType,
++    });
++    expect(hook2).toEqual({ allowed: false, scope: 'tenant' });
++    expect(countByGroup).toHaveBeenCalledTimes(1);
++    expect(countByType).toHaveBeenCalledTimes(1);
++  });
++
++  it('coalesces concurrent cold-cache loads and enforces exact caps across concurrent reservations', async () => {
++    const cache = new WaitingRowCapCache({ ttlMs: 5000, now: () => 1000 });
++    const countByGroup = jest.fn(async () => {
++      await new Promise((resolve) => {
++        setTimeout(resolve, 10);
++      });
++      return 1;
++    });
++    const countByType = jest.fn(async () => {
++      await new Promise((resolve) => {
++        setTimeout(resolve, 10);
++      });
++      return 1;
++    });
++
++    const results = await Promise.all(
++      Array.from({ length: 5 }, async () =>
++        cache.tryReserve({
++          tenantId: 'tenant-1',
++          type: 'webhook',
++          groupKey: 'hook-1',
++          maxWaitingRowsPerGroup: 3,
++          maxWaitingRowsPerTenant: 10,
++          countByGroup,
++          countByType,
++        })
++      )
++    );
++
++    expect(countByGroup).toHaveBeenCalledTimes(1);
++    expect(countByType).toHaveBeenCalledTimes(1);
++    expect(results.filter((result) => result.allowed)).toHaveLength(2);
++    expect(results.filter((result) => !result.allowed)).toEqual([
++      { allowed: false, scope: 'group' },
++      { allowed: false, scope: 'group' },
++      { allowed: false, scope: 'group' },
++    ]);
++  });
++
++  it('isolates cached counts across tenants and respects LRU capacity bounds', async () => {
++    const cache = new WaitingRowCapCache({
++      ttlMs: 5000,
++      maxTenants: 1,
++      maxGroups: 1,
++      now: () => 1000,
++    });
++    const countByGroup = jest.fn(async () => 2);
++    const countByType = jest.fn(async () => 2);
++
++    const tenant1 = await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'shared-hook',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 3,
++      countByGroup,
++      countByType,
++    });
++    expect(tenant1.allowed).toBe(true);
++
++    // Tenant 2 with the same groupKey gets its own cache entry and evicts tenant-1 due to max=1.
++    const tenant2 = await cache.tryReserve({
++      tenantId: 'tenant-2',
++      type: 'webhook',
++      groupKey: 'shared-hook',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 3,
++      countByGroup,
++      countByType,
++    });
++    expect(tenant2.allowed).toBe(true);
++    expect(countByGroup).toHaveBeenCalledTimes(2);
++    expect(countByType).toHaveBeenCalledTimes(2);
++
++    // Tenant 1 was evicted, so its next call re-queries DB.
++    await cache.tryReserve({
++      tenantId: 'tenant-1',
++      type: 'webhook',
++      groupKey: 'shared-hook',
++      maxWaitingRowsPerGroup: 3,
++      maxWaitingRowsPerTenant: 3,
++      countByGroup,
++      countByType,
++    });
++    expect(countByGroup).toHaveBeenCalledTimes(3);
++    expect(countByType).toHaveBeenCalledTimes(3);
++  });
++});
+diff --git a/packages/core/src/job-queue/waiting-row-cap-cache.ts b/packages/core/src/job-queue/waiting-row-cap-cache.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..44a4ce90bfa2b95f901f8785a6046849de7d702e
+--- /dev/null
++++ b/packages/core/src/job-queue/waiting-row-cap-cache.ts
+@@ -0,0 +1,217 @@
++import { LRUCache } from 'lru-cache';
++
++const defaultWaitingRowCapTtlMs = 5000;
++const defaultMaxCachedTenants = 10_000;
++const defaultMaxCachedGroups = 50_000;
++
++export type WaitingRowCapScope = 'group' | 'tenant';
++
++export type WaitingRowReservation =
++  | { allowed: true }
++  | { allowed: false; scope: WaitingRowCapScope };
++
++export type WaitingRowCapCheckInput = {
++  tenantId: string;
++  type: string;
++  groupKey: string;
++  maxWaitingRowsPerGroup: number;
++  maxWaitingRowsPerTenant: number;
++  countByGroup: (limit: number) => Promise<number>;
++  countByType: (limit: number) => Promise<number>;
++};
++
++type WaitingRowCapCacheOptions = {
++  ttlMs?: number;
++  maxTenants?: number;
++  maxGroups?: number;
++  now?: () => number;
++};
++
++type CacheEntry = {
++  count: number;
++  expiresAt: number;
++};
++
++/**
++ * Short-TTL bounded LRU cache of waiting-row counts per tenant and per group (`hookId` for
++ * webhooks). Local enqueues increment cached counts without extending the TTL so high-throughput
++ * tenants below the cap avoid repeated bounded `jobs` count queries while periodic refreshes
++ * observe rows drained by the worker.
++ */
++export class WaitingRowCapCache {
++  readonly #ttlMs: number;
++  readonly #now: () => number;
++  readonly #tenantCounts: LRUCache<string, CacheEntry>;
++  readonly #groupCounts: LRUCache<string, CacheEntry>;
++  readonly #inFlightTenantLoads = new Map<string, Promise<CacheEntry>>();
++  readonly #inFlightGroupLoads = new Map<string, Promise<CacheEntry>>();
++
++  constructor(options?: WaitingRowCapCacheOptions) {
++    this.#ttlMs = options?.ttlMs ?? defaultWaitingRowCapTtlMs;
++    this.#now = options?.now ?? (() => Date.now());
++    this.#tenantCounts = new LRUCache<string, CacheEntry>({
++      max: options?.maxTenants ?? defaultMaxCachedTenants,
++    });
++    this.#groupCounts = new LRUCache<string, CacheEntry>({
++      max: options?.maxGroups ?? defaultMaxCachedGroups,
++    });
++  }
++
++  /**
++   * Check per-group and per-tenant waiting-row caps and reserve one slot in the local cache if
++   * both are below their limits.
++   */
++  async tryReserve({
++    tenantId,
++    type,
++    groupKey,
++    maxWaitingRowsPerGroup,
++    maxWaitingRowsPerTenant,
++    countByGroup,
++    countByType,
++  }: WaitingRowCapCheckInput): Promise<WaitingRowReservation> {
++    const tenantCacheKey = JSON.stringify([tenantId, type]);
++    const groupCacheKey = JSON.stringify([tenantId, type, groupKey]);
++
++    // Fast path: reject immediately when the tenant is already cached at or above its cap.
++    const cachedTenant = this.getFresh(this.#tenantCounts, tenantCacheKey);
++    if (cachedTenant && cachedTenant.count >= maxWaitingRowsPerTenant) {
++      return { allowed: false, scope: 'tenant' };
++    }
++
++    const groupEntry = await this.loadCount({
++      cache: this.#groupCounts,
++      inFlight: this.#inFlightGroupLoads,
++      key: groupCacheKey,
++      limit: maxWaitingRowsPerGroup,
++      query: countByGroup,
++    });
++
++    if (groupEntry.count >= maxWaitingRowsPerGroup) {
++      return { allowed: false, scope: 'group' };
++    }
++
++    const tenantEntry = await this.loadCount({
++      cache: this.#tenantCounts,
++      inFlight: this.#inFlightTenantLoads,
++      key: tenantCacheKey,
++      limit: maxWaitingRowsPerTenant,
++      query: countByType,
++    });
++
++    return this.commitReservation({
++      tenantCacheKey,
++      groupCacheKey,
++      fallbackGroupEntry: groupEntry,
++      fallbackTenantEntry: tenantEntry,
++      maxWaitingRowsPerGroup,
++      maxWaitingRowsPerTenant,
++    });
++  }
++
++  private commitReservation({
++    tenantCacheKey,
++    groupCacheKey,
++    fallbackGroupEntry,
++    fallbackTenantEntry,
++    maxWaitingRowsPerGroup,
++    maxWaitingRowsPerTenant,
++  }: {
++    tenantCacheKey: string;
++    groupCacheKey: string;
++    fallbackGroupEntry: CacheEntry;
++    fallbackTenantEntry: CacheEntry;
++    maxWaitingRowsPerGroup: number;
++    maxWaitingRowsPerTenant: number;
++  }): WaitingRowReservation {
++    // Re-read synchronously after all awaits so reservations that share a cache entry see each
++    // other's increments.
++    const currentGroup = this.getFresh(this.#groupCounts, groupCacheKey) ?? fallbackGroupEntry;
++    if (currentGroup.count >= maxWaitingRowsPerGroup) {
++      return { allowed: false, scope: 'group' };
++    }
++
++    const currentTenant = this.getFresh(this.#tenantCounts, tenantCacheKey) ?? fallbackTenantEntry;
++    if (currentTenant.count >= maxWaitingRowsPerTenant) {
++      return { allowed: false, scope: 'tenant' };
++    }
++
++    const now = this.#now();
++    const nextGroupEntry: CacheEntry = {
++      count: currentGroup.count + 1,
++      expiresAt: currentGroup.expiresAt,
++    };
++    const nextTenantEntry: CacheEntry = {
++      count: currentTenant.count + 1,
++      expiresAt: currentTenant.expiresAt,
++    };
++
++    if (nextGroupEntry.expiresAt > now) {
++      this.#groupCounts.set(groupCacheKey, nextGroupEntry);
++    }
++
++    if (nextTenantEntry.expiresAt > now) {
++      this.#tenantCounts.set(tenantCacheKey, nextTenantEntry);
++    }
++
++    return { allowed: true };
++  }
++
++  private getFresh(cache: LRUCache<string, CacheEntry>, key: string): CacheEntry | undefined {
++    const entry = cache.get(key);
++
++    if (!entry) {
++      return undefined;
++    }
++
++    if (entry.expiresAt <= this.#now()) {
++      cache.delete(key);
++      return undefined;
++    }
++
++    return entry;
++  }
++
++  private async loadCount({
++    cache,
++    inFlight,
++    key,
++    limit,
++    query,
++  }: {
++    cache: LRUCache<string, CacheEntry>;
++    inFlight: Map<string, Promise<CacheEntry>>;
++    key: string;
++    limit: number;
++    query: (limit: number) => Promise<number>;
++  }): Promise<CacheEntry> {
++    const cached = this.getFresh(cache, key);
++    if (cached) {
++      return cached;
++    }
++
++    const existing = inFlight.get(key);
++    if (existing) {
++      return existing;
++    }
++
++    const loadPromise = (async () => {
++      try {
++        const fetchedAt = this.#now();
++        const count = await query(limit);
++        const entry: CacheEntry = { count, expiresAt: fetchedAt + this.#ttlMs };
++
++        if (entry.expiresAt > this.#now()) {
++          cache.set(key, entry);
++        }
++
++        return entry;
++      } finally {
++        inFlight.delete(key);
++      }
++    })();
++
++    inFlight.set(key, loadPromise);
++    return loadPromise;
++  }
++}
+diff --git a/packages/core/src/job-queue/webhook-handler.test.ts b/packages/core/src/job-queue/webhook-handler.test.ts
+index 8546ab0894b5384b8d1cfc29bfe4990f26d7476e..2c2ce4cef22fb0620e74545d4322b72f1fd9fdb8 100644
+--- a/packages/core/src/job-queue/webhook-handler.test.ts
++++ b/packages/core/src/job-queue/webhook-handler.test.ts
+@@ -24,6 +24,8 @@ const {
+   webhookDeliveryTimeoutMs,
+   webhookJobLeaseMs,
+   webhookJobType,
++  webhookMaxWaitingRowsPerHook,
++  webhookMaxWaitingRowsPerTenant,
+   webhookPerHookConcurrency,
+   webhookPerTenantConcurrency,
+   webhookRetryMaxAgeMs,
+@@ -95,10 +97,14 @@ describe('webhook job handler', () => {
+     expect(handler.limits).toEqual({
+       perTenantConcurrency: webhookPerTenantConcurrency,
+       perGroupConcurrency: webhookPerHookConcurrency,
++      maxWaitingRowsPerGroup: webhookMaxWaitingRowsPerHook,
++      maxWaitingRowsPerTenant: webhookMaxWaitingRowsPerTenant,
+     });
+     expect(handler.limits).toEqual({
+       perTenantConcurrency: 20,
+       perGroupConcurrency: 5,
++      maxWaitingRowsPerGroup: 10_000,
++      maxWaitingRowsPerTenant: 50_000,
+     });
+     expect(handler.circuitBreaker).toEqual({
+       failureThreshold: webhookCircuitBreakerFailureThreshold,
+diff --git a/packages/core/src/job-queue/webhook-handler.ts b/packages/core/src/job-queue/webhook-handler.ts
+index 17b4402009e5c07b4439d46f1faf998b19aebb0a..e39c2a598b12f0001ef054ad97e43f762a5dce2e 100644
+--- a/packages/core/src/job-queue/webhook-handler.ts
++++ b/packages/core/src/job-queue/webhook-handler.ts
+@@ -22,6 +22,8 @@ export const webhookJobLeaseMs = 60_000;
+ export const webhookDeliveryTimeoutMs = 20_000;
+ export const webhookPerTenantConcurrency = 20;
+ export const webhookPerHookConcurrency = 5;
++export const webhookMaxWaitingRowsPerHook = 10_000;
++export const webhookMaxWaitingRowsPerTenant = 50_000;
+ const webhookRetryBaseMs = 10_000;
+ export const webhookRetryMaxMs = 4 * 60 * 60 * 1000;
+ export const webhookRetryMaxAgeMs = 24 * 60 * 60 * 1000;
+@@ -167,6 +169,8 @@ export const createWebhookJobHandler = (
+     limits: {
+       perTenantConcurrency: webhookPerTenantConcurrency,
+       perGroupConcurrency: webhookPerHookConcurrency,
++      maxWaitingRowsPerGroup: webhookMaxWaitingRowsPerHook,
++      maxWaitingRowsPerTenant: webhookMaxWaitingRowsPerTenant,
+     },
+     circuitBreaker: {
+       failureThreshold: webhookCircuitBreakerFailureThreshold,
+diff --git a/packages/core/src/libraries/hook/delivery.ts b/packages/core/src/libraries/hook/delivery.ts
+index 7c52022680d4f85d6a567c4b83dc6fb348f5f51a..2095421387bc282fd1f1fd97a680b3e72cd4fb5b 100644
+--- a/packages/core/src/libraries/hook/delivery.ts
++++ b/packages/core/src/libraries/hook/delivery.ts
+@@ -6,7 +6,11 @@ import pMap from 'p-map';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import { type CoreJobQueue } from '#src/job-queue/index.js';
+-import { webhookJobType } from '#src/job-queue/webhook-handler.js';
++import {
++  webhookJobType,
++  webhookMaxWaitingRowsPerHook,
++  webhookMaxWaitingRowsPerTenant,
++} from '#src/job-queue/webhook-handler.js';
+ import { LogEntry } from '#src/middleware/koa-audit-log.js';
+ import type Queries from '#src/tenants/Queries.js';
+ 
+@@ -23,8 +27,14 @@ export type TenantRequestSlot = {
+ type CreateWebhookDispatcherInput = {
+   insertLog: Queries['logs']['insertLog'];
+   enqueueJob: Queries['jobs']['enqueueJob'];
++  countJobsByGroup: Queries['jobs']['countJobsByGroup'];
++  countJobsByType: Queries['jobs']['countJobsByType'];
+   queue: CoreJobQueue;
+   requestSlot?: TenantRequestSlot;
++  waitingRowCaps?: {
++    perHook: number;
++    perTenant: number;
++  };
+ };
+ 
+ /**
+@@ -33,9 +43,16 @@ type CreateWebhookDispatcherInput = {
+ export const createWebhookDispatcher = ({
+   insertLog,
+   enqueueJob,
++  countJobsByGroup,
++  countJobsByType,
+   queue,
+   requestSlot,
++  waitingRowCaps,
+ }: CreateWebhookDispatcherInput) => {
++  const caps = waitingRowCaps ?? {
++    perHook: webhookMaxWaitingRowsPerHook,
++    perTenant: webhookMaxWaitingRowsPerTenant,
++  };
+   const sendWebhook = async (
+     hook: Hook,
+     payload: HookEventPayloadWithoutHookId,
+@@ -93,15 +110,55 @@ export const createWebhookDispatcher = ({
+     // Pre-serialize once so `jobs.payload` preserves the exact JSON key order for HMAC signing.
+     const serializedBody = JSON.stringify(json);
+ 
+-    await queue.enqueue(async () =>
+-      enqueueJob({
++    await queue.trackEnqueue(async () => {
++      const reservation = await queue.tryReserveWaitingRow({
++        tenantId: hook.tenantId,
++        type: webhookJobType,
++        groupKey: id,
++        maxWaitingRowsPerGroup: caps.perHook,
++        maxWaitingRowsPerTenant: caps.perTenant,
++        countByGroup: async (limit) => countJobsByGroup(webhookJobType, id, limit),
++        countByType: async (limit) => countJobsByType(webhookJobType, limit),
++      });
++
++      if (!reservation.allowed) {
++        queue.recordDroppedAtCap(reservation.scope);
++        consoleLog.warn(
++          `\tDropped hook ${id} due to ${reservation.scope} waiting-row cap (${
++            reservation.scope === 'group' ? caps.perHook : caps.perTenant
++          })`
++        );
++
++        const logEntry = new LogEntry(`TriggerHook.${payload.event}`);
++        logEntry.append({
++          hookId: id,
++          attempts: 0,
++          hookRequest: { body: json },
++          result: LogResult.Error,
++          error:
++            reservation.scope === 'group'
++              ? `Webhook delivery dropped because the per-hook waiting queue cap (${caps.perHook}) was reached.`
++              : `Webhook delivery dropped because the per-tenant waiting queue cap (${caps.perTenant}) was reached.`,
++        });
++
++        await insertLog({
++          id: deliveryId,
++          key: logEntry.key,
++          payload: logEntry.payload,
++        });
++        return;
++      }
++
++      await enqueueJob({
+         id: deliveryId,
+         type: webhookJobType,
+         groupKey: id,
+         dedupeKey: deliveryId,
+         payload: serializedBody,
+-      })
+-    );
++      });
++
++      queue.wake();
++    });
+   };
+ 
+   const dispatchWebhooks = async <T extends HookEventPayloadWithoutHookId>(
+diff --git a/packages/core/src/libraries/hook/index.ts b/packages/core/src/libraries/hook/index.ts
+index 6af8364a64b5c27742fe488fe7fa62e103ff8219..db43a4f9410fb8b1b7188f88c7af2b8f6ebb6bd9 100644
+--- a/packages/core/src/libraries/hook/index.ts
++++ b/packages/core/src/libraries/hook/index.ts
+@@ -29,6 +29,10 @@ import { generateHookTestPayload, sendWebhookRequest } from './utils.js';
+ type CreateHookLibraryOptions = {
+   requestSlot?: TenantRequestSlot;
+   jobQueue?: CoreJobQueue;
++  waitingRowCaps?: {
++    perHook: number;
++    perTenant: number;
++  };
+ };
+ 
+ export const createHookLibrary = (queries: Queries, options?: CreateHookLibraryOptions) => {
+@@ -38,14 +42,17 @@ export const createHookLibrary = (queries: Queries, options?: CreateHookLibraryO
+     // TODO: @gao should we use the library function thus we can pass full userinfo to the payload?
+     users: { findUserById },
+     hooks: { findAllHooks, findHookById },
+-    jobs: { enqueueJob },
++    jobs: { enqueueJob, countJobsByGroup, countJobsByType },
+   } = queries;
+ 
+   const { dispatchWebhooks, runWithTriggerLifecycle } = createWebhookDispatcher({
+     insertLog,
+     enqueueJob,
++    countJobsByGroup,
++    countJobsByType,
+     queue: options?.jobQueue ?? jobQueue,
+     requestSlot: options?.requestSlot,
++    waitingRowCaps: options?.waitingRowCaps,
+   });
+ 
+   const fetchInteractionHookUsersById = async (
+diff --git a/packages/core/src/libraries/hook/index.waiting-row-caps.test.ts b/packages/core/src/libraries/hook/index.waiting-row-caps.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeb2e59436d28bf98b182cc9083ea8b2297251ca
+--- /dev/null
++++ b/packages/core/src/libraries/hook/index.waiting-row-caps.test.ts
+@@ -0,0 +1,241 @@
++import { appInsights } from '@logto/app-insights/node';
++import { LogResult, type Hook, type HookEvent } from '@logto/schemas';
++import { ConsoleLog } from '@logto/shared';
++import { createMockUtils } from '@logto/shared/esm';
++
++import { CoreJobQueue, jobQueueMetricNames } from '#src/job-queue/index.js';
++import { WaitingRowCapCache } from '#src/job-queue/waiting-row-cap-cache.js';
++import { webhookJobType } from '#src/job-queue/webhook-handler.js';
++import type Queries from '#src/tenants/Queries.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++import { mockId, mockIdGenerators } from '#src/test-utils/nanoid.js';
++
++import { generateHookTestPayload, parseResponse } from './utils.js';
++
++const { jest } = import.meta;
++const { mockEsm, mockEsmWithActual } = createMockUtils(jest);
++
++await mockIdGenerators();
++
++mockEsm('#src/utils/sign.js', () => ({
++  sign: () => 'mockSignature',
++}));
++
++await mockEsmWithActual('./utils.js', () => ({
++  sendWebhookRequest: jest
++    .fn()
++    .mockResolvedValue({ status: 200, text: async () => '{"message":"ok"}' }),
++  generateHookTestPayload,
++  parseResponse,
++}));
++
++const { MockQueries } = await import('#src/test-utils/tenant.js');
++const { createHookLibrary } = await import('./index.js');
++const { HookContextManager } = await import('./context-manager.js');
++
++const makeHook = (id: string, events: HookEvent[]): Hook => ({
++  tenantId: 'tenant-1',
++  id,
++  name: `hook-${id}`,
++  event: null,
++  events,
++  signingKey: `secret-signing-key-${id}`,
++  enabled: true,
++  config: {
++    url: `https://${id}.example.com/webhook`,
++    headers: { authorization: 'Bearer top-secret' },
++  },
++  createdAt: Date.now() / 1000,
++});
++
++describe('createHookLibrary waiting-row caps', () => {
++  const originalClient = appInsights.client;
++  const trackMetric = jest.fn();
++
++  const findAllHooks = jest.fn();
++  const insertLog = jest.fn();
++  const enqueueJob = jest.fn<Promise<void>, Parameters<Queries['jobs']['enqueueJob']>>();
++  const countJobsByGroup = jest.fn<
++    Promise<number>,
++    Parameters<Queries['jobs']['countJobsByGroup']>
++  >();
++  const countJobsByType = jest.fn<
++    Promise<number>,
++    Parameters<Queries['jobs']['countJobsByType']>
++  >();
++
++  const setup = ({
++    waitingRowCaps,
++    waitingRowCapCache,
++  }: {
++    waitingRowCaps?: { perHook: number; perTenant: number };
++    waitingRowCapCache?: WaitingRowCapCache;
++  } = {}) => {
++    const queue = new CoreJobQueue({ waitingRowCapCache });
++    const queries = new MockQueries({
++      hooks: { findAllHooks },
++      logs: { insertLog },
++      jobs: { enqueueJob, countJobsByGroup, countJobsByType },
++    });
++
++    return {
++      queue,
++      library: createHookLibrary(queries, {
++        jobQueue: queue,
++        waitingRowCaps,
++      }),
++    };
++  };
++
++  beforeEach(() => {
++    setDevFeaturesEnabled(true);
++    findAllHooks.mockReset();
++    enqueueJob.mockReset();
++    insertLog.mockReset();
++    countJobsByGroup.mockReset().mockResolvedValue(0);
++    countJobsByType.mockReset().mockResolvedValue(0);
++    trackMetric.mockReset();
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stub the shared client
++    appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
++  });
++
++  afterEach(() => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- restore the shared client
++    appInsights.client = originalClient;
++    jest.clearAllMocks();
++  });
++
++  afterAll(() => {
++    resetDevFeaturesEnabled();
++  });
++
++  it('drops events at the per-hook cap, logs a permanent failure with deliveryId, and records droppedAtGroupCap', async () => {
++    findAllHooks.mockResolvedValueOnce([makeHook('hook-capped', ['Role.Created'])]);
++    countJobsByGroup.mockResolvedValueOnce(2);
++
++    const { queue, library } = setup({
++      waitingRowCaps: { perHook: 2, perTenant: 10 },
++    });
++    const wake = jest.spyOn(queue, 'wake');
++    const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++    dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++
++    await library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    expect(countJobsByGroup).toHaveBeenCalledWith(webhookJobType, 'hook-capped', 2);
++    expect(enqueueJob).not.toHaveBeenCalled();
++    expect(wake).not.toHaveBeenCalled();
++    expect(insertLog).toHaveBeenCalledTimes(1);
++
++    const logged = insertLog.mock.calls[0]?.[0] as {
++      id: string;
++      key: string;
++      payload: Record<string, unknown>;
++    };
++    expect(logged.id).toBe(mockId);
++    expect(logged.key).toBe('TriggerHook.Role.Created');
++    expect(logged.payload).toMatchObject({
++      result: LogResult.Error,
++      hookId: 'hook-capped',
++      attempts: 0,
++    });
++    expect(logged.payload.hookRequest).toMatchObject({
++      body: {
++        event: 'Role.Created',
++        hookId: 'hook-capped',
++        deliveryId: mockId,
++      },
++    });
++    expect(logged.payload).not.toHaveProperty('nextAttemptAt');
++
++    await queue.reportMetrics(async () => ({ depth: 0, oldestWaitingAgeMs: 0 }));
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.droppedAtGroupCap,
++      value: 1,
++    });
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.failedEnqueues,
++      value: 0,
++    });
++  });
++
++  it('enforces the per-tenant cap across hooks using cached counts and records droppedAtTenantCap', async () => {
++    const now = jest.fn(() => 1000);
++    const waitingRowCapCache = new WaitingRowCapCache({ ttlMs: 5000, now });
++    const hookA = makeHook('hook-a', ['Role.Created']);
++    const hookB = makeHook('hook-b', ['Role.Created']);
++
++    const { queue, library } = setup({
++      waitingRowCaps: { perHook: 5, perTenant: 3 },
++      waitingRowCapCache,
++    });
++
++    const triggerHook = async (hook: Hook) => {
++      findAllHooks.mockResolvedValueOnce([hook]);
++      const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++      dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++      await library.triggerDataHooks(new ConsoleLog(), dataContext);
++    };
++
++    // Start from 1 existing row for tenant-1 (0 in hookA, 1 in hookB).
++    countJobsByGroup.mockResolvedValueOnce(0).mockResolvedValueOnce(1);
++    countJobsByType.mockResolvedValueOnce(1);
++
++    await triggerHook(hookA); // Tenant cache: 1 -> 2
++    await triggerHook(hookB); // Tenant cache: 2 -> 3 (at cap)
++    await triggerHook(hookB); // Dropped via cached tenant count without re-querying DB
++
++    expect(enqueueJob).toHaveBeenCalledTimes(2);
++    expect(insertLog).toHaveBeenCalledTimes(1);
++    expect(countJobsByType).toHaveBeenCalledTimes(1);
++    expect(countJobsByGroup).toHaveBeenCalledTimes(2);
++
++    // After TTL expires, fresh DB counts allow enqueueing again.
++    now.mockReturnValue(7000);
++    countJobsByGroup.mockResolvedValueOnce(0);
++    countJobsByType.mockResolvedValueOnce(0);
++    await triggerHook(hookA);
++
++    expect(enqueueJob).toHaveBeenCalledTimes(3);
++    expect(countJobsByType).toHaveBeenCalledTimes(2);
++
++    await queue.reportMetrics(async () => ({ depth: 0, oldestWaitingAgeMs: 0 }));
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.droppedAtTenantCap,
++      value: 1,
++    });
++  });
++
++  it('drops capped hooks without aborting other matching hooks on the same event', async () => {
++    findAllHooks.mockResolvedValueOnce([
++      makeHook('hook-full', ['Role.Created']),
++      makeHook('hook-open', ['Role.Created']),
++    ]);
++    countJobsByGroup.mockImplementation(async (_type, groupKey) =>
++      groupKey === 'hook-full' ? 2 : 0
++    );
++    countJobsByType.mockResolvedValueOnce(2);
++
++    const { queue, library } = setup({
++      waitingRowCaps: { perHook: 2, perTenant: 10 },
++    });
++    const dataContext = new HookContextManager({ ip: '1.2.3.4' });
++    dataContext.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++
++    await library.triggerDataHooks(new ConsoleLog(), dataContext);
++
++    expect(enqueueJob).toHaveBeenCalledTimes(1);
++    expect(enqueueJob.mock.calls[0]?.[0].groupKey).toBe('hook-open');
++    expect(insertLog).toHaveBeenCalledTimes(1);
++    expect(insertLog.mock.calls[0]?.[0].payload).toMatchObject({
++      result: LogResult.Error,
++      hookId: 'hook-full',
++    });
++
++    await queue.reportMetrics(async () => ({ depth: 0, oldestWaitingAgeMs: 0 }));
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.droppedAtGroupCap,
++      value: 1,
++    });
++  });
++});
+diff --git a/packages/core/src/queries/job-queue.database.test.ts b/packages/core/src/queries/job-queue.database.test.ts
+index 56d28bd3eab3778513c03b9dcd88490996bc954b..bf9c5124260938a22c4b73e08ba6e8e1c08c3d6f 100644
+--- a/packages/core/src/queries/job-queue.database.test.ts
++++ b/packages/core/src/queries/job-queue.database.test.ts
+@@ -8,6 +8,7 @@ import { createHmac } from 'node:crypto';
+ import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+ import { type AddressInfo } from 'node:net';
+ 
++import { appInsights } from '@logto/app-insights/node';
+ import {
+   JobQueueWorker,
+   withTimeout,
+@@ -15,6 +16,7 @@ import {
+   type ClaimedJobRow,
+ } from '@logto/job-queue';
+ import { InteractionHookEvent, LogResult, adminTenantId, defaultTenantId } from '@logto/schemas';
++import { ConsoleLog, TtlCache } from '@logto/shared';
+ import { assert, type Nullable } from '@silverhand/essentials';
+ import {
+   createInterceptorsPreset,
+@@ -25,12 +27,19 @@ import {
+ } from '@silverhand/slonik';
+ import Sinon from 'sinon';
+ 
++import { WellKnownCache } from '#src/caches/well-known.js';
+ import { EnvSet } from '#src/env-set/index.js';
++import { CoreJobQueue, jobQueueMetricNames } from '#src/job-queue/index.js';
++import { WaitingRowCapCache } from '#src/job-queue/waiting-row-cap-cache.js';
+ import {
+   buildExpiredWebhookLog,
+   createWebhookJobHandler,
+   webhookJobType,
+ } from '#src/job-queue/webhook-handler.js';
++import { HookContextManager } from '#src/libraries/hook/context-manager.js';
++import { createHookLibrary } from '#src/libraries/hook/index.js';
++import Queries from '#src/tenants/Queries.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
+ 
+ import { createJobQueueQueries, type CoreJobSettlementMeta } from './job-queue.js';
+ import { createJobQueries } from './jobs.js';
+@@ -226,12 +235,14 @@ describeWithDatabase('job queue queries on Postgres', () => {
+     url = 'https://example.com/webhook',
+     signingKey = 'secret-key',
+     enabled = true,
++    events = [InteractionHookEvent.PostSignIn],
+   }: {
+     id: string;
+     tenantId?: string;
+     url?: string;
+     signingKey?: string;
+     enabled?: boolean;
++    events?: string[];
+   }) =>
+     pool.query(sql`
+       insert into hooks (tenant_id, id, name, events, config, signing_key, enabled)
+@@ -239,7 +250,7 @@ describeWithDatabase('job queue queries on Postgres', () => {
+         ${tenantId},
+         ${id},
+         ${id},
+-        ${JSON.stringify([InteractionHookEvent.PostSignIn])}::jsonb,
++        ${JSON.stringify(events)}::jsonb,
+         ${JSON.stringify({ url })}::jsonb,
+         ${signingKey},
+         ${enabled}
+@@ -260,7 +271,9 @@ describeWithDatabase('job queue queries on Postgres', () => {
+ 
+   const cleanupTestRows = async () => {
+     await pool.query(sql`delete from jobs`);
+-    await pool.query(sql`delete from logs where id like 'jq-%' or id = 'shared-log-id'`);
++    await pool.query(
++      sql`delete from logs where id like 'jq-%' or id = 'shared-log-id' or payload_hook_id like 'jq-%'`
++    );
+     await pool.query(sql`delete from hooks where id like 'jq-%'`);
+   };
+ 
+@@ -1598,5 +1611,192 @@ describeWithDatabase('job queue queries on Postgres', () => {
+       );
+     }, 15_000);
+   });
++
++  describe('waiting-row caps', () => {
++    afterEach(() => {
++      resetDevFeaturesEnabled();
++    });
++
++    it('counts jobs bounded by limit per group and per type under tenant RLS', async () => {
++      await seed([
++        { id: 'cnt-a1', tenantId: defaultTenantId, groupKey: 'hook-a' },
++        { id: 'cnt-a2', tenantId: defaultTenantId, groupKey: 'hook-a' },
++        { id: 'cnt-a3', tenantId: defaultTenantId, groupKey: 'hook-a' },
++        { id: 'cnt-b1', tenantId: defaultTenantId, groupKey: 'hook-b' },
++        { id: 'cnt-admin', tenantId: adminTenantId, groupKey: 'hook-a' },
++      ]);
++      await pool.query(sql`
++        insert into jobs (tenant_id, id, type, group_key)
++        values (${defaultTenantId}, 'cnt-other-type', 'other', 'hook-a')
++      `);
++
++      await runAsTenant(pool, defaultTenantId, async (connection) => {
++        const jobQueries = createJobQueries(connection);
++        await expect(jobQueries.countJobsByGroup(jobType, 'hook-a', 10)).resolves.toBe(3);
++        await expect(jobQueries.countJobsByGroup(jobType, 'hook-a', 2)).resolves.toBe(2);
++        await expect(jobQueries.countJobsByGroup(jobType, 'hook-b', 10)).resolves.toBe(1);
++        await expect(jobQueries.countJobsByType(jobType, 10)).resolves.toBe(4);
++        await expect(jobQueries.countJobsByType(jobType, 3)).resolves.toBe(3);
++        await expect(jobQueries.countJobsByType('other', 10)).resolves.toBe(1);
++      });
++
++      await runAsTenant(pool, adminTenantId, async (connection) => {
++        const jobQueries = createJobQueries(connection);
++        await expect(jobQueries.countJobsByGroup(jobType, 'hook-a', 10)).resolves.toBe(1);
++        await expect(jobQueries.countJobsByType(jobType, 10)).resolves.toBe(1);
++      });
++    });
++
++    it('enforces per-hook and per-tenant caps end-to-end, writes overflow logs, and refreshes after TTL', async () => {
++      setDevFeaturesEnabled(true);
++      await seedHook({
++        id: 'jq-cap-hook-a',
++        tenantId: defaultTenantId,
++        events: ['Role.Created'],
++      });
++      await seedHook({
++        id: 'jq-cap-hook-admin',
++        tenantId: adminTenantId,
++        events: ['Role.Created'],
++      });
++
++      const now = Sinon.stub().returns(1000);
++      const queue = new CoreJobQueue({
++        waitingRowCapCache: new WaitingRowCapCache({ ttlMs: 5000, now }),
++      });
++
++      const triggerRoleCreated = async (tenantId: string) =>
++        runAsTenant(pool, tenantId, async (connection) => {
++          const tenantQueries = new Queries(
++            connection,
++            new WellKnownCache(tenantId, new TtlCache())
++          );
++          const library = createHookLibrary(tenantQueries, {
++            jobQueue: queue,
++            waitingRowCaps: { perHook: 2, perTenant: 3 },
++          });
++          const context = new HookContextManager({ ip: '127.0.0.1' });
++          context.appendDataHookContext('Role.Created', { data: { id: 'role-1' } });
++          await library.triggerDataHooks(new ConsoleLog(), context);
++        });
++
++      // Triggers 1-3: hook-a hits its per-hook cap (2) while tenant total (2) is below 3.
++      await triggerRoleCreated(defaultTenantId);
++      await triggerRoleCreated(defaultTenantId);
++      await triggerRoleCreated(defaultTenantId);
++
++      await expect(
++        pool.oneFirst<number>(
++          sql`select count(*)::int4 from jobs where tenant_id = ${defaultTenantId}`
++        )
++      ).resolves.toBe(2);
++
++      const groupCapLogs = await pool.any<{
++        id: string;
++        key: string;
++        payloadHookId: Nullable<string>;
++        payload: Record<string, unknown>;
++      }>(
++        sql`select id, key, payload_hook_id, payload from logs where tenant_id = ${defaultTenantId} and payload_hook_id = 'jq-cap-hook-a'`
++      );
++      expect(groupCapLogs).toHaveLength(1);
++      expect(groupCapLogs[0]?.key).toBe('TriggerHook.Role.Created');
++      expect(groupCapLogs[0]?.payload).toMatchObject({
++        result: LogResult.Error,
++        attempts: 0,
++      });
++      expect(groupCapLogs[0]?.payload.hookRequest).toMatchObject({
++        body: {
++          deliveryId: groupCapLogs[0]?.id,
++          hookId: 'jq-cap-hook-a',
++        },
++      });
++      expect(groupCapLogs[0]?.payload).not.toHaveProperty('nextAttemptAt');
++      expect(String(groupCapLogs[0]?.payload.error)).toContain('per-hook');
++
++      // Disable hook-a and enable hook-b: trigger 4 fills tenant cap (3), trigger 5 hits tenant cap.
++      await pool.query(sql`update hooks set enabled = false where id = 'jq-cap-hook-a'`);
++      await seedHook({
++        id: 'jq-cap-hook-b',
++        tenantId: defaultTenantId,
++        events: ['Role.Created'],
++      });
++
++      await triggerRoleCreated(defaultTenantId);
++      await triggerRoleCreated(defaultTenantId);
++
++      await expect(
++        pool.oneFirst<number>(
++          sql`select count(*)::int4 from jobs where tenant_id = ${defaultTenantId}`
++        )
++      ).resolves.toBe(3);
++
++      const tenantCapLogs = await pool.any<{
++        id: string;
++        key: string;
++        payloadHookId: Nullable<string>;
++        payload: Record<string, unknown>;
++      }>(
++        sql`select id, key, payload_hook_id, payload from logs where tenant_id = ${defaultTenantId} and payload_hook_id = 'jq-cap-hook-b'`
++      );
++      expect(tenantCapLogs).toHaveLength(1);
++      expect(tenantCapLogs[0]?.key).toBe('TriggerHook.Role.Created');
++      expect(tenantCapLogs[0]?.payload).toMatchObject({
++        result: LogResult.Error,
++        attempts: 0,
++      });
++      expect(tenantCapLogs[0]?.payload.hookRequest).toMatchObject({
++        body: {
++          deliveryId: tenantCapLogs[0]?.id,
++          hookId: 'jq-cap-hook-b',
++        },
++      });
++      expect(tenantCapLogs[0]?.payload).not.toHaveProperty('nextAttemptAt');
++      expect(String(tenantCapLogs[0]?.payload.error)).toContain('per-tenant');
++
++      // Admin tenant is unaffected by defaultTenantId's cap.
++      await triggerRoleCreated(adminTenantId);
++      await expect(
++        pool.oneFirst<number>(
++          sql`select count(*)::int4 from jobs where tenant_id = ${adminTenantId}`
++        )
++      ).resolves.toBe(1);
++
++      // Clear defaultTenantId jobs and advance past TTL so hook-b can enqueue again.
++      await pool.query(sql`delete from jobs where tenant_id = ${defaultTenantId}`);
++      now.returns(7000);
++
++      await triggerRoleCreated(defaultTenantId);
++      await expect(
++        pool.oneFirst<number>(
++          sql`select count(*)::int4 from jobs where tenant_id = ${defaultTenantId} and group_key = 'jq-cap-hook-b'`
++        )
++      ).resolves.toBe(1);
++
++      const reportedMetrics: Array<{ name: string; value: number }> = [];
++      const originalClient = appInsights.client;
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- capture reported metrics
++      appInsights.client = {
++        trackMetric: (metric: { name: string; value: number }) => {
++          // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collect metrics
++          reportedMetrics.push(metric);
++        },
++      } as unknown as NonNullable<typeof appInsights.client>;
++
++      try {
++        await queue.reportMetrics(queries().getGauges);
++      } finally {
++        // eslint-disable-next-line @silverhand/fp/no-mutation -- restore client
++        appInsights.client = originalClient;
++      }
++
++      expect(reportedMetrics).toEqual(
++        expect.arrayContaining([
++          { name: jobQueueMetricNames.droppedAtGroupCap, value: 1 },
++          { name: jobQueueMetricNames.droppedAtTenantCap, value: 1 },
++        ])
++      );
++    });
++  });
+ });
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/queries/jobs.ts b/packages/core/src/queries/jobs.ts
+index d60c1908ba012d6ee20469305075bcb9d9f1030d..3a99c7d03386917600e3be9516ea82ac6fa6e473 100644
+--- a/packages/core/src/queries/jobs.ts
++++ b/packages/core/src/queries/jobs.ts
+@@ -1,10 +1,13 @@
+ import { type CreateJob, Jobs } from '@logto/schemas';
+-import type { CommonQueryMethods } from '@silverhand/slonik';
++import { type CommonQueryMethods, sql } from '@silverhand/slonik';
+ 
+ import { buildInsertIntoWithPool } from '#src/database/insert-into.js';
++import { convertToIdentifiers } from '#src/utils/sql.js';
+ 
+ type EnqueueJobData = Pick<CreateJob, 'id' | 'type' | 'groupKey' | 'dedupeKey' | 'payload'>;
+ 
++const { table, fields } = convertToIdentifiers(Jobs);
++
+ /** Tenant-scoped `jobs` queries. Run on the tenant's restricted pool so row-level security applies. */
+ export const createJobQueries = (pool: CommonQueryMethods) => {
+   const insertJob = buildInsertIntoWithPool(pool)(Jobs);
+@@ -15,5 +18,36 @@ export const createJobQueries = (pool: CommonQueryMethods) => {
+    */
+   const enqueueJob = async (data: EnqueueJobData) => insertJob(data);
+ 
+-  return { enqueueJob };
++  /**
++   * Count active jobs of the given `type` for the current tenant, bounded at `limit` via an
++   * index-only scan on `jobs__type_group_key` (with the tenant predicate enforced by RLS).
++   */
++  const countJobsByType = async (type: string, limit: number): Promise<number> =>
++    pool.oneFirst<number>(sql`
++      select count(*)::int4
++      from (
++        select 1
++        from ${table}
++        where ${fields.type} = ${type}
++        limit ${limit}
++      ) as bounded
++    `);
++
++  /**
++   * Count active jobs for the given `(type, groupKey)` in the current tenant, bounded at `limit`
++   * via an index-only scan on `jobs__type_group_key` (with the tenant predicate enforced by RLS).
++   */
++  const countJobsByGroup = async (type: string, groupKey: string, limit: number): Promise<number> =>
++    pool.oneFirst<number>(sql`
++      select count(*)::int4
++      from (
++        select 1
++        from ${table}
++        where ${fields.type} = ${type}
++          and ${fields.groupKey} = ${groupKey}
++        limit ${limit}
++      ) as bounded
++    `);
++
++  return { enqueueJob, countJobsByType, countJobsByGroup };
+ };
+diff --git a/packages/core/src/tenants/Libraries.ts b/packages/core/src/tenants/Libraries.ts
+index 27e701168e255b27990047d426eeb94f09a81502..02c6fa2c536d93358b022cba2401e6766f2a0f1c 100644
+--- a/packages/core/src/tenants/Libraries.ts
++++ b/packages/core/src/tenants/Libraries.ts
+@@ -35,7 +35,10 @@ import type Queries from './Queries.js';
+ export default class Libraries {
+   users = createUserLibrary(this.tenantId, this.queries);
+   phrases = createPhraseLibrary(this.queries);
+-  hooks = createHookLibrary(this.queries, { requestSlot: this.requestSlot });
++  hooks = createHookLibrary(this.queries, {
++    requestSlot: this.requestSlot,
++  });
++
+   actions = new ActionLibrary(
+     this.tenantId,
+     this.logtoConfigs,
+diff --git a/packages/core/src/test-utils/tenant.ts b/packages/core/src/test-utils/tenant.ts
+index fb60687769446d6588431f64d91fd6e09d3e69b9..05e265b8e50d2bdb28c3adc246a706e32bc2be9e 100644
+--- a/packages/core/src/test-utils/tenant.ts
++++ b/packages/core/src/test-utils/tenant.ts
+@@ -45,6 +45,14 @@ export class MockQueries extends Queries {
+       getUsernameCaseSensitive: async () => true,
+     };
+ 
++    // Bounded waiting-row cap checks read via `oneFirst`, which would throw `NotFoundError` on
++    // the empty mock pool unless tests explicitly override `jobs` counts.
++    this.jobs = {
++      ...this.jobs,
++      countJobsByType: async () => 0,
++      countJobsByGroup: async () => 0,
++    };
++
+     if (!queriesOverride) {
+       return;
+     }
+diff --git a/packages/job-queue/src/types.ts b/packages/job-queue/src/types.ts
+index 264a743959172fc7b2622f9d31e501798d810bec..051b31e102fb8bdbe03ca43f22cfae3ee8ab608e 100644
+--- a/packages/job-queue/src/types.ts
++++ b/packages/job-queue/src/types.ts
+@@ -86,6 +86,7 @@ export type JobLimitsPolicy = {
+   perGroupConcurrency?: number;
+   perTenantConcurrency?: number;
+   maxWaitingRowsPerGroup?: number;
++  maxWaitingRowsPerTenant?: number;
+ };
+ 
+ /** Optional per-group circuit breaker configuration. */

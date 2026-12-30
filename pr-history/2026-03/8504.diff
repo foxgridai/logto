@@ -1,0 +1,174 @@
+diff --git a/packages/core/src/utils/firebase-scrypt.ts b/packages/core/src/utils/firebase-scrypt.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5176b4b4d898246ac2bfe8d5701c7aa58271ddce
+--- /dev/null
++++ b/packages/core/src/utils/firebase-scrypt.ts
+@@ -0,0 +1,69 @@
++import crypto from 'node:crypto';
++
++import RequestError from '#src/errors/RequestError/index.js';
++
++/**
++ * Firebase's non-standard scrypt password hashing algorithm.
++ * This is NOT standard scrypt — it adds an extra AES-256-CTR step using a project-level signer key.
++ * @see https://firebaseopensource.com/projects/firebase/scrypt
++ * Vendored from https://github.com/xeewi/firebase-scrypt
++ *
++ * Steps:
++ * 1. Decode user salt and project salt separator, concatenate them
++ * 2. Run scrypt KDF with the password and combined salt
++ * 3. AES-256-CTR encrypt the signer key using the derived key (zero IV)
++ * 4. Return the ciphertext as base64
++ *
++ * All inputs (salt, signerKey, saltSeparator) and output are base64-encoded.
++ */
++async function firebaseScryptHash(
++  password: string,
++  config: {
++    salt: string;
++    signerKey: string;
++    saltSeparator: string;
++    rounds: string;
++    memCost: string;
++  }
++): Promise<string> {
++  // Firebase CLI exports use standard base64 (+, /), but the Admin SDK's listUsers
++  // uses URL-safe base64 (-, _). Normalize to standard base64 to handle both.
++  const base64Decode = (encoded: string) =>
++    Buffer.from(encoded.replaceAll('-', '+').replaceAll('_', '/'), 'base64');
++
++  const bSalt = Buffer.concat([base64Decode(config.salt), base64Decode(config.saltSeparator)]);
++  const signerKey = base64Decode(config.signerKey);
++
++  const derivedKey = await new Promise<Uint8Array>((resolve, reject) => {
++    crypto.scrypt(
++      password,
++      bSalt,
++      32,
++      { N: 2 ** Number.parseInt(config.memCost, 10), r: Number.parseInt(config.rounds, 10), p: 1 },
++      (error, key) => {
++        if (error) {
++          reject(error);
++        } else {
++          resolve(key);
++        }
++      }
++    );
++  });
++
++  // Zero IV is safe here: each scrypt-derived key is unique (different password+salt),
++  // so the same (key, IV) pair is never reused.
++  const iv = Buffer.alloc(16, 0);
++  const cipher = crypto.createCipheriv('aes-256-ctr', derivedKey, iv);
++  return Buffer.concat([cipher.update(signerKey), cipher.final()]).toString('base64');
++}
++
++export async function executeFirebaseScryptHash(
++  args: string[],
++  inputPassword: string
++): Promise<string> {
++  const [salt, signerKey, saltSeparator, rounds, memCost] = args;
++  if (!salt || !signerKey || !saltSeparator || !rounds || !memCost) {
++    throw new RequestError({ code: 'password.invalid_legacy_password_format' });
++  }
++  return firebaseScryptHash(inputPassword, { salt, signerKey, saltSeparator, rounds, memCost });
++}
+diff --git a/packages/core/src/utils/password.test.ts b/packages/core/src/utils/password.test.ts
+index f2e862f7b46c2aefef5dac361a5a9f8f661cbdf7..71be8235fe5f5d2a6e7ad9728c2503d4d908f023 100644
+--- a/packages/core/src/utils/password.test.ts
++++ b/packages/core/src/utils/password.test.ts
+@@ -152,6 +152,48 @@ describe('executeLegacyHash', () => {
+       new RequestError({ code: 'password.invalid_legacy_password_format' })
+     );
+   });
++
++  const firebaseScryptExpression = {
++    algorithm: 'firebase-scrypt',
++    args: [
++      '42xEC+ixf3L2lw==', // User salt (base64)
++      'jxspr8Ki0RYycVU8zykbdLGjFQ3McFUH0uiiTvC8pVMXAn210wjLNmdZJzxUECKbm0QsEmYUSDzZvpjeJ9WmXA==', // Signer key (base64)
++      'Bw==', // Salt separator (base64, 1 byte)
++      '8', // Rounds
++      '14', // Mem_cost
++      '@',
++    ],
++    encryptedPassword:
++      'lSrfV15cpx95/sZS2W9c9Kp6i/LVgQNDNC/qzrCnh1SAyZvqmZqAjTdn3aoItz+VHjoZilo78198JAdRuid5lQ==',
++  };
++
++  it('should handle long firebase-scrypt parameters', () => {
++    // Longest possible values:
++    const scryptMaxLengthExpression = {
++      algorithm: 'firebase-scrypt', // 15 chars
++      args: [
++        '0'.repeat(24), // User salt 16 bytes => 24 in base64
++        '0'.repeat(88), // Signer key 64 bytes => 88 in base64
++        '0'.repeat(4), // Salt separator 1 byte => 4 in base64
++        '0'.repeat(6), // Rounds => 6 chars (0 - 120000)
++        '0'.repeat(2), // Mem_cost => 2 chars (1 - 14)
++        '@',
++      ],
++      encryptedPassword: '0'.repeat(88), // 64 bytes => 88 in base64
++    };
++    const result = parseLegacyPassword(JSON.stringify(Object.values(scryptMaxLengthExpression))); // Total 255 chars!
++    expect(result).toEqual(scryptMaxLengthExpression);
++  });
++
++  it('should correctly hash with firebase-scrypt', async () => {
++    const result = await executeLegacyHash(firebaseScryptExpression, 'user1password');
++    expect(result).toBe(firebaseScryptExpression.encryptedPassword);
++  });
++
++  it('should reject wrong password with firebase-scrypt', async () => {
++    const result = await executeLegacyHash(firebaseScryptExpression, 'wrong-password');
++    expect(result).not.toBe(firebaseScryptExpression.encryptedPassword);
++  });
+ });
+ 
+ describe('encryptPassword', () => {
+diff --git a/packages/core/src/utils/password.ts b/packages/core/src/utils/password.ts
+index a1134cc93caea8451b9fb2c6360147648a2b8594..c487b3201b7e374fd3e55d64018eaa67cd2e3457 100644
+--- a/packages/core/src/utils/password.ts
++++ b/packages/core/src/utils/password.ts
+@@ -10,6 +10,7 @@ import assertThat from '#src/utils/assert-that.js';
+ 
+ import passwordEncryptionWorker from '../workers/password-encryption-worker.js';
+ 
++import { executeFirebaseScryptHash } from './firebase-scrypt.js';
+ import { safeParseJson } from './json.js';
+ 
+ type LegacyPassword = {
+@@ -23,8 +24,12 @@ function isPbkdf2Algorithm(algorithm: string): boolean {
+   return algorithm === 'pbkdf2Sync' || algorithm === 'pbkdf2';
+ }
+ 
++function isFirebaseScryptAlgorithm(algorithm: string): boolean {
++  return algorithm === 'firebase-scrypt';
++}
++
+ function isLegacyHashAlgorithm(algorithm: string): boolean {
+-  if (isPbkdf2Algorithm(algorithm)) {
++  if (isPbkdf2Algorithm(algorithm) || isFirebaseScryptAlgorithm(algorithm)) {
+     return true;
+   }
+ 
+@@ -107,7 +112,7 @@ export const parseLegacyPassword = (passwordDigest: string | undefined): LegacyP
+ 
+ /**
+  * Execute hash calculation based on the parsed expression
+- * @returns The calculated hash as a hexadecimal string
++ * @returns The calculated hash as a hexadecimal string (or base64 for firebase-scrypt)
+  */
+ export const executeLegacyHash = async (
+   parsedExpression: LegacyPassword,
+@@ -115,6 +120,10 @@ export const executeLegacyHash = async (
+ ): Promise<string> => {
+   const { algorithm, args } = parsedExpression;
+ 
++  if (isFirebaseScryptAlgorithm(algorithm)) {
++    return executeFirebaseScryptHash(args, inputPassword);
++  }
++
+   // Replace @ with input password
+   const resolvedArgs = args.map((arg) => (arg === '@' ? inputPassword : arg));
+   const inputString = resolvedArgs.join('');

@@ -1,0 +1,893 @@
+diff --git a/packages/core/src/middleware/koa-tenant-guard.ts b/packages/core/src/middleware/koa-tenant-guard.ts
+index da6c08831ec069c5ea03273c6ced6ee4b3d20882..95dcddea6a106a0eacd1b51c07f04c0ee36ab3b9 100644
+--- a/packages/core/src/middleware/koa-tenant-guard.ts
++++ b/packages/core/src/middleware/koa-tenant-guard.ts
+@@ -1,3 +1,4 @@
++import type { TenantTag } from '@logto/schemas';
+ import type { Middleware } from 'koa';
+ import { type IRouterParamContext } from 'koa-router';
+ 
+@@ -5,10 +6,15 @@ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+ 
++export type WithTenantTag<ContextT extends IRouterParamContext = IRouterParamContext> = ContextT & {
++  /** The current tenant tag, loaded only for Cloud Management API requests. */
++  tenantTag?: TenantTag;
++};
++
+ export default function koaTenantGuard<StateT, ContextT extends IRouterParamContext, BodyT>(
+   tenantId: string,
+   { tenants }: Queries
+-): Middleware<StateT, ContextT, BodyT> {
++): Middleware<StateT, WithTenantTag<ContextT>, BodyT> {
+   return async (ctx, next) => {
+     const { isCloud } = EnvSet.values;
+ 
+@@ -16,12 +22,13 @@ export default function koaTenantGuard<StateT, ContextT extends IRouterParamCont
+       return next();
+     }
+ 
+-    const { isSuspended } = await tenants.findTenantMetadataById(tenantId);
++    const { isSuspended, tag } = await tenants.findTenantMetadataById(tenantId);
+ 
+     if (isSuspended) {
+       throw new RequestError('subscription.tenant_suspended', 403);
+     }
+ 
++    ctx.tenantTag = tag;
+     await next();
+   };
+ }
+diff --git a/packages/core/src/queries/dev-retained-users.ts b/packages/core/src/queries/dev-retained-users.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b15c82e87d99f810323084a5c02158804b4ad27
+--- /dev/null
++++ b/packages/core/src/queries/dev-retained-users.ts
+@@ -0,0 +1,22 @@
++import { DevRetainedUsers } from '@logto/schemas';
++import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++
++import { convertToIdentifiers } from '#src/utils/sql.js';
++
++const { table, fields } = convertToIdentifiers(DevRetainedUsers);
++
++export const createDevRetainedUserQueries = (pool: CommonQueryMethods) => ({
++  listUserIds: async () =>
++    pool.anyFirst<string>(sql`
++      select ${fields.userId} from ${table} order by ${fields.userId}
++    `),
++  insert: async (userId: string) =>
++    pool.query(sql`
++      insert into ${table} (${fields.userId}) values (${userId})
++      on conflict (${fields.tenantId}, ${fields.userId}) do nothing
++    `),
++  deleteByUserId: async (userId: string) =>
++    pool.query(sql`
++      delete from ${table} where ${fields.userId} = ${userId}
++    `),
++});
+diff --git a/packages/core/src/routes/dev-retained-users.database.test.ts b/packages/core/src/routes/dev-retained-users.database.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..286890227eada01106e902ffce38b52d22847fee
+--- /dev/null
++++ b/packages/core/src/routes/dev-retained-users.database.test.ts
+@@ -0,0 +1,131 @@
++import { adminTenantId, defaultTenantId, TenantTag } from '@logto/schemas';
++import { assertEnv } from '@silverhand/essentials';
++import {
++  createInterceptorsPreset,
++  createPool,
++  sql,
++  type DatabasePoolConnection,
++} from '@silverhand/slonik';
++import Sinon from 'sinon';
++
++import { EnvSet } from '#src/env-set/index.js';
++import koaErrorHandler from '#src/middleware/koa-error-handler.js';
++import koaI18next from '#src/middleware/koa-i18next.js';
++import koaSlonikErrorHandler from '#src/middleware/koa-slonik-error-handler.js';
++import koaTenantGuard from '#src/middleware/koa-tenant-guard.js';
++import { createDevRetainedUserQueries } from '#src/queries/dev-retained-users.js';
++import createTenantQueries from '#src/queries/tenant.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++import devRetainedUserRoutes from './dev-retained-users.js';
++
++const path = '/dev-retained-users';
++const describeWithDatabase = process.env.CONCURRENCY_TEST_DB_URL ? describe : describe.skip;
++
++// The integration server is self-hosted. Exercise the Cloud routes against CI's seeded Postgres
++// database under a real tenant role, rolling back the fixtures and any tenant tag change together.
++const withTenant = async (
++  tag: TenantTag,
++  run: (
++    client: ReturnType<typeof createRequester>,
++    connection: DatabasePoolConnection
++  ) => Promise<void>
++) => {
++  const pool = await createPool(assertEnv('CONCURRENCY_TEST_DB_URL'), {
++    interceptors: createInterceptorsPreset(),
++  });
++  try {
++    await pool.connect(async (connection) => {
++      await connection.query(sql`begin`);
++      try {
++        const role = await connection.oneFirst<string>(sql`
++          update tenants set tag = ${tag} where id = ${defaultTenantId} returning db_user
++        `);
++        await connection.query(
++          sql`insert into users (tenant_id, id) values (${adminTenantId}, 'other-user')`
++        );
++        await connection.query(
++          sql`insert into dev_retained_users (tenant_id, user_id) values (${adminTenantId}, 'other-user')`
++        );
++        await connection.query(sql`set local role ${sql.identifier([role])}`);
++
++        const tenantContext = new MockTenant(undefined, {
++          tenants: createTenantQueries(connection),
++          devRetainedUsers: createDevRetainedUserQueries(connection),
++        });
++        const client = createRequester({
++          tenantContext,
++          middlewares: [koaI18next(), koaErrorHandler(), koaSlonikErrorHandler()],
++          authedRoutes: [
++            (router) => router.use(koaTenantGuard(defaultTenantId, tenantContext.queries)),
++            devRetainedUserRoutes,
++          ],
++        });
++        await run(client, connection);
++      } finally {
++        await connection.query(sql`rollback`);
++      }
++    });
++  } finally {
++    await pool.end();
++  }
++};
++
++describeWithDatabase('retained Dev users', () => {
++  beforeAll(() => {
++    Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      isCloud: true,
++      isDevFeaturesEnabled: true,
++    });
++  });
++
++  afterAll(() => {
++    Sinon.restore();
++  });
++
++  it('keeps retries idempotent at capacity and frees a spot when the user is deleted', async () => {
++    await withTenant(TenantTag.Development, async (client, connection) => {
++      const userIds = Array.from({ length: 10 }, (_, index) => `retained-${index}`);
++      await connection.query(sql`
++        insert into users (id) select unnest(${sql.array([...userIds, 'next-user'], 'text')})
++      `);
++      const retain = async (userId: string) =>
++        client.post(path).send({ userId }).expect(201, { userId });
++      await client.get(path).expect(200, { userIds: [] });
++      for (const userId of userIds) {
++        // eslint-disable-next-line no-await-in-loop -- Fill the soft quota one request at a time.
++        await retain(userId);
++      }
++      await retain('retained-0');
++      const conflict = await client.post(path).send({ userId: 'next-user' }).expect(409);
++      expect(conflict.body).toMatchObject({ code: 'user.retention_limit_exceeded' });
++      await client.get(path).expect(200, { userIds });
++
++      await connection.query(sql`delete from users where id = 'retained-0'`);
++      await retain('next-user');
++      await client.delete(`${path}/next-user`).expect(204);
++      await client.delete(`${path}/next-user`).expect(204);
++      await client.get(path).expect(200, { userIds: userIds.slice(1) });
++      await retain('next-user');
++    });
++  });
++
++  it('does not expose or retain a user from another tenant', async () => {
++    await withTenant(TenantTag.Development, async (client) => {
++      await client.get(path).expect(200, { userIds: [] });
++      await client.post(path).send({ userId: 'other-user' }).expect(404);
++    });
++  });
++
++  it('allows listing and removal but rejects marking users in Production tenants', async () => {
++    await withTenant(TenantTag.Production, async (client) => {
++      await client.get(path).expect(200, { userIds: [] });
++      await client.delete(`${path}/missing`).expect(204);
++
++      const response = await client.post(path).send({ userId: 'missing' }).expect(403);
++      expect(response.body).toMatchObject({ code: 'user.retention_requires_dev_tenant' });
++    });
++  });
++});
+diff --git a/packages/core/src/routes/dev-retained-users.openapi.json b/packages/core/src/routes/dev-retained-users.openapi.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..348a2008af0a3e3ebaf7c2b20e758ede54325da9
+--- /dev/null
++++ b/packages/core/src/routes/dev-retained-users.openapi.json
+@@ -0,0 +1,39 @@
++{
++  "paths": {
++    "/api/dev-retained-users": {
++      "get": {
++        "tags": ["Cloud only", "Dev feature"],
++        "summary": "List users marked for retention",
++        "description": "List the user IDs marked for retention in this tenant. The list does not indicate whether the tenant currently has an active companion link.",
++        "responses": {
++          "200": { "description": "The user IDs marked for retention." }
++        }
++      },
++      "post": {
++        "tags": ["Cloud only", "Dev feature"],
++        "summary": "Mark a user for retention",
++        "description": "Mark a user in this Development tenant for retention beyond the 90-day cleanup period. Retention only takes effect while the Development tenant is linked to a paid Pro or public-region Enterprise tenant. You can mark up to 10 users per tenant. Repeating a request for a user already on the list succeeds even when the list is full.",
++        "responses": {
++          "201": { "description": "The user is on the retention list." },
++          "400": { "description": "The user ID is missing or invalid." },
++          "403": {
++            "description": "The tenant is not a Development tenant or the caller lacks permission."
++          },
++          "404": { "description": "The user does not exist in this tenant." },
++          "409": { "description": "The tenant has reached the limit of 10 retained users." }
++        }
++      }
++    },
++    "/api/dev-retained-users/{userId}": {
++      "delete": {
++        "tags": ["Cloud only", "Dev feature"],
++        "summary": "Stop retaining a user",
++        "description": "Remove a user from the retention list without deleting their account. The usual age-based cleanup rules apply again. This operation succeeds even if the user was not on the list.",
++        "responses": {
++          "204": { "description": "The user is no longer on the retention list." },
++          "400": { "description": "The user ID is invalid." }
++        }
++      }
++    }
++  }
++}
+diff --git a/packages/core/src/routes/dev-retained-users.openapi.test.ts b/packages/core/src/routes/dev-retained-users.openapi.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a091b2ed21aa9dfd15cc3bb2276dd574637c43f
+--- /dev/null
++++ b/packages/core/src/routes/dev-retained-users.openapi.test.ts
+@@ -0,0 +1,53 @@
++import Koa from 'koa';
++import { type OpenAPIV3 } from 'openapi-types';
++import Sinon from 'sinon';
++import request from 'supertest';
++
++import { EnvSet } from '#src/env-set/index.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++
++import { createRouters } from './init.js';
++import { normalizePath } from './swagger/utils/general.js';
++
++afterEach(() => {
++  Sinon.restore();
++});
++
++it.each([
++  { isCloud: false, isDevFeaturesEnabled: true },
++  { isCloud: true, isDevFeaturesEnabled: false },
++  { isCloud: true, isDevFeaturesEnabled: true },
++])('gates retained user routes and OpenAPI together (%j)', async (flags) => {
++  Sinon.stub(EnvSet, 'values').value({ ...EnvSet.values, ...flags });
++  const routers = createRouters(new MockTenant());
++  const management = routers[2];
++  const anonymous = routers[3];
++  if (!management || !anonymous) {
++    throw new Error('Missing Management API or documentation router');
++  }
++
++  const path = '/dev-retained-users';
++  const response = await request(new Koa().use(anonymous.routes()).callback())
++    .get('/.well-known/management.openapi.json')
++    .expect(200);
++  const { paths } = response.body as OpenAPIV3.Document;
++  const enabled = flags.isCloud && flags.isDevFeaturesEnabled;
++
++  for (const [method, route] of [
++    ['get', path],
++    ['post', path],
++    ['delete', `${path}/:userId`],
++  ] as const) {
++    expect(
++      management.stack.some(
++        (layer) => layer.path === route && layer.methods.includes(method.toUpperCase())
++      )
++    ).toBe(enabled);
++    const operation = paths[normalizePath(route)]?.[method];
++    if (enabled) {
++      expect(operation?.tags).toEqual(['Users', 'Cloud only', 'Dev feature']);
++    } else {
++      expect(operation).toBeUndefined();
++    }
++  }
++});
+diff --git a/packages/core/src/routes/dev-retained-users.ts b/packages/core/src/routes/dev-retained-users.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9dc676afa446acdd20a6df25fe4f21d531947e0
+--- /dev/null
++++ b/packages/core/src/routes/dev-retained-users.ts
+@@ -0,0 +1,84 @@
++import { DevRetainedUsers, ManagementApiScope, TenantTag } from '@logto/schemas';
++import { z } from 'zod';
++
++import { EnvSet } from '#src/env-set/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import koaGuard from '#src/middleware/koa-guard.js';
++import koaManagementApiPermission from '#src/middleware/koa-management-api-permission.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import type { ManagementApiRouter, RouterInitArgs } from './types.js';
++
++const retainedUserLimit = 10;
++const retainedUserGuard = DevRetainedUsers.guard.pick({ userId: true });
++
++export default function devRetainedUserRoutes<T extends ManagementApiRouter>(
++  ...[router, { queries }]: RouterInitArgs<T>
++) {
++  // DEV: Retained test users in companion Dev tenants
++  if (!EnvSet.values.isCloud || !EnvSet.values.isDevFeaturesEnabled) {
++    return;
++  }
++
++  const { devRetainedUsers } = queries;
++
++  router.get(
++    '/dev-retained-users',
++    koaManagementApiPermission(ManagementApiScope.ReadUsers),
++    koaGuard({
++      response: z.object({ userIds: retainedUserGuard.shape.userId.array() }),
++      status: [200],
++    }),
++    async (ctx, next) => {
++      ctx.body = { userIds: await devRetainedUsers.listUserIds() };
++      return next();
++    }
++  );
++
++  router.post(
++    '/dev-retained-users',
++    koaManagementApiPermission(ManagementApiScope.UpdateUsers),
++    koaGuard({
++      body: retainedUserGuard,
++      response: retainedUserGuard,
++      status: [201, 400, 403, 404, 409],
++    }),
++    async (ctx, next) => {
++      const { userId } = ctx.guard.body;
++      assertThat(
++        ctx.tenantTag === TenantTag.Development,
++        'user.retention_requires_dev_tenant',
++        403
++      );
++
++      // Core enforces the soft limit on new IDs without checking the companion link.
++      const userIds = await devRetainedUsers.listUserIds();
++      if (!userIds.includes(userId)) {
++        assertThat(
++          userIds.length < retainedUserLimit,
++          new RequestError({
++            code: 'user.retention_limit_exceeded',
++            status: 409,
++            limit: retainedUserLimit,
++          })
++        );
++        await devRetainedUsers.insert(userId);
++      }
++
++      ctx.body = { userId };
++      ctx.status = 201;
++      return next();
++    }
++  );
++
++  router.delete(
++    '/dev-retained-users/:userId',
++    koaManagementApiPermission(ManagementApiScope.UpdateUsers),
++    koaGuard({ params: retainedUserGuard, status: [204, 400] }),
++    async (ctx, next) => {
++      await devRetainedUsers.deleteByUserId(ctx.guard.params.userId);
++      ctx.status = 204;
++      return next();
++    }
++  );
++}
+diff --git a/packages/core/src/routes/init.management-api-policy.test.ts b/packages/core/src/routes/init.management-api-policy.test.ts
+index 4493c5d38f317130952393a728c13d519554de64..aa6017b91eb95d78718c9074e802a7c22a6904f8 100644
+--- a/packages/core/src/routes/init.management-api-policy.test.ts
++++ b/packages/core/src/routes/init.management-api-policy.test.ts
+@@ -1,9 +1,11 @@
+ import { ManagementApiScope, PredefinedScope } from '@logto/schemas';
+ import Koa from 'koa';
+ import type Router from 'koa-router';
++import Sinon from 'sinon';
+ import request from 'supertest';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import koaErrorHandler from '#src/middleware/koa-error-handler.js';
+ import { isGuardMiddleware } from '#src/middleware/koa-guard.js';
+ import koaI18next from '#src/middleware/koa-i18next.js';
+@@ -63,6 +65,7 @@ const allOnlyGetAllowlist = new Set<string>([
+  */
+ const allowedDomainsByFirstSegment: Readonly<Record<string, readonly string[]>> = Object.freeze({
+   users: ['users'],
++  'dev-retained-users': ['users'],
+   organizations: ['organizations'],
+   'organization-invitations': ['organizations'],
+   'organization-roles': ['organization_roles'],
+@@ -198,8 +201,13 @@ const assertAllOnlyGetAllowlisted = (
+   }
+ };
+ 
+-describe('Management API route-stack policy validation', () => {
++describe.each([false, true])('Management API route policies (isCloud=%s)', (isCloud) => {
++  beforeEach(() => {
++    Sinon.stub(EnvSet.values, 'isCloud').value(isCloud);
++  });
++
+   afterEach(() => {
++    Sinon.restore();
+     resetDevFeaturesEnabled();
+   });
+ 
+diff --git a/packages/core/src/routes/init.management-api-scopes.test.ts b/packages/core/src/routes/init.management-api-scopes.test.ts
+index 83ceeab5568826a06a32f961a85bc97c97a9f84c..891ebbfea0dc77650633cd3480f5aadfd90e55c4 100644
+--- a/packages/core/src/routes/init.management-api-scopes.test.ts
++++ b/packages/core/src/routes/init.management-api-scopes.test.ts
+@@ -3,13 +3,16 @@ import {
+   ManagementApiScope,
+   type Organization,
+   type SubjectToken,
++  TenantTag,
+ } from '@logto/schemas';
+ import { createMockUtils } from '@logto/shared/esm';
+ import Koa from 'koa';
+ import type Router from 'koa-router';
++import Sinon from 'sinon';
+ import request from 'supertest';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import koaErrorHandler from '#src/middleware/koa-error-handler.js';
+ import koaI18next from '#src/middleware/koa-i18next.js';
+ import { mockEnvSet } from '#src/test-utils/env-set.js';
+@@ -69,6 +72,41 @@ describe('Management API end-to-end scoped M2M admission and route boundaries',
+     jwtVerify.mockReset();
+   });
+ 
++  it('separates read:users from update:users for retained Dev users', async () => {
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      isCloud: true,
++      isDevFeaturesEnabled: true,
++    });
++    try {
++      const tenant = new MockTenant(undefined, {
++        tenants: {
++          findTenantMetadataById: async (id) => ({
++            id,
++            tag: TenantTag.Development,
++            isSuspended: false,
++          }),
++        },
++      });
++      const { app } = createManagementApp(tenant);
++      const client = request.agent(app.callback()).set('Authorization', 'Bearer scoped_token');
++      const path = '/dev-retained-users';
++      const userId = 'test-user';
++
++      mockM2mTokenWithScope(ManagementApiScope.ReadUsers);
++      await client.get(path).expect(200, { userIds: [] });
++      await client.post(path).send({ userId }).expect(403);
++      await client.delete(`${path}/${userId}`).expect(403);
++
++      mockM2mTokenWithScope(ManagementApiScope.UpdateUsers);
++      await client.get(path).expect(403);
++      await client.post(path).send({ userId }).expect(201, { userId });
++      await client.delete(`${path}/${userId}`).expect(204);
++    } finally {
++      stub.restore();
++    }
++  });
++
+   it('allows standalone `create:subject_tokens` only on POST /subject-tokens and rejects every other mounted route with 403', async () => {
+     const insertSubjectToken = jest.fn(
+       async (data: OmitAutoSetFields<CreateSubjectToken>): Promise<SubjectToken> => ({
+diff --git a/packages/core/src/routes/init.ts b/packages/core/src/routes/init.ts
+index 004b79fe6ab08003455bad201e2d4e5b6c5fb4d0..49d91a69550921b1da77f6c68d1ca3c5a878da17 100644
+--- a/packages/core/src/routes/init.ts
++++ b/packages/core/src/routes/init.ts
+@@ -28,6 +28,7 @@ import connectorRoutes from './connector/index.js';
+ import customPhraseRoutes from './custom-phrase.js';
+ import customProfileFieldsRoutes from './custom-profile-fields.js';
+ import dashboardRoutes from './dashboard.js';
++import devRetainedUserRoutes from './dev-retained-users.js';
+ import domainRoutes from './domain.js';
+ import emailTemplateRoutes from './email-template/index.js';
+ import experienceApiRoutes from './experience/index.js';
+@@ -114,6 +115,7 @@ export const createRouters = (tenant: TenantContext) => {
+   customProfileFieldsRoutes(managementRouter, tenant);
+   secretsRoutes(managementRouter, tenant);
+   cimdRoutes(managementRouter, tenant);
++  devRetainedUserRoutes(managementRouter, tenant);
+ 
+   // General anonymous router for publicly accessible APIs
+   const anonymousRouter: AnonymousRouter = new Router();
+diff --git a/packages/core/src/routes/swagger/utils/general.ts b/packages/core/src/routes/swagger/utils/general.ts
+index d17013a9369d75cc08febd0b0647c87334d0ed9e..bada012e443e7d0a7d81b30547d9c3246036ae70 100644
+--- a/packages/core/src/routes/swagger/utils/general.ts
++++ b/packages/core/src/routes/swagger/utils/general.ts
+@@ -44,6 +44,7 @@ const tagMap = new Map([
+   ['saml', 'SAML applications auth flow'],
+   ['one-time-tokens', 'One-time tokens'],
+   ['custom-profile-fields', 'Custom profile fields'],
++  ['dev-retained-users', 'Users'],
+   ['cimd', 'CIMD'],
+ ]);
+ 
+diff --git a/packages/core/src/routes/types.ts b/packages/core/src/routes/types.ts
+index 09ed3d4298d00ed421f885c1aec4d695d06f7d04..c62cbd78a1e07a127e7ed7a213d09586f9ab6702 100644
+--- a/packages/core/src/routes/types.ts
++++ b/packages/core/src/routes/types.ts
+@@ -6,6 +6,7 @@ import type { WithAuthContext } from '#src/middleware/koa-auth/index.js';
+ import type { WithEmailI18nContext } from '#src/middleware/koa-email-i18n.js';
+ import type { WithI18nContext } from '#src/middleware/koa-i18next.js';
+ import type { WithHookContext } from '#src/middleware/koa-management-api-hooks.js';
++import type { WithTenantTag } from '#src/middleware/koa-tenant-guard.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
+ 
+ import { type WithAccountCenterContext } from './account/middlewares/koa-account-center.js';
+@@ -19,6 +20,7 @@ export type ManagementApiRouterContext = WithAuthContext &
+   WithLogContext &
+   WithI18nContext &
+   WithHookContext &
++  WithTenantTag &
+   ExtendableContext;
+ 
+ export type ManagementApiRouter = Router<unknown, ManagementApiRouterContext>;
+diff --git a/packages/core/src/tenants/Queries.ts b/packages/core/src/tenants/Queries.ts
+index 726997fcb04807daccac2a8b6cba9a4f559d014d..51cced547b0ed847d3ec35f7a9aa962eb8947981 100644
+--- a/packages/core/src/tenants/Queries.ts
++++ b/packages/core/src/tenants/Queries.ts
+@@ -13,6 +13,7 @@ import { createCustomPhraseQueries } from '#src/queries/custom-phrase.js';
+ import { createCustomProfileFieldsQueries } from '#src/queries/custom-profile-fields.js';
+ import { createDailyActiveUsersQueries } from '#src/queries/daily-active-user.js';
+ import { createDailyTokenUsageQueries } from '#src/queries/daily-token-usage.js';
++import { createDevRetainedUserQueries } from '#src/queries/dev-retained-users.js';
+ import { createDomainsQueries } from '#src/queries/domains.js';
+ import { createHooksQueries } from '#src/queries/hooks.js';
+ import { createJobQueries } from '#src/queries/jobs.js';
+@@ -81,6 +82,7 @@ export default class Queries {
+   domains = createDomainsQueries(this.pool);
+   dailyActiveUsers = createDailyActiveUsersQueries(this.pool);
+   dailyTokenUsage = createDailyTokenUsageQueries(this.pool);
++  devRetainedUsers = createDevRetainedUserQueries(this.pool);
+   organizations = new OrganizationQueries(this.pool);
+   ssoConnectors = new SsoConnectorQueries(this.pool);
+   userSsoIdentities = new UserSsoIdentityQueries(this.pool);
+diff --git a/packages/integration-tests/src/tests/api/dev-retained-users.test.ts b/packages/integration-tests/src/tests/api/dev-retained-users.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f39b12a7cc0a2b29573a9d71df42a9398b7000d
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/dev-retained-users.test.ts
+@@ -0,0 +1,68 @@
++import { defaultTenantId } from '@logto/schemas';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql } from '@silverhand/slonik';
++import { type OpenAPIV3 } from 'openapi-types';
++
++import { deleteUser } from '#src/api/admin-user.js';
++import { authedAdminApi } from '#src/api/api.js';
++import { registerNewUserUsernamePassword } from '#src/helpers/experience/index.js';
++import { OrganizationApiTest, OrganizationInvitationApiTest } from '#src/helpers/organization.js';
++import { runAsTenant } from '#src/helpers/tenant-role.js';
++import { UserApiTest } from '#src/helpers/user.js';
++import { devFeatureTest, generateEmail, generatePassword, generateUsername } from '#src/utils.js';
++
++it('keeps retained user routes and their documentation out of self-hosted Logto', async () => {
++  const path = 'dev-retained-users';
++  const api = authedAdminApi.extend({ throwHttpErrors: false });
++  await expect(api.get(path)).resolves.toHaveProperty('status', 404);
++  await expect(api.post(path, { json: { userId: 'test' } })).resolves.toHaveProperty('status', 404);
++  await expect(api.delete(`${path}/test`)).resolves.toHaveProperty('status', 404);
++
++  const { paths } = await authedAdminApi
++    .get('.well-known/management.openapi.json')
++    .json<OpenAPIV3.Document>();
++  expect(paths['/api/dev-retained-users']).toBeUndefined();
++  expect(paths['/api/dev-retained-users/{userId}']).toBeUndefined();
++});
++
++// DEV: Retained test users in companion Dev tenants
++devFeatureTest.it('allows sign-up and invitations with all 10 retention spots in use', async () => {
++  const pool = await createPool(assertEnv('DB_URL'), { interceptors: createInterceptorsPreset() });
++  const users = new UserApiTest();
++  const organizations = new OrganizationApiTest();
++  const invitations = new OrganizationInvitationApiTest();
++
++  try {
++    // The self-hosted integration server has no retention endpoints, so seed the same rows directly.
++    const retained = await Promise.all(Array.from({ length: 10 }, async () => users.create({})));
++    await runAsTenant(pool, defaultTenantId, async (connection) => {
++      await connection.query(sql`
++        insert into dev_retained_users (user_id)
++        select unnest(${sql.array(
++          retained.map(({ id }) => id),
++          'text'
++        )})
++      `);
++    });
++
++    const userId = await registerNewUserUsernamePassword(generateUsername(), generatePassword());
++    await deleteUser(userId);
++
++    const organization = await organizations.create({ name: 'Test organization' });
++    const invitee = generateEmail();
++    await expect(
++      invitations.create({
++        organizationId: organization.id,
++        invitee,
++        expiresAt: Date.now() + 60_000,
++      })
++    ).resolves.toMatchObject({ invitee });
++  } finally {
++    await Promise.all([
++      users.cleanUp(),
++      invitations.cleanUp(),
++      organizations.cleanUp(),
++      pool.end(),
++    ]);
++  }
++});
+diff --git a/packages/phrases/src/locales/ar/errors/user.ts b/packages/phrases/src/locales/ar/errors/user.ts
+index 1cec5f1cb7794267f59885d6e41a94fcf2f97cb0..ce40be5d52c1ac7e6268b103510a9aed95490530 100644
+--- a/packages/phrases/src/locales/ar/errors/user.ts
++++ b/packages/phrases/src/locales/ar/errors/user.ts
+@@ -72,6 +72,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     'الهوية المحددة غير موجودة في حساب المستخدم الحالي. من فضلك قم بربط الهوية قبل المتابعة.',
+   passkey_preferred: 'أنشئ مفتاح مرور لتبسيط عملية تسجيل الدخول الخاصة بك.',
++  retention_requires_dev_tenant: 'لا يمكنك الاحتفاظ بالمستخدمين إلا في مستأجر تطوير.',
++  retention_limit_exceeded: 'يمكنك الاحتفاظ بما يصل إلى {{limit}} مستخدمين لكل مستأجر تطوير.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/de/errors/user.ts b/packages/phrases/src/locales/de/errors/user.ts
+index 582c7356dd9339d77a44139f87af689ada75a2d3..1b8726201f7dacf92ebee90983d448bcdc01dbf2 100644
+--- a/packages/phrases/src/locales/de/errors/user.ts
++++ b/packages/phrases/src/locales/de/errors/user.ts
+@@ -80,6 +80,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     'Die angegebene Identität existiert nicht im aktuellen Benutzerkonto. Bitte verknüpfen Sie die Identität, bevor Sie fortfahren.',
+   passkey_preferred: 'Erstelle einen Passkey, um deinen Anmeldevorgang zu vereinfachen.',
++  retention_requires_dev_tenant: 'Du kannst Benutzer nur in einem Entwicklungsmandanten behalten.',
++  retention_limit_exceeded: 'Du kannst pro Entwicklungsmandant bis zu {{limit}} Benutzer behalten.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/en/errors/user.ts b/packages/phrases/src/locales/en/errors/user.ts
+index 6b67ef97c1d5a1389a13ef5ee67b08707fb9cb16..3af5806f0f7bf8f0230529fbe3040aa39334883a 100644
+--- a/packages/phrases/src/locales/en/errors/user.ts
++++ b/packages/phrases/src/locales/en/errors/user.ts
+@@ -71,6 +71,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     'The specified identity does not exist in the current user account. Please link the identity before proceeding.',
+   passkey_preferred: 'Create a passkey to simplify your sign-in process.',
++  retention_requires_dev_tenant: 'You can only retain users in a Development tenant.',
++  retention_limit_exceeded: 'You can retain up to {{limit}} users per Development tenant.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/es/errors/user.ts b/packages/phrases/src/locales/es/errors/user.ts
+index ab29a32d189072d9f7a4699a71174f776cb090b7..dcf757ae066b3706502ded2957110490612ca5d0 100644
+--- a/packages/phrases/src/locales/es/errors/user.ts
++++ b/packages/phrases/src/locales/es/errors/user.ts
+@@ -79,6 +79,9 @@ const user = {
+   identity_not_exists_in_current_user:
+     'La identidad especificada no existe en la cuenta de usuario actual. Por favor, vincula la identidad antes de continuar.',
+   passkey_preferred: 'Crea una passkey para simplificar tu inicio de sesión.',
++  retention_requires_dev_tenant: 'Solo puedes conservar usuarios en un inquilino de desarrollo.',
++  retention_limit_exceeded:
++    'Puedes conservar hasta {{limit}} usuarios por inquilino de desarrollo.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/fa-ir/errors/user.ts b/packages/phrases/src/locales/fa-ir/errors/user.ts
+index 82cbead11c8999e10b44bd932f33eca5f6a4ce70..8bb0434d3eb19f07ab7eb8919d70ad2282c8ed49 100644
+--- a/packages/phrases/src/locales/fa-ir/errors/user.ts
++++ b/packages/phrases/src/locales/fa-ir/errors/user.ts
+@@ -69,6 +69,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     'هویت مشخص‌شده در حساب کاربر فعلی وجود ندارد. لطفاً قبل از ادامه هویت را متصل کنید.',
+   passkey_preferred: 'برای ساده‌تر کردن فرایند ورود، passkey ایجاد کنید.',
++  retention_requires_dev_tenant: 'فقط در مستأجر توسعه می‌توانید کاربران را حفظ کنید.',
++  retention_limit_exceeded: 'در هر مستأجر توسعه می‌توانید حداکثر {{limit}} کاربر را حفظ کنید.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/fr/errors/user.ts b/packages/phrases/src/locales/fr/errors/user.ts
+index 5db332214ba77229117db34d060aa28814bbb698..5e9fef6495bcac013e4d6e6986f6d2cabc7cb611 100644
+--- a/packages/phrases/src/locales/fr/errors/user.ts
++++ b/packages/phrases/src/locales/fr/errors/user.ts
+@@ -81,6 +81,10 @@ const user = {
+   identity_not_exists_in_current_user:
+     "L'identité spécifiée n'existe pas dans le compte utilisateur actuel. Veuillez lier l'identité avant de continuer.",
+   passkey_preferred: 'Créez une passkey pour simplifier votre connexion.',
++  retention_requires_dev_tenant:
++    'Vous ne pouvez conserver des utilisateurs que dans un locataire de développement.',
++  retention_limit_exceeded:
++    'Vous pouvez conserver jusqu’à {{limit}} utilisateurs par locataire de développement.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/it/errors/user.ts b/packages/phrases/src/locales/it/errors/user.ts
+index 83ea0b226c60a093d4dc8b5a6ea11259ce8af63e..2f356ad16809c2e3a1a6cf6651fc54bef905b534 100644
+--- a/packages/phrases/src/locales/it/errors/user.ts
++++ b/packages/phrases/src/locales/it/errors/user.ts
+@@ -75,6 +75,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     "L'identità specificata non esiste nell'account utente corrente. Si prega di collegare l'identità prima di procedere.",
+   passkey_preferred: "Crea una passkey per semplificare l'accesso.",
++  retention_requires_dev_tenant: 'Puoi conservare gli utenti solo in un tenant di sviluppo.',
++  retention_limit_exceeded: 'Puoi conservare fino a {{limit}} utenti per ogni tenant di sviluppo.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/ja/errors/user.ts b/packages/phrases/src/locales/ja/errors/user.ts
+index 68b3161fa475d5271edd4e613217c3e19cd012d4..e53ed20a44715a8ab309e165d63385b7f68fdf25 100644
+--- a/packages/phrases/src/locales/ja/errors/user.ts
++++ b/packages/phrases/src/locales/ja/errors/user.ts
+@@ -74,6 +74,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     '指定されたアイデンティティは現在のユーザーアカウントに存在しません。続行する前にアイデンティティをリンクしてください。',
+   passkey_preferred: 'パスキーを作成してサインインを簡単にしましょう。',
++  retention_requires_dev_tenant: 'ユーザーを保持できるのは開発テナントのみです。',
++  retention_limit_exceeded: '開発テナントごとに保持できるユーザーは最大 {{limit}} 人です。',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/ko/errors/user.ts b/packages/phrases/src/locales/ko/errors/user.ts
+index d82804bcc0231a7efa4bc8a14d12677b6dc2e91e..4eab84437741d1c00ea4d77a8cd6bfc0a4b7ad65 100644
+--- a/packages/phrases/src/locales/ko/errors/user.ts
++++ b/packages/phrases/src/locales/ko/errors/user.ts
+@@ -72,6 +72,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     '지정된 아이덴티티는 현재 사용자 계정에 존재하지 않습니다. 진행하기 전에 아이덴티티를 연동해주세요.',
+   passkey_preferred: '패스키를 만들어 로그인 과정을 더 간단하게 하세요.',
++  retention_requires_dev_tenant: '개발 테넌트에서만 사용자를 유지할 수 있어요.',
++  retention_limit_exceeded: '개발 테넌트당 최대 {{limit}}명의 사용자를 유지할 수 있어요.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/pl-pl/errors/user.ts b/packages/phrases/src/locales/pl-pl/errors/user.ts
+index 1361b3714c010611dbc05df8a2d5186c0dcdcf03..2969296eaed7eb288a2f53a931aa7bfbdeb2ad02 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/user.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/user.ts
+@@ -76,6 +76,9 @@ const user = {
+   identity_not_exists_in_current_user:
+     'Określona tożsamość nie istnieje w bieżącym koncie użytkownika. Proszę połączyć tożsamość przed kontynuowaniem.',
+   passkey_preferred: 'Utwórz klucz dostępu, aby uprościć proces logowania.',
++  retention_requires_dev_tenant: 'Użytkowników można zachować tylko w dzierżawie deweloperskiej.',
++  retention_limit_exceeded:
++    'W każdej dzierżawie deweloperskiej można zachować maksymalnie {{limit}} użytkowników.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/pt-br/errors/user.ts b/packages/phrases/src/locales/pt-br/errors/user.ts
+index 8a4317aff870b92d6a35032358f19db855ab68f8..e4e36846d2cec6fc53ba11b2f86a99d069513531 100644
+--- a/packages/phrases/src/locales/pt-br/errors/user.ts
++++ b/packages/phrases/src/locales/pt-br/errors/user.ts
+@@ -76,6 +76,9 @@ const user = {
+   identity_not_exists_in_current_user:
+     'A identidade especificada não existe na conta do usuário atual. Por favor, vincule a identidade antes de prosseguir.',
+   passkey_preferred: 'Crie uma passkey para simplificar seu processo de login.',
++  retention_requires_dev_tenant: 'Você só pode manter usuários em um inquilino de desenvolvimento.',
++  retention_limit_exceeded:
++    'Você pode manter até {{limit}} usuários por inquilino de desenvolvimento.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/pt-pt/errors/user.ts b/packages/phrases/src/locales/pt-pt/errors/user.ts
+index 20ef8595bf1c17bc652c91511796062f0c595232..d7cf8d3fbb482494fe0c65c4c086337cb3c17213 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/user.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/user.ts
+@@ -77,6 +77,9 @@ const user = {
+   identity_not_exists_in_current_user:
+     'A identidade especificada não existe na conta do utilizador atual. Por favor, vincule a identidade antes de prosseguir.',
+   passkey_preferred: 'Crie uma passkey para simplificar o seu processo de início de sessão.',
++  retention_requires_dev_tenant: 'Só pode manter utilizadores num inquilino de desenvolvimento.',
++  retention_limit_exceeded:
++    'Pode manter até {{limit}} utilizadores por inquilino de desenvolvimento.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/ru/errors/user.ts b/packages/phrases/src/locales/ru/errors/user.ts
+index e6f30edb6e95c200f6d479680fa14adc01628693..99bc70328c68d97dd6d5c24572a8b51af5d0471c 100644
+--- a/packages/phrases/src/locales/ru/errors/user.ts
++++ b/packages/phrases/src/locales/ru/errors/user.ts
+@@ -78,6 +78,9 @@ const user = {
+   identity_not_exists_in_current_user:
+     'Указанная учетная запись не существует в текущей учетной записи пользователя. Пожалуйста, свяжите учетную запись перед продолжением.',
+   passkey_preferred: 'Создайте passkey, чтобы упростить процесс входа.',
++  retention_requires_dev_tenant: 'Сохранять пользователей можно только в тенанте для разработки.',
++  retention_limit_exceeded:
++    'В каждом тенанте для разработки можно сохранить не более {{limit}} пользователей.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/th/errors/user.ts b/packages/phrases/src/locales/th/errors/user.ts
+index d98baf9267b6a56ed32e23320c1edd3afaa2faff..f7e1f3f4b03ab3e1fb33d0315cf4f1e3bae23747 100644
+--- a/packages/phrases/src/locales/th/errors/user.ts
++++ b/packages/phrases/src/locales/th/errors/user.ts
+@@ -70,6 +70,10 @@ const user = {
+   identity_not_exists_in_current_user:
+     'ไม่พบข้อมูลบัญชีที่ระบุในบัญชีผู้ใช้นี้ กรุณาเชื่อมโยงบัญชีก่อนดำเนินการต่อ',
+   passkey_preferred: 'สร้าง passkey เพื่อทำให้ขั้นตอนการเข้าสู่ระบบง่ายขึ้น',
++  retention_requires_dev_tenant:
++    'คุณสามารถเก็บรักษาผู้ใช้ไว้ได้เฉพาะในผู้เช่าสำหรับการพัฒนาเท่านั้น',
++  retention_limit_exceeded:
++    'คุณสามารถเก็บรักษาผู้ใช้ไว้ได้สูงสุด {{limit}} คนต่อผู้เช่าสำหรับการพัฒนา',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/tr-tr/errors/user.ts b/packages/phrases/src/locales/tr-tr/errors/user.ts
+index 392d5491102ce730ed141b90d4dde247deb79b31..b3946c729446ad10193f76cf8d3234a6a18882cc 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/user.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/user.ts
+@@ -72,6 +72,10 @@ const user = {
+   identity_not_exists_in_current_user:
+     'Belirtilen kimlik mevcut kullanıcı hesabında mevcut değil. Lütfen devam etmeden önce kimliği ekleyin.',
+   passkey_preferred: 'Oturum açma sürecini basitleştirmek için bir passkey oluşturun.',
++  retention_requires_dev_tenant:
++    'Kullanıcıları yalnızca geliştirme kiracılarında saklayabilirsiniz.',
++  retention_limit_exceeded:
++    'Her geliştirme kiracısında en fazla {{limit}} kullanıcı saklayabilirsiniz.',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/zh-cn/errors/user.ts b/packages/phrases/src/locales/zh-cn/errors/user.ts
+index 68e2ee62cea10c4012dae31151f5f63cf664214b..882ab3443f354843c0b04d51d5a369a0fe38bb6e 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/user.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/user.ts
+@@ -63,6 +63,8 @@ const user = {
+     '用户没有与指定的 SSO 连接器 ID {{ ssoConnectorId }} 关联的企业身份。',
+   identity_not_exists_in_current_user: '当前用户账户中不存在指定的身份。请在继续之前链接此身份。',
+   passkey_preferred: '创建通行密钥以简化登录流程。',
++  retention_requires_dev_tenant: '仅开发租户支持保留用户。',
++  retention_limit_exceeded: '每个开发租户最多可保留 {{limit}} 个用户。',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/zh-hk/errors/user.ts b/packages/phrases/src/locales/zh-hk/errors/user.ts
+index 930e5b7cbb5882317dc079379f5721d85b92d1e3..ad0e054386156a7f14c2d9a3e2dd8fa929bca8e4 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/user.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/user.ts
+@@ -63,6 +63,8 @@ const user = {
+     '該使用者沒有企業身份鏈接到指定的 SSO 連接器 ID：{{ ssoConnectorId }}。',
+   identity_not_exists_in_current_user: '指定的身份在當前使用者帳戶中不存在。請先鏈接該身份再繼續。',
+   passkey_preferred: '建立通行密鑰以簡化登入流程。',
++  retention_requires_dev_tenant: '只有開發租戶支援保留使用者。',
++  retention_limit_exceeded: '每個開發租戶最多可保留 {{limit}} 位使用者。',
+ };
+ 
+ export default Object.freeze(user);
+diff --git a/packages/phrases/src/locales/zh-tw/errors/user.ts b/packages/phrases/src/locales/zh-tw/errors/user.ts
+index 212a3f8033ee229c6acffb28ed147696aba7987c..0471f93145d4d37fab20a15a8e85f73cae8cac59 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/user.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/user.ts
+@@ -64,6 +64,8 @@ const user = {
+   identity_not_exists_in_current_user:
+     '指定的身份在當前用戶帳戶中不存在。請先綁定該身份再繼續操作。',
+   passkey_preferred: '建立通行密鑰以簡化登入流程。',
++  retention_requires_dev_tenant: '只有開發租戶支援保留用戶。',
++  retention_limit_exceeded: '每個開發租戶最多可保留 {{limit}} 位用戶。',
+ };
+ 
+ export default Object.freeze(user);

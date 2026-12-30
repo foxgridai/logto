@@ -1,0 +1,1837 @@
+diff --git a/packages/core/src/middleware/koa-auth/index.test.ts b/packages/core/src/middleware/koa-auth/index.test.ts
+index 0d110ae390ee4f13b72bbb5a7bc14f4fa5b31836..d6f4f539cc5854e70ebb46adb163ff23454b225c 100644
+--- a/packages/core/src/middleware/koa-auth/index.test.ts
++++ b/packages/core/src/middleware/koa-auth/index.test.ts
+@@ -81,6 +81,22 @@ describe('koaAuth middleware', () => {
+     stub.restore();
+   });
+ 
++  it.each([true, false])('marks Management API auth when dev features are %s', async (enabled) => {
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      developmentUserId: 'foo',
++      isDevFeaturesEnabled: enabled,
++    });
++
++    try {
++      await koaAuth(mockEnvSet, audience, { isManagementApi: true })(ctx, next);
++      expect(ctx.auth.isManagementApi).toBe(enabled ? true : undefined);
++      expect(ctx.auth.scopes).toEqual(new Set(['all']));
++    } finally {
++      stub.restore();
++    }
++  });
++
+   it('should read `development-user-id` from headers if not production and not integration test', async () => {
+     const mockCtx = {
+       ...ctx,
+diff --git a/packages/core/src/middleware/koa-auth/index.ts b/packages/core/src/middleware/koa-auth/index.ts
+index 98e1f42ff67d8ddaeb325c195ff14c49f5b7406a..734de08e6e2f873f883c4432d769a92003b7cff8 100644
+--- a/packages/core/src/middleware/koa-auth/index.ts
++++ b/packages/core/src/middleware/koa-auth/index.ts
+@@ -94,7 +94,8 @@ export const isKoaAuthMiddleware = <Type extends IMiddleware>(function_: Type) =
+ 
+ export default function koaAuth<StateT, ContextT extends IRouterParamContext, ResponseBodyT>(
+   envSet: EnvSet,
+-  audience: string
++  audience: string,
++  { isManagementApi = false }: { isManagementApi?: boolean } = {}
+ ): MiddlewareType<StateT, WithAuthContext<ContextT>, ResponseBodyT> {
+   const authMiddleware: MiddlewareType<StateT, WithAuthContext<ContextT>, ResponseBodyT> = async (
+     ctx,
+@@ -115,6 +116,8 @@ export default function koaAuth<StateT, ContextT extends IRouterParamContext, Re
+       type: sub === clientId ? 'app' : 'user',
+       id: sub,
+       scopes: new Set(scopes),
++      // Fine-grained Management API access is enabled only on the Management API router.
++      ...(isManagementApi && EnvSet.values.isDevFeaturesEnabled && { isManagementApi }),
+     };
+ 
+     return next();
+diff --git a/packages/core/src/middleware/koa-auth/types.ts b/packages/core/src/middleware/koa-auth/types.ts
+index f386262ed6c27054cad85a9161229de879658afc..a89536b11587a333e6a8b6b2202d7957ed311b9f 100644
+--- a/packages/core/src/middleware/koa-auth/types.ts
++++ b/packages/core/src/middleware/koa-auth/types.ts
+@@ -30,6 +30,8 @@ type Auth = {
+    * advertises it as `max_age`, so the client and the policy that rejected the request agree.
+    */
+   maximumAuthenticationAgeInSeconds?: number;
++  /** Set by the Management API router when fine-grained permissions are enabled. */
++  isManagementApi?: boolean;
+   /** Set by `koaReadOnlyAccess` for a read-only Management API request. */
+   isReadOnly?: boolean;
+ };
+diff --git a/packages/core/src/middleware/koa-guard.management-api.test.ts b/packages/core/src/middleware/koa-guard.management-api.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..72633ad438e00517415117192e5eb678a3e4d138
+--- /dev/null
++++ b/packages/core/src/middleware/koa-guard.management-api.test.ts
+@@ -0,0 +1,251 @@
++import {
++  captchaConfigGuard,
++  CaptchaType,
++  classify,
++  Hooks,
++  PersonalAccessTokens,
++  PredefinedScope,
++  SignInExperiences,
++  SsoConnectors,
++} from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++import { z } from 'zod';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { emptyMiddleware, createContextWithRouteParameters } from '#src/utils/test-utils.js';
++
++import { type WithAuthContext } from './koa-auth/types.js';
++
++const { jest } = import.meta;
++const { mockEsm } = createMockUtils(jest);
++
++mockEsm('koa-body', () => ({ koaBody: emptyMiddleware }));
++const { default: koaGuard } = await import('./koa-guard.js');
++
++const expectMaskedRejection = async (run: Promise<unknown>, expectedPath: string) => {
++  const error = await run.catch((error_: unknown) => error_);
++  expect(error).toBeInstanceOf(RequestError);
++  if (error instanceof RequestError) {
++    expect(error.code).toBe('guard.invalid_input');
++    expect(error.status).toBe(400);
++    expect(error.details).toContain(expectedPath);
++  }
++};
++
++describe('scoped Management API schemas', () => {
++  const baseCtx = createContextWithRouteParameters();
++  const scopedAuth = {
++    type: 'app',
++    id: 'test-app',
++    isManagementApi: true,
++    scopes: new Set(['update:sign_in_experience']),
++  } satisfies WithAuthContext['auth'];
++  const allAuth = { ...scopedAuth, scopes: new Set<string>([PredefinedScope.All]) };
++
++  const signInExperienceBody = SignInExperiences.createGuard
++    .pick({ id: true, customContent: true, customCss: true })
++    .omit({ id: true })
++    .merge(z.object({ hideLogtoBranding: z.boolean() }))
++    .partial();
++
++  const makeRequest = <Body extends typeof baseCtx.request.body>(
++    body: Body,
++    auth: WithAuthContext['auth'] = scopedAuth
++  ) => ({
++    ...baseCtx,
++    auth,
++    request: { ...baseCtx.request, body },
++    response: { ...baseCtx.response, status: 200 },
++    guard: { body, query: undefined, params: undefined, files: undefined },
++  });
++
++  const makeResponse = <Body>(body: Body, auth: WithAuthContext['auth'] = scopedAuth) => ({
++    ...baseCtx,
++    auth,
++    body,
++    response: { ...baseCtx.response, body },
++    guard: { body: undefined, query: undefined, params: undefined, files: undefined },
++  });
++
++  const restrictedBodies: Array<z.infer<typeof signInExperienceBody>> = [
++    { customContent: { '/sign-in': '<p>Welcome</p>' } },
++    { customContent: {} },
++    { customCss: null },
++    { customCss: '' },
++  ];
++
++  it.each(restrictedBodies)(
++    'rejects a code-bearing field before the handler runs for %j',
++    async (body) => {
++      const next = jest.fn();
++      await expect(
++        koaGuard({ body: signInExperienceBody, status: 200 })(makeRequest(body), next)
++      ).rejects.toMatchObject({
++        code: 'auth.forbidden',
++        status: 403,
++        data: { requiredScopes: [PredefinedScope.All] },
++      });
++      expect(next).not.toHaveBeenCalled();
++    }
++  );
++
++  it('allows scoped updates with the code-bearing fields omitted', async () => {
++    const next = jest.fn();
++    const ctx = makeRequest({ hideLogtoBranding: true });
++    await koaGuard({ body: signInExperienceBody, status: 200 })(ctx, next);
++    expect(next).toHaveBeenCalledTimes(1);
++    expect(ctx.guard.body).toEqual({ hideLogtoBranding: true });
++  });
++
++  it.each([allAuth, { ...scopedAuth, isManagementApi: false }])(
++    'allows existing code-bearing updates for %j',
++    async (auth) => {
++      const next = jest.fn();
++      const ctx = makeRequest({ customContent: {} }, auth);
++      await koaGuard({ body: signInExperienceBody, status: 200 })(ctx, next);
++      expect(next).toHaveBeenCalledTimes(1);
++      expect(ctx.guard.body).toEqual({ customContent: {} });
++    }
++  );
++
++  it('masks the generated credential fields through arrays and ordinary and discriminated unions', async () => {
++    const credential = classify(z.string(), { type: 'credential' });
++    const response = z.object({
++      tokens: PersonalAccessTokens.guard.pick({ name: true, value: true }).array(),
++      connector: SsoConnectors.guard.pick({ config: true }),
++      captcha: captchaConfigGuard,
++      nested: z
++        .object({
++          secret: z.string().pipe(credential).or(z.null()),
++          nullable: credential.nullable(),
++          env: z.record(credential).transform((env) => env),
++        })
++        .or(z.object({ fallback: z.boolean() })),
++      keyIds: classify(z.string().array(), { type: 'credential' }),
++    });
++    const body = {
++      tokens: [{ name: 'build', value: 'pat-credential' }],
++      connector: { config: { clientSecret: 'connector-credential' } },
++      captcha: { type: CaptchaType.Turnstile, siteKey: 'public', secretKey: 'captcha-credential' },
++      nested: {
++        secret: 'pipeline-credential',
++        nullable: null,
++        env: { FIRST: 'canary', SECOND: '' },
++      },
++      keyIds: ['array-credential'],
++    } satisfies z.infer<typeof response>;
++    const ctx = makeResponse(body, { ...scopedAuth, isReadOnly: true });
++
++    await koaGuard({ response })(ctx, jest.fn());
++
++    expect(ctx.body).toEqual({
++      tokens: [{ name: 'build', value: '******' }],
++      connector: { config: {} },
++      captcha: { type: CaptchaType.Turnstile, siteKey: 'public', secretKey: '******' },
++      nested: { secret: '******', nullable: null, env: { FIRST: '******', SECOND: '' } },
++      keyIds: [],
++    });
++    expect(body.tokens[0]?.value).toBe('pat-credential');
++  });
++
++  it('returns a minted signing key and masks all hook header values while keeping names', async () => {
++    const response = Hooks.guard.pick({ signingKey: true, config: true });
++    const body = {
++      signingKey: 'new-signing-key',
++      config: {
++        url: 'https://example.com',
++        headers: { Authorization: 'canary', Cookie: 'canary', 'X-Locale': 'en' },
++      },
++    };
++    const ctx = makeResponse(body);
++    await koaGuard({ response, allowUnmaskedCredentials: ['signingKey'] })(ctx, jest.fn());
++    expect(ctx.body).toEqual({
++      ...body,
++      config: {
++        ...body.config,
++        headers: { Authorization: '******', Cookie: '******', 'X-Locale': '******' },
++      },
++    });
++  });
++
++  it('rejects masked credential placeholders in scoped request bodies before the handler runs', async () => {
++    const hookPatchBody = Hooks.createGuard.omit({ id: true, signingKey: true }).partial();
++    const next = jest.fn();
++
++    await expectMaskedRejection(
++      koaGuard({ body: hookPatchBody, status: [200, 404] })(
++        makeRequest({
++          config: {
++            url: 'https://example.com',
++            headers: { Authorization: '******' },
++          },
++        }),
++        next
++      ),
++      'config.headers.Authorization'
++    );
++
++    await expectMaskedRejection(
++      koaGuard({ body: z.object({ config: captchaConfigGuard }), status: 200 })(
++        makeRequest({
++          config: { type: CaptchaType.Turnstile as const, siteKey: 'public', secretKey: '******' },
++        }),
++        next
++      ),
++      'config.secretKey'
++    );
++
++    await expectMaskedRejection(
++      koaGuard({ body: SsoConnectors.createGuard.pick({ config: true }), status: 200 })(
++        makeRequest({ config: { nested: { clientSecret: '******' } } }),
++        next
++      ),
++      'config'
++    );
++    expect(next).not.toHaveBeenCalled();
++  });
++
++  it('allows real credential values for scoped callers and placeholders for all or non-Management API callers', async () => {
++    const hookPatchBody = Hooks.createGuard.omit({ id: true, signingKey: true }).partial();
++
++    const scopedNext = jest.fn();
++    await koaGuard({ body: hookPatchBody, status: [200, 404] })(
++      makeRequest({
++        config: {
++          url: 'https://example.com',
++          headers: { Authorization: 'Bearer real-token' },
++        },
++      }),
++      scopedNext
++    );
++    expect(scopedNext).toHaveBeenCalledTimes(1);
++
++    for (const auth of [allAuth, { ...scopedAuth, isManagementApi: false }]) {
++      const next = jest.fn();
++      // eslint-disable-next-line no-await-in-loop -- sequential test assertions
++      await koaGuard({ body: hookPatchBody, status: [200, 404] })(
++        makeRequest(
++          {
++            config: {
++              url: 'https://example.com',
++              headers: { Authorization: '******' },
++            },
++          },
++          auth
++        ),
++        next
++      );
++      expect(next).toHaveBeenCalledTimes(1);
++    }
++  });
++
++  it.each([allAuth, { ...scopedAuth, isManagementApi: false }])(
++    'keeps the parsed response unchanged for %j',
++    async (auth) => {
++      const response = PersonalAccessTokens.guard.pick({ value: true });
++      const ctx = makeResponse({ value: 'pat-credential' }, auth);
++      await koaGuard({ response })(ctx, jest.fn());
++      expect(ctx.body.value).toBe('pat-credential');
++    }
++  );
++});
+diff --git a/packages/core/src/middleware/koa-guard.ts b/packages/core/src/middleware/koa-guard.ts
+index c7282505f4d35bfe6dffdc9a0234ca3562fa08a1..69bbfe467897dde48aad4d60d970ea720b5dd1c3 100644
+--- a/packages/core/src/middleware/koa-guard.ts
++++ b/packages/core/src/middleware/koa-guard.ts
+@@ -20,6 +20,12 @@ import { ResponseBodyError, StatusCodeError } from '#src/errors/ServerError/inde
+ import { getConsoleLogFromContext } from '#src/utils/console.js';
+ import { buildAppInsightsTelemetry } from '#src/utils/request.js';
+ 
++import {
++  assertScopedManagementApiBody,
++  isScopedManagementApiRequest,
++  maskManagementApiResponse,
++} from './management-api-schema.js';
++
+ /** Configure what and how to guard. */
+ export type GuardConfig<QueryT, BodyT, ParametersT, ResponseT, FilesT> = {
+   /**
+@@ -59,6 +65,8 @@ export type GuardConfig<QueryT, BodyT, ParametersT, ResponseT, FilesT> = {
+   response?: ZodType<ResponseT, ZodTypeDef, unknown>;
+   /** Override the response schema used for OpenAPI without changing runtime validation. */
+   responseForOpenApi?: ZodType<unknown, ZodTypeDef, unknown>;
++  /** Top-level response fields that return credentials minted by this operation. */
++  allowUnmaskedCredentials?: readonly string[];
+   /**
+    * Guard response status code. It produces a `ServerError` (500) if the response does not satisfy
+    * any of the given value(s).
+@@ -185,6 +193,23 @@ const normalizeFiles = (files: ScalarOrArrayFiles | undefined) =>
+     Object.entries(files).map(([key, value]) => [key, Array.isArray(value) ? value : [value]])
+   );
+ 
++const parseResponseBody = <Value>(
++  schema: ZodType<Value, ZodTypeDef, unknown>,
++  value: unknown,
++  consoleLog: ReturnType<typeof getConsoleLogFromContext>
++): Value => {
++  const result = schema.safeParse(value);
++  if (!result.success) {
++    consoleLog.error('Invalid response:', result.error);
++    throw new ResponseBodyError(result.error);
++  }
++
++  return result.data;
++};
++
++const isScopedManagementApiPermissionError = (ctx: IRouterParamContext, error: RequestError) =>
++  error.code === 'auth.forbidden' && error.status === 403 && isScopedManagementApiRequest(ctx);
++
+ /**
+  * Guard middleware factory for request and response.
+  *
+@@ -204,6 +229,7 @@ export default function koaGuard<
+   params,
+   response,
+   responseForOpenApi,
++  allowUnmaskedCredentials = [],
+   status,
+   files,
+ }: GuardConfig<
+@@ -230,9 +256,31 @@ export default function koaGuard<
+       files: tryParse('files', files, normalizeFiles(ctx.request.files)),
+     } as GuardedRequest<GuardQueryT, GuardBodyT, GuardParametersT, GuardFilesT>; // Have to do this since it's too complicated for TS
+ 
++    if (body && isScopedManagementApiRequest(ctx)) {
++      assertScopedManagementApiBody(body, ctx.guard.body);
++    }
++
+     return next();
+   };
+ 
++  const guardResponse = (ctx: Parameters<typeof guard>[0]) => {
++    if (!response) {
++      return;
++    }
++
++    const consoleLog = getConsoleLogFromContext(ctx);
++    const parsed = parseResponseBody(response, ctx.body, consoleLog);
++    const masked = isScopedManagementApiRequest(ctx)
++      ? maskManagementApiResponse(response, parsed, allowUnmaskedCredentials)
++      : parsed;
++
++    if (!EnvSet.values.isProduction && !Object.is(masked, parsed)) {
++      parseResponseBody(response, masked, consoleLog);
++    }
++
++    ctx.body = masked;
++  };
++
+   const guardMiddleware: WithGuardConfig<
+     MiddlewareType<
+       StateT,
+@@ -281,9 +329,13 @@ export default function koaGuard<
+         : guard(ctx, next));
+     } catch (error: unknown) {
+       // Assert the status code from `RequestError` that is thrown by inner middleware.
+-      // Ignore guard errors since they will be always 400 and can be automatically documented
+-      // in the OpenAPI route.
+-      if (error instanceof RequestError && !error.code.startsWith('guard.')) {
++      // Input validation and Management API permission errors are documented automatically.
++      // This includes `auth.forbidden` from code-capability checks in this guard.
++      if (
++        error instanceof RequestError &&
++        !error.code.startsWith('guard.') &&
++        !isScopedManagementApiPermissionError(ctx, error)
++      ) {
+         assertStatusCode(error.status);
+       }
+ 
+@@ -291,24 +343,20 @@ export default function koaGuard<
+     }
+ 
+     assertStatusCode(ctx.response.status);
+-
+-    if (response !== undefined) {
+-      const result = response.safeParse(ctx.body);
+-
+-      if (result.success) {
+-        // Overwrite the response body with the parsed one, since it will strip out
+-        // the properties that are not defined in the schema.
+-        ctx.body = result.data;
+-      } else {
+-        consoleLog.error('Invalid response:', result.error);
+-        throw new ResponseBodyError(result.error);
+-      }
+-    }
++    guardResponse(ctx);
+   };
+ 
+   // Intended
+   // eslint-disable-next-line @silverhand/fp/no-mutation
+-  guardMiddleware.config = { query, body, params, response, responseForOpenApi, status };
++  guardMiddleware.config = {
++    query,
++    body,
++    params,
++    response,
++    responseForOpenApi,
++    allowUnmaskedCredentials,
++    status,
++  };
+ 
+   return guardMiddleware;
+ }
+diff --git a/packages/core/src/middleware/management-api-schema.ts b/packages/core/src/middleware/management-api-schema.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..05a857a8a071a735cabd231c9c810144fbc65010
+--- /dev/null
++++ b/packages/core/src/middleware/management-api-schema.ts
+@@ -0,0 +1,244 @@
++import {
++  getSchemaClassification,
++  jsonGuard,
++  jsonObjectGuard,
++  PredefinedScope,
++  type SchemaClassification,
++  unwrapClassifiedSchema,
++} from '@logto/schemas';
++import { type IRouterParamContext } from 'koa-router';
++import { z } from 'zod';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { isRecord } from '#src/utils/type.js';
++
++import { type WithAuthContext } from './koa-auth/types.js';
++
++export const isScopedManagementApiRequest = ({
++  auth,
++}: IRouterParamContext & { auth?: WithAuthContext['auth'] }) =>
++  Boolean(auth?.isManagementApi && !auth.scopes.has(PredefinedScope.All));
++
++const credentialMask = '******';
++
++type FieldPath = ReadonlyArray<string | number>;
++type Visit = (value: unknown, classification: SchemaClassification, path: FieldPath) => unknown;
++
++const mapRecord = (
++  value: Record<string, unknown>,
++  map: (entry: unknown, key: string) => unknown
++): Record<string, unknown> => {
++  const entries = Object.entries(value);
++  const mapped = entries.map(([key, entry]) => [key, map(entry, key)] as const);
++  return mapped.every(([, entry], index) => Object.is(entry, entries[index]?.[1]))
++    ? value
++    : Object.fromEntries(mapped);
++};
++
++const mapArray = (value: unknown[], map: (entry: unknown, index: number) => unknown) => {
++  const mapped = value.map((entry, index) => map(entry, index));
++  return mapped.every((entry, index) => Object.is(entry, value[index])) ? value : mapped;
++};
++
++const getInnerSchema = (schema: z.ZodTypeAny): z.ZodType | undefined => {
++  if (
++    schema instanceof z.ZodOptional ||
++    schema instanceof z.ZodNullable ||
++    schema instanceof z.ZodReadonly ||
++    schema instanceof z.ZodBranded
++  ) {
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- ZodBranded.unwrap is untyped for an unspecified brand.
++    return schema.unwrap();
++  }
++
++  if (schema instanceof z.ZodDefault || schema instanceof z.ZodCatch) {
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- These wrappers store the underlying Zod schema in innerType.
++    return schema._def.innerType;
++  }
++
++  if (schema instanceof z.ZodEffects) {
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- A Zod effect always has a source schema.
++    return schema.innerType();
++  }
++
++  if (schema instanceof z.ZodLazy) {
++    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- A lazy getter always returns a Zod schema.
++    return schema.schema;
++  }
++};
++
++// The input has already passed the guard. Walk its parsed shape without running refinements or
++// transforms for individual branches. Ordinary unions are conservative when shapes overlap.
++// eslint-disable-next-line complexity -- Each branch follows the output shape of a Zod combinator.
++const visitClassifiedFields = (
++  schema: unknown,
++  value: unknown,
++  visit: Visit,
++  path: FieldPath
++): unknown => {
++  if (!(schema instanceof z.ZodType) || value === undefined) {
++    return value;
++  }
++
++  const classification = getSchemaClassification(schema);
++  const data = classification ? visit(value, classification, path) : value;
++  const source = unwrapClassifiedSchema(schema);
++
++  // Arbitrary JSON schemas do not declare any fields to walk.
++  if (source === jsonGuard || source === jsonObjectGuard) {
++    return data;
++  }
++
++  const inner = getInnerSchema(schema);
++  if (inner) {
++    return visitClassifiedFields(inner, data, visit, path);
++  }
++
++  const visitSameField = (guard: unknown, entry: unknown) =>
++    visitClassifiedFields(guard, entry, visit, path);
++
++  if (schema instanceof z.ZodDiscriminatedUnion && isRecord(data)) {
++    const options: ReadonlyMap<unknown, z.ZodType> = schema.optionsMap;
++    const option = options.get(data[schema.discriminator]);
++    return option ? visitSameField(option, data) : data;
++  }
++
++  if (schema instanceof z.ZodUnion) {
++    const alternatives: unknown = schema.options;
++    if (!Array.isArray(alternatives)) {
++      return data;
++    }
++
++    return alternatives.reduce<unknown>((entry, option) => visitSameField(option, entry), data);
++  }
++
++  if (schema instanceof z.ZodIntersection) {
++    return visitSameField(schema._def.right, visitSameField(schema._def.left, data));
++  }
++
++  if (schema instanceof z.ZodPipeline) {
++    return visitSameField(schema._def.out, visitSameField(schema._def.in, data));
++  }
++
++  const visitChild = (guard: unknown, entry: unknown, segment: string | number) =>
++    visitClassifiedFields(guard, entry, visit, [...path, segment]);
++
++  if (schema instanceof z.ZodObject && isRecord(data)) {
++    const objectShape: unknown = schema.shape;
++    return mapRecord(data, (entry, key) =>
++      visitChild(
++        isRecord(objectShape) && Object.hasOwn(objectShape, key)
++          ? objectShape[key]
++          : schema._def.catchall,
++        entry,
++        key
++      )
++    );
++  }
++
++  if (schema instanceof z.ZodRecord && isRecord(data)) {
++    return mapRecord(data, (entry, key) => visitChild(schema.valueSchema, entry, key));
++  }
++
++  if (schema instanceof z.ZodArray && Array.isArray(data)) {
++    return mapArray(data, (entry, index) => visitChild(schema.element, entry, index));
++  }
++
++  if (schema instanceof z.ZodTuple && Array.isArray(data)) {
++    const tupleItems: unknown = schema.items;
++    return mapArray(data, (entry, index) => {
++      const item: unknown = (Array.isArray(tupleItems) && tupleItems[index]) || schema._def.rest;
++      return visitChild(item, entry, index);
++    });
++  }
++
++  return data;
++};
++
++const maskCredential = (value: unknown): unknown => {
++  if (typeof value === 'string') {
++    return value && credentialMask;
++  }
++
++  if (Array.isArray(value)) {
++    return value.length > 0 ? [] : value;
++  }
++
++  if (isRecord(value)) {
++    return Object.keys(value).length > 0 ? {} : value;
++  }
++
++  return value;
++};
++
++const containsCredentialMask = (value: unknown): boolean => {
++  if (value === credentialMask) {
++    return true;
++  }
++
++  if (Array.isArray(value)) {
++    return value.some((entry) => containsCredentialMask(entry));
++  }
++
++  if (isRecord(value)) {
++    return Object.values(value).some((entry) => containsCredentialMask(entry));
++  }
++
++  return false;
++};
++
++const assertCapability: Visit = (entry, classification) => {
++  if (classification.type === 'code') {
++    throw new RequestError(
++      { code: 'auth.forbidden', status: 403 },
++      { requiredScopes: [PredefinedScope.All] }
++    );
++  }
++
++  return entry;
++};
++
++const assertNoCredentialMask: Visit = (entry, classification, path) => {
++  if (classification.type === 'credential' && containsCredentialMask(entry)) {
++    throw new RequestError(
++      { code: 'guard.invalid_input', type: 'body' },
++      new z.ZodError([
++        {
++          code: z.ZodIssueCode.custom,
++          path: [...path],
++          message: 'Cannot submit a masked credential placeholder.',
++        },
++      ])
++    );
++  }
++
++  return entry;
++};
++
++export const assertScopedManagementApiBody = (schema: z.ZodType, value: unknown): void => {
++  visitClassifiedFields(schema, value, assertCapability, []);
++  visitClassifiedFields(schema, value, assertNoCredentialMask, []);
++};
++
++export const maskManagementApiResponse = <Value>(
++  schema: z.ZodType,
++  value: Value,
++  allowUnmaskedCredentials: readonly string[]
++): Value => {
++  const mask: Visit = (entry, classification, path) => {
++    const [topLevelKey] = path;
++    if (
++      classification.type !== 'credential' ||
++      (path.length === 1 &&
++        typeof topLevelKey === 'string' &&
++        allowUnmaskedCredentials.includes(topLevelKey))
++    ) {
++      return entry;
++    }
++
++    return maskCredential(entry);
++  };
++
++  // eslint-disable-next-line no-restricted-syntax -- Redactions preserve the wire types of the validated response.
++  return visitClassifiedFields(schema, value, mask, []) as Value;
++};
+diff --git a/packages/core/src/routes/account-center/index.ts b/packages/core/src/routes/account-center/index.ts
+index f486629cd294f4957bf9d27492beb6a7c0818113..5a89cb2bba90456cbb0a0f5a9e0956e248660bf6 100644
+--- a/packages/core/src/routes/account-center/index.ts
++++ b/packages/core/src/routes/account-center/index.ts
+@@ -1,4 +1,5 @@
+ import {
++  AccountCenters,
+   accountCenterProfileFieldsGuard,
+   deleteAccountUrlGuard,
+   maximumAuthenticationAgeInSecondsGuard,
+@@ -42,7 +43,7 @@ export default function accountCentersRoutes<T extends ManagementApiRouter>(
+         fields: accountCenterFieldsApiGuard.optional(),
+         webauthnRelatedOrigins: webauthnRelatedOriginsGuard.optional(),
+         deleteAccountUrl: deleteAccountUrlGuard.nullable().optional(),
+-        customCss: z.string().nullish(),
++        customCss: AccountCenters.createGuard.shape.customCss,
+         profileFields: accountCenterProfileFieldsGuard.nullable().optional(),
+         maximumAuthenticationAgeInSeconds: maximumAuthenticationAgeInSecondsGuard.optional(),
+       }),
+diff --git a/packages/core/src/routes/hook.ts b/packages/core/src/routes/hook.ts
+index b870c76ced95a7feb064753342a2eed41c087c95..461ba7c84be3d0db9ca4e08b027b96ece9a8c37f 100644
+--- a/packages/core/src/routes/hook.ts
++++ b/packages/core/src/routes/hook.ts
+@@ -226,6 +226,7 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+       }),
+       response: Hooks.guard,
+       responseForOpenApi: availableHookOpenApiGuard,
++      allowUnmaskedCredentials: ['signingKey'],
+       status: [201, 400],
+     }),
+     koaReportSubscriptionUpdates({
+@@ -307,6 +308,7 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+       params: z.object({ id: z.string() }),
+       response: Hooks.guard,
+       responseForOpenApi: availableHookOpenApiGuard,
++      allowUnmaskedCredentials: ['signingKey'],
+       status: [200, 404],
+     }),
+     async (ctx, next) => {
+diff --git a/packages/core/src/routes/init.management-api-schema.test.ts b/packages/core/src/routes/init.management-api-schema.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..94d1c37d0af5cf1adbe2c43da655e2f0d2e84b15
+--- /dev/null
++++ b/packages/core/src/routes/init.management-api-schema.test.ts
+@@ -0,0 +1,450 @@
++import {
++  getSchemaClassification,
++  jsonGuard,
++  jsonObjectGuard,
++  type SchemaClassification,
++  unwrapClassifiedSchema,
++} from '@logto/schemas';
++import { deduplicate } from '@silverhand/essentials';
++import { z } from 'zod';
++
++import { isGuardMiddleware } from '#src/middleware/koa-guard.js';
++import { maskManagementApiResponse } from '#src/middleware/management-api-schema.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { isRecord } from '#src/utils/type.js';
++
++import { createRouters } from './init.js';
++
++const getManagementRouter = (tenant: MockTenant) => {
++  const managementRouter = createRouters(tenant)[2];
++
++  if (!managementRouter) {
++    throw new Error('Expected managementRouter from createRouters()');
++  }
++
++  return managementRouter;
++};
++
++const getInnerSchema = (schema: z.ZodTypeAny): unknown => {
++  if (
++    schema instanceof z.ZodOptional ||
++    schema instanceof z.ZodNullable ||
++    schema instanceof z.ZodReadonly ||
++    schema instanceof z.ZodBranded
++  ) {
++    return schema.unwrap();
++  }
++
++  if (schema instanceof z.ZodDefault || schema instanceof z.ZodCatch) {
++    return schema._def.innerType;
++  }
++
++  if (schema instanceof z.ZodEffects) {
++    return schema.innerType();
++  }
++};
++
++// eslint-disable-next-line complexity -- Mirrors the Zod combinators supported by management-api-schema.ts.
++const collectClassifiedPaths = (
++  schema: unknown,
++  target: SchemaClassification['type'],
++  path: readonly string[] = [],
++  visited: ReadonlySet<z.ZodTypeAny> = new Set()
++): string[] => {
++  if (!(schema instanceof z.ZodType)) {
++    return [];
++  }
++
++  const own = getSchemaClassification(schema)?.type === target ? [path.join('.') || '$'] : [];
++  const source = unwrapClassifiedSchema(schema);
++
++  if (source === jsonGuard || source === jsonObjectGuard) {
++    return own;
++  }
++
++  if (schema instanceof z.ZodLazy) {
++    if (visited.has(schema)) {
++      return own;
++    }
++
++    return [
++      ...own,
++      ...collectClassifiedPaths(schema.schema, target, path, new Set([...visited, schema])),
++    ];
++  }
++
++  const inner = getInnerSchema(schema);
++  if (inner !== undefined) {
++    return [...own, ...collectClassifiedPaths(inner, target, path, visited)];
++  }
++
++  if (schema instanceof z.ZodDiscriminatedUnion) {
++    return [
++      ...own,
++      ...[...schema.optionsMap.values()].flatMap((option) =>
++        collectClassifiedPaths(option, target, path, visited)
++      ),
++    ];
++  }
++
++  if (schema instanceof z.ZodUnion) {
++    const alternatives: unknown = schema.options;
++    return [
++      ...own,
++      ...(Array.isArray(alternatives)
++        ? alternatives.flatMap((option) => collectClassifiedPaths(option, target, path, visited))
++        : []),
++    ];
++  }
++
++  if (schema instanceof z.ZodIntersection) {
++    return [
++      ...own,
++      ...collectClassifiedPaths(schema._def.left, target, path, visited),
++      ...collectClassifiedPaths(schema._def.right, target, path, visited),
++    ];
++  }
++
++  if (schema instanceof z.ZodPipeline) {
++    return [
++      ...own,
++      ...collectClassifiedPaths(schema._def.in, target, path, visited),
++      ...collectClassifiedPaths(schema._def.out, target, path, visited),
++    ];
++  }
++
++  if (schema instanceof z.ZodObject) {
++    const objectShape: unknown = schema.shape;
++    const shapePaths = isRecord(objectShape)
++      ? Object.entries(objectShape).flatMap(([key, field]) =>
++          collectClassifiedPaths(field, target, [...path, key], visited)
++        )
++      : [];
++    const catchallPaths =
++      schema._def.catchall instanceof z.ZodNever
++        ? []
++        : collectClassifiedPaths(schema._def.catchall, target, [...path, '*'], visited);
++    return [...own, ...shapePaths, ...catchallPaths];
++  }
++
++  if (schema instanceof z.ZodRecord) {
++    return [...own, ...collectClassifiedPaths(schema.valueSchema, target, [...path, '*'], visited)];
++  }
++
++  if (schema instanceof z.ZodArray) {
++    return [...own, ...collectClassifiedPaths(schema.element, target, [...path, '[]'], visited)];
++  }
++
++  if (schema instanceof z.ZodTuple) {
++    const tupleItems: unknown = schema.items;
++    const itemPaths = Array.isArray(tupleItems)
++      ? tupleItems.flatMap((item, index) =>
++          collectClassifiedPaths(item, target, [...path, String(index)], visited)
++        )
++      : [];
++    const restPaths = schema._def.rest
++      ? collectClassifiedPaths(schema._def.rest, target, [...path, '[]'], visited)
++      : [];
++    return [...own, ...itemPaths, ...restPaths];
++  }
++
++  return own;
++};
++
++const buildCredentialLeaf = (schema: unknown, canary: string): unknown => {
++  const source = unwrapClassifiedSchema(schema);
++  if (source instanceof z.ZodArray) {
++    return [canary];
++  }
++
++  if (
++    source instanceof z.ZodRecord ||
++    source instanceof z.ZodObject ||
++    source === jsonObjectGuard ||
++    source === jsonGuard
++  ) {
++    return { canaryKey: canary };
++  }
++
++  return canary;
++};
++
++// eslint-disable-next-line complexity -- Mirrors Zod combinators to synthesize canary payloads for every credential branch.
++const buildCanaryPayloads = (
++  schema: unknown,
++  canary: string,
++  visited: ReadonlySet<z.ZodTypeAny> = new Set()
++): unknown[] => {
++  if (!(schema instanceof z.ZodType)) {
++    return [];
++  }
++
++  if (getSchemaClassification(schema)?.type === 'credential') {
++    return [buildCredentialLeaf(schema, canary)];
++  }
++
++  const source = unwrapClassifiedSchema(schema);
++  if (source === jsonGuard || source === jsonObjectGuard) {
++    return [];
++  }
++
++  if (schema instanceof z.ZodLazy) {
++    if (visited.has(schema)) {
++      return [];
++    }
++
++    return buildCanaryPayloads(schema.schema, canary, new Set([...visited, schema]));
++  }
++
++  const inner = getInnerSchema(schema);
++  if (inner !== undefined) {
++    return buildCanaryPayloads(inner, canary, visited);
++  }
++
++  if (schema instanceof z.ZodDiscriminatedUnion) {
++    const options: ReadonlyMap<unknown, z.ZodType> = schema.optionsMap;
++    return [...options.entries()].flatMap(([discriminatorValue, option]) =>
++      buildCanaryPayloads(option, canary, visited).map((payload) =>
++        isRecord(payload) ? { [schema.discriminator]: discriminatorValue, ...payload } : payload
++      )
++    );
++  }
++
++  if (schema instanceof z.ZodUnion) {
++    const alternatives: unknown = schema.options;
++    return Array.isArray(alternatives)
++      ? alternatives.flatMap((option) => buildCanaryPayloads(option, canary, visited))
++      : [];
++  }
++
++  if (schema instanceof z.ZodIntersection) {
++    const left = buildCanaryPayloads(schema._def.left, canary, visited);
++    const right = buildCanaryPayloads(schema._def.right, canary, visited);
++    if (left.length === 0) {
++      return right;
++    }
++    if (right.length === 0) {
++      return left;
++    }
++
++    return left.flatMap((leftEntry) =>
++      right.map((rightEntry) =>
++        isRecord(leftEntry) && isRecord(rightEntry) ? { ...leftEntry, ...rightEntry } : leftEntry
++      )
++    );
++  }
++
++  if (schema instanceof z.ZodPipeline) {
++    const out = buildCanaryPayloads(schema._def.out, canary, visited);
++    return out.length > 0 ? out : buildCanaryPayloads(schema._def.in, canary, visited);
++  }
++
++  if (schema instanceof z.ZodObject) {
++    const objectShape: unknown = schema.shape;
++    if (!isRecord(objectShape)) {
++      return [];
++    }
++
++    const baseLiterals = Object.fromEntries(
++      Object.entries(objectShape)
++        .filter(([, field]) => field instanceof z.ZodLiteral)
++        .map(([key, field]) => [key, (field as z.ZodLiteral<unknown>).value])
++    );
++    const credentialFields = Object.entries(objectShape)
++      .map(([key, field]) => [key, buildCanaryPayloads(field, canary, visited)] as const)
++      .filter(([, payloads]) => payloads.length > 0);
++
++    if (credentialFields.length === 0) {
++      return [];
++    }
++
++    return credentialFields.reduce<Array<Record<string, unknown>>>(
++      (accumulator, [key, payloads]) =>
++        accumulator.flatMap((entry) => payloads.map((payload) => ({ ...entry, [key]: payload }))),
++      [baseLiterals]
++    );
++  }
++
++  if (schema instanceof z.ZodRecord) {
++    return buildCanaryPayloads(schema.valueSchema, canary, visited).map((payload) => ({
++      Authorization: payload,
++      'X-Custom-Header': payload,
++    }));
++  }
++
++  if (schema instanceof z.ZodArray) {
++    const elements = buildCanaryPayloads(schema.element, canary, visited);
++    return elements.length > 0 ? [elements] : [];
++  }
++
++  if (schema instanceof z.ZodTuple) {
++    const tupleItems: unknown = schema.items;
++    if (!Array.isArray(tupleItems)) {
++      return [];
++    }
++
++    const itemPayloads = tupleItems.map((item) => buildCanaryPayloads(item, canary, visited));
++    if (itemPayloads.every((payloads) => payloads.length === 0)) {
++      return [];
++    }
++
++    return [itemPayloads.map((payloads) => payloads[0])];
++  }
++
++  return [];
++};
++
++const findCanaryPaths = (
++  value: unknown,
++  canary: string,
++  path: readonly string[] = []
++): string[] => {
++  if (value === canary) {
++    return [path.join('.') || '$'];
++  }
++
++  if (Array.isArray(value)) {
++    return value.flatMap((entry, index) =>
++      findCanaryPaths(entry, canary, [...path, String(index)])
++    );
++  }
++
++  if (isRecord(value)) {
++    return Object.entries(value).flatMap(([key, entry]) =>
++      findCanaryPaths(entry, canary, [...path, key])
++    );
++  }
++
++  return [];
++};
++
++const assertCanaryMasking = (
++  response: z.ZodType,
++  allowUnmaskedCredentials: readonly string[],
++  canary: string
++) => {
++  const payloads = buildCanaryPayloads(response, canary);
++  expect(payloads.length).toBeGreaterThan(0);
++
++  for (const payload of payloads) {
++    const masked = maskManagementApiResponse(response, payload, allowUnmaskedCredentials);
++    const survivingPaths = findCanaryPaths(masked, canary);
++    const expectedSurvivingPaths = allowUnmaskedCredentials.filter(
++      (key) => isRecord(payload) && findCanaryPaths(payload[key], canary).length > 0
++    );
++    expect(survivingPaths).toEqual(expectedSurvivingPaths);
++  }
++};
++
++const toSortedObject = <Value>(entries: Array<[string, Value]>) =>
++  Object.fromEntries(entries.toSorted(([left], [right]) => left.localeCompare(right)));
++
++describe('Management API mounted route schema classifications', () => {
++  it('snapshots credential response paths and code body paths and verifies canary masking', () => {
++    const managementRouter = getManagementRouter(new MockTenant());
++    const routeLayers = managementRouter.stack.filter((layer) => layer.methods.length > 0);
++    const canary = 'canary-secret-value';
++
++    const credentialResponses: Array<[string, string[]]> = [];
++    const allowUnmaskedResponses: Array<[string, readonly string[]]> = [];
++    const codeBodies: Array<[string, string[]]> = [];
++
++    for (const layer of routeLayers) {
++      const guardMiddleware = layer.stack.find((middleware) => isGuardMiddleware(middleware));
++      if (!guardMiddleware) {
++        continue;
++      }
++
++      const { body, response, allowUnmaskedCredentials = [] } = guardMiddleware.config;
++      const methods = layer.methods.filter((method) => method !== 'HEAD');
++
++      const responsePaths = response
++        ? deduplicate(collectClassifiedPaths(response, 'credential')).toSorted()
++        : [];
++      if (response && responsePaths.length > 0) {
++        for (const method of methods) {
++          // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collect route snapshot entries
++          credentialResponses.push([`${method} ${layer.path}`, responsePaths]);
++          if (allowUnmaskedCredentials.length > 0) {
++            // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collect route snapshot entries
++            allowUnmaskedResponses.push([`${method} ${layer.path}`, allowUnmaskedCredentials]);
++          }
++        }
++
++        assertCanaryMasking(response, allowUnmaskedCredentials, canary);
++      }
++
++      const bodyPaths = body ? deduplicate(collectClassifiedPaths(body, 'code')).toSorted() : [];
++      if (bodyPaths.length > 0) {
++        for (const method of methods) {
++          // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collect route snapshot entries
++          codeBodies.push([`${method} ${layer.path}`, bodyPaths]);
++        }
++      }
++    }
++
++    expect({
++      credentialResponses: toSortedObject(credentialResponses),
++      allowUnmaskedResponses: toSortedObject(allowUnmaskedResponses),
++      codeBodies: toSortedObject(codeBodies),
++    }).toEqual({
++      credentialResponses: {
++        'DELETE /applications/:id/legacy-secret': ['secret'],
++        'GET /applications': ['[].secret'],
++        'GET /applications/:id': ['secret'],
++        'GET /applications/:id/secrets': ['[].value'],
++        'GET /captcha-provider': ['config.secretKey'],
++        'GET /configs/actions': ['[].value.environmentVariables.*'],
++        'GET /configs/actions/:actionType': ['environmentVariables.*'],
++        'GET /configs/jwt-customizer': ['[].value.environmentVariables.*'],
++        'GET /configs/jwt-customizer/:tokenTypePath': ['environmentVariables.*'],
++        'GET /connectors': ['[].config'],
++        'GET /connectors/:id': ['config'],
++        'GET /hooks': ['[].config.headers.*', '[].signingKey'],
++        'GET /hooks/:id': ['config.headers.*', 'signingKey'],
++        'GET /one-time-tokens': ['[].token'],
++        'GET /one-time-tokens/:id': ['token'],
++        'GET /organizations/:id/applications': ['[].secret'],
++        'GET /organizations/:id/jit/sso-connectors': ['[].config'],
++        'GET /roles/:id/applications': ['[].secret'],
++        'GET /sso-connectors': ['[].config', '[].providerConfig'],
++        'GET /sso-connectors/:id': ['config', 'providerConfig'],
++        'GET /users/:userId/personal-access-tokens': ['[].value'],
++        'PATCH /applications/:id': ['secret'],
++        'PATCH /applications/:id/secrets/:name': ['value'],
++        'PATCH /configs/actions/:actionType': ['environmentVariables.*'],
++        'PATCH /configs/jwt-customizer/:tokenTypePath': ['environmentVariables.*'],
++        'PATCH /connectors/:id': ['config'],
++        'PATCH /hooks/:id': ['config.headers.*', 'signingKey'],
++        'PATCH /hooks/:id/signing-key': ['config.headers.*', 'signingKey'],
++        'PATCH /sso-connectors/:id': ['config', 'providerConfig'],
++        'PATCH /users/:userId/personal-access-tokens': ['value'],
++        'PATCH /users/:userId/personal-access-tokens/:name': ['value'],
++        'POST /applications': ['secret'],
++        'POST /applications/:id/secrets': ['value'],
++        'POST /connectors': ['config'],
++        'POST /hooks': ['config.headers.*', 'signingKey'],
++        'POST /one-time-tokens': ['token'],
++        'POST /one-time-tokens/verify': ['token'],
++        'POST /sso-connectors': ['config'],
++        'POST /users/:userId/personal-access-tokens': ['value'],
++        'PUT /captcha-provider': ['config.secretKey'],
++        'PUT /configs/actions/:actionType': ['environmentVariables.*'],
++        'PUT /configs/jwt-customizer/:tokenTypePath': ['environmentVariables.*'],
++        'PUT /one-time-tokens/:id/status': ['token'],
++      },
++      allowUnmaskedResponses: {
++        'PATCH /hooks/:id/signing-key': ['signingKey'],
++        'POST /hooks': ['signingKey'],
++        'POST /one-time-tokens': ['token'],
++      },
++      codeBodies: {
++        'PATCH /account-center': ['customCss'],
++        'PATCH /organizations/:id': ['customCss'],
++        'PATCH /sign-in-exp': ['customContent', 'customCss', 'customUiAssets', 'customUiCsp'],
++        'POST /organizations': ['customCss'],
++        'PUT /applications/:applicationId/sign-in-experience': ['customCss'],
++      },
++    });
++  });
++});
+diff --git a/packages/core/src/routes/init.ts b/packages/core/src/routes/init.ts
+index b878be9c401824bfc1f4f4fb5cc5f76500acffb1..004b79fe6ab08003455bad201e2d4e5b6c5fb4d0 100644
+--- a/packages/core/src/routes/init.ts
++++ b/packages/core/src/routes/init.ts
+@@ -77,7 +77,9 @@ export const createRouters = (tenant: TenantContext) => {
+   experienceApiRoutes(experienceRouter, tenant);
+ 
+   const managementRouter: ManagementApiRouter = new Router();
+-  managementRouter.use(koaAuth(tenant.envSet, getManagementApiResourceIndicator(tenant.id)));
++  managementRouter.use(
++    koaAuth(tenant.envSet, getManagementApiResourceIndicator(tenant.id), { isManagementApi: true })
++  );
+   registerManagementApiPolicyEnforcer(managementRouter);
+   managementRouter.use(koaReadOnlyAccess());
+   managementRouter.use(koaTenantGuard(tenant.id, tenant.queries));
+diff --git a/packages/core/src/routes/one-time-tokens.ts b/packages/core/src/routes/one-time-tokens.ts
+index 3c8a41366cbf7dbd15e70d504ee84192f7151b91..49a3b05b5b73103d48b70f405dfceaf9ac9a58ab 100644
+--- a/packages/core/src/routes/one-time-tokens.ts
++++ b/packages/core/src/routes/one-time-tokens.ts
+@@ -168,6 +168,7 @@ export default function oneTimeTokenRoutes<T extends ManagementApiRouter>(
+         })
+       ),
+       response: OneTimeTokens.guard,
++      allowUnmaskedCredentials: ['token'],
+       status: [201, 400],
+     }),
+     async (ctx, next) => {
+diff --git a/packages/core/src/utils/zod.test.ts b/packages/core/src/utils/zod.test.ts
+index 43c11099ee001916b86cc485d49b574b799b52d3..35882004544c5218deea3fde230ed9ab90650264 100644
+--- a/packages/core/src/utils/zod.test.ts
++++ b/packages/core/src/utils/zod.test.ts
+@@ -1,6 +1,8 @@
+ import { languages, languageTagGuard } from '@logto/language-kit';
+ import {
+   ApplicationType,
++  classify,
++  jsonGuard,
+   jsonObjectGuard,
+   translationGuard,
+   customContentGuard,
+@@ -24,6 +26,15 @@ import type { ZodStringCheck } from './zod.js';
+ import { zodTypeToSwagger } from './zod.js';
+ 
+ describe('zodTypeToSwagger', () => {
++  it.each([jsonGuard, jsonObjectGuard, translationGuard, languageTagGuard])(
++    'preserves the OpenAPI form of a classified shared guard',
++    (guard) => {
++      expect(zodTypeToSwagger(classify(guard, { type: 'credential' }))).toEqual(
++        zodTypeToSwagger(guard)
++      );
++    }
++  );
++
+   it('arbitrary object guard', () => {
+     expect(zodTypeToSwagger(jsonObjectGuard)).toEqual({
+       type: 'object',
+diff --git a/packages/core/src/utils/zod.ts b/packages/core/src/utils/zod.ts
+index a3deb81e666227ed3da5d7451921b00f82dd2382..bfedeb1e11373798e500c643ad6f7225d2b8ab34 100644
+--- a/packages/core/src/utils/zod.ts
++++ b/packages/core/src/utils/zod.ts
+@@ -1,5 +1,10 @@
+ import { languages, languageTagGuard } from '@logto/language-kit';
+-import { jsonGuard, jsonObjectGuard, translationGuard } from '@logto/schemas';
++import {
++  jsonGuard,
++  jsonObjectGuard,
++  translationGuard,
++  unwrapClassifiedSchema,
++} from '@logto/schemas';
+ import type { ValuesOf } from '@silverhand/essentials';
+ import { conditional, deduplicate } from '@silverhand/essentials';
+ import type { OpenAPIV3 } from 'openapi-types';
+@@ -147,8 +152,10 @@ const zodLiteralToSwagger = (zodLiteral: ZodLiteral<unknown>): OpenAPIV3.SchemaO
+ // Too many zod types :-)
+ // eslint-disable-next-line complexity
+ export const zodTypeToSwagger = (
+-  config: unknown
++  schema: unknown
+ ): OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject => {
++  const config = unwrapClassifiedSchema(schema);
++
+   if (config === jsonObjectGuard) {
+     return {
+       type: 'object',
+diff --git a/packages/schemas/src/foundations/index.ts b/packages/schemas/src/foundations/index.ts
+index ac6ada54d51678d8cc414783164306cc26622ce3..9caf1f91748db0cca76ae690c490f464f65c95bf 100644
+--- a/packages/schemas/src/foundations/index.ts
++++ b/packages/schemas/src/foundations/index.ts
+@@ -1,2 +1,3 @@
+ export * from './schemas.js';
++export * from './schema-classification.js';
+ export * from './jsonb-types/index.js';
+diff --git a/packages/schemas/src/foundations/jsonb-types/captcha.ts b/packages/schemas/src/foundations/jsonb-types/captcha.ts
+index de59ae770e31cbfbb117558d47c0d66f030de39e..fe2d3c0117da8911c53db1af8eef297a6d8e0b89 100644
+--- a/packages/schemas/src/foundations/jsonb-types/captcha.ts
++++ b/packages/schemas/src/foundations/jsonb-types/captcha.ts
+@@ -1,5 +1,9 @@
+ import { z } from 'zod';
+ 
++import { classify } from '../schema-classification.js';
++
++const captchaSecretKeyGuard = classify(z.string(), { type: 'credential' });
++
+ export enum CaptchaType {
+   RecaptchaEnterprise = 'RecaptchaEnterprise',
+   Turnstile = 'Turnstile',
+@@ -16,7 +20,7 @@ export enum RecaptchaEnterpriseMode {
+ export const turnstileConfigGuard = z.object({
+   type: z.literal(CaptchaType.Turnstile),
+   siteKey: z.string(),
+-  secretKey: z.string(),
++  secretKey: captchaSecretKeyGuard,
+ });
+ 
+ export type TurnstileConfig = z.infer<typeof turnstileConfigGuard>;
+@@ -24,7 +28,7 @@ export type TurnstileConfig = z.infer<typeof turnstileConfigGuard>;
+ export const recaptchaEnterpriseConfigGuard = z.object({
+   type: z.literal(CaptchaType.RecaptchaEnterprise),
+   siteKey: z.string(),
+-  secretKey: z.string(),
++  secretKey: captchaSecretKeyGuard,
+   projectId: z.string(),
+   domain: z.string().optional(),
+   mode: z.nativeEnum(RecaptchaEnterpriseMode).optional(),
+@@ -48,7 +52,7 @@ export const capConfigGuard = z.object({
+       message: 'The endpoint must be an HTTP(S) URL.',
+     }),
+   siteKey: z.string(),
+-  secretKey: z.string(),
++  secretKey: captchaSecretKeyGuard,
+ });
+ 
+ export type CapConfig = z.infer<typeof capConfigGuard>;
+@@ -63,7 +67,7 @@ export const geetestConfigGuard = z.object({
+   /** The CAPTCHA ID (`captcha_id`) from the GeeTest dashboard. */
+   siteKey: z.string(),
+   /** The CAPTCHA key (`captcha_key`) from the GeeTest dashboard. */
+-  secretKey: z.string(),
++  secretKey: captchaSecretKeyGuard,
+ });
+ 
+ export type GeetestConfig = z.infer<typeof geetestConfigGuard>;
+@@ -88,7 +92,7 @@ export const friendlyCaptchaConfigGuard = z.object({
+   /** The sitekey from the Friendly Captcha dashboard. */
+   siteKey: z.string(),
+   /** The API key from the Friendly Captcha dashboard. */
+-  secretKey: z.string(),
++  secretKey: captchaSecretKeyGuard,
+   /** Defaults to {@link FriendlyCaptchaApiEndpoint.Global}. */
+   apiEndpoint: z.nativeEnum(FriendlyCaptchaApiEndpoint).optional(),
+ });
+diff --git a/packages/schemas/src/foundations/jsonb-types/hooks.ts b/packages/schemas/src/foundations/jsonb-types/hooks.ts
+index c28263451093f7f9efd6ccc001ed8f37d9ae8318..73d9569dc5d40e7176d6f06057802e089b143914 100644
+--- a/packages/schemas/src/foundations/jsonb-types/hooks.ts
++++ b/packages/schemas/src/foundations/jsonb-types/hooks.ts
+@@ -1,5 +1,7 @@
+ import { z } from 'zod';
+ 
++import { classify } from '../schema-classification.js';
++
+ /**
+  * We categorize the hook events into three types:
+  *
+@@ -111,7 +113,7 @@ export const hookConfigGuard = z.object({
+   /** Method fixed to `POST` */
+   url: z.string(),
+   /** Additional headers that attach to the request */
+-  headers: z.record(z.string()).optional(),
++  headers: z.record(classify(z.string(), { type: 'credential' })).optional(),
+   /**
+    * @deprecated
+    * Retry times when hook response status >= 500.
+diff --git a/packages/schemas/src/foundations/schema-classification.ts b/packages/schemas/src/foundations/schema-classification.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..511662cc2ce78b01e9b48416d6f6745404021ae6
+--- /dev/null
++++ b/packages/schemas/src/foundations/schema-classification.ts
+@@ -0,0 +1,30 @@
++import { ZodType, type ZodTypeDef } from 'zod';
++
++export type SchemaClassification = { type: 'credential' } | { type: 'code' };
++
++const classifications = new WeakMap<
++  object,
++  { source: ZodType; classification: SchemaClassification }
++>();
++
++/** Classify a field without changing the validation or marking other uses of the same guard. */
++export const classify = <Schema extends ZodType>(
++  schema: Schema,
++  classification: SchemaClassification
++): Schema => {
++  // eslint-disable-next-line no-restricted-syntax -- Zod 3 schemas reconstruct from their own definition and bind their methods to the new instance.
++  const Constructor = schema.constructor as new (definition: ZodTypeDef) => Schema;
++  const classified = new Constructor(schema._def);
++  classifications.set(classified, {
++    source: classifications.get(schema)?.source ?? schema,
++    classification,
++  });
++  return classified;
++};
++
++export const getSchemaClassification = (schema: object): SchemaClassification | undefined =>
++  classifications.get(schema)?.classification;
++
++/** Recover the guard's identity for consumers that recognize shared guards by reference. */
++export const unwrapClassifiedSchema = (schema: unknown): unknown =>
++  schema instanceof ZodType ? (classifications.get(schema)?.source ?? schema) : schema;
+diff --git a/packages/schemas/src/gen/index.ts b/packages/schemas/src/gen/index.ts
+index 6d81bb6bd8cfd95424355f05ad90406d8da73fd9..af9a8c7cc0884370413ab375c11907a1d4a130c0 100644
+--- a/packages/schemas/src/gen/index.ts
++++ b/packages/schemas/src/gen/index.ts
+@@ -157,6 +157,10 @@ const generate = async () => {
+             customTypes.push(finalType);
+           }
+ 
++          if (rest.classification) {
++            tsTypes.push('classify');
++          }
++
+           return { ...rest, tsType, type: finalType, isEnum: !tsType && !type };
+         }),
+       }));
+diff --git a/packages/schemas/src/gen/schema.ts b/packages/schemas/src/gen/schema.ts
+index dfa476463a2e83e34bf194bb532a1ba41174d68b..52b71c0eacbaec2c3c1baf9aa8ed941d5400667e 100644
+--- a/packages/schemas/src/gen/schema.ts
++++ b/packages/schemas/src/gen/schema.ts
+@@ -4,7 +4,7 @@ import { condArray, condString, conditionalString } from '@silverhand/essentials
+ import camelcase from 'camelcase';
+ import pluralize from 'pluralize';
+ 
+-import type { TableWithType } from './types.js';
++import type { FieldWithType, TableWithType } from './types.js';
+ 
+ const createTypeRemark = (originalType: string) => [
+   '',
+@@ -36,6 +36,30 @@ const printComments = (
+       ).join('')
+   );
+ 
++const printPrimitiveGuard = (
++  { name, type, isEnum, isString, maxLength, isArray, nullable, hasDefaultValue }: FieldWithType,
++  creating: boolean
++) => {
++  const requiresNonEmptyString = !nullable && name !== tenantId && (creating || !hasDefaultValue);
++  return `z.${isEnum ? `nativeEnum(${type})` : `${type}()`}${conditionalString(
++    isString && requiresNonEmptyString && '.min(1)'
++  )}${conditionalString(isString && maxLength && `.max(${maxLength})`)}${conditionalString(
++    isArray && '.array()'
++  )}`;
++};
++
++const printFieldGuard = (field: FieldWithType, creating: boolean) => {
++  const { name, nullable, hasDefaultValue, tsType, classification } = field;
++  const isTenantId = name === tenantId;
++  const guard = tsType ? `${camelcase(tsType)}Guard` : printPrimitiveGuard(field, creating);
++  const classified = classification ? `classify(${guard}, { type: '${classification}' })` : guard;
++  const optional = creating && (nullable || hasDefaultValue || (!tsType && isTenantId));
++
++  return `  ${camelcase(name)}: ${classified}${conditionalString(
++    nullable && '.nullable()'
++  )}${conditionalString(optional && '.optional()')},`;
++};
++
+ export const generateSchema = ({ name, comments, fields }: TableWithType) => {
+   const modelName = pluralize(camelcase(name, { pascalCase: true }), 1);
+   const databaseEntryType = `Create${modelName}`;
+@@ -74,54 +98,12 @@ export const generateSchema = ({ name, comments, fields }: TableWithType) => {
+     '',
+     `const createGuard: Guard<${databaseEntryType}> = z.object({`,
+ 
+-    ...fields.map(
+-      // eslint-disable-next-line complexity
+-      ({ name, type, isArray, isEnum, nullable, hasDefaultValue, tsType, isString, maxLength }) => {
+-        if (tsType) {
+-          return `  ${camelcase(name)}: ${camelcase(tsType)}Guard${conditionalString(
+-            nullable && '.nullable()'
+-          )}${conditionalString((nullable || hasDefaultValue) && '.optional()')},`;
+-        }
+-
+-        return `  ${camelcase(name)}: z.${isEnum ? `nativeEnum(${type})` : `${type}()`}${
+-          // Non-nullable strings should have a min length of 1
+-          conditionalString(isString && !(nullable || name === tenantId) && `.min(1)`)
+-        }${
+-          // String types value in DB should have a max length
+-          conditionalString(isString && maxLength && `.max(${maxLength})`)
+-        }${conditionalString(isArray && '.array()')}${conditionalString(
+-          nullable && '.nullable()'
+-        )}${conditionalString(
+-          (nullable || hasDefaultValue || name === tenantId) && '.optional()'
+-        )},`;
+-      }
+-    ),
++    ...fields.map((field) => printFieldGuard(field, true)),
+     '});',
+     '',
+     `const guard: Guard<${modelName}> = z.object({`,
+ 
+-    ...fields.map(
+-      // eslint-disable-next-line complexity
+-      ({ name, type, isArray, isEnum, nullable, tsType, isString, maxLength, hasDefaultValue }) => {
+-        if (tsType) {
+-          return `  ${camelcase(name)}: ${camelcase(tsType)}Guard${conditionalString(
+-            nullable && '.nullable()'
+-          )},`;
+-        }
+-
+-        return `  ${camelcase(name)}: z.${isEnum ? `nativeEnum(${type})` : `${type}()`}${
+-          // Non-nullable strings should have a min length of 1
+-          conditionalString(
+-            isString && !(nullable || hasDefaultValue || name === tenantId) && `.min(1)`
+-          )
+-        }${
+-          // String types value in DB should have a max length
+-          conditionalString(isString && maxLength && `.max(${maxLength})`)
+-        }${conditionalString(isArray && '.array()')}${conditionalString(
+-          nullable && '.nullable()'
+-        )},`;
+-      }
+-    ),
++    ...fields.map((field) => printFieldGuard(field, false)),
+     '  });',
+     '',
+     `export const ${camelcase(name, {
+diff --git a/packages/schemas/src/gen/types.ts b/packages/schemas/src/gen/types.ts
+index 4aec344780539ca4e601a27466096dfed3537bf9..91015cdd0875b8c5cbc2b36179f7b6e05eaad16d 100644
+--- a/packages/schemas/src/gen/types.ts
++++ b/packages/schemas/src/gen/types.ts
+@@ -5,6 +5,7 @@ export type Field = {
+   type?: string;
+   customType?: string;
+   tsType?: string;
++  classification?: 'credential' | 'code';
+   isString: boolean;
+   maxLength?: number;
+   hasDefaultValue: boolean;
+diff --git a/packages/schemas/src/gen/utils.test.ts b/packages/schemas/src/gen/utils.test.ts
+index fadf34d35ab89c3fa11e95444d0852199b769b44..de470a3d699007423d08e79e09be9be5d8140271 100644
+--- a/packages/schemas/src/gen/utils.test.ts
++++ b/packages/schemas/src/gen/utils.test.ts
+@@ -95,4 +95,29 @@ describe('parseType', () => {
+       hasDefaultValue: true,
+     });
+   });
++
++  it.each([
++    ['@sensitive credential', 'credential'],
++    ['@capability code', 'code'],
++  ] as const)('parses %s independently of the adjacent @use annotation', (tag, classification) => {
++    expect(
++      parseType(`config jsonb /* @use JsonObject */ /* ${tag} */ not null default '{}'::jsonb,`)
++    ).toMatchObject({
++      tsType: 'JsonObject',
++      classification,
++      nullable: false,
++      hasDefaultValue: true,
++    });
++  });
++
++  it.each([
++    '/* @sensitive credentials */',
++    '/* @capability unknown */',
++    '/* @unknown foo */',
++    '/* @use */',
++  ])('throws on unrecognized schema annotation %s', (annotation) => {
++    expect(() => parseType(`secret varchar(64) ${annotation} not null,`)).toThrow(
++      `Unrecognized schema annotation for secret: ${annotation}`
++    );
++  });
+ });
+diff --git a/packages/schemas/src/gen/utils.ts b/packages/schemas/src/gen/utils.ts
+index 7147cbc3a18c4851583f2cc421196ac5301e5a75..e38bd8e1bf7d414f84a8d17c0437552d47cb3ec2 100644
+--- a/packages/schemas/src/gen/utils.ts
++++ b/packages/schemas/src/gen/utils.ts
+@@ -185,6 +185,20 @@ const parseStringMaxLength = (rawType: string) => {
+   );
+ };
+ 
++const isKnownSchemaAnnotation = (annotation: string) =>
++  /^\/\* @use \S+ \*\/$/.test(annotation) ||
++  annotation === '/* @sensitive credential */' ||
++  annotation === '/* @capability code */';
++
++const assertKnownSchemaAnnotations = (name: string, definition: string) => {
++  for (const [annotation] of definition.matchAll(/\/\*\s*@[^*]*\*\//g)) {
++    assert(
++      isKnownSchemaAnnotation(annotation),
++      new Error(`Unrecognized schema annotation for ${name}: ${annotation}`)
++    );
++  }
++};
++
+ export const parseType = (tableFieldDefinition: string): Field => {
+   const normalized = stripLeadingJsDocComments(tableFieldDefinition);
+   const comments = getLeadingJsDocComments(tableFieldDefinition);
+@@ -207,7 +221,13 @@ export const parseType = (tableFieldDefinition: string): Field => {
+ 
+   const hasDefaultValue = restLowercased.includes('default');
+   const nullable = !restLowercased.includes('not null');
+-  const tsType = /\/\* @use (.*) \*\//.exec(restJoined)?.[1];
++
++  assertKnownSchemaAnnotations(name, normalized);
++
++  const tsType = /\/\* @use (.*?) \*\//.exec(restJoined)?.[1];
++  const isCredential = restJoined.includes('/* @sensitive credential */');
++  const isCode = restJoined.includes('/* @capability code */');
++  assert(!(isCredential && isCode), new Error(`Conflicting schema classifications for ${name}`));
+ 
+   assert(
+     !(!primitiveType && tsType),
+@@ -225,6 +245,7 @@ export const parseType = (tableFieldDefinition: string): Field => {
+     maxLength: conditional(isString && parseStringMaxLength(type)),
+     customType: conditional(!primitiveType && type),
+     tsType,
++    classification: isCredential ? 'credential' : conditional(isCode && 'code'),
+     hasDefaultValue,
+     nullable,
+   };
+diff --git a/packages/schemas/src/types/logto-config/action.ts b/packages/schemas/src/types/logto-config/action.ts
+index 6f8b6095e77079c07a840d25912796ca5fa6e333..4107c17e1a1a6fdfecd285d18c8c7faa826a0f92 100644
+--- a/packages/schemas/src/types/logto-config/action.ts
++++ b/packages/schemas/src/types/logto-config/action.ts
+@@ -8,6 +8,7 @@ import {
+   type UserProfile,
+   webAuthnTransportGuard,
+ } from '../../foundations/index.js';
++import { classify } from '../../foundations/schema-classification.js';
+ import { type ToZodObject } from '../../utils/zod.js';
+ import {
+   InteractionEvent,
+@@ -41,7 +42,7 @@ export type LogtoAction = {
+ export const logtoActionGuard = z
+   .object({
+     script: z.string(),
+-    environmentVariables: z.record(z.string()).optional(),
++    environmentVariables: z.record(classify(z.string(), { type: 'credential' })).optional(),
+     contextSample: jsonGuard.optional(),
+     enabled: z.boolean().optional(),
+     onExecutionError: z.enum(actionExecutionErrorPolicies).optional(),
+diff --git a/packages/schemas/src/types/logto-config/jwt-customizer.ts b/packages/schemas/src/types/logto-config/jwt-customizer.ts
+index 3b4c1ed361d1fefc7f7f5bcfe98bac0b9b397581..b7f60b117fbcf5018d8e7e6941ee1eccdb4430b4 100644
+--- a/packages/schemas/src/types/logto-config/jwt-customizer.ts
++++ b/packages/schemas/src/types/logto-config/jwt-customizer.ts
+@@ -12,6 +12,7 @@ import {
+   type UserSsoIdentity,
+ } from '../../db-entries/index.js';
+ import { mfaFactorsGuard, type MfaFactors } from '../../foundations/index.js';
++import { classify } from '../../foundations/schema-classification.js';
+ import { InteractionEvent } from '../interactions.js';
+ import { GrantType } from '../oidc-config.js';
+ import { scopeResponseGuard, type ScopeResponse } from '../scope.js';
+@@ -39,7 +40,7 @@ import { accessTokenPayloadGuard, clientCredentialsPayloadGuard } from './oidc-p
+ 
+ export const jwtCustomizerGuard = z.object({
+   script: z.string(),
+-  environmentVariables: z.record(z.string()).optional(),
++  environmentVariables: z.record(classify(z.string(), { type: 'credential' })).optional(),
+   contextSample: jsonObjectGuard.optional(),
+   blockIssuanceOnError: z.boolean().optional(),
+ });
+diff --git a/packages/schemas/src/types/sso-connector.ts b/packages/schemas/src/types/sso-connector.ts
+index 8dfd3283152070690b8e00e8f92a5a68da47df7c..d29a4f92f2683896b9c0375b572a3fdbf292ac99 100644
+--- a/packages/schemas/src/types/sso-connector.ts
++++ b/packages/schemas/src/types/sso-connector.ts
+@@ -3,6 +3,7 @@ import { z } from 'zod';
+ 
+ import { SamlSsoConnectorSigningKeys } from '../db-entries/saml-sso-connector-signing-key.js';
+ import { SsoConnectors, type SsoConnector } from '../db-entries/sso-connector.js';
++import { classify } from '../foundations/schema-classification.js';
+ 
+ import { certificateFingerprintsGuard } from './saml-application.js';
+ 
+@@ -87,7 +88,7 @@ export const ssoConnectorWithProviderConfigGuard = SsoConnectors.guard
+       // SSO connection config parsed from the provider.
+       // - OIDC: connection config fetched from the OIDC provider.
+       // - SAML: connection config fetched from the metadata url or metadata file.
+-      providerConfig: z.record(z.unknown()).optional(),
++      providerConfig: classify(z.record(z.unknown()), { type: 'credential' }).optional(),
+     })
+   );
+ 
+diff --git a/packages/schemas/tables/account_centers.sql b/packages/schemas/tables/account_centers.sql
+index a5f154e0efb90c4a7cec2452f893df5fa9e02277..a410f34c79b03fd6dbb665bfc4d5399b80ccb1e5 100644
+--- a/packages/schemas/tables/account_centers.sql
++++ b/packages/schemas/tables/account_centers.sql
+@@ -10,7 +10,7 @@ create table account_centers (
+   /** URL for custom account deletion endpoint */
+   delete_account_url varchar(2048),
+   /** User-defined custom CSS for the account center */
+-  custom_css text,
++  custom_css text /* @capability code */,
+   /** Ordered list of custom profile fields to show in the prebuilt account center */
+   profile_fields jsonb /* @use AccountCenterProfileFields */,
+   /** How recent a user's authentication must be for the Account API to allow sensitive operations */
+diff --git a/packages/schemas/tables/application_secrets.sql b/packages/schemas/tables/application_secrets.sql
+index 1405c5221d018d8c5977ac0a11011db70d850404..80e212d88c7cb9478c3fee554d2d7e97b64d889c 100644
+--- a/packages/schemas/tables/application_secrets.sql
++++ b/packages/schemas/tables/application_secrets.sql
+@@ -8,7 +8,7 @@ create table application_secrets (
+     references applications (id) on update cascade on delete cascade,
+   /** The name of the secret. Should be unique within the application. */
+   name varchar(256) not null,
+-  value varchar(64) not null,
++  value varchar(64) /* @sensitive credential */ not null,
+   created_at timestamptz not null default now(),
+   expires_at timestamptz,
+   primary key (tenant_id, application_id, name),
+diff --git a/packages/schemas/tables/application_sign_in_experiences.sql b/packages/schemas/tables/application_sign_in_experiences.sql
+index 7d1653da54b1fdf4c9494103b773a8cd35a92536..7e94a80e7ab32e42d8a7c001bd67343792a27639 100644
+--- a/packages/schemas/tables/application_sign_in_experiences.sql
++++ b/packages/schemas/tables/application_sign_in_experiences.sql
+@@ -8,7 +8,7 @@ create table application_sign_in_experiences (
+     references applications (id) on update cascade on delete cascade,
+   color jsonb /* @use PartialColor */ not null default '{}'::jsonb,
+   branding jsonb /* @use Branding */ not null default '{}'::jsonb,
+-  custom_css text,
++  custom_css text /* @capability code */,
+   terms_of_use_url varchar(2048),
+   privacy_policy_url varchar(2048),
+   display_name varchar(256),
+diff --git a/packages/schemas/tables/applications.sql b/packages/schemas/tables/applications.sql
+index 1ad74b21d12553f352f65437f6b5bf0ea9b8d2e5..14d3f15d2552b5354093ac90759229cc9e217fc0 100644
+--- a/packages/schemas/tables/applications.sql
++++ b/packages/schemas/tables/applications.sql
+@@ -8,7 +8,7 @@ create table applications (
+   id varchar(64) not null,
+   name varchar(256) not null,
+   /** @deprecated The internal client secret. Note it is only used for internal validation, and the actual secret should be stored in the `application_secrets` table. You should NOT use it unless you are sure what you are doing. */
+-  secret varchar(64) not null,
++  secret varchar(64) /* @sensitive credential */ not null,
+   description text,
+   type application_type not null,
+   oidc_client_metadata jsonb /* @use OidcClientMetadata */ not null,
+diff --git a/packages/schemas/tables/connectors.sql b/packages/schemas/tables/connectors.sql
+index bb3e50b02f4ea9c7cc4694f94f8c81b5045b6d06..5bbe66b3b41031910d32a4677e676989fcb55286 100644
+--- a/packages/schemas/tables/connectors.sql
++++ b/packages/schemas/tables/connectors.sql
+@@ -8,7 +8,7 @@ create table connectors (
+   /** Whether the token storage is enabled for this connector. Only applied for OAuth2/OIDC social connectors. */
+   enable_token_storage boolean not null default FALSE,
+   connector_id varchar(128) not null,
+-  config jsonb /* @use JsonObject */ not null default '{}'::jsonb,
++  config jsonb /* @use JsonObject */ /* @sensitive credential */ not null default '{}'::jsonb,
+   metadata jsonb /* @use ConfigurableConnectorMetadata */ not null default '{}'::jsonb,
+   created_at timestamptz not null default(now()),
+   primary key (id)
+diff --git a/packages/schemas/tables/hooks.sql b/packages/schemas/tables/hooks.sql
+index 3d512913e371bcc7f7360829b8a22cd01bb08531..15a31a5c014025cfcd3898fa221f83383b3c75e2 100644
+--- a/packages/schemas/tables/hooks.sql
++++ b/packages/schemas/tables/hooks.sql
+@@ -6,7 +6,7 @@ create table hooks (
+   event varchar(128) /* @use HookEvent */,
+   events jsonb /* @use HookEvents */ not null default '[]'::jsonb,
+   config jsonb /* @use HookConfig */ not null,
+-  signing_key varchar(64) not null default '',
++  signing_key varchar(64) /* @sensitive credential */ not null default '',
+   enabled boolean not null default true,
+   created_at timestamptz not null default(now()),
+   primary key (id)
+diff --git a/packages/schemas/tables/one_time_tokens.sql b/packages/schemas/tables/one_time_tokens.sql
+index 7fedece9bf1919acdeb49397eae2c0b480cd5144..d686e4123b80f2489c7b8f69edfb14ead5c240d2 100644
+--- a/packages/schemas/tables/one_time_tokens.sql
++++ b/packages/schemas/tables/one_time_tokens.sql
+@@ -5,7 +5,7 @@ create table one_time_tokens (
+     references tenants (id) on update cascade on delete cascade,
+   id varchar(21) not null,
+   email varchar(128) not null,
+-  token varchar(256) not null,
++  token varchar(256) /* @sensitive credential */ not null,
+   context jsonb /* @use OneTimeTokenContext */ not null default '{}'::jsonb,
+   status varchar(64) /* @use OneTimeTokenStatus */ not null default 'active',
+   created_at timestamptz not null default(now()),
+diff --git a/packages/schemas/tables/organizations.sql b/packages/schemas/tables/organizations.sql
+index e53d53f983895fda23fce21bba10b852d207ebe6..bccfdfd8f39ffcc55af505b97a40764b8e9492be 100644
+--- a/packages/schemas/tables/organizations.sql
++++ b/packages/schemas/tables/organizations.sql
+@@ -21,7 +21,7 @@ create table organizations (
+   /** The organization's branding configuration. */
+   branding jsonb /* @use Branding */ not null default '{}'::jsonb,
+   /** The custom CSS of the organization. */
+-  custom_css text,
++  custom_css text /* @capability code */,
+   /** When the organization was created. */
+   created_at timestamptz not null default(now()),
+   primary key (id)
+diff --git a/packages/schemas/tables/personal_access_tokens.sql b/packages/schemas/tables/personal_access_tokens.sql
+index b19e41fb547537f0d49cd17c10519c7a69173f09..49a38d708497c30ac9d3f452a1b20782d95b049c 100644
+--- a/packages/schemas/tables/personal_access_tokens.sql
++++ b/packages/schemas/tables/personal_access_tokens.sql
+@@ -7,7 +7,7 @@ create table personal_access_tokens (
+     references users (id) on update cascade on delete cascade,
+   /** The name of the secret. Should be unique within the user. */
+   name varchar(256) not null,
+-  value varchar(64) not null,
++  value varchar(64) /* @sensitive credential */ not null,
+   created_at timestamptz not null default now(),
+   expires_at timestamptz,
+   primary key (tenant_id, user_id, name)
+diff --git a/packages/schemas/tables/sign_in_experiences.sql b/packages/schemas/tables/sign_in_experiences.sql
+index d286a1d602f91b48cfe84b52fa09cab6bad2b165..6acc7a9d76c977be77bdada5a668aa29b9dcd141 100644
+--- a/packages/schemas/tables/sign_in_experiences.sql
++++ b/packages/schemas/tables/sign_in_experiences.sql
+@@ -18,10 +18,10 @@ create table sign_in_experiences (
+   social_sign_in jsonb /* @use SocialSignIn */ not null default '{}'::jsonb,
+   social_sign_in_connector_targets jsonb /* @use ConnectorTargets */ not null default '[]'::jsonb,
+   sign_in_mode sign_in_mode not null default 'SignInAndRegister',
+-  custom_css text,
+-  custom_content jsonb /* @use CustomContent */ not null default '{}'::jsonb,
+-  custom_ui_assets jsonb /* @use CustomUiAssets */,
+-  custom_ui_csp jsonb /* @use CustomUiCsp */ not null default '{}'::jsonb,
++  custom_css text /* @capability code */,
++  custom_content jsonb /* @use CustomContent */ /* @capability code */ not null default '{}'::jsonb,
++  custom_ui_assets jsonb /* @use CustomUiAssets */ /* @capability code */,
++  custom_ui_csp jsonb /* @use CustomUiCsp */ /* @capability code */ not null default '{}'::jsonb,
+   cross_origin_opener_policy varchar(32) /* @use CrossOriginOpenerPolicy */ not null default 'unsafe-none',
+   password_policy jsonb /* @use PartialPasswordPolicy */ not null default '{}'::jsonb,
+   mfa jsonb /* @use Mfa */ not null default '{}'::jsonb,
+diff --git a/packages/schemas/tables/sso_connectors.sql b/packages/schemas/tables/sso_connectors.sql
+index 243e46f845027879a550c3d81dfd94f4d9921324..653b72dbd0408e7dc310da8b044399be75ded646 100644
+--- a/packages/schemas/tables/sso_connectors.sql
++++ b/packages/schemas/tables/sso_connectors.sql
+@@ -9,7 +9,7 @@ create table sso_connectors (
+   /** The name of the SSO provider for display. */
+   connector_name varchar(128) not null,
+   /** The connector configuration. Different schemas for different provide type */
+-  config jsonb /* @use JsonObject */ not null default '{}'::jsonb,
++  config jsonb /* @use JsonObject */ /* @sensitive credential */ not null default '{}'::jsonb,
+   /** The SSO email domains. */
+   domains jsonb /* @use SsoDomains */ not null default '[]'::jsonb,
+   /** The SSO branding. */

@@ -1,0 +1,458 @@
+diff --git a/packages/core/src/libraries/hook/index.redeliver.test.ts b/packages/core/src/libraries/hook/index.redeliver.test.ts
+index 3d8ebb753b8e632083e9ac3c74d09df862b7f69f..504a8a02d0e7524853f68a27263303e9f21c7206 100644
+--- a/packages/core/src/libraries/hook/index.redeliver.test.ts
++++ b/packages/core/src/libraries/hook/index.redeliver.test.ts
+@@ -64,7 +64,7 @@ const makeLog = (overrides?: Partial<Log>): Log => ({
+ describe('createHookLibrary redeliverHookLog', () => {
+   const findHookById = jest.fn<Promise<Hook>, [id: string]>();
+   const findLogById = jest.fn<Promise<Log>, [id: string]>();
+-  const enqueueJob = jest.fn<Promise<void>, Parameters<Queries['jobs']['enqueueJob']>>();
++  const enqueueJob = jest.fn<Promise<void>, Parameters<Queries['jobs']['enqueueJobWithLog']>>();
+   const countJobsByGroup = jest.fn<
+     Promise<number>,
+     Parameters<Queries['jobs']['countJobsByGroup']>
+@@ -86,7 +86,7 @@ describe('createHookLibrary redeliverHookLog', () => {
+     const queries = new MockQueries({
+       hooks: { findHookById },
+       logs: { findLogById },
+-      jobs: { enqueueJob, countJobsByGroup, countJobsByType },
++      jobs: { enqueueJobWithLog: enqueueJob, countJobsByGroup, countJobsByType },
+     });
+ 
+     return {
+@@ -156,7 +156,7 @@ describe('createHookLibrary redeliverHookLog', () => {
+       logId: mockId,
+     });
+ 
+-    expect(enqueueJob).toHaveBeenCalledWith({
++    expect(enqueueJob.mock.calls[0]?.[0]).toEqual({
+       id: mockId,
+       type: webhookJobType,
+       groupKey: 'hook-1',
+diff --git a/packages/core/src/libraries/hook/index.ts b/packages/core/src/libraries/hook/index.ts
+index 0142176ac8ccd612e334eeddf4193040a69bccef..34c676c5fd8a0bc017860a97ef1b8a260fbed004 100644
+--- a/packages/core/src/libraries/hook/index.ts
++++ b/packages/core/src/libraries/hook/index.ts
+@@ -44,7 +44,7 @@ export const createHookLibrary = (queries: Queries, options?: CreateHookLibraryO
+     // TODO: @gao should we use the library function thus we can pass full userinfo to the payload?
+     users: { findUserById },
+     hooks: { findAllHooks, findHookById },
+-    jobs: { enqueueJob, countJobsByGroup, countJobsByType },
++    jobs: { enqueueJob, enqueueJobWithLog, countJobsByGroup, countJobsByType },
+   } = queries;
+ 
+   const queue = options?.jobQueue ?? jobQueue;
+@@ -315,7 +315,7 @@ export const createHookLibrary = (queries: Queries, options?: CreateHookLibraryO
+   const redeliverHookLog = createRedeliverHookLog({
+     findHookById,
+     findLogById,
+-    enqueueJob,
++    enqueueJobWithLog,
+     countJobsByGroup,
+     countJobsByType,
+     queue,
+diff --git a/packages/core/src/libraries/hook/redeliver.ts b/packages/core/src/libraries/hook/redeliver.ts
+index b8a679d57fcaaa4d2c146f0b75126c4256e1cddf..87c3c2c8e719eec60045bd2a7f71b16d0adce284 100644
+--- a/packages/core/src/libraries/hook/redeliver.ts
++++ b/packages/core/src/libraries/hook/redeliver.ts
+@@ -11,6 +11,7 @@ import {
+   webhookMaxWaitingRowsPerHook,
+   webhookMaxWaitingRowsPerTenant,
+ } from '#src/job-queue/webhook-handler.js';
++import { LogEntry } from '#src/middleware/koa-audit-log.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+@@ -26,7 +27,7 @@ const redeliverableHookRequestGuard = z.object({
+ type CreateRedeliverHookLogInput = {
+   findHookById: Queries['hooks']['findHookById'];
+   findLogById: Queries['logs']['findLogById'];
+-  enqueueJob: Queries['jobs']['enqueueJob'];
++  enqueueJobWithLog: Queries['jobs']['enqueueJobWithLog'];
+   countJobsByGroup: Queries['jobs']['countJobsByGroup'];
+   countJobsByType: Queries['jobs']['countJobsByType'];
+   queue: Pick<CoreJobQueue, 'tryReserveWaitingRow' | 'wake'>;
+@@ -44,7 +45,7 @@ export const createRedeliverHookLog =
+   ({
+     findHookById,
+     findLogById,
+-    enqueueJob,
++    enqueueJobWithLog,
+     countJobsByGroup,
+     countJobsByType,
+     queue,
+@@ -100,16 +101,26 @@ export const createRedeliverHookLog =
+     );
+ 
+     try {
+-      await enqueueJob({
+-        id: newLogId,
+-        type: webhookJobType,
+-        groupKey: hookId,
+-        dedupeKey: deliveryId,
+-        payload: serializeWebhookRedeliveryJobPayload({
+-          rawBody,
+-          redeliveredFrom: logId,
+-        }),
++      const pendingLog = new LogEntry(`TriggerHook.${body.event}`);
++      pendingLog.append({
++        hookId,
++        attempts: 0,
++        nextAttemptAt: Date.now(),
++        redeliveredFrom: logId,
++        hookRequest: { body },
++        result: LogResult.Error,
+       });
++
++      await enqueueJobWithLog(
++        {
++          id: newLogId,
++          type: webhookJobType,
++          groupKey: hookId,
++          dedupeKey: deliveryId,
++          payload: serializeWebhookRedeliveryJobPayload({ rawBody, redeliveredFrom: logId }),
++        },
++        { key: pendingLog.key, payload: pendingLog.payload }
++      );
+     } catch (error: unknown) {
+       reservation.release();
+ 
+diff --git a/packages/core/src/queries/job-queue-park.ts b/packages/core/src/queries/job-queue-park.ts
+index 27dee32347be561f1369100eb55745f9fb0cf530..95ca263d2fead6608a35d59f161503b6bc22492d 100644
+--- a/packages/core/src/queries/job-queue-park.ts
++++ b/packages/core/src/queries/job-queue-park.ts
+@@ -14,9 +14,9 @@ export type ExpiredJobRow = Pick<
+ 
+ export type CreateJobQueueQueriesOptions = {
+   /**
+-   * Build the fallback log entry written when `parkDueGroup` bulk-expires a waiting row that
+-   * has no `logs` row yet. Existing `logs` rows keep their previous payload and only have
+-   * `nextAttemptAt` cleared.
++   * Build the fallback log entry written when `parkDueGroup` bulk-expires a waiting row with
++   * no log yet or a pending log for a job with zero attempts. Logs of attempted jobs keep
++   * their previous payload and only have `nextAttemptAt` cleared.
+    */
+   buildExpiredLog?: (row: ExpiredJobRow) => JobLogUpsert | undefined;
+   /** Invoked after `parkDueGroup` commits a non-zero number of bulk-expired rows. */
+@@ -111,7 +111,10 @@ export const createParkDueGroup =
+               )}
+             ) as v(tenant_id, id, key, payload)
+             on conflict (id) do update
+-              set payload = logs.payload - 'nextAttemptAt'
++              set payload = case
++                when excluded.payload->'attempts' = '0'::jsonb then excluded.payload
++                else logs.payload - 'nextAttemptAt'
++              end
+               where logs.tenant_id = excluded.tenant_id
+                 and logs.payload ? 'nextAttemptAt'
+           `);
+diff --git a/packages/core/src/queries/job-queue.database.test.ts b/packages/core/src/queries/job-queue.database.test.ts
+index 712e90025629ad1355a4e585184a7cb4696c1d05..0fd522aeb76ca24ddb5586af231ea655c1eb1a4b 100644
+--- a/packages/core/src/queries/job-queue.database.test.ts
++++ b/packages/core/src/queries/job-queue.database.test.ts
+@@ -34,6 +34,7 @@ import { WaitingRowCapCache } from '#src/job-queue/waiting-row-cap-cache.js';
+ import {
+   buildExpiredWebhookLog,
+   createWebhookJobHandler,
++  serializeWebhookRedeliveryJobPayload,
+   webhookJobType,
+ } from '#src/job-queue/webhook-handler.js';
+ import { HookContextManager } from '#src/libraries/hook/context-manager.js';
+@@ -1030,6 +1031,9 @@ describeWithDatabase('job queue queries on Postgres', () => {
+           deliveryId,
+         });
+ 
++      const rawBody = makePayload('jq-exp-original');
++      const redeliveredFrom = 'jq-exp-prior-log';
++
+       await pool.query(sql`
+         insert into jobs (
+           tenant_id, id, type, group_key, payload, attempts, next_attempt_at, created_at
+@@ -1038,6 +1042,9 @@ describeWithDatabase('job queue queries on Postgres', () => {
+           (${defaultTenantId}, 'jq-exp-unattempted', ${webhookJobType}, 'jq-hook-exp',
+             ${makePayload('jq-exp-unattempted')}, 0, now() - interval '10 seconds',
+             now() - interval '25 hours'),
++          (${defaultTenantId}, 'jq-exp-redelivery', ${webhookJobType}, 'jq-hook-exp',
++            ${serializeWebhookRedeliveryJobPayload({ rawBody, redeliveredFrom })},
++            0, now() - interval '10 seconds', now() - interval '25 hours'),
+           (${defaultTenantId}, 'jq-exp-attempted', ${webhookJobType}, 'jq-hook-exp',
+             ${makePayload('jq-exp-attempted')}, 2, now() - interval '10 seconds',
+             now() - interval '25 hours'),
+@@ -1055,6 +1062,15 @@ describeWithDatabase('job queue queries on Postgres', () => {
+       await pool.query(sql`
+         insert into logs (tenant_id, id, key, payload)
+         values
++          (${defaultTenantId}, 'jq-exp-redelivery', 'TriggerHook.PostSignIn', ${JSON.stringify({
++            key: 'TriggerHook.PostSignIn',
++            result: LogResult.Error,
++            hookId: 'jq-hook-exp',
++            attempts: 0,
++            redeliveredFrom,
++            hookRequest: { body: JSON.parse(rawBody) as unknown },
++            nextAttemptAt: Date.now() - 5000,
++          })}::jsonb),
+           (${defaultTenantId}, 'jq-exp-attempted', 'TriggerHook.PostSignIn', ${JSON.stringify({
+             key: 'TriggerHook.PostSignIn',
+             result: LogResult.Error,
+@@ -1087,9 +1103,10 @@ describeWithDatabase('job queue queries on Postgres', () => {
+         })
+       ).resolves.toBe(1);
+ 
+-      expect(onBulkExpired).toHaveBeenCalledWith(4);
++      expect(onBulkExpired).toHaveBeenCalledWith(5);
+       await expect(findJob('jq-exp-waiting')).resolves.toBeNull();
+       await expect(findJob('jq-exp-unattempted')).resolves.toBeNull();
++      await expect(findJob('jq-exp-redelivery')).resolves.toBeNull();
+       await expect(findJob('jq-exp-attempted')).resolves.toBeNull();
+       await expect(findJob('jq-exp-foreign')).resolves.toBeNull();
+ 
+@@ -1110,6 +1127,16 @@ describeWithDatabase('job queue queries on Postgres', () => {
+       });
+       expect(fallbackLog?.payload).not.toHaveProperty('nextAttemptAt');
+ 
++      const redeliveryLog = await findLog('jq-exp-redelivery');
++      expect(redeliveryLog?.payload).toMatchObject({
++        result: LogResult.Error,
++        attempts: 0,
++        redeliveredFrom,
++        hookRequest: { body: { deliveryId: 'jq-exp-original' } },
++        error: 'Webhook delivery retry window expired while circuit breaker was open.',
++      });
++      expect(redeliveryLog?.payload).not.toHaveProperty('nextAttemptAt');
++
+       const attemptedLog = await findLog('jq-exp-attempted');
+       expect(attemptedLog?.payload).toMatchObject({
+         result: LogResult.Error,
+diff --git a/packages/core/src/queries/jobs.ts b/packages/core/src/queries/jobs.ts
+index 3a99c7d03386917600e3be9516ea82ac6fa6e473..6e9095f2dcb61c81806a030fd6d75b3008616227 100644
+--- a/packages/core/src/queries/jobs.ts
++++ b/packages/core/src/queries/jobs.ts
+@@ -1,4 +1,4 @@
+-import { type CreateJob, Jobs } from '@logto/schemas';
++import { type CreateJob, Jobs, type Log, Logs } from '@logto/schemas';
+ import { type CommonQueryMethods, sql } from '@silverhand/slonik';
+ 
+ import { buildInsertIntoWithPool } from '#src/database/insert-into.js';
+@@ -18,6 +18,13 @@ export const createJobQueries = (pool: CommonQueryMethods) => {
+    */
+   const enqueueJob = async (data: EnqueueJobData) => insertJob(data);
+ 
++  const enqueueJobWithLog = async (job: EnqueueJobData, log: Pick<Log, 'key' | 'payload'>) =>
++    pool.transaction(async (connection) => {
++      const insertInto = buildInsertIntoWithPool(connection);
++      await insertInto(Jobs)(job);
++      await insertInto(Logs)({ ...log, id: job.id });
++    });
++
+   /**
+    * Count active jobs of the given `type` for the current tenant, bounded at `limit` via an
+    * index-only scan on `jobs__type_group_key` (with the tenant predicate enforced by RLS).
+@@ -49,5 +56,5 @@ export const createJobQueries = (pool: CommonQueryMethods) => {
+       ) as bounded
+     `);
+ 
+-  return { enqueueJob, countJobsByType, countJobsByGroup };
++  return { enqueueJob, enqueueJobWithLog, countJobsByType, countJobsByGroup };
+ };
+diff --git a/packages/core/src/routes/hooks.openapi.json b/packages/core/src/routes/hooks.openapi.json
+index f38f9569a1fe10461c22ffe770e1c3d0ba7d61a4..59d7c9d6fd17d60024c3b7c288e4e550620f1273 100644
+--- a/packages/core/src/routes/hooks.openapi.json
++++ b/packages/core/src/routes/hooks.openapi.json
+@@ -184,7 +184,7 @@
+                           },
+                           "nextAttemptAt": {
+                             "x-logto-dev-feature": true,
+-                            "description": "The scheduled time of the next retry attempt, in unix milliseconds. Present only while a retry is pending."
++                            "description": "The scheduled time of the next delivery attempt, in unix milliseconds. Present while a retry or a manual redelivery's first attempt is pending."
+                           },
+                           "redeliveredFrom": {
+                             "x-logto-dev-feature": true,
+@@ -205,7 +205,7 @@
+       "post": {
+         "tags": ["Dev feature"],
+         "summary": "Redeliver a failed webhook log",
+-        "description": "Re-enqueue a permanently failed webhook delivery log entry for the specified hook. Reconstructs the request body from the stored log payload while keeping the original `deliveryId`, signs it with the hook's current signing key, and sends it to the hook's current endpoint. Because the request body is read from the sanitized audit log, fields redacted when the log was recorded (such as masked secrets or passwords replaced with `******` and omitted `script` keys) are sent in their sanitized form. Delivery results are written to a new log entry linked to the original via `redeliveredFrom`.",
++        "description": "Re-enqueue a permanently failed webhook delivery log entry for the specified hook. Reconstructs the request body from the stored log payload while keeping the original `deliveryId`, signs it with the hook's current signing key, and sends it to the hook's current endpoint. Because the request body is read from the sanitized audit log, fields redacted when the log was recorded (such as masked secrets or passwords replaced with `******` and omitted `script` keys) are sent in their sanitized form. A new log entry linked to the original via `redeliveredFrom` is created when the redelivery is queued and updated as attempts finish.",
+         "responses": {
+           "202": {
+             "description": "The redelivery has been accepted and queued.",
+@@ -214,7 +214,7 @@
+                 "schema": {
+                   "properties": {
+                     "logId": {
+-                      "description": "The ID of the log entry that will record this redelivery once its first attempt finishes."
++                      "description": "The ID of the new redelivery log entry. It can be retrieved immediately and has zero attempts until the first attempt finishes."
+                     }
+                   }
+                 }
+diff --git a/packages/core/src/routes/log.openapi.json b/packages/core/src/routes/log.openapi.json
+index 4b7a51eee0535b94c574393945903cc6ca69bd5c..603301e855493cc0f3425a3f1bca048db2930792 100644
+--- a/packages/core/src/routes/log.openapi.json
++++ b/packages/core/src/routes/log.openapi.json
+@@ -75,7 +75,7 @@
+                           },
+                           "nextAttemptAt": {
+                             "x-logto-dev-feature": true,
+-                            "description": "The scheduled time of the next retry attempt, in unix milliseconds. Present only while a retry is pending."
++                            "description": "The scheduled time of the next delivery attempt, in unix milliseconds. Present while a retry or a manual redelivery's first attempt is pending."
+                           },
+                           "redeliveredFrom": {
+                             "x-logto-dev-feature": true,
+@@ -141,7 +141,7 @@
+                         },
+                         "nextAttemptAt": {
+                           "x-logto-dev-feature": true,
+-                          "description": "The scheduled time of the next retry attempt, in unix milliseconds. Present only while a retry is pending."
++                          "description": "The scheduled time of the next delivery attempt, in unix milliseconds. Present while a retry or a manual redelivery's first attempt is pending."
+                         },
+                         "redeliveredFrom": {
+                           "x-logto-dev-feature": true,
+diff --git a/packages/core/src/routes/log.openapi.test.ts b/packages/core/src/routes/log.openapi.test.ts
+index 97d2f624e9d62e196cb18971e7386e3f131bacc4..61c44e7e2f1b55e95e943fcb8b178e1fddec33aa 100644
+--- a/packages/core/src/routes/log.openapi.test.ts
++++ b/packages/core/src/routes/log.openapi.test.ts
+@@ -120,7 +120,7 @@ describe('webhook log payload OpenAPI fields', () => {
+         nextAttemptAt: {
+           type: 'number',
+           description:
+-            'The scheduled time of the next retry attempt, in unix milliseconds. Present only while a retry is pending.',
++            "The scheduled time of the next delivery attempt, in unix milliseconds. Present while a retry or a manual redelivery's first attempt is pending.",
+         },
+         redeliveredFrom: {
+           type: 'string',
+@@ -149,7 +149,7 @@ describe('webhook log payload OpenAPI fields', () => {
+                   logId: {
+                     type: 'string',
+                     description:
+-                      'The ID of the log entry that will record this redelivery once its first attempt finishes.',
++                      'The ID of the new redelivery log entry. It can be retrieved immediately and has zero attempts until the first attempt finishes.',
+                   },
+                 },
+               },
+diff --git a/packages/integration-tests/src/tests/api/hook/WebhookMockServer.ts b/packages/integration-tests/src/tests/api/hook/WebhookMockServer.ts
+index fa096133c36dd8738161f0e40b9bdb8841dcd16d..a960015842780fe91ac0da33ae3fbd6ff0cdd1a7 100644
+--- a/packages/integration-tests/src/tests/api/hook/WebhookMockServer.ts
++++ b/packages/integration-tests/src/tests/api/hook/WebhookMockServer.ts
+@@ -30,7 +30,11 @@ class WebhookMockServer {
+     /** The port number to listen on. */
+     private readonly port: number,
+     /** A callback that is called with the request body when a request is received. */
+-    requestCallback?: (body: string, request: IncomingMessage, response: ServerResponse) => void
++    requestCallback?: (
++      body: string,
++      request: IncomingMessage,
++      response: ServerResponse
++    ) => void | Promise<void>
+   ) {
+     const requestListener: RequestListener = (request, response) => {
+       const data: Uint8Array[] = [];
+@@ -40,7 +44,7 @@ class WebhookMockServer {
+         data.push(chunk);
+       });
+ 
+-      request.on('end', () => {
++      request.on('end', async () => {
+         // Keep the raw payload for signature verification
+         const rawPayload = Buffer.concat(data).toString();
+         const payload: unknown = JSON.parse(rawPayload);
+@@ -51,7 +55,7 @@ class WebhookMockServer {
+           rawPayload,
+         });
+ 
+-        requestCallback?.(body, request, response);
++        await requestCallback?.(body, request, response);
+ 
+         if (!response.headersSent) {
+           response.writeHead(200, { 'Content-Type': 'application/json' });
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.redeliver.test.ts b/packages/integration-tests/src/tests/api/hook/hook.redeliver.test.ts
+index 0ced744f9d7f1c806360128fe1c305e8859214f4..cd5ab3909be59f867386da359c88573e5e5e9849 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.redeliver.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.redeliver.test.ts
+@@ -1,4 +1,6 @@
+ /* eslint-disable @silverhand/fp/no-mutation, @silverhand/fp/no-mutating-methods -- mock webhook fixture state is updated per request */
++import { once } from 'node:events';
++
+ import { type HookResponse, LogResult, type LogResponse, defaultTenantId } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+ import { assertEnv } from '@silverhand/essentials';
+@@ -24,6 +26,7 @@ type MockServerState = {
+   statusCode: number;
+   succeedOnAttempt: number;
+   retryAfter: string | undefined;
++  responseGate?: Promise<unknown>;
+   receivedPayloads: Array<{ rawPayload: string; signature: string; deliveryId: unknown }>;
+ };
+ 
+@@ -143,7 +146,7 @@ const webhookBodyWithDeliveryIdGuard = z.object({
+ 
+ describe('webhook manual redelivery and 48-hour recent-logs window', () => {
+   const webHookApi = new WebHookApiTest();
+-  const webhookServer = new WebhookMockServer(redeliverPort, (body, _request, response) => {
++  const webhookServer = new WebhookMockServer(redeliverPort, async (body, _request, response) => {
+     state.requestCount += 1;
+ 
+     const parsedBody: unknown = JSON.parse(body);
+@@ -156,6 +159,7 @@ describe('webhook manual redelivery and 48-hour recent-logs window', () => {
+     });
+ 
+     const status = state.requestCount >= state.succeedOnAttempt ? 200 : state.statusCode;
++    await state.responseGate;
+ 
+     if (status >= 400) {
+       if (state.retryAfter !== undefined) {
+@@ -179,6 +183,7 @@ describe('webhook manual redelivery and 48-hour recent-logs window', () => {
+     state.statusCode = 200;
+     state.succeedOnAttempt = Number.POSITIVE_INFINITY;
+     state.retryAfter = undefined;
++    state.responseGate = undefined;
+     state.receivedPayloads = [];
+ 
+     await webHookApi.create({
+@@ -288,11 +293,30 @@ describe('webhook manual redelivery and 48-hour recent-logs window', () => {
+       state.statusCode = 200;
+       state.receivedPayloads = [];
+ 
+-      const redeliverResponse = await redeliverWebhookLog(hook.id, originalLog.id);
+-      expect(redeliverResponse.status).toBe(202);
+-      const { logId: redeliveryLogId } = await redeliverResponse.json<{ logId: string }>();
+-      expect(redeliveryLogId).toBeTruthy();
+-      expect(redeliveryLogId).not.toBe(originalLog.id);
++      const responseGate = new AbortController();
++      state.responseGate = once(responseGate.signal, 'abort');
++
++      const redeliveryLogId = await (async () => {
++        try {
++          const redeliverResponse = await redeliverWebhookLog(hook.id, originalLog.id);
++          expect(redeliverResponse.status).toBe(202);
++          const { logId } = await redeliverResponse.json<{ logId: string }>();
++          expect(logId).not.toBe(originalLog.id);
++
++          const pendingLog = await getLog(logId);
++          expect(pendingLog.payload).toMatchObject({
++            attempts: 0,
++            redeliveredFrom: originalLog.id,
++            hookRequest: { body: { deliveryId: originalLog.id } },
++          });
++          expect(typeof pendingLog.payload.nextAttemptAt).toBe('number');
++          const recentLogs = await getWebhookRecentLogs(hook.id);
++          expect(recentLogs.map(({ id }) => id)).toContain(logId);
++          return logId;
++        } finally {
++          responseGate.abort();
++        }
++      })();
+ 
+       const redeliveryLog = await pollHookLog(hook.id, (logs) =>
+         logs.find(
+@@ -374,7 +398,10 @@ describe('webhook manual redelivery and 48-hour recent-logs window', () => {
+ 
+       const retryingLog = await pollHookLog(hook.id, (logs) =>
+         logs.find(
+-          (entry) => entry.id === retryingLogId && typeof entry.payload.nextAttemptAt === 'number'
++          (entry) =>
++            entry.id === retryingLogId &&
++            entry.payload.attempts === 1 &&
++            typeof entry.payload.nextAttemptAt === 'number'
+         )
+       );
+       expect(retryingLog).toBeDefined();
