@@ -1,0 +1,238 @@
+diff --git a/.changeset/silver-moons-attend.md b/.changeset/silver-moons-attend.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cf975b77ff68828d016a71a3f48c3afdc2ecd42
+--- /dev/null
++++ b/.changeset/silver-moons-attend.md
+@@ -0,0 +1,9 @@
++---
++'@logto/core': patch
++---
++
++validate the subject token class in token exchange
++
++The `access_token` subject path of the token exchange grant falls back to JWT verification when the token is not a known opaque token. That fallback checked only the signature and the issuer, so any JWT signed by the tenant's keys was accepted as an access token — including an OIDC ID token, which is an authentication assertion and carries no API authorization. A client with token exchange enabled could therefore submit an ID token as `subject_token` and receive an API access token for that user.
++
++The JWT subject token is now required to carry the RFC 9068 `at+jwt` type header and a `client_id` claim before the account is resolved. Both are set unconditionally on every JWT access token Logto issues, so legitimate subject tokens are unaffected; ID tokens are rejected with `invalid_grant`.
+diff --git a/packages/core/src/oidc/grants/token-exchange/account.test.ts b/packages/core/src/oidc/grants/token-exchange/account.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac02c80613e8cef15ed0549516396eac2aa6161c
+--- /dev/null
++++ b/packages/core/src/oidc/grants/token-exchange/account.test.ts
+@@ -0,0 +1,112 @@
++import { errors, type Provider } from 'oidc-provider';
++
++import type Queries from '#src/tenants/Queries.js';
++
++import { TokenExchangeTokenType } from './types.js';
++
++const { jest } = import.meta;
++
++const mockJwtVerify = jest.fn();
++
++jest.unstable_mockModule('jose', () => ({
++  jwtVerify: mockJwtVerify,
++}));
++
++const { validateSubjectToken } = await import('./account.js');
++
++const { InvalidGrant } = errors;
++
++const accountId = 'some_account_id';
++const sourceClientId = 'some_source_client_id';
++
++/** The JWT branch is only reached when the opaque lookup misses. */
++const mockAccessToken = {
++  find: async () => null,
++} as unknown as Provider['AccessToken'];
++
++const mockQueries = {
++  subjectTokens: { findSubjectToken: jest.fn() },
++  personalAccessTokens: { findByValue: jest.fn() },
++} as unknown as Queries;
++
++const validateJwtSubjectToken = async () =>
++  validateSubjectToken({
++    queries: mockQueries,
++    subjectToken: 'some_jwt_token',
++    subjectTokenType: TokenExchangeTokenType.AccessToken,
++    AccessToken: mockAccessToken,
++    jwtVerificationOptions: {
++      localJWKSet: jest.fn() as never,
++      issuer: 'https://logto.test/oidc',
++    },
++  });
++
++describe('validateSubjectToken() JWT token class', () => {
++  afterEach(() => {
++    mockJwtVerify.mockReset();
++  });
++
++  it('should accept a JWT access token', async () => {
++    mockJwtVerify.mockResolvedValueOnce({
++      protectedHeader: { alg: 'ES384', typ: 'at+jwt' },
++      payload: { sub: accountId, client_id: sourceClientId },
++    });
++
++    await expect(validateJwtSubjectToken()).resolves.toEqual({ userId: accountId });
++  });
++
++  it('should accept the `application/at+jwt` media type form', async () => {
++    mockJwtVerify.mockResolvedValueOnce({
++      protectedHeader: { alg: 'ES384', typ: 'application/at+jwt' },
++      payload: { sub: accountId, client_id: sourceClientId },
++    });
++
++    await expect(validateJwtSubjectToken()).resolves.toEqual({ userId: accountId });
++  });
++
++  /**
++   * An ID token is signed by the same keys under the same issuer, so signature verification alone
++   * cannot separate it from an access token. Accepting one here would let an authentication-only
++   * credential be converted into an API access token.
++   */
++  it('should reject a genuine ID token declared as an access token', async () => {
++    mockJwtVerify.mockResolvedValueOnce({
++      protectedHeader: { alg: 'ES384' },
++      payload: { sub: accountId, aud: sourceClientId },
++    });
++
++    await expect(validateJwtSubjectToken()).rejects.toMatchError(
++      new InvalidGrant('subject token is not an access token')
++    );
++  });
++
++  it('should reject a JWT with a non access token `typ` header', async () => {
++    mockJwtVerify.mockResolvedValueOnce({
++      protectedHeader: { alg: 'ES384', typ: 'logout+jwt' },
++      payload: { sub: accountId, client_id: sourceClientId },
++    });
++
++    await expect(validateJwtSubjectToken()).rejects.toMatchError(
++      new InvalidGrant('subject token is not an access token')
++    );
++  });
++
++  it('should reject a JWT with the access token `typ` but no `client_id` claim', async () => {
++    mockJwtVerify.mockResolvedValueOnce({
++      protectedHeader: { alg: 'ES384', typ: 'at+jwt' },
++      payload: { sub: accountId },
++    });
++
++    await expect(validateJwtSubjectToken()).rejects.toMatchError(
++      new InvalidGrant('subject token is not an access token')
++    );
++  });
++
++  it('should reject a JWT that fails signature verification', async () => {
++    mockJwtVerify.mockRejectedValueOnce(new Error('invalid signature'));
++
++    await expect(validateJwtSubjectToken()).rejects.toMatchError(
++      new InvalidGrant('invalid subject token')
++    );
++  });
++});
+diff --git a/packages/core/src/oidc/grants/token-exchange/account.ts b/packages/core/src/oidc/grants/token-exchange/account.ts
+index 029c70498ec042e9f8ac1d7353e9043352c49399..5c3f007f98fcae1d6b29dd7ad08b424b581db99b 100644
+--- a/packages/core/src/oidc/grants/token-exchange/account.ts
++++ b/packages/core/src/oidc/grants/token-exchange/account.ts
+@@ -41,9 +41,26 @@ const validateImpersonationToken = async (
+   };
+ };
+ 
++/**
++ * The JOSE `typ` header value that RFC 9068 assigns to OAuth 2.0 JWT access tokens. Every signed
++ * JWT access token issued by the provider carries it, while ID tokens (and any other same-issuer
++ * JWT) do not.
++ */
++const jwtAccessTokenType = 'at+jwt';
++
+ /**
+  * Validates a JWT access token using the issuer's JWK set.
+  * JWT access tokens can be exchanged multiple times (not consumption-tracked).
++ *
++ * @remarks
++ * A valid signature from the tenant's JWK set is NOT sufficient: ID tokens are signed by the same
++ * keys under the same issuer, so verifying only the signature would let an authentication-purpose
++ * ID token (e.g. one held by a third-party application that was granted `openid` alone) be
++ * submitted as an access-token subject and converted into an API access token. The token class is
++ * therefore asserted explicitly before the subject is trusted.
++ *
++ * @see {@link https://www.rfc-editor.org/rfc/rfc8725.html#section-3.12 | RFC 8725 §3.12} for the
++ * general requirement that different kinds of JWTs from one issuer stay mutually exclusive.
+  */
+ const validateJwtAccessToken = async (
+   subjectToken: string,
+@@ -52,7 +69,18 @@ const validateJwtAccessToken = async (
+   const { localJWKSet, issuer } = jwtVerificationOptions;
+ 
+   try {
+-    const { payload } = await jwtVerify(subjectToken, localJWKSet, { issuer });
++    const { payload, protectedHeader } = await jwtVerify(subjectToken, localJWKSet, { issuer });
++
++    // The media type may appear with or without the `application/` prefix. @see RFC 7515 §4.1.9.
++    assertThat(
++      protectedHeader.typ?.toLowerCase().replace(/^application\//, '') === jwtAccessTokenType,
++      new InvalidGrant('subject token is not an access token')
++    );
++    // Defense in depth: every JWT access token carries `client_id`, no ID token does.
++    assertThat(
++      typeof payload.client_id === 'string',
++      new InvalidGrant('subject token is not an access token')
++    );
+     assertThat(payload.sub, new InvalidGrant('subject token does not contain a valid `sub` claim'));
+ 
+     // JWT access tokens are not consumption-tracked, so no subjectTokenId is returned.
+diff --git a/packages/core/src/oidc/grants/token-exchange/index.test.ts b/packages/core/src/oidc/grants/token-exchange/index.test.ts
+index 10ef06f1790b0e113e11347fef3359a703a790b7..262cdea7c919ae6ebe1a63098e20193c40fc65f4 100644
+--- a/packages/core/src/oidc/grants/token-exchange/index.test.ts
++++ b/packages/core/src/oidc/grants/token-exchange/index.test.ts
+@@ -45,6 +45,12 @@ const clientId = 'some_client_id';
+ const subjectTokenId = 'some_token_id';
+ const accountId = 'some_account_id';
+ 
++/** A verified JWT access token, as `jose` would return it for a token issued by the provider. */
++const mockVerifiedAccessToken = (payload: Record<string, unknown> = {}) => ({
++  protectedHeader: { alg: 'ES384', typ: 'at+jwt' },
++  payload: { sub: accountId, client_id: 'some_source_client_id', ...payload },
++});
++
+ type Client = InstanceType<KoaContextWithOIDC['oidc']['provider']['Client']>;
+ 
+ const validClient: Client = {
+@@ -300,22 +306,24 @@ describe('token exchange', () => {
+ 
+     it('should throw when JWT does not contain sub claim', async () => {
+       const ctx = createPreparedJwtContext();
+-      mockJwtVerify.mockResolvedValueOnce({ payload: {} });
++      mockJwtVerify.mockResolvedValueOnce(mockVerifiedAccessToken({ sub: undefined }));
+       await expect(mockHandler()(ctx)).rejects.toMatchError(
+         new errors.InvalidGrant('subject token does not contain a valid `sub` claim')
+       );
+     });
+ 
++    // The token-class assertions on the JWT subject token live in `account.test.ts`.
++
+     it('should throw when account cannot be found', async () => {
+       const ctx = createPreparedJwtContext();
+-      mockJwtVerify.mockResolvedValueOnce({ payload: { sub: accountId } });
++      mockJwtVerify.mockResolvedValueOnce(mockVerifiedAccessToken());
+       Sinon.stub(getProviderConfiguration(ctx.oidc.provider), 'findAccount').resolves();
+       await expect(mockHandler()(ctx)).rejects.toThrow(errors.InvalidGrant);
+     });
+ 
+     it('should not consume the token (allow multiple exchanges)', async () => {
+       const ctx = createPreparedJwtContext();
+-      mockJwtVerify.mockResolvedValueOnce({ payload: { sub: accountId } });
++      mockJwtVerify.mockResolvedValueOnce(mockVerifiedAccessToken());
+       Sinon.stub(getProviderConfiguration(ctx.oidc.provider), 'findAccount').resolves({
+         accountId,
+       });
+@@ -396,7 +404,7 @@ describe('token exchange', () => {
+       // Mock AccessToken.find to return undefined (not found)
+       Sinon.stub(ctx.oidc.provider.AccessToken, 'find').resolves();
+       // Mock jwtVerify to succeed
+-      mockJwtVerify.mockResolvedValueOnce({ payload: { sub: accountId } });
++      mockJwtVerify.mockResolvedValueOnce(mockVerifiedAccessToken());
+       Sinon.stub(getProviderConfiguration(ctx.oidc.provider), 'findAccount').resolves({
+         accountId,
+       });

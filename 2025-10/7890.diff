@@ -1,0 +1,219 @@
+diff --git a/packages/core/src/event-listeners/index.test.ts b/packages/core/src/event-listeners/index.test.ts
+index 3da3f12e8e4a828c5ab7f9a7198dce16873908ca..f18078765c069b53323b71639bc0623638d8b252 100644
+--- a/packages/core/src/event-listeners/index.test.ts
++++ b/packages/core/src/event-listeners/index.test.ts
+@@ -1,3 +1,5 @@
++import { defaultTenantId } from '@logto/schemas';
++
+ import { createMockProvider } from '#src/test-utils/oidc-provider.js';
+ import { MockQueries } from '#src/test-utils/tenant.js';
+ 
+@@ -15,7 +17,7 @@ describe('addOidcEventListeners', () => {
+   it('should add proper listeners', () => {
+     const provider = createMockProvider();
+     const addListener = jest.spyOn(provider, 'addListener');
+-    addOidcEventListeners(provider, new MockQueries());
++    addOidcEventListeners(defaultTenantId, provider, new MockQueries());
+     expect(addListener).toHaveBeenCalledWith('grant.success', grantListener);
+     expect(addListener).toHaveBeenCalledWith('grant.error', grantListener);
+     expect(addListener).toHaveBeenCalledWith('grant.revoked', grantRevocationListener);
+diff --git a/packages/core/src/event-listeners/index.ts b/packages/core/src/event-listeners/index.ts
+index 1bfd6bf6f47e05852d3102874d34281f2944acd5..babac5ecc60b863e0ce8bd71026c0af0ef35e1dd 100644
+--- a/packages/core/src/event-listeners/index.ts
++++ b/packages/core/src/event-listeners/index.ts
+@@ -1,20 +1,33 @@
+-import type { Provider } from 'oidc-provider';
++import { ProductEvent } from '@logto/schemas';
++import { type Provider } from 'oidc-provider';
+ 
+ import type Queries from '#src/tenants/Queries.js';
+ import { getConsoleLogFromContext } from '#src/utils/console.js';
++import { captureEvent } from '#src/utils/posthog.js';
+ 
+ import { grantListener, grantRevocationListener } from './grant.js';
+ import { interactionEndedListener, interactionStartedListener } from './interaction.js';
+ import { recordActiveUsers } from './record-active-users.js';
+ import { deleteSessionExtensions } from './session.js';
++import { getAccessTokenEventPayload } from './utils.js';
+ 
+ /**
+  * @see {@link https://github.com/panva/node-oidc-provider/blob/v7.x/docs/README.md#im-getting-a-client-authentication-failed-error-with-no-details Getting auth error with no details?}
+  * @see {@link https://github.com/panva/node-oidc-provider/blob/v7.x/docs/events.md OIDC Provider events}
+  */
+-export const addOidcEventListeners = (provider: Provider, queries: Queries) => {
++export const addOidcEventListeners = (tenantId: string, provider: Provider, queries: Queries) => {
+   const { recordTokenUsage } = queries.dailyTokenUsage;
+-  const countTokenUsage = async () => recordTokenUsage(new Date());
++  const tokenUsageListener = async (payload: unknown) => {
++    if (payload instanceof provider.BaseToken) {
++      captureEvent(
++        { tenantId, request: undefined },
++        ProductEvent.AccessTokenIssued,
++        getAccessTokenEventPayload(payload, provider)
++      );
++    }
++
++    await recordTokenUsage(new Date());
++  };
+ 
+   provider.addListener('grant.success', grantListener);
+   provider.addListener('grant.error', grantListener);
+@@ -45,17 +58,17 @@ export const addOidcEventListeners = (provider: Provider, queries: Queries) => {
+     return deleteSessionExtensions(queries, session);
+   });
+ 
+-  // Record token usage.
++  // Record token usage on token issue and save events. Note that some events are omitted:
++  // - `initial_access_token.saved`: client registration related, DCR not enabled in our setup
++  // - `registration_access_token.saved`: client registration related, DCR not enabled in our setup
+   const events = Object.freeze([
+     'access_token.saved',
+     'access_token.issued',
+     'client_credentials.saved',
+     'client_credentials.issued',
+-    'initial_access_token.saved',
+-    'registration_access_token.saved',
+   ] as const);
+ 
+   for (const event of events) {
+-    provider.addListener(event, countTokenUsage);
++    provider.addListener(event, tokenUsageListener);
+   }
+ };
+diff --git a/packages/core/src/event-listeners/utils.ts b/packages/core/src/event-listeners/utils.ts
+index 7359ae0e89924171ed1b54d748257394a47029bd..fd5869d83110f3cbf47096f4c8a0d04ec4ad93ef 100644
+--- a/packages/core/src/event-listeners/utils.ts
++++ b/packages/core/src/event-listeners/utils.ts
+@@ -1,5 +1,6 @@
++import { ProductAccessTokenType } from '@logto/schemas';
+ import type { IRouterParamContext } from 'koa-router';
+-import type { KoaContextWithOIDC } from 'oidc-provider';
++import type { KoaContextWithOIDC, Provider } from 'oidc-provider';
+ 
+ import { type WithAppSecretContext } from '#src/middleware/koa-app-secret-transpilation.js';
+ import type { LogPayload } from '#src/middleware/koa-audit-log.js';
+@@ -21,3 +22,18 @@ export const extractInteractionContext = (
+     params,
+   };
+ };
++
++export const getAccessTokenEventPayload = (
++  token: unknown,
++  provider: Provider
++): Record<string, unknown> => {
++  if (token instanceof provider.AccessToken) {
++    return { type: ProductAccessTokenType.User, accountId: token.accountId };
++  }
++
++  if (token instanceof provider.ClientCredentials) {
++    return { type: ProductAccessTokenType.ClientCredentials, clientId: token.clientId };
++  }
++
++  return { type: ProductAccessTokenType.Unknown };
++};
+diff --git a/packages/core/src/oidc/init.test.ts b/packages/core/src/oidc/init.test.ts
+index e15302fedb3597d5b48b2e76516bbe27207616bc..d8c88258f1cae89c117db56adc4d441007d7a906 100644
+--- a/packages/core/src/oidc/init.test.ts
++++ b/packages/core/src/oidc/init.test.ts
+@@ -5,10 +5,11 @@ import initOidc from './init.js';
+ 
+ describe('oidc provider init', () => {
+   it('init should not throw', async () => {
+-    const { queries, libraries, logtoConfigs, cloudConnection, subscription } = new MockTenant();
++    const { id, queries, libraries, logtoConfigs, cloudConnection, subscription } =
++      new MockTenant();
+ 
+     expect(() =>
+-      initOidc(mockEnvSet, queries, libraries, logtoConfigs, cloudConnection, subscription)
++      initOidc(id, mockEnvSet, queries, libraries, logtoConfigs, cloudConnection, subscription)
+     ).not.toThrow();
+   });
+ });
+diff --git a/packages/core/src/oidc/init.ts b/packages/core/src/oidc/init.ts
+index 7bc7d41ac1b702480a626c577439085bb6fe0162..6fff0ad15e1e8dc7d48ac0547d51c47c7f52d02f 100644
+--- a/packages/core/src/oidc/init.ts
++++ b/packages/core/src/oidc/init.ts
+@@ -64,6 +64,7 @@ import { getAcceptedUserClaims, getUserClaimsData } from './scope.js';
+ const supportedSigningAlgs = Object.freeze(['RS256', 'PS256', 'ES256', 'ES384', 'ES512'] as const);
+ 
+ export default function initOidc(
++  tenantId: string,
+   envSet: EnvSet,
+   queries: Queries,
+   libraries: Libraries,
+@@ -383,7 +384,7 @@ export default function initOidc(
+     },
+   });
+ 
+-  addOidcEventListeners(oidc, queries);
++  addOidcEventListeners(tenantId, oidc, queries);
+   registerGrants(oidc, envSet, queries);
+ 
+   // Provide audit log context for event listeners
+diff --git a/packages/core/src/tenants/Tenant.ts b/packages/core/src/tenants/Tenant.ts
+index 976c74f971d11c1cb4593cbb7ac9bced54472897..6b28f3a4f9e6d159abc0267daceffa4ab082164e 100644
+--- a/packages/core/src/tenants/Tenant.ts
++++ b/packages/core/src/tenants/Tenant.ts
+@@ -123,6 +123,7 @@ export default class Tenant implements TenantContext {
+ 
+     // Mount OIDC
+     const provider = initOidc(
++      id,
+       envSet,
+       queries,
+       libraries,
+diff --git a/packages/core/src/utils/posthog.ts b/packages/core/src/utils/posthog.ts
+index 894f1a2832e1ce87d6760f19b2c0abaeabeb0607..6e42f1b55292e8a09eedfad834ed45834c1fdd09 100644
+--- a/packages/core/src/utils/posthog.ts
++++ b/packages/core/src/utils/posthog.ts
+@@ -6,6 +6,7 @@ import {
+   tenantEventDistinctId,
+   type ProductEvent,
+ } from '@logto/schemas';
++import { type Optional } from '@silverhand/essentials';
+ import { PostHog } from 'posthog-node';
+ 
+ import { EnvSet } from '../env-set/index.js';
+@@ -45,12 +46,12 @@ export const captureDeveloperEvent = (
+  * used as the distinct ID of the event.
+  */
+ export const captureEvent = (
+-  { tenantId, request }: { tenantId: string; request: IncomingMessage },
++  { tenantId, request }: { tenantId: string; request: Optional<IncomingMessage> },
+   event: ProductEvent,
+   properties?: Record<string, unknown>
+ ) =>
+   postHog?.capture({
+-    distinctId: request.headersDistinct[cloudUserIdHeader]?.[0] ?? tenantEventDistinctId,
++    distinctId: request?.headersDistinct[cloudUserIdHeader]?.[0] ?? tenantEventDistinctId,
+     event,
+     groups: {
+       [EventGroup.Tenant]: tenantId,
+diff --git a/packages/schemas/src/consts/product-event.ts b/packages/schemas/src/consts/product-event.ts
+index 8242754e38d7db88cb3557d41e7e4a1dd360a43f..b9e3f1cb0bf649e83645e420f8dd9a7135fcf989 100644
+--- a/packages/schemas/src/consts/product-event.ts
++++ b/packages/schemas/src/consts/product-event.ts
+@@ -46,6 +46,7 @@ export enum ProductEvent {
+   DeveloperCreated = 'developer created',
+   /** A user has been deleted in the admin tenant. */
+   DeveloperDeleted = 'developer deleted',
++  AccessTokenIssued = 'access token issued',
+   AppCreated = 'app created',
+   AppDeleted = 'app deleted',
+   RoleCreated = 'role created',
+@@ -86,3 +87,15 @@ export const tenantEventDistinctId = 'TENANT_EVENT';
+  * identifying the user who initiated the Management API request proxied by the cloud service.
+  */
+ export const cloudUserIdHeader = 'logto-cloud-user-id';
++
++/**
++ * The types of access tokens issued by Logto.
++ *
++ * Note that this is for internal use only and is different from other technical definitions of
++ * token types.
++ */
++export enum ProductAccessTokenType {
++  Unknown = 'unknown',
++  User = 'user',
++  ClientCredentials = 'client_credentials',
++}

@@ -1,0 +1,1210 @@
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/connector-creation-idempotency.ts b/packages/console/src/cloud/pages/ConsoleSso/connector-creation-idempotency.ts
+index ad501f0848e6de1280907c57ed7a3bce656b463a..c7a50b691a55dad44ed67deaf028573c889ffc57 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/connector-creation-idempotency.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/connector-creation-idempotency.ts
+@@ -8,6 +8,16 @@ const pendingConnectorCreationGuard = z.object({
+   enterpriseId: z.string().min(1).optional(),
+   subscriptionId: z.string().optional(),
+   checkoutKey: z.string().optional(),
++  /**
++   * The billing Customer choice sent with every Checkout request for `checkoutKey`; `{}` means the
++   * default Customer. Saved before the first request, so a retry never asks again or sends another.
++   */
++  customerChoice: z
++    .object({
++      customerId: z.string().min(1).optional(),
++      newCustomer: z.literal(true).optional(),
++    })
++    .optional(),
+   sessionId: z.string().optional(),
+ });
+ export type PendingConnectorCreation = z.infer<typeof pendingConnectorCreationGuard>;
+@@ -36,6 +46,16 @@ export const readPendingConnectorCreation = (userId: string) => {
+   } catch {}
+ };
+ 
++const isSameCustomerChoice = (
++  left: PendingConnectorCreation['customerChoice'],
++  right: PendingConnectorCreation['customerChoice']
++) =>
++  left === right ||
++  (left !== undefined &&
++    right !== undefined &&
++    left.customerId === right.customerId &&
++    left.newCustomer === right.newCustomer);
++
+ /** Ignore results from an operation or payment attempt replaced in another tab. */
+ export const isPendingConnectorCreationCurrent = (
+   userId: string,
+@@ -48,6 +68,7 @@ export const isPendingConnectorCreationCurrent = (
+     current.funding === operation.funding &&
+     current.enterpriseId === operation.enterpriseId &&
+     current.checkoutKey === operation.checkoutKey &&
++    isSameCustomerChoice(current.customerChoice, operation.customerChoice) &&
+     current.sessionId === operation.sessionId &&
+     current.subscriptionId === operation.subscriptionId
+   );
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/creation-billing-customer.test.ts b/packages/console/src/cloud/pages/ConsoleSso/creation-billing-customer.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cdca2a796b62ab8fd9c62719d0135a2aad3a92a
+--- /dev/null
++++ b/packages/console/src/cloud/pages/ConsoleSso/creation-billing-customer.test.ts
+@@ -0,0 +1,215 @@
++import { type consoleSsoRouter } from '@logto/cloud/routes';
++import { SsoProviderName } from '@logto/schemas';
++import type Client from '@withtyped/client';
++import { ResponseError } from '@withtyped/client';
++
++import {
++  readPendingConnectorCreation,
++  savePendingConnectorCreation,
++  type PendingConnectorCreation,
++} from './connector-creation-idempotency';
++import { abandonConnectorCreation, continueConnectorCreation } from './creation-billing';
++
++// Jest's CommonJS resolver needs a virtual module for the ESM-only client package.
++jest.mock(
++  '@withtyped/client',
++  () => ({
++    ResponseError: class extends Error {
++      constructor(readonly response: Response) {
++        super('Response error');
++      }
++    },
++  }),
++  { virtual: true }
++);
++jest.mock('@/cloud/hooks/use-cloud-api', () => ({
++  // Not a mock function, so `jest.resetAllMocks` keeps it.
++  tryReadResponseErrorBody: async (error: ResponseError) => error.response.clone().json(),
++}));
++
++const checkoutError = (code: string) =>
++  new ResponseError({
++    status: 409,
++    clone: () => ({ json: async () => ({ message: 'Checkout failed.', error: { code } }) }),
++  } as Response);
++
++const api = { get: jest.fn(), post: jest.fn(), delete: jest.fn() };
++const getApi = jest.fn(() => api as unknown as Client<typeof consoleSsoRouter>);
++const chooseBillingCustomer = jest.fn();
++const options = (restartExpired: boolean) => ({ restartExpired, chooseBillingCustomer });
++const operation: PendingConnectorCreation = {
++  key: 'creation-key',
++  providerName: SsoProviderName.OIDC,
++  funding: 'personal',
++};
++const session = {
++  status: 'open',
++  sessionId: 'session-one',
++  providerName: SsoProviderName.OIDC,
++  subscriptionId: null,
++  redirectUri: 'https://checkout.stripe.com/session-one',
++};
++
++beforeEach(() => {
++  localStorage.clear();
++  jest.resetAllMocks();
++  getApi.mockReturnValue(api as unknown as Client<typeof consoleSsoRouter>);
++  chooseBillingCustomer.mockResolvedValue({});
++  savePendingConnectorCreation('alice', operation);
++  // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- Supply the browser UUID API in jsdom.
++  Object.defineProperty(crypto, 'randomUUID', {
++    configurable: true,
++    value: jest.fn(() => 'new-key'),
++  });
++});
++
++it('saves the chosen billing account before sending it with Checkout', async () => {
++  chooseBillingCustomer.mockResolvedValue({ customerId: 'cus_other' });
++  api.post.mockImplementation(async () => {
++    expect(readPendingConnectorCreation('alice')?.customerChoice).toEqual({
++      customerId: 'cus_other',
++    });
++    return session;
++  });
++  await continueConnectorCreation('alice', operation, getApi, options(true));
++  expect(api.post.mock.calls).toEqual([
++    [
++      '/api/me/console-sso/checkout-session',
++      { body: { providerName: operation.providerName, customerId: 'cus_other' } },
++    ],
++  ]);
++});
++
++it('does not start Checkout when the billing account dialog is canceled', async () => {
++  // eslint-disable-next-line unicorn/no-useless-undefined -- The dialog resolves to nothing on cancel.
++  chooseBillingCustomer.mockResolvedValue(undefined);
++  await expect(
++    continueConnectorCreation('alice', operation, getApi, options(true))
++  ).resolves.toEqual({ status: 'canceled', operation });
++  expect(api.post).not.toHaveBeenCalled();
++  expect(readPendingConnectorCreation('alice')).toEqual(operation);
++});
++
++it('replays a lost Checkout response with the same key, provider and billing account', async () => {
++  chooseBillingCustomer.mockResolvedValue({ newCustomer: true });
++  api.post.mockRejectedValueOnce(new Error('Network failed')).mockResolvedValueOnce(session);
++  await expect(
++    continueConnectorCreation('alice', operation, getApi, options(true))
++  ).rejects.toThrow('Network failed');
++  const saved = readPendingConnectorCreation('alice');
++  expect(saved).toEqual({ ...operation, customerChoice: { newCustomer: true } });
++  await continueConnectorCreation('alice', saved ?? operation, getApi, options(true));
++  expect(chooseBillingCustomer).toHaveBeenCalledTimes(1);
++  expect(getApi.mock.calls).toEqual([[operation.key], [operation.key]]);
++  expect(api.post.mock.calls[0]).toEqual(api.post.mock.calls[1]);
++  expect(api.post.mock.calls[1]).toEqual([
++    '/api/me/console-sso/checkout-session',
++    { body: { providerName: operation.providerName, newCustomer: true } },
++  ]);
++});
++
++it.each(['customer_not_found', 'customer_unavailable'])(
++  'asks again under a new payment key after Checkout refuses the billing account with %s',
++  async (code) => {
++    chooseBillingCustomer.mockResolvedValueOnce({ customerId: 'cus_gone' });
++    api.post.mockRejectedValueOnce(checkoutError(code)).mockResolvedValueOnce(session);
++    await expect(
++      continueConnectorCreation('alice', operation, getApi, options(true))
++    ).rejects.toBeInstanceOf(ResponseError);
++    const saved = readPendingConnectorCreation('alice');
++    expect(saved).toEqual({ ...operation, checkoutKey: 'new-key' });
++    await continueConnectorCreation('alice', saved ?? operation, getApi, options(true));
++    expect(chooseBillingCustomer).toHaveBeenCalledTimes(2);
++    expect(getApi.mock.calls).toEqual([[operation.key], ['new-key']]);
++    expect(api.post).toHaveBeenLastCalledWith('/api/me/console-sso/checkout-session', {
++      body: { providerName: operation.providerName },
++    });
++  }
++);
++
++it('keeps the billing account for a retry after any other Checkout failure', async () => {
++  chooseBillingCustomer.mockResolvedValue({ customerId: 'cus_other' });
++  api.post.mockRejectedValueOnce(checkoutError('stripe_unavailable'));
++  await expect(
++    continueConnectorCreation('alice', operation, getApi, options(true))
++  ).rejects.toBeInstanceOf(ResponseError);
++  expect(readPendingConnectorCreation('alice')).toEqual({
++    ...operation,
++    customerChoice: { customerId: 'cus_other' },
++  });
++});
++
++it('restarts a verified unpaid expiry with a fresh payment key and unchanged creation key', async () => {
++  const customerChoice = { customerId: 'cus_other' };
++  api.get.mockResolvedValue({ ...session, status: 'expired' });
++  api.post.mockResolvedValueOnce({ ...session, sessionId: 'session-two' });
++  await continueConnectorCreation(
++    'alice',
++    savePendingConnectorCreation('alice', {
++      ...operation,
++      customerChoice,
++      sessionId: session.sessionId,
++    }),
++    getApi,
++    options(true)
++  );
++  expect(getApi).toHaveBeenLastCalledWith('new-key');
++  expect(chooseBillingCustomer).not.toHaveBeenCalled();
++  expect(api.post).toHaveBeenCalledWith('/api/me/console-sso/checkout-session', {
++    body: { providerName: operation.providerName, ...customerChoice },
++  });
++  expect(readPendingConnectorCreation('alice')).toEqual({
++    ...operation,
++    checkoutKey: 'new-key',
++    customerChoice,
++    sessionId: 'session-two',
++  });
++});
++
++it('recovers and expires a lost Checkout before abandoning its key', async () => {
++  const saved = savePendingConnectorCreation('alice', {
++    ...operation,
++    customerChoice: { newCustomer: true },
++  });
++  api.post.mockResolvedValue(session);
++  api.delete.mockResolvedValueOnce({ ...session, status: 'expired' });
++  await expect(abandonConnectorCreation('alice', saved, getApi)).resolves.toEqual({
++    status: 'abandoned',
++  });
++  expect(api.post.mock.calls).toEqual([
++    [
++      '/api/me/console-sso/checkout-session',
++      { body: { providerName: operation.providerName, newCustomer: true } },
++    ],
++  ]);
++  expect(api.delete.mock.calls).toEqual([
++    [
++      '/api/me/console-sso/checkout-session/:sessionId',
++      { params: { sessionId: session.sessionId } },
++    ],
++    ['/api/me/console-sso/connector-creation'],
++  ]);
++  expect(readPendingConnectorCreation('alice')).toBeUndefined();
++});
++
++it('abandons without Checkout when no billing account was chosen', async () => {
++  await expect(abandonConnectorCreation('alice', operation, getApi)).resolves.toEqual({
++    status: 'abandoned',
++  });
++  expect(api.post).not.toHaveBeenCalled();
++  expect(api.delete.mock.calls).toEqual([['/api/me/console-sso/connector-creation']]);
++  expect(readPendingConnectorCreation('alice')).toBeUndefined();
++});
++
++it('abandons when Checkout refuses the saved billing account', async () => {
++  const saved = savePendingConnectorCreation('alice', {
++    ...operation,
++    customerChoice: { customerId: 'cus_gone' },
++  });
++  api.post.mockRejectedValue(checkoutError('customer_unavailable'));
++  await expect(abandonConnectorCreation('alice', saved, getApi)).resolves.toEqual({
++    status: 'abandoned',
++  });
++  expect(api.delete.mock.calls).toEqual([['/api/me/console-sso/connector-creation']]);
++  expect(readPendingConnectorCreation('alice')).toBeUndefined();
++});
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/creation-billing.test.ts b/packages/console/src/cloud/pages/ConsoleSso/creation-billing.test.ts
+index aed19058cc207a3817a49ad6cda85441ce5631f4..3602a357f365c86214f213a8b4f5b7e33593d729 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/creation-billing.test.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/creation-billing.test.ts
+@@ -18,6 +18,12 @@ import {
+   selectCreationFunding,
+ } from './creation-billing';
+ 
++// Jest's CommonJS resolver needs a virtual module for the ESM-only client package.
++jest.mock('@withtyped/client', () => ({ ResponseError: class extends Error {} }), {
++  virtual: true,
++});
++jest.mock('@/cloud/hooks/use-cloud-api', () => ({ tryReadResponseErrorBody: jest.fn() }));
++
+ const deferred = <T>() => {
+   const resolveResponse = jest.fn<void, [T]>();
+   const promise = new Promise<T>((resolve) => {
+@@ -28,6 +34,8 @@ const deferred = <T>() => {
+ 
+ const api = { get: jest.fn(), post: jest.fn(), delete: jest.fn() };
+ const getApi = jest.fn(() => api as unknown as Client<typeof consoleSsoRouter>);
++const chooseBillingCustomer = jest.fn();
++const options = (restartExpired: boolean) => ({ restartExpired, chooseBillingCustomer });
+ const operation: PendingConnectorCreation = {
+   key: 'creation-key',
+   providerName: SsoProviderName.OIDC,
+@@ -60,6 +68,7 @@ beforeEach(() => {
+   jest.resetAllMocks();
+   getApi.mockReturnValue(api as unknown as Client<typeof consoleSsoRouter>);
+   api.post.mockResolvedValue({ id: 'connector-one' });
++  chooseBillingCustomer.mockResolvedValue({});
+   savePendingConnectorCreation('alice', operation);
+   // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- Supply the browser UUID API in jsdom.
+   Object.defineProperty(crypto, 'randomUUID', {
+@@ -98,7 +107,7 @@ it('preserves funding, provider and subscription when retrying the same intentio
+ it('creates an included connector on its Enterprise without Checkout', async () => {
+   const included = { ...operation, funding: 'included' as const, enterpriseId: 'enterprise-one' };
+   savePendingConnectorCreation('alice', included);
+-  await continueConnectorCreation('alice', included, getApi, { restartExpired: true });
++  await continueConnectorCreation('alice', included, getApi, options(true));
+   expect(api.post.mock.calls).toEqual([
+     [
+       '/api/me/logto-enterprises/:id/console-sso/connectors',
+@@ -111,7 +120,7 @@ it('creates an included connector on its Enterprise without Checkout', async ()
+ it('refuses an included connector saved without its funding Enterprise', async () => {
+   const included = savePendingConnectorCreation('alice', { ...operation, funding: 'included' });
+   await expect(
+-    continueConnectorCreation('alice', included, getApi, { restartExpired: true })
++    continueConnectorCreation('alice', included, getApi, options(true))
+   ).rejects.toThrow();
+   expect(api.post).not.toHaveBeenCalled();
+ });
+@@ -121,7 +130,7 @@ it('adds directly to a confirmed subscription, including a zero-quantity subscri
+     'alice',
+     savePendingConnectorCreation('alice', { ...operation, subscriptionId: 'sub-zero' }),
+     getApi,
+-    { restartExpired: true }
++    options(true)
+   );
+   expect(api.post).toHaveBeenCalledWith('/api/me/console-sso/connectors', {
+     body: { providerName: SsoProviderName.OIDC, stripeUserSubscriptionId: 'sub-zero' },
+@@ -131,27 +140,17 @@ it('adds directly to a confirmed subscription, including a zero-quantity subscri
+ 
+ it('persists first Checkout before returning its redirect', async () => {
+   api.post.mockResolvedValue(session);
+-  expect(
+-    await continueConnectorCreation('alice', operation, getApi, { restartExpired: true })
+-  ).toMatchObject(session);
++  expect(await continueConnectorCreation('alice', operation, getApi, options(true))).toMatchObject(
++    session
++  );
+   expect(readPendingConnectorCreation('alice')).toEqual({
+     ...operation,
++    customerChoice: {},
+     sessionId: session.sessionId,
+   });
+   expect(getApi).toHaveBeenCalledWith(operation.key);
+ });
+ 
+-it('replays a lost Checkout response with the same key and provider', async () => {
+-  savePendingConnectorCreation('alice', operation);
+-  api.post.mockRejectedValueOnce(new Error('Network failed')).mockResolvedValueOnce(session);
+-  await expect(
+-    continueConnectorCreation('alice', operation, getApi, { restartExpired: true })
+-  ).rejects.toThrow('Network failed');
+-  await continueConnectorCreation('alice', operation, getApi, { restartExpired: true });
+-  expect(getApi.mock.calls).toEqual([[operation.key], [operation.key]]);
+-  expect(api.post.mock.calls[0]).toEqual(api.post.mock.calls[1]);
+-});
+-
+ it.each(['open', 'payment_pending'])(
+   'does not fulfill an unverified %s payment',
+   async (status) => {
+@@ -160,7 +159,7 @@ it.each(['open', 'payment_pending'])(
+       'alice',
+       savePendingConnectorCreation('alice', { ...operation, sessionId: session.sessionId }),
+       getApi,
+-      { restartExpired: false }
++      options(false)
+     );
+     expect(api.post).not.toHaveBeenCalled();
+     expect(readPendingConnectorCreation('alice')?.subscriptionId).toBeUndefined();
+@@ -175,7 +174,7 @@ it('rechecks Checkout after a connector lookup fails without creating or purchas
+       'alice',
+       savePendingConnectorCreation('alice', { ...operation, sessionId: session.sessionId }),
+       getApi,
+-      { restartExpired: false }
++      options(false)
+     )
+   ).rejects.toThrow();
+   const saved = readPendingConnectorCreation('alice');
+@@ -190,9 +189,7 @@ it('rechecks Checkout after a connector lookup fails without creating or purchas
+       providerName: operation.providerName,
+     },
+   ]);
+-  await expect(
+-    continueConnectorCreation('alice', saved, getApi, { restartExpired: true })
+-  ).resolves.toEqual({
++  await expect(continueConnectorCreation('alice', saved, getApi, options(true))).resolves.toEqual({
+     status: 'created',
+     id: undefined,
+     operation: saved,
+@@ -211,7 +208,7 @@ it('waits for the webhook connector instead of creating a second connector after
+     { stripeUserSubscriptionId: 'other-sub', providerName: operation.providerName },
+     { stripeUserSubscriptionId: 'paid-sub', providerName: SsoProviderName.SAML },
+   ]);
+-  const result = await continueConnectorCreation('alice', saved, getApi, { restartExpired: false });
++  const result = await continueConnectorCreation('alice', saved, getApi, options(false));
+   expect(result.status).toBe('payment_pending');
+   expect(readPendingConnectorCreation('alice')?.subscriptionId).toBe('paid-sub');
+   api.get.mockResolvedValueOnce(paidSession).mockResolvedValueOnce([
+@@ -222,7 +219,7 @@ it('waits for the webhook connector instead of creating a second connector after
+     },
+   ]);
+   await expect(
+-    continueConnectorCreation('alice', result.operation, getApi, { restartExpired: false })
++    continueConnectorCreation('alice', result.operation, getApi, options(false))
+   ).resolves.toMatchObject({ status: 'created', id: undefined });
+   expect(api.post).not.toHaveBeenCalled();
+ });
+@@ -237,7 +234,7 @@ it('recovers an already-paid enrollment response without a frontend connector wr
+     { stripeUserSubscriptionId: 'paid-sub', providerName: operation.providerName },
+   ]);
+   await expect(
+-    continueConnectorCreation('alice', operation, getApi, { restartExpired: true })
++    continueConnectorCreation('alice', operation, getApi, options(true))
+   ).resolves.toMatchObject({
+     status: 'created',
+     id: undefined,
+@@ -251,9 +248,10 @@ it('persists the subscription selected by Checkout reuse without a session', asy
+   api.post
+     .mockResolvedValueOnce({ status: 'subscription_exists', subscriptionId: 'reused-sub' })
+     .mockResolvedValueOnce({ id: 'connector-one' });
+-  await continueConnectorCreation('alice', operation, getApi, { restartExpired: true });
++  await continueConnectorCreation('alice', operation, getApi, options(true));
+   expect(readPendingConnectorCreation('alice')).toEqual({
+     ...operation,
++    customerChoice: {},
+     subscriptionId: 'reused-sub',
+   });
+ });
+@@ -264,28 +262,11 @@ it('does not reopen an expired payment during polling', async () => {
+     'alice',
+     savePendingConnectorCreation('alice', { ...operation, sessionId: session.sessionId }),
+     getApi,
+-    { restartExpired: false }
++    options(false)
+   );
+   expect(api.post).not.toHaveBeenCalled();
+ });
+ 
+-it('restarts a verified unpaid expiry with a fresh payment key and unchanged creation key', async () => {
+-  api.get.mockResolvedValue({ ...session, status: 'expired' });
+-  api.post.mockResolvedValueOnce({ ...session, sessionId: 'session-two' });
+-  await continueConnectorCreation(
+-    'alice',
+-    savePendingConnectorCreation('alice', { ...operation, sessionId: session.sessionId }),
+-    getApi,
+-    { restartExpired: true }
+-  );
+-  expect(getApi).toHaveBeenLastCalledWith('new-key');
+-  expect(readPendingConnectorCreation('alice')).toEqual({
+-    ...operation,
+-    checkoutKey: 'new-key',
+-    sessionId: 'session-two',
+-  });
+-});
+-
+ it('retains the new payment key when the replacement Checkout response is lost', async () => {
+   api.get.mockResolvedValue({ ...session, status: 'expired' });
+   api.post.mockRejectedValueOnce(new Error('Network failed'));
+@@ -294,27 +275,14 @@ it('retains the new payment key when the replacement Checkout response is lost',
+       'alice',
+       savePendingConnectorCreation('alice', { ...operation, sessionId: session.sessionId }),
+       getApi,
+-      { restartExpired: true }
++      options(true)
+     )
+   ).rejects.toThrow();
+-  expect(readPendingConnectorCreation('alice')).toEqual({ ...operation, checkoutKey: 'new-key' });
+-});
+-
+-it('recovers and expires a lost Checkout before abandoning its key', async () => {
+-  savePendingConnectorCreation('alice', operation);
+-  api.post.mockResolvedValue(session);
+-  api.delete.mockResolvedValueOnce({ ...session, status: 'expired' });
+-  await expect(abandonConnectorCreation('alice', operation, getApi)).resolves.toEqual({
+-    status: 'abandoned',
++  expect(readPendingConnectorCreation('alice')).toEqual({
++    ...operation,
++    checkoutKey: 'new-key',
++    customerChoice: {},
+   });
+-  expect(api.delete.mock.calls).toEqual([
+-    [
+-      '/api/me/console-sso/checkout-session/:sessionId',
+-      { params: { sessionId: session.sessionId } },
+-    ],
+-    ['/api/me/console-sso/connector-creation'],
+-  ]);
+-  expect(readPendingConnectorCreation('alice')).toBeUndefined();
+ });
+ 
+ it('keeps pending payment recovery when cancellation races with payment', async () => {
+@@ -336,9 +304,7 @@ it('allows deliberate repurchase after an unusable subscription without rewritin
+     subscriptionId: 'canceled-sub',
+   });
+   api.post.mockRejectedValueOnce(new Error('Subscription not usable'));
+-  await expect(
+-    continueConnectorCreation('alice', saved, getApi, { restartExpired: true })
+-  ).rejects.toThrow();
++  await expect(continueConnectorCreation('alice', saved, getApi, options(true))).rejects.toThrow();
+   expect(readPendingConnectorCreation('alice')).toEqual(saved);
+   await abandonConnectorCreation('alice', saved, getApi);
+   expect(getOrCreatePendingConnectorCreation('alice', SsoProviderName.SAML)).toEqual({
+@@ -364,7 +330,7 @@ it.each(['expired', 'open', 'payment_pending', 'payment_received'] as const)(
+         >
+       >();
+     api.get.mockReturnValue(response.promise);
+-    const pending = continueConnectorCreation('alice', saved, getApi, { restartExpired: false });
++    const pending = continueConnectorCreation('alice', saved, getApi, options(false));
+     const replacement = savePendingConnectorCreation('alice', {
+       ...operation,
+       key: 'another-purchase',
+@@ -384,7 +350,7 @@ it('ignores a stale poll when the same creation has a newer payment attempt', as
+   });
+   const response = deferred<typeof session>();
+   api.get.mockReturnValue(response.promise);
+-  const pending = continueConnectorCreation('alice', saved, getApi, { restartExpired: false });
++  const pending = continueConnectorCreation('alice', saved, getApi, options(false));
+   const replacement = savePendingConnectorCreation('alice', {
+     ...saved,
+     checkoutKey: 'new-checkout',
+@@ -397,14 +363,21 @@ it('ignores a stale poll when the same creation has a newer payment attempt', as
+ 
+ it('does not save a stale enrollment response over a new purchase', async () => {
+   const response = deferred<typeof session>();
+-  api.post.mockReturnValue(response.promise);
+-  const pending = continueConnectorCreation('alice', operation, getApi, { restartExpired: true });
++  const requested = deferred<void>();
++  api.post.mockImplementation(async () => {
++    requested.resolve();
++    return response.promise;
++  });
++  const pending = continueConnectorCreation('alice', operation, getApi, options(true));
++  // Replace the purchase only once Checkout is in flight, so the stale response is what is checked.
++  await requested.promise;
+   const replacement = savePendingConnectorCreation('alice', {
+     ...operation,
+     key: 'another-purchase',
+   });
+   response.resolve(session);
+   await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
++  expect(api.post).toHaveBeenCalledTimes(1);
+   expect(readPendingConnectorCreation('alice')).toEqual(replacement);
+ });
+ 
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/creation-billing.ts b/packages/console/src/cloud/pages/ConsoleSso/creation-billing.ts
+index fbd6b9a97ce77faad009c50353b0156c592ebb0c..fc4c660a2cf52bf3031219fdf8410dd6e63611a3 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/creation-billing.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/creation-billing.ts
+@@ -1,7 +1,12 @@
+ import { type consoleSsoRouter } from '@logto/cloud/routes';
+ import type Client from '@withtyped/client';
++import { ResponseError } from '@withtyped/client';
+ 
+-import { type LogtoEnterpriseSubscriptionResponse } from '@/cloud/types/router';
++import { tryReadResponseErrorBody } from '@/cloud/hooks/use-cloud-api';
++import {
++  type CheckoutCustomerChoice,
++  type LogtoEnterpriseSubscriptionResponse,
++} from '@/cloud/types/router';
+ 
+ import {
+   clearPendingConnectorCreation,
+@@ -79,12 +84,49 @@ const requestConnectorCreation = async (
+   });
+ };
+ 
++/** Checkout refused the chosen billing Customer, so no session exists for this Checkout key. */
++const isRefusedCustomerChoice = async (error: unknown) => {
++  if (!(error instanceof ResponseError)) {
++    return false;
++  }
++  const body = await tryReadResponseErrorBody(error);
++  const code = body?.error?.code;
++  return code === 'customer_not_found' || code === 'customer_unavailable';
++};
++
++/** A dialog canceled before the first Checkout key was used left no server state, so start clean. */
++export const discardCanceledConnectorCreation = (
++  userId: string,
++  operation: PendingConnectorCreation
++) => {
++  if (!operation.checkoutKey) {
++    clearPendingConnectorCreation(userId);
++  }
++};
++
++const postCheckoutSession = async (
++  operation: PendingConnectorCreation,
++  getApi: (key: string) => Client<typeof consoleSsoRouter>
++) =>
++  getApi(operation.checkoutKey ?? operation.key).post('/api/me/console-sso/checkout-session', {
++    body: { providerName: operation.providerName, ...operation.customerChoice },
++  });
++
+ /** Resume payment or fulfillment using the persisted intention, never a redirect's payment claim. */
+ export const continueConnectorCreation = async (
+   userId: string,
+   operation: PendingConnectorCreation,
+   getApi: (key: string) => Client<typeof consoleSsoRouter>,
+-  { restartExpired, signal }: { restartExpired: boolean; signal?: AbortSignal }
++  {
++    restartExpired,
++    signal,
++    chooseBillingCustomer,
++  }: {
++    restartExpired: boolean;
++    signal?: AbortSignal;
++    /** Resolves to `undefined` when the user cancels. */
++    chooseBillingCustomer: () => Promise<CheckoutCustomerChoice | undefined>;
++  }
+ ) => {
+   const assertCurrent = (current: PendingConnectorCreation) => {
+     if (signal?.aborted) {
+@@ -93,19 +135,40 @@ export const continueConnectorCreation = async (
+     assertCurrentOperation(userId, current);
+   };
+   assertCurrent(operation);
+-  const enroll = async (current: PendingConnectorCreation) => {
+-    const enrollment = await getApi(current.checkoutKey ?? current.key).post(
+-      '/api/me/console-sso/checkout-session',
+-      {
+-        body: { providerName: current.providerName },
+-      }
+-    );
++  /** Ask once per Checkout key, and save the choice before any request can send it. */
++  const withCustomerChoice = async (current: PendingConnectorCreation) => {
++    if (current.customerChoice) {
++      return current;
++    }
++    const customerChoice = await chooseBillingCustomer();
+     assertCurrent(current);
+-    return enrollment;
++    return customerChoice && savePendingConnectorCreation(userId, { ...current, customerChoice });
++  };
++  const enroll = async (pending: PendingConnectorCreation) => {
++    const current = await withCustomerChoice(pending);
++    if (!current) {
++      return { enrollment: undefined, current: pending };
++    }
++    try {
++      const enrollment = await postCheckoutSession(current, getApi);
++      assertCurrent(current);
++      return { enrollment, current };
++    } catch (error) {
++      if (await isRefusedCustomerChoice(error)) {
++        // The choice is not part of the purchase key, so choosing again needs a new Checkout key.
++        assertCurrent(current);
++        const { customerChoice, ...remaining } = current;
++        savePendingConnectorCreation(userId, {
++          ...remaining,
++          checkoutKey: crypto.randomUUID(),
++        });
++      }
++      throw error;
++    }
+   };
+   const getEnrollment = async () => {
+     if (!operation.sessionId) {
+-      return { enrollment: await enroll(operation), current: operation };
++      return enroll(operation);
+     }
+     const session = await getApi(operation.key).get(
+       '/api/me/console-sso/checkout-session/:sessionId',
+@@ -123,7 +186,7 @@ export const continueConnectorCreation = async (
+       ...remaining,
+       checkoutKey: crypto.randomUUID(),
+     });
+-    return { enrollment: await enroll(current), current };
++    return enroll(current);
+   };
+   const createConnector = async (current: PendingConnectorCreation) => {
+     assertCurrent(current);
+@@ -138,6 +201,10 @@ export const continueConnectorCreation = async (
+     throw new Error('Select a funding source before creating a connector.');
+   }
+   const { enrollment, current: enrollmentOperation } = await getEnrollment();
++  if (!enrollment) {
++    // Canceling the billing account dialog sends nothing for this Checkout key.
++    return { status: 'canceled' as const, operation: enrollmentOperation };
++  }
+   assertCurrent(enrollmentOperation);
+   if (enrollment.status === 'subscription_exists') {
+     return createConnector(
+@@ -184,14 +251,20 @@ export const abandonConnectorCreation = async (
+   getApi: (key: string) => Client<typeof consoleSsoRouter>
+ ) => {
+   assertCurrentOperation(userId, operation);
++  const findLostEnrollment = async () => {
++    try {
++      return await postCheckoutSession(operation, getApi);
++    } catch (error) {
++      if (await isRefusedCustomerChoice(error)) {
++        return;
++      }
++      throw error;
++    }
++  };
++  // Only a saved billing choice means a Checkout request may have been sent and its response lost.
+   const enrollment =
+-    operation.funding === 'personal' && !operation.sessionId && !operation.subscriptionId
+-      ? await getApi(operation.checkoutKey ?? operation.key).post(
+-          '/api/me/console-sso/checkout-session',
+-          {
+-            body: { providerName: operation.providerName },
+-          }
+-        )
++    operation.customerChoice && !operation.sessionId && !operation.subscriptionId
++      ? await findLostEnrollment()
+       : undefined;
+   assertCurrentOperation(userId, operation);
+   const current =
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/creation-funding.test.ts b/packages/console/src/cloud/pages/ConsoleSso/creation-funding.test.ts
+index 38784a67b03230f2b997bc4b0e1f84d86cf55ebd..def7cbcad1849caebfae89bdd9c79f4ac4e018c8 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/creation-funding.test.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/creation-funding.test.ts
+@@ -13,6 +13,13 @@ import {
+   selectCreationFunding,
+ } from './creation-billing';
+ 
++// Jest's CommonJS resolver needs a virtual module for the ESM-only client package.
++jest.mock('@withtyped/client', () => ({ ResponseError: class extends Error {} }), {
++  virtual: true,
++});
++jest.mock('@/cloud/hooks/use-cloud-api', () => ({ tryReadResponseErrorBody: jest.fn() }));
++
++const chooseBillingCustomer = jest.fn(async () => ({}));
+ const api = { get: jest.fn(), post: jest.fn(), delete: jest.fn() };
+ const getApi = jest.fn(() => api as unknown as Client<typeof consoleSsoRouter>);
+ const operation: PendingConnectorCreation = {
+@@ -55,7 +62,10 @@ it('requires an Enterprise selector before persisting a new included selection',
+ it('keeps legacy included recovery for explicit cleanup instead of guessing its Enterprise', async () => {
+   const saved = savePendingConnectorCreation('alice', { ...operation, funding: 'included' });
+   await expect(
+-    continueConnectorCreation('alice', saved, getApi, { restartExpired: true })
++    continueConnectorCreation('alice', saved, getApi, {
++      restartExpired: true,
++      chooseBillingCustomer,
++    })
+   ).rejects.toThrow('Start over');
+   expect(api.post).not.toHaveBeenCalled();
+   expect(readPendingConnectorCreation('alice')).toEqual(saved);
+@@ -71,14 +81,20 @@ it('replays a lost Enterprise creation response with the same funding and creati
+   });
+   api.post.mockRejectedValueOnce(new Error('Network failed'));
+   await expect(
+-    continueConnectorCreation('alice', saved, getApi, { restartExpired: true })
++    continueConnectorCreation('alice', saved, getApi, {
++      restartExpired: true,
++      chooseBillingCustomer,
++    })
+   ).rejects.toThrow('Network failed');
+   const recovered = readPendingConnectorCreation('alice');
+   expect(recovered).toEqual(saved);
+   if (!recovered) {
+     throw new Error('Expected recovery');
+   }
+-  await continueConnectorCreation('alice', recovered, getApi, { restartExpired: true });
++  await continueConnectorCreation('alice', recovered, getApi, {
++    restartExpired: true,
++    chooseBillingCustomer,
++  });
+   expect(getApi.mock.calls).toEqual([[saved.key], [saved.key]]);
+   expect(api.post.mock.calls).toEqual(
+     Array.from({ length: 2 }, () => [
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation-recovery.test.ts b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation-recovery.test.ts
+index 45ff561301dfe8fa4e164720b121db410f092cfb..bcf75857975812bd0857e509b8f5fddf3a773f8f 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation-recovery.test.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation-recovery.test.ts
+@@ -9,6 +9,7 @@ import {
+ } from './connector-creation-idempotency';
+ import {
+   mockApi,
++  mockChooseBillingCustomer,
+   onCreated,
+   operation,
+   paidConnectors,
+@@ -53,6 +54,30 @@ it.each(['open', 'expired'])(
+   }
+ );
+ 
++it('re-enables creation when the billing account dialog is canceled while restarting an expired session', async () => {
++  savePendingConnectorCreation('alice', operation);
++  mockApi.get.mockResolvedValue({ ...paidSession, status: 'expired', subscriptionId: null });
++  // eslint-disable-next-line unicorn/no-useless-undefined -- The dialog resolves to nothing on cancel.
++  mockChooseBillingCustomer.mockResolvedValue(undefined);
++  const { result } = renderCreation();
++  await waitFor(() => {
++    expect(result.current.status).toBe('expired');
++  });
++  await act(async () => {
++    await result.current.create(SsoProviderName.OIDC);
++  });
++  expect(mockChooseBillingCustomer).toHaveBeenCalledTimes(1);
++  expect(result.current.status).toBeUndefined();
++  expect(result.current.isSubmitting).toBe(false);
++  expect(mockApi.post).not.toHaveBeenCalled();
++  const { sessionId, ...restarted } = operation;
++  expect(readPendingConnectorCreation('alice')).toEqual({
++    ...restarted,
++    checkoutKey: 'new-creation',
++  });
++  expect(onCreated).not.toHaveBeenCalled();
++});
++
+ it('pauses pending payment checks after a minute and allows manual retry', async () => {
+   savePendingConnectorCreation('alice', operation);
+   mockApi.get.mockResolvedValue({ ...paidSession, status: 'payment_pending' });
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test-helpers.ts b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test-helpers.ts
+index 5ac4cfb1e85e9766d8dd4ab957826eea9e6b9ede..da5cd79b496a18ebe5249bd9b207d125ee42cb23 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test-helpers.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test-helpers.ts
+@@ -15,6 +15,7 @@ jest.mock(
+       readonly delete = mockApi.delete;
+       constructor(readonly config: unknown) {}
+     },
++    ResponseError: class extends Error {},
+   }),
+   { virtual: true }
+ );
+@@ -22,6 +23,9 @@ jest.mock('@/cloud/hooks/use-cloud-api', () => ({
+   useCloudApi: () => mockApi,
+   toastResponseError: jest.fn(),
+ }));
++jest.mock('@/hooks/use-billing-customer-choice', () => ({
++  useBillingCustomerChoice: () => ({ chooseBillingCustomer: mockChooseBillingCustomer }),
++}));
+ jest.mock('@/hooks/use-current-user', () => ({
+   __esModule: true,
+   default: () => ({ user: { id: 'alice' } }),
+@@ -33,6 +37,7 @@ export const mockApi = {
+   post: jest.fn(),
+   delete: jest.fn(),
+ };
++export const mockChooseBillingCustomer = jest.fn();
+ export const onCreated = jest.fn();
+ export const operation = {
+   key: 'creation-one',
+@@ -89,6 +94,7 @@ beforeEach(() => {
+   });
+   mockApi.post.mockResolvedValue({ id: 'connector-one' });
+   mockApi.delete.mockResolvedValue({});
++  mockChooseBillingCustomer.mockResolvedValue({});
+   // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- Supply the browser UUID API in jsdom.
+   Object.defineProperty(crypto, 'randomUUID', {
+     configurable: true,
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test.ts b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test.ts
+index a865ca4a7a365bb84af83d1c8c1e0f7e3002e7a4..6a89c52fd0e8c565df6cf222cbd397676893303d 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.test.ts
+@@ -8,6 +8,7 @@ import {
+ } from './connector-creation-idempotency';
+ import {
+   mockApi,
++  mockChooseBillingCustomer,
+   onCreated,
+   operation,
+   paidConnectors,
+@@ -31,6 +32,24 @@ it('automatically uses personal billing only after server billing reads finish',
+   expect(mockApi.post).not.toHaveBeenCalled();
+ });
+ 
++it('starts over without server state when the billing account dialog is canceled', async () => {
++  // eslint-disable-next-line unicorn/no-useless-undefined -- The dialog resolves to nothing on cancel.
++  mockChooseBillingCustomer.mockResolvedValue(undefined);
++  const { result } = renderCreation();
++  await waitFor(() => {
++    expect(result.current.billing.isBillingReady).toBe(true);
++  });
++  await act(async () => {
++    await result.current.create(SsoProviderName.OIDC);
++  });
++  expect(mockChooseBillingCustomer).toHaveBeenCalledTimes(1);
++  expect(mockApi.post).not.toHaveBeenCalled();
++  expect(readPendingConnectorCreation('alice')).toBeUndefined();
++  expect(result.current.operation).toBeUndefined();
++  expect(result.current.status).toBeUndefined();
++  expect(onCreated).not.toHaveBeenCalled();
++});
++
+ it('keeps the resolved personal funding while coverage revalidates', async () => {
+   const { result } = renderCreationWithSwr();
+   await waitFor(() => {
+diff --git a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.ts b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.ts
+index 503b355947049ccf5f50f80e97aaba3225d8f333..aeb112c0fcbc508ea91a5bcd83c5791697839f82 100644
+--- a/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.ts
++++ b/packages/console/src/cloud/pages/ConsoleSso/use-connector-creation.ts
+@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { useSWRConfig } from 'swr';
+ 
+ import { toastResponseError, useCloudApi } from '@/cloud/hooks/use-cloud-api';
++import { useBillingCustomerChoice } from '@/hooks/use-billing-customer-choice';
+ 
+ import {
+   clearPendingConnectorCreation,
+@@ -17,6 +18,7 @@ import {
+ import {
+   abandonConnectorCreation,
+   continueConnectorCreation,
++  discardCanceledConnectorCreation,
+   selectCreationFunding,
+ } from './creation-billing';
+ import { useConsoleSsoConnectors } from './use-console-sso';
+@@ -30,6 +32,7 @@ export const useConnectorCreation = (userId: string, onClose: (id?: string) => v
+   const { mutate } = useConsoleSsoConnectors();
+   const [operation, setOperation] = useState(() => readPendingConnectorCreation(userId));
+   const billing = useCreationBilling(operation);
++  const { chooseBillingCustomer } = useBillingCustomerChoice();
+   const { mutate: mutateCache } = useSWRConfig();
+   const [status, setStatus] = useState<
+     'open' | 'expired' | 'payment_pending' | 'payment_received' | 'error'
+@@ -122,6 +125,7 @@ export const useConnectorCreation = (userId: string, onClose: (id?: string) => v
+           continueConnectorCreation(userId, current, getApi, {
+             restartExpired: redirect,
+             signal: controller.signal,
++            chooseBillingCustomer,
+           }),
+           new Promise<never>((_resolve, reject) => {
+             controller.signal.addEventListener(
+@@ -141,6 +145,12 @@ export const useConnectorCreation = (userId: string, onClose: (id?: string) => v
+           onClose();
+           return;
+         }
++        if (result.status === 'canceled') {
++          discardCanceledConnectorCreation(userId, result.operation);
++          // A restarted expired session set `payment_pending`, but no payment is pending now.
++          setStatus(undefined);
++          return;
++        }
+         if (result.status === 'created') {
+           clearPendingConnectorCreation(userId);
+           await refresh();
+@@ -176,7 +186,7 @@ export const useConnectorCreation = (userId: string, onClose: (id?: string) => v
+         activeCheck.current = undefined;
+       }
+     },
+-    [getApi, isMounted, onClose, refresh, syncOperation, userId]
++    [chooseBillingCustomer, getApi, isMounted, onClose, refresh, syncOperation, userId]
+   );
+ 
+   useEffect(() => {
+diff --git a/packages/console/src/hooks/use-billing-customer-choice.test.tsx b/packages/console/src/hooks/use-billing-customer-choice.test.tsx
+index afec518fbf6c759966be3b024a5aad714fdb5155..f42c39bfde50b8d78e9c0c9528ff17cadc623a20 100644
+--- a/packages/console/src/hooks/use-billing-customer-choice.test.tsx
++++ b/packages/console/src/hooks/use-billing-customer-choice.test.tsx
+@@ -1,14 +1,12 @@
+ import { render, renderHook } from '@testing-library/react';
+-import type * as React from 'react';
+ 
+-import { type BillingCustomer } from '@/cloud/types/router';
++import { type BillingCustomer, type Subscription } from '@/cloud/types/router';
+ 
+ import { useBillingCustomerChoice } from './use-billing-customer-choice';
+ 
+ const mockGet = jest.fn();
+ const mockShow = jest.fn();
+ const mockPicker = jest.fn();
+-const mockSubscription = { hasBillingCustomer: undefined as boolean | undefined };
+ 
+ jest.mock('@/cloud/hooks/use-cloud-api', () => ({
+   useCloudApi: () => ({ get: mockGet }),
+@@ -18,19 +16,6 @@ jest.mock('./use-confirm-modal', () => ({
+   useConfirmModal: () => ({ show: mockShow }),
+ }));
+ 
+-jest.mock('@/contexts/SubscriptionDataProvider', () => {
+-  const { createContext } = jest.requireActual<typeof React>('react');
+-
+-  return {
+-    // A getter: the factory runs while the hook module loads, before `mockSubscription` initializes.
+-    SubscriptionDataContext: createContext({
+-      get currentSubscription() {
+-        return mockSubscription;
+-      },
+-    }),
+-  };
+-});
+-
+ jest.mock('@/components/BillingCustomerPicker', () => ({
+   __esModule: true,
+   default: (props: unknown) => {
+@@ -45,16 +30,14 @@ const customer = (customerId: string, isDefault: boolean): BillingCustomer => ({
+   createdAt: new Date(0),
+ });
+ 
+-const choose = async (tenantId?: string) => {
++const choose = async (tenantSubscription?: Pick<Subscription, 'hasBillingCustomer'>) => {
+   const { result } = renderHook(() => useBillingCustomerChoice());
+-  return result.current.chooseBillingCustomer(tenantId);
++  return result.current.chooseBillingCustomer(tenantSubscription);
+ };
+ 
+ describe('useBillingCustomerChoice', () => {
+   beforeEach(() => {
+     jest.clearAllMocks();
+-    // eslint-disable-next-line @silverhand/fp/no-mutation -- test state
+-    mockSubscription.hasBillingCustomer = undefined;
+     mockGet.mockResolvedValue([customer('cus_default', true)]);
+     mockShow.mockResolvedValue([true]);
+   });
+@@ -62,10 +45,7 @@ describe('useBillingCustomerChoice', () => {
+   it.each([true, undefined])(
+     'sends nothing for a tenant whose billing Customer flag is %s',
+     async (hasBillingCustomer) => {
+-      // eslint-disable-next-line @silverhand/fp/no-mutation -- test state
+-      mockSubscription.hasBillingCustomer = hasBillingCustomer;
+-
+-      await expect(choose('tenant-1')).resolves.toEqual({});
++      await expect(choose({ hasBillingCustomer })).resolves.toEqual({});
+       expect(mockGet).not.toHaveBeenCalled();
+       expect(mockShow).not.toHaveBeenCalled();
+     }
+@@ -85,11 +65,9 @@ describe('useBillingCustomerChoice', () => {
+     expect(mockShow).not.toHaveBeenCalled();
+   });
+ 
+-  it('asks for a new tenant even when the current tenant bills', async () => {
+-    // eslint-disable-next-line @silverhand/fp/no-mutation -- test state
+-    mockSubscription.hasBillingCustomer = true;
+-
++  it('asks for a purchase without a tenant', async () => {
+     await expect(choose()).resolves.toEqual({});
++    expect(mockGet).toHaveBeenCalledWith('/api/me/stripe-customers');
+     expect(mockShow).toHaveBeenCalledTimes(1);
+   });
+ 
+@@ -106,10 +84,7 @@ describe('useBillingCustomerChoice', () => {
+   });
+ 
+   it('asks for a tenant that has never billed', async () => {
+-    // eslint-disable-next-line @silverhand/fp/no-mutation -- test state
+-    mockSubscription.hasBillingCustomer = false;
+-
+-    await expect(choose('tenant-1')).resolves.toEqual({});
++    await expect(choose({ hasBillingCustomer: false })).resolves.toEqual({});
+     expect(mockShow).toHaveBeenCalledTimes(1);
+   });
+ 
+diff --git a/packages/console/src/hooks/use-billing-customer-choice.tsx b/packages/console/src/hooks/use-billing-customer-choice.tsx
+index 6fc4f7e7c168d05bd09e764543a2d953d3f68844..fd695fcfde012f4b0613d791426602c2fa577aa8 100644
+--- a/packages/console/src/hooks/use-billing-customer-choice.tsx
++++ b/packages/console/src/hooks/use-billing-customer-choice.tsx
+@@ -1,75 +1,78 @@
+ import { type userStripeCustomersRouter } from '@logto/cloud/routes';
+ import { trySafe } from '@silverhand/essentials';
+-import { useContext, useRef } from 'react';
++import { useCallback, useRef } from 'react';
+ 
+ import { useCloudApi } from '@/cloud/hooks/use-cloud-api';
+-import { type CheckoutCustomerChoice } from '@/cloud/types/router';
++import { type CheckoutCustomerChoice, type Subscription } from '@/cloud/types/router';
+ import BillingCustomerPicker from '@/components/BillingCustomerPicker';
+ import { defaultBillingChoice, toCustomerChoice } from '@/components/BillingCustomerPicker/utils';
+-import { SubscriptionDataContext } from '@/contexts/SubscriptionDataProvider';
+ 
+ import { useConfirmModal } from './use-confirm-modal';
+ 
+ /**
+  * Lets the user choose which billing Customer pays before Stripe Checkout opens, when the API
+- * would honor a choice: a new tenant, or a tenant that has never billed. A user with no linked
+- * Customer is never asked; an absent choice means their default Customer.
++ * would honor a choice: a purchase without a tenant (a new tenant or a personal subscription), or
++ * a tenant that has never billed. A user with no linked Customer is never asked; an absent choice
++ * means their default Customer.
+  */
+ export const useBillingCustomerChoice = () => {
+   const cloudApi = useCloudApi<typeof userStripeCustomersRouter>({ hideErrorToast: true });
+-  const { currentSubscription } = useContext(SubscriptionDataContext);
+   const { show } = useConfirmModal();
+   const selected = useRef('');
+ 
+   /**
+    * Resolves to the Checkout body fields for the choice, or `undefined` when the user cancels.
++   * Stable across renders, so callers can list it as a dependency.
+    *
+-   * @param tenantId The current tenant, whose subscription the context holds; omitted for a
+-   * tenant that is being created.
++   * @param tenantSubscription The subscription of the tenant being billed; omitted for a purchase
++   * without a tenant.
+    */
+-  const chooseBillingCustomer = async (
+-    tenantId?: string
+-  ): Promise<CheckoutCustomerChoice | undefined> => {
+-    // A tenant that has billed before keeps its Customer; an unknown flag is treated the same.
+-    if (tenantId && currentSubscription.hasBillingCustomer !== false) {
+-      return {};
+-    }
++  const chooseBillingCustomer = useCallback(
++    async (
++      tenantSubscription?: Pick<Subscription, 'hasBillingCustomer'>
++    ): Promise<CheckoutCustomerChoice | undefined> => {
++      // A tenant that has billed before keeps its Customer; an unknown flag is treated the same.
++      if (tenantSubscription && tenantSubscription.hasBillingCustomer !== false) {
++        return {};
++      }
+ 
+-    // An unreadable list is not an error: nothing is sent and the default Customer applies.
+-    const customers =
+-      (await trySafe(
+-        async () => cloudApi.get('/api/me/stripe-customers'),
+-        (error) => {
+-          console.warn('Failed to read the billing Customers; the default one applies.', error);
+-        }
+-      )) ?? [];
++      // An unreadable list is not an error: nothing is sent and the default Customer applies.
++      const customers =
++        (await trySafe(
++          async () => cloudApi.get('/api/me/stripe-customers'),
++          (error) => {
++            console.warn('Failed to read the billing Customers; the default one applies.', error);
++          }
++        )) ?? [];
+ 
+-    if (customers.length === 0) {
+-      return {};
+-    }
++      if (customers.length === 0) {
++        return {};
++      }
+ 
+-    const initial = defaultBillingChoice(customers);
+-    // eslint-disable-next-line @silverhand/fp/no-mutation -- React ref assignment
+-    selected.current = initial;
++      const initial = defaultBillingChoice(customers);
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- React ref assignment
++      selected.current = initial;
+ 
+-    const [confirmed] = await show({
+-      ModalContent: () => (
+-        <BillingCustomerPicker
+-          customers={customers}
+-          defaultValue={initial}
+-          onChange={(value) => {
+-            // eslint-disable-next-line @silverhand/fp/no-mutation -- React ref assignment
+-            selected.current = value;
+-          }}
+-        />
+-      ),
+-      title: 'subscription.billing_customer_modal.title',
+-      confirmButtonText: 'general.continue',
+-      confirmButtonType: 'primary',
+-    });
++      const [confirmed] = await show({
++        ModalContent: () => (
++          <BillingCustomerPicker
++            customers={customers}
++            defaultValue={initial}
++            onChange={(value) => {
++              // eslint-disable-next-line @silverhand/fp/no-mutation -- React ref assignment
++              selected.current = value;
++            }}
++          />
++        ),
++        title: 'subscription.billing_customer_modal.title',
++        confirmButtonText: 'general.continue',
++        confirmButtonType: 'primary',
++      });
+ 
+-    return confirmed ? toCustomerChoice(initial, selected.current) : undefined;
+-  };
++      return confirmed ? toCustomerChoice(initial, selected.current) : undefined;
++    },
++    [cloudApi, show]
++  );
+ 
+   return { chooseBillingCustomer };
+ };
+diff --git a/packages/console/src/hooks/use-subscribe.test.ts b/packages/console/src/hooks/use-subscribe.test.ts
+index 50a356113a78bb1bb5b2f5cecd56b19520bce5c3..f50a8353f5e66e759456fb456a40c80dcb449b92 100644
+--- a/packages/console/src/hooks/use-subscribe.test.ts
++++ b/packages/console/src/hooks/use-subscribe.test.ts
+@@ -34,6 +34,7 @@ jest.mock('@/contexts/SubscriptionDataProvider', () => {
+ 
+   return {
+     SubscriptionDataContext: createContext({
++      currentSubscription: { hasBillingCustomer: false },
+       mutateSubscriptionQuotaAndUsages: jest.fn(),
+       onCurrentSubscriptionUpdated: jest.fn(),
+     }),
+@@ -74,6 +75,7 @@ describe('useSubscribe', () => {
+     mockChooseBillingCustomer.mockResolvedValue({ customerId: 'cus_other' });
+ 
+     await expect(subscribe()).resolves.toBe(true);
++    expect(mockChooseBillingCustomer).toHaveBeenCalledWith({ hasBillingCustomer: false });
+     const [path, { body }] = mockPost.mock.lastCall as [string, { body: Record<string, unknown> }];
+     expect(path).toBe('/api/checkout-session');
+     expect(body).toMatchObject({ customerId: 'cus_other', skuId: 'pro', tenantId: 'tenant-1' });
+diff --git a/packages/console/src/hooks/use-subscribe.ts b/packages/console/src/hooks/use-subscribe.ts
+index 8d473dadfce90c4ebbf8ab6f120ec57860aec5ff..db861beb673c6e9b6750fa5acc3da5f4c4994422 100644
+--- a/packages/console/src/hooks/use-subscribe.ts
++++ b/packages/console/src/hooks/use-subscribe.ts
+@@ -32,7 +32,7 @@ const useSubscribe = () => {
+   const { t } = useTranslation(undefined, { keyPrefix: 'admin_console' });
+   const cloudApi = useCloudApi({ hideErrorToast: true });
+   const { updateTenant } = useContext(TenantsContext);
+-  const { mutateSubscriptionQuotaAndUsages, onCurrentSubscriptionUpdated } =
++  const { currentSubscription, mutateSubscriptionQuotaAndUsages, onCurrentSubscriptionUpdated } =
+     useContext(SubscriptionDataContext);
+ 
+   const { getUrl } = useTenantPathname();
+@@ -64,7 +64,9 @@ const useSubscribe = () => {
+     ).href;
+ 
+     try {
+-      const customerChoice = await chooseBillingCustomer(tenantId);
++      const customerChoice = await chooseBillingCustomer(
++        tenantId ? currentSubscription : undefined
++      );
+ 
+       if (!customerChoice) {
+         return false;

@@ -1,0 +1,153 @@
+diff --git a/packages/cli/src/commands/database/alteration/index.ts b/packages/cli/src/commands/database/alteration/index.ts
+index 8569edadf5d6b81819874f03b1b3753559536530..1daab17f2ed12f30ec5f35f6531ea1b0896aa119 100644
+--- a/packages/cli/src/commands/database/alteration/index.ts
++++ b/packages/cli/src/commands/database/alteration/index.ts
+@@ -60,34 +60,57 @@ const deployAlteration = async (
+   { path: filePath, filename }: AlterationFile,
+   action: 'up' | 'down' = 'up'
+ ) => {
+-  const { up, down } = await importAlterationScript(filePath);
++  const { up, down, beforeUp, beforeDown } = await importAlterationScript(filePath);
++  const timestamp = getTimestampFromFilename(filename);
+ 
+   try {
+-    await pool.transaction(async (connection) => {
+-      if (action === 'up') {
++    if (action === 'up') {
++      if (beforeUp) {
++        await beforeUp(pool);
++      }
++
++      await pool.transaction(async (connection) => {
+         await up(connection);
+-        await updateDatabaseTimestamp(connection, getTimestampFromFilename(filename));
++        await updateDatabaseTimestamp(connection, timestamp);
++      });
++    }
++
++    if (action === 'down') {
++      if (beforeDown) {
++        await beforeDown(pool);
+       }
+ 
+-      if (action === 'down') {
++      await pool.transaction(async (connection) => {
+         await down(connection);
+ 
+-        const newTimestamp = getTimestampFromFilename(filename) - 1;
++        const newTimestamp = timestamp - 1;
+ 
+         if (newTimestamp > 0) {
+           await updateDatabaseTimestamp(connection, newTimestamp);
+         }
+-      }
+-    });
++      });
++    }
+   } catch (error: unknown) {
+     consoleLog.error(error);
+ 
+     await pool.end();
+-    consoleLog.fatal(
+-      `Error ocurred during running alteration ${chalk.blue(filename)}.\n\n` +
+-        "  This alteration didn't change anything since it was in a transaction.\n" +
+-        '  Try to fix the error and deploy again.'
+-    );
++    const hasNonTransactionalSteps =
++      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
++      (action === 'up' && beforeUp) || (action === 'down' && beforeDown);
++
++    if (hasNonTransactionalSteps) {
++      consoleLog.fatal(
++        `Error occurred while running alteration ${chalk.blue(filename)}.\n\n` +
++          '  Non-transactional steps (`beforeUp`/`beforeDown`) may have been applied before the failure.\n' +
++          '  Inspect the database state, fix the issue, then rerun the alteration to reconcile state and timestamp.'
++      );
++    } else {
++      consoleLog.fatal(
++        `Error occurred while running alteration ${chalk.blue(filename)}.\n\n` +
++          "  This alteration didn't change anything since it was in a transaction.\n" +
++          '  Fix the error and deploy again.'
++      );
++    }
+   }
+ 
+   consoleLog.info(`Run alteration ${filename} \`${action}()\` function succeeded`);
+diff --git a/packages/schemas/alterations/next-1765183934-add-logs-created-at-id-index.ts b/packages/schemas/alterations/next-1765183934-add-logs-created-at-id-index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8777fab5c8d520e9a10ff1c164373fe01c15b21
+--- /dev/null
++++ b/packages/schemas/alterations/next-1765183934-add-logs-created-at-id-index.ts
+@@ -0,0 +1,39 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++const alteration: AlterationScript = {
++  beforeUp: async (pool) => {
++    /**
++     * Use 'if not exists' to ensure idempotency.
++     * If the subsequent transaction in 'up' fails, the migration can be safely re-run without failing on an already created index.
++     */
++    await pool.query(sql`
++      create index concurrently if not exists logs__created_at_id
++      on logs (tenant_id, created_at, id);
++    `);
++  },
++  up: async () => {
++    /**
++     * The index on the logs table must be created outside of a transaction to avoid table locks.
++     * 'concurrently' cannot be used inside a transaction, so this up is intentionally left empty.
++     */
++  },
++  beforeDown: async (pool) => {
++    /**
++     * Use 'if exists' to ensure idempotency. If the subsequent transaction in 'down' fails,
++     * the rollback can be safely re-run without failing on a non-existent index.
++     */
++    await pool.query(sql`
++      drop index concurrently if exists logs__created_at_id;
++    `);
++  },
++  down: async () => {
++    /**
++     * The index on the logs table must be dropped outside of a transaction to avoid table locks.
++     * 'concurrently' cannot be used inside a transaction, so this down is intentionally left empty.
++     */
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/src/types/alteration.ts b/packages/schemas/src/types/alteration.ts
+index 8ae97177770b2fda667e701589150a581b5a0323..6f218e041aa598d14a73fd0c7a3cdf1096178662 100644
+--- a/packages/schemas/src/types/alteration.ts
++++ b/packages/schemas/src/types/alteration.ts
+@@ -1,6 +1,16 @@
+-import type { DatabaseTransactionConnection } from '@silverhand/slonik';
++import type { CommonQueryMethods, DatabaseTransactionConnection } from '@silverhand/slonik';
+ 
+ export type AlterationScript = {
++  /**
++   * Optional hook that runs before `up` outside of a transaction.
++   * Use for operations that cannot be wrapped in a transaction (e.g., CREATE INDEX CONCURRENTLY).
++   */
++  beforeUp?: (connection: CommonQueryMethods) => Promise<void>;
++  /**
++   * Optional hook that runs before `down` outside of a transaction.
++   * Use for operations that cannot be wrapped in a transaction (e.g., DROP INDEX CONCURRENTLY).
++   */
++  beforeDown?: (connection: CommonQueryMethods) => Promise<void>;
+   up: (connection: DatabaseTransactionConnection) => Promise<void>;
+   down: (connection: DatabaseTransactionConnection) => Promise<void>;
+ };
+diff --git a/packages/schemas/tables/logs.sql b/packages/schemas/tables/logs.sql
+index 7cf195b47ae6ff396d3def3cbf770ac54f410f19..fe8f747f055756c97b6afb22621c9de6a25212e7 100644
+--- a/packages/schemas/tables/logs.sql
++++ b/packages/schemas/tables/logs.sql
+@@ -24,3 +24,6 @@ create index logs__application_id
+ 
+ create index logs__hook_id
+   on logs (tenant_id, (payload->>'hookId'));
++
++create index logs__created_at_id
++  on logs (tenant_id, created_at, id);

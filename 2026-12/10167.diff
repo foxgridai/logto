@@ -1,0 +1,1085 @@
+diff --git a/.changeset/isolate-organization-roles-from-management-api.md b/.changeset/isolate-organization-roles-from-management-api.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..3974f6da864fff5f63b61b15066def1bff40fb05
+--- /dev/null
++++ b/.changeset/isolate-organization-roles-from-management-api.md
+@@ -0,0 +1,12 @@
++---
++"@logto/core": patch
++"@logto/phrases": patch
++---
++
++prevent organization roles and organization-scoped tokens from granting Management API access
++
++Organization roles are scoped to organization templates and were never meant to carry Logto Management API permissions, matching the existing guard on user roles:
++
++- `POST /api/organization-roles`, `POST /api/organization-roles/:id/resource-scopes`, and `PUT /api/organization-roles/:id/resource-scopes` now reject scopes belonging to the tenant's Management API resource with `422 role.management_api_scopes_not_assignable_to_organization_role` (scopes with the same name on customer-defined API resources remain assignable, and `DELETE` remains allowed).
++- OIDC scope resolution for organization roles now excludes Management API resources for both user and machine-to-machine tokens.
++- Management API authentication now rejects access tokens carrying a non-empty string `organization_id` claim with `403 auth.forbidden`. Custom JWT scripts that inject a non-empty `organization_id` string into global Management API tokens will also be rejected.
+diff --git a/packages/core/src/middleware/koa-auth/index.test.ts b/packages/core/src/middleware/koa-auth/index.test.ts
+index d6f4f539cc5854e70ebb46adb163ff23454b225c..f8c9db831ad1a6f66b78be5ed3e9a0b8d33642c4 100644
+--- a/packages/core/src/middleware/koa-auth/index.test.ts
++++ b/packages/core/src/middleware/koa-auth/index.test.ts
+@@ -232,6 +232,80 @@ describe('koaAuth middleware', () => {
+     await expect(koaAuth(mockEnvSet, audience)(ctx, next)).rejects.toMatchError(forbiddenError);
+   });
+ 
++  it.each([false, true])(
++    'rejects Management API tokens carrying a non-empty string organization_id even with `all` (devFeaturesEnabled=%s)',
++    async (enabled) => {
++      const stub = Sinon.stub(EnvSet, 'values').value({
++        ...EnvSet.values,
++        isDevFeaturesEnabled: enabled,
++      });
++
++      try {
++        jwtVerify.mockImplementationOnce(() => ({
++          payload: {
++            sub: 'm2m-app',
++            client_id: 'm2m-app',
++            organization_id: 'org-1',
++            scope: 'all',
++          },
++        }));
++
++        ctx.request = {
++          ...ctx.request,
++          headers: {
++            authorization: 'Bearer access_token',
++          },
++        };
++
++        await expect(
++          koaAuth(mockEnvSet, audience, { isManagementApi: true })(ctx, next)
++        ).rejects.toMatchError(forbiddenError);
++      } finally {
++        stub.restore();
++      }
++    }
++  );
++
++  it.each(['', null])(
++    'allows Management API tokens when organization_id is %p (not a non-empty string)',
++    async (organizationId) => {
++      jwtVerify.mockImplementationOnce(() => ({
++        payload: {
++          sub: 'm2m-app',
++          client_id: 'm2m-app',
++          organization_id: organizationId,
++          scope: 'all',
++        },
++      }));
++
++      ctx.request = {
++        ...ctx.request,
++        headers: {
++          authorization: 'Bearer access_token',
++        },
++      };
++
++      await koaAuth(mockEnvSet, audience, { isManagementApi: true })(ctx, next);
++      expect(ctx.auth).toMatchObject({ type: 'app', id: 'm2m-app', scopes: new Set(['all']) });
++    }
++  );
++
++  it('does not apply Management API organization_id rejection when isManagementApi is false', async () => {
++    jwtVerify.mockImplementationOnce(() => ({
++      payload: { sub: 'fooUser', organization_id: 'org-1', scope: 'all' },
++    }));
++
++    ctx.request = {
++      ...ctx.request,
++      headers: {
++        authorization: 'Bearer access_token',
++      },
++    };
++
++    await koaAuth(mockEnvSet, audience)(ctx, next);
++    expect(ctx.auth).toEqual({ type: 'user', id: 'fooUser', scopes: new Set(['all']) });
++  });
++
+   it('expect to throw unauthorized error if unknown error occurs', async () => {
+     jwtVerify.mockImplementationOnce(() => {
+       throw new Error('unknown error');
+diff --git a/packages/core/src/middleware/koa-auth/index.ts b/packages/core/src/middleware/koa-auth/index.ts
+index 734de08e6e2f873f883c4432d769a92003b7cff8..22422c415adf9c7ca17b96386aab41b45d0a6e2a 100644
+--- a/packages/core/src/middleware/koa-auth/index.ts
++++ b/packages/core/src/middleware/koa-auth/index.ts
+@@ -57,7 +57,7 @@ export const verifyBearerTokenFromRequest = async (
+   try {
+     const [keys, issuer] = await getKeysAndIssuer();
+     const {
+-      payload: { sub, client_id: clientId, scope = '' },
++      payload: { sub, client_id: clientId, organization_id: organizationId, scope = '' },
+     } = await jwtVerify(
+       extractBearerTokenFromHeaders(request.headers),
+       createLocalJWKSet({ keys }),
+@@ -69,7 +69,12 @@ export const verifyBearerTokenFromRequest = async (
+ 
+     assertThat(sub, new RequestError({ code: 'auth.jwt_sub_missing', status: 401 }));
+ 
+-    return { sub, clientId, scopes: z.string().parse(scope).split(' ') };
++    return {
++      sub,
++      clientId,
++      organizationId,
++      scopes: z.string().parse(scope).split(' '),
++    };
+   } catch (error: unknown) {
+     if (error instanceof RequestError) {
+       throw error;
+@@ -101,12 +106,19 @@ export default function koaAuth<StateT, ContextT extends IRouterParamContext, Re
+     ctx,
+     next
+   ) => {
+-    const { sub, clientId, scopes } = await verifyBearerTokenFromRequest(
++    const { sub, clientId, organizationId, scopes } = await verifyBearerTokenFromRequest(
+       envSet,
+       ctx.request,
+       audience
+     );
+ 
++    const hasOrganizationId = typeof organizationId === 'string' && organizationId.length > 0;
++
++    assertThat(
++      !isManagementApi || !hasOrganizationId,
++      new RequestError({ code: 'auth.forbidden', status: 403 })
++    );
++
+     assertThat(
+       scopes.includes(PredefinedScope.All),
+       new RequestError({ code: 'auth.forbidden', status: 403 })
+diff --git a/packages/core/src/middleware/koa-auth/types.ts b/packages/core/src/middleware/koa-auth/types.ts
+index a89536b11587a333e6a8b6b2202d7957ed311b9f..0cf41e25f08598e337cd62dcd964b86302a3d9d2 100644
+--- a/packages/core/src/middleware/koa-auth/types.ts
++++ b/packages/core/src/middleware/koa-auth/types.ts
+@@ -44,5 +44,6 @@ export type WithAuthContext<ContextT extends IRouterParamContext = IRouterParamC
+ export type TokenInfo = {
+   sub: string;
+   clientId: unknown;
++  organizationId?: unknown;
+   scopes: string[];
+ };
+diff --git a/packages/core/src/oidc/resource.test.ts b/packages/core/src/oidc/resource.test.ts
+index 0a468fbebfe892a5f4dd08d84a949bdc23e5c8f1..6f03f141982a57c709206da5b2cd7713b78df1b7 100644
+--- a/packages/core/src/oidc/resource.test.ts
++++ b/packages/core/src/oidc/resource.test.ts
+@@ -3,11 +3,15 @@ import {
+   Applications,
+   demoAppApplicationId,
+   deviceDemoAppApplicationId,
++  getManagementApiResourceIndicator,
+   type Application,
+ } from '@logto/schemas';
++import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
+ 
+ import { mockApplication } from '#src/__mocks__/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { ApplicationRoleRelationQueries } from '#src/queries/organization/application-role-relations.js';
++import { UserRoleRelationQueries } from '#src/queries/organization/user-role-relations.js';
+ import { MockQueries } from '#src/test-utils/tenant.js';
+ 
+ import { isThirdPartyApplication, resolveIsThirdPartyApplication } from './resource.js';
+@@ -117,3 +121,22 @@ describe('resolveIsThirdPartyApplication()', () => {
+     await expect(resolveIsThirdPartyApplication(queries, mockApplication.id)).rejects.toBe(error);
+   });
+ });
++
++describe('Management API organization-role scope isolation', () => {
++  const managementApiIndicator = getManagementApiResourceIndicator('default');
++
++  it('short-circuits organization role resource scope queries for Management API indicators', async () => {
++    const querySpy = jest.fn(async () => createMockQueryResult([]));
++    const pool = createMockPool({ query: querySpy });
++    const userRoleRelations = new UserRoleRelationQueries(pool);
++    const appRoleRelations = new ApplicationRoleRelationQueries(pool);
++
++    await expect(
++      userRoleRelations.getUserResourceScopes('user-1', managementApiIndicator, 'org-1')
++    ).resolves.toEqual([]);
++    await expect(
++      appRoleRelations.getApplicationResourceScopes('org-1', 'm2m-app', managementApiIndicator)
++    ).resolves.toEqual([]);
++    expect(querySpy).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/core/src/queries/organization/application-role-relations.ts b/packages/core/src/queries/organization/application-role-relations.ts
+index 17de5ecf38c3c7994505abfc031a47f8332ca5cd..c97355e40f082e7c21805e6d9f9402bf6d2a488d 100644
+--- a/packages/core/src/queries/organization/application-role-relations.ts
++++ b/packages/core/src/queries/organization/application-role-relations.ts
+@@ -1,4 +1,5 @@
+ import {
++  isManagementApi,
+   Organizations,
+   OrganizationRoles,
+   Applications,
+@@ -63,6 +64,10 @@ export class ApplicationRoleRelationQueries extends RelationQueries<
+     applicationId: string,
+     resourceIndicator: string
+   ): Promise<readonly Scope[]> {
++    if (isManagementApi(resourceIndicator)) {
++      return [];
++    }
++
+     const { fields } = convertToIdentifiers(OrganizationRoleApplicationRelations, true);
+     const roleScopeRelations = convertToIdentifiers(OrganizationRoleResourceScopeRelations, true);
+     const resources = convertToIdentifiers(Resources, true);
+diff --git a/packages/core/src/queries/organization/user-role-relations.ts b/packages/core/src/queries/organization/user-role-relations.ts
+index 883e85dd373c47a40f0824e79a1b06ee3aaad30f..d10900af528169cc641fd335472d06b5105089e1 100644
+--- a/packages/core/src/queries/organization/user-role-relations.ts
++++ b/packages/core/src/queries/organization/user-role-relations.ts
+@@ -1,4 +1,5 @@
+ import {
++  isManagementApi,
+   Organizations,
+   OrganizationRoles,
+   OrganizationScopes,
+@@ -59,7 +60,10 @@ export class UserRoleRelationQueries extends RelationQueries<
+     resourceIndicator: string,
+     organizationId?: string | readonly string[]
+   ): Promise<readonly ResourceScopeEntity[]> {
+-    if (Array.isArray(organizationId) && organizationId.length === 0) {
++    if (
++      isManagementApi(resourceIndicator) ||
++      (Array.isArray(organizationId) && organizationId.length === 0)
++    ) {
+       return [];
+     }
+ 
+diff --git a/packages/core/src/routes/organization-role/index.openapi.json b/packages/core/src/routes/organization-role/index.openapi.json
+index 6cb02922ab36615e4d11b2e16b0db2576c03b833..0239c8e8be026842857ec13c2d104ddb6140628a 100644
+--- a/packages/core/src/routes/organization-role/index.openapi.json
++++ b/packages/core/src/routes/organization-role/index.openapi.json
+@@ -46,7 +46,7 @@
+             "description": "The organization role was created successfully."
+           },
+           "422": {
+-            "description": "The organization role name is already in use."
++            "description": "The organization role name is already in use, one or more scope IDs do not exist, or a Management API scope was included in `resourceScopeIds`."
+           }
+         }
+       }
+@@ -202,7 +202,7 @@
+             "description": "Resource scopes were assigned successfully."
+           },
+           "422": {
+-            "description": "At least one of the IDs provided is invalid. For example, the resource scope ID does not exist;"
++            "description": "At least one of the IDs provided is invalid (for example, the resource scope ID does not exist) or belongs to the Logto Management API, which cannot be assigned to organization roles."
+           }
+         }
+       },
+@@ -227,7 +227,7 @@
+             "description": "Resource scopes were replaced successfully."
+           },
+           "422": {
+-            "description": "At least one of the IDs provided is invalid. For example, the resource scope ID does not exist."
++            "description": "At least one of the IDs provided is invalid (for example, the resource scope ID does not exist) or belongs to the Logto Management API, which cannot be assigned to organization roles."
+           }
+         }
+       }
+diff --git a/packages/core/src/routes/organization-role/index.test.ts b/packages/core/src/routes/organization-role/index.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0f998553d718382607a43519231c351bdce5937
+--- /dev/null
++++ b/packages/core/src/routes/organization-role/index.test.ts
+@@ -0,0 +1,201 @@
++import {
++  getManagementApiResourceIndicator,
++  PredefinedScope,
++  RoleType,
++  type OrganizationRole,
++  type Resource,
++  type Scope,
++} from '@logto/schemas';
++import { createMockQueryResult } from '@silverhand/slonik';
++
++import koaErrorHandler from '#src/middleware/koa-error-handler.js';
++import koaI18next from '#src/middleware/koa-i18next.js';
++import { koaManagementApiHooks } from '#src/middleware/koa-management-api-hooks.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++import organizationRoleRoutes from './index.js';
++
++const { jest } = import.meta;
++
++const managementApiResource: Resource = {
++  tenantId: 'default',
++  id: 'mapi-resource-id',
++  name: 'Logto Management API',
++  indicator: getManagementApiResourceIndicator('default'),
++  isDefault: false,
++  accessTokenTtl: 3600,
++};
++
++const customerApiResource: Resource = {
++  tenantId: 'default',
++  id: 'customer-resource-id',
++  name: 'Customer API',
++  indicator: 'https://api.example.com',
++  isDefault: false,
++  accessTokenTtl: 3600,
++};
++
++const managementApiAllScope: Scope = {
++  tenantId: 'default',
++  id: 'mapi-all-scope-id',
++  name: PredefinedScope.All,
++  description: 'Default Management API scope',
++  resourceId: managementApiResource.id,
++  createdAt: 0,
++};
++
++const customerAllScope: Scope = {
++  tenantId: 'default',
++  id: 'customer-all-scope-id',
++  name: 'all',
++  description: 'Same-named scope on customer API',
++  resourceId: customerApiResource.id,
++  createdAt: 0,
++};
++
++const mockRole: OrganizationRole = {
++  tenantId: 'default',
++  id: 'org-role-id',
++  name: 'org-role',
++  description: null,
++  type: RoleType.User,
++};
++
++describe('organization role Management API scope boundary', () => {
++  const scopesById = new Map<string, Scope>([
++    [managementApiAllScope.id, managementApiAllScope],
++    [customerAllScope.id, customerAllScope],
++  ]);
++  const resourcesById = new Map<string, Resource>([
++    [managementApiResource.id, managementApiResource],
++    [customerApiResource.id, customerApiResource],
++  ]);
++
++  const findScopesByIds = jest.fn(async (ids: string[]) =>
++    ids.map((id) => scopesById.get(id)).filter((scope): scope is Scope => scope !== undefined)
++  );
++  const findResourcesByIds = jest.fn(async (ids: string[]) =>
++    ids
++      .map((id) => resourcesById.get(id))
++      .filter((resource): resource is Resource => resource !== undefined)
++  );
++  const createRoleWithScopes = jest.fn(async () => mockRole);
++  const insertResourceScopes = jest.fn(async () => createMockQueryResult([]));
++  const replaceResourceScopes = jest.fn(async () => {
++    // No-op stub
++  });
++  const deleteResourceScope = jest.fn(async () => {
++    // No-op stub
++  });
++
++  const tenant = new MockTenant(undefined, {
++    scopes: { findScopesByIds },
++    resources: { findResourcesByIds },
++  });
++  /* eslint-disable @silverhand/fp/no-mutation -- stub organization role mutation queries */
++  tenant.queries.organizations.createRoleWithScopes = createRoleWithScopes;
++  tenant.queries.organizations.relations.rolesResourceScopes.insert = insertResourceScopes;
++  tenant.queries.organizations.relations.rolesResourceScopes.replace = replaceResourceScopes;
++  tenant.queries.organizations.relations.rolesResourceScopes.delete = deleteResourceScope;
++  /* eslint-enable @silverhand/fp/no-mutation */
++
++  const requester = createRequester({
++    authedRoutes: (router, tenantContext) => {
++      router.use(koaManagementApiHooks(tenantContext.libraries.hooks));
++      organizationRoleRoutes(router, tenantContext);
++    },
++    middlewares: [koaI18next(), koaErrorHandler()],
++    tenantContext: tenant,
++  });
++
++  beforeEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it.each([RoleType.User, RoleType.MachineToMachine])(
++    'rejects creating a %s organization role with Management API resourceScopeIds (422)',
++    async (type) => {
++      const response = await requester.post('/organization-roles').send({
++        name: `role-${type}`,
++        type,
++        resourceScopeIds: [customerAllScope.id, managementApiAllScope.id],
++      });
++
++      expect(response.status).toBe(422);
++      expect(response.body).toMatchObject({
++        code: 'role.management_api_scopes_not_assignable_to_organization_role',
++      });
++      expect(createRoleWithScopes).not.toHaveBeenCalled();
++    }
++  );
++
++  it('allows creating an organization role with a same-named scope on a customer API resource', async () => {
++    const response = await requester.post('/organization-roles').send({
++      name: 'customer-api-role',
++      type: RoleType.MachineToMachine,
++      resourceScopeIds: [customerAllScope.id],
++    });
++
++    expect(response.status).toBe(201);
++    expect(createRoleWithScopes).toHaveBeenCalledWith(
++      expect.objectContaining({ name: 'customer-api-role', type: RoleType.MachineToMachine }),
++      [],
++      [customerAllScope.id]
++    );
++  });
++
++  it('rejects POST /organization-roles/:id/resource-scopes when Management API scope is included (422)', async () => {
++    const response = await requester
++      .post(`/organization-roles/${mockRole.id}/resource-scopes`)
++      .send({
++        scopeIds: [managementApiAllScope.id],
++      });
++
++    expect(response.status).toBe(422);
++    expect(response.body).toMatchObject({
++      code: 'role.management_api_scopes_not_assignable_to_organization_role',
++    });
++    expect(insertResourceScopes).not.toHaveBeenCalled();
++  });
++
++  it('rejects PUT /organization-roles/:id/resource-scopes when Management API scope is included (422)', async () => {
++    const response = await requester
++      .put(`/organization-roles/${mockRole.id}/resource-scopes`)
++      .send({
++        scopeIds: [customerAllScope.id, managementApiAllScope.id],
++      });
++
++    expect(response.status).toBe(422);
++    expect(response.body).toMatchObject({
++      code: 'role.management_api_scopes_not_assignable_to_organization_role',
++    });
++    expect(replaceResourceScopes).not.toHaveBeenCalled();
++  });
++
++  it('allows POST/PUT for customer API scopes and DELETE for legacy Management API scopes', async () => {
++    const postResponse = await requester
++      .post(`/organization-roles/${mockRole.id}/resource-scopes`)
++      .send({ scopeIds: [customerAllScope.id] });
++    expect(postResponse.status).toBe(201);
++    expect(insertResourceScopes).toHaveBeenCalledWith({
++      organizationRoleId: mockRole.id,
++      scopeId: customerAllScope.id,
++    });
++
++    const putResponse = await requester
++      .put(`/organization-roles/${mockRole.id}/resource-scopes`)
++      .send({ scopeIds: [customerAllScope.id] });
++    expect(putResponse.status).toBe(204);
++    expect(replaceResourceScopes).toHaveBeenCalledWith(mockRole.id, [customerAllScope.id]);
++
++    const deleteResponse = await requester.delete(
++      `/organization-roles/${mockRole.id}/resource-scopes/${managementApiAllScope.id}`
++    );
++    expect(deleteResponse.status).toBe(204);
++    expect(deleteResourceScope).toHaveBeenCalledWith({
++      organizationRoleId: mockRole.id,
++      scopeId: managementApiAllScope.id,
++    });
++  });
++});
+diff --git a/packages/core/src/routes/organization-role/index.ts b/packages/core/src/routes/organization-role/index.ts
+index 4b167c36443d2e25f2d3c632bdf793d628b1066d..c6967426adee31a0cba99601eb3b9221b78682a1 100644
+--- a/packages/core/src/routes/organization-role/index.ts
++++ b/packages/core/src/routes/organization-role/index.ts
+@@ -1,4 +1,5 @@
+ import {
++  isManagementApi,
+   ManagementApiScope,
+   OrganizationRoles,
+   organizationRoleWithScopesGuard,
+@@ -9,14 +10,17 @@ import {
+   type OrganizationRoleKeys,
+ } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
++import { deduplicate } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
++import RequestError from '#src/errors/RequestError/index.js';
+ import { buildManagementApiContext } from '#src/libraries/hook/utils.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaManagementApiPermission from '#src/middleware/koa-management-api-permission.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+ import { organizationRoleSearchKeys } from '#src/queries/organization/index.js';
+ import SchemaRouter from '#src/utils/SchemaRouter.js';
++import assertThat from '#src/utils/assert-that.js';
+ import { parseSearchOptions } from '#src/utils/search.js';
+ 
+ import { captureEvent } from '../../utils/posthog.js';
+@@ -32,7 +36,7 @@ export default function organizationRoleRoutes<T extends ManagementApiRouter>(
+     originalRouter,
+     {
+       id: tenantId,
+-      queries: { organizations },
++      queries: { organizations, resources, scopes },
+       libraries: { quota },
+     },
+   ]: RouterInitArgs<T>
+@@ -42,6 +46,20 @@ export default function organizationRoleRoutes<T extends ManagementApiRouter>(
+     relations: { rolesScopes, rolesResourceScopes },
+   } = organizations;
+ 
++  const assertNoManagementApiScopes = async (scopeIds: readonly string[]) => {
++    const foundScopes = await scopes.findScopesByIds([...scopeIds]);
++    const resourceIds = deduplicate(foundScopes.map(({ resourceId }) => resourceId));
++    const foundResources = await resources.findResourcesByIds(resourceIds);
++
++    assertThat(
++      foundResources.every(({ indicator }) => !isManagementApi(indicator)),
++      new RequestError({
++        code: 'role.management_api_scopes_not_assignable_to_organization_role',
++        status: 422,
++      })
++    );
++  };
++
+   const router = new SchemaRouter<
+     OrganizationRoleKeys,
+     CreateOrganizationRole,
+@@ -108,6 +126,8 @@ export default function organizationRoleRoutes<T extends ManagementApiRouter>(
+     async (ctx, next) => {
+       const { organizationScopeIds, resourceScopeIds, ...data } = ctx.guard.body;
+ 
++      await assertNoManagementApiScopes(resourceScopeIds);
++
+       await quota.guardTenantUsageByKey(
+         data.type === RoleType.MachineToMachine
+           ? 'organizationMachineToMachineRolesLimit'
+@@ -145,6 +165,7 @@ export default function organizationRoleRoutes<T extends ManagementApiRouter>(
+   router.addRelationRoutes(rolesResourceScopes, 'resource-scopes', {
+     isPaginationOptional: true,
+     permissions: { get: ManagementApiScope.ReadOrganizationRoles },
++    validateRelationIds: assertNoManagementApiScopes,
+   });
+ 
+   originalRouter.use(router.routes());
+diff --git a/packages/core/src/utils/SchemaRouter.ts b/packages/core/src/utils/SchemaRouter.ts
+index 678d24db9831752ec643b938945c50bf55d58c61..6de2bd2fd45ecd1c13346431881c60b7cf108776 100644
+--- a/packages/core/src/utils/SchemaRouter.ts
++++ b/packages/core/src/utils/SchemaRouter.ts
+@@ -173,6 +173,11 @@ type RelationRoutesConfig = {
+    * Omitted actions stay undeclared and default to requiring `all` via `managementRouter`.
+    */
+   permissions?: Partial<Record<'get' | 'post' | 'put' | 'delete', ManagementApiPermissionPolicy>>;
++  /**
++   * Optional async validator invoked on the target relation IDs before `POST` insert and `PUT`
++   * replace mutations (not on `GET` or `DELETE`).
++   */
++  validateRelationIds?: (relationIds: readonly string[]) => Promise<void>;
+ };
+ 
+ /**
+@@ -272,7 +277,13 @@ export default class SchemaRouter<
+       GeneratedSchema<string, RelationCreateSchema, RelationSchema>
+     >,
+     pathname = tableToPathname(relationQueries.schemas[1].table),
+-    { disabled, hookEvent, isPaginationOptional, permissions }: Partial<RelationRoutesConfig> = {}
++    {
++      disabled,
++      hookEvent,
++      isPaginationOptional,
++      permissions,
++      validateRelationIds,
++    }: Partial<RelationRoutesConfig> = {}
+   ) {
+     const relationSchema = relationQueries.schemas[1];
+     const relationSchemaId = camelCaseSchemaId(relationSchema);
+@@ -337,6 +348,8 @@ export default class SchemaRouter<
+           body: { [columns.relationSchemaIds]: relationIds },
+         } = ctx.guard;
+ 
++        await validateRelationIds?.(relationIds ?? []);
++
+         await relationQueries.insert(
+           ...(relationIds?.map((relationId) => ({
+             [columns.schemaId]: id,
+@@ -364,6 +377,8 @@ export default class SchemaRouter<
+           body: { [columns.relationSchemaIds]: relationIds },
+         } = ctx.guard;
+ 
++        await validateRelationIds?.(relationIds ?? []);
++
+         await relationQueries.replace(id, relationIds ?? []);
+         ctx.status = 204;
+         appendHookContext(ctx, id);
+diff --git a/packages/integration-tests/src/api/organization-role.ts b/packages/integration-tests/src/api/organization-role.ts
+index 57827f67ac244e7dd829ec5d73be5290059a3bbf..8c6569b03ecd0d8caee93cf93fdb3059ecaf9ae4 100644
+--- a/packages/integration-tests/src/api/organization-role.ts
++++ b/packages/integration-tests/src/api/organization-role.ts
+@@ -53,6 +53,10 @@ export class OrganizationRoleApi extends ApiFactory<
+     await authedAdminApi.post(`${this.path}/${id}/resource-scopes`, { json: { scopeIds } });
+   }
+ 
++  async replaceResourceScopes(id: string, scopeIds: string[]): Promise<void> {
++    await authedAdminApi.put(`${this.path}/${id}/resource-scopes`, { json: { scopeIds } });
++  }
++
+   async getResourceScopes(id: string, searchParams?: URLSearchParams): Promise<Scope[]> {
+     return authedAdminApi
+       .get(`${this.path}/${id}/resource-scopes`, { searchParams })
+diff --git a/packages/integration-tests/src/tests/api/organization/organization-role.management-api.test.ts b/packages/integration-tests/src/tests/api/organization/organization-role.management-api.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9d0996f81be8dbb4801a69004883431453b94fc
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/organization/organization-role.management-api.test.ts
+@@ -0,0 +1,220 @@
++import assert from 'node:assert';
++
++import { ApplicationType, defaultTenantId, isManagementApi, RoleType } from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { appendPath, assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++import { createRemoteJWKSet, jwtVerify } from 'jose';
++import { HTTPError } from 'ky';
++
++import api, { oidcApi } from '#src/api/api.js';
++import {
++  assignRolesToApplication,
++  createApplicationWithSecret,
++  deleteApplication,
++} from '#src/api/application.js';
++import { getResources } from '#src/api/resource.js';
++import { createRole, deleteRole } from '#src/api/role.js';
++import { getScopes } from '#src/api/scope.js';
++import { logtoUrl } from '#src/constants.js';
++import { expectRejects } from '#src/helpers/index.js';
++import { OrganizationApiTest } from '#src/helpers/organization.js';
++import { ScopeApiTest } from '#src/helpers/resource.js';
++
++type TokenResponse = {
++  access_token: string;
++  token_type: string;
++  expires_in: number;
++  scope?: string;
++};
++
++const randomId = () => generateStandardId(4);
++
++describe('organization role Management API boundary', () => {
++  const jwkSet = createRemoteJWKSet(appendPath(new URL(logtoUrl), 'oidc/jwks'));
++  const organizationApi = new OrganizationApiTest();
++  const scopeApi = new ScopeApiTest();
++
++  /* eslint-disable @silverhand/fp/no-let -- pool handle assigned in beforeAll */
++  let pool: DatabasePool;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    await scopeApi.initResource();
++    /* eslint-disable @silverhand/fp/no-mutation -- pool handle assigned in beforeAll */
++    pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    /* eslint-enable @silverhand/fp/no-mutation */
++  });
++
++  afterAll(async () => {
++    await Promise.all([organizationApi.cleanUp(), scopeApi.cleanUp(), pool.end()]);
++  });
++
++  afterEach(async () => {
++    await organizationApi.roleApi.cleanUp();
++  });
++
++  it('rejects assigning Management API scopes to organization roles while allowing same-named customer API scopes', async () => {
++    const resources = await getResources();
++    const managementApiResource = resources.find(({ indicator }) => isManagementApi(indicator));
++    assert(managementApiResource, 'Expected tenant Management API resource');
++    const managementApiScopes = await getScopes(managementApiResource.id);
++    const managementApiAllScope = managementApiScopes.find(({ name }) => name === 'all');
++    assert(managementApiAllScope, 'Expected Management API `all` scope');
++
++    const customerAllScope = await scopeApi.create({ name: 'all' });
++
++    for (const type of [RoleType.User, RoleType.MachineToMachine]) {
++      const name = 'test' + randomId();
++      // eslint-disable-next-line no-await-in-loop -- sequential API assertions per role type
++      const createError: unknown = await organizationApi.roleApi
++        .create({
++          name,
++          type,
++          resourceScopeIds: [managementApiAllScope.id],
++        })
++        .catch((error: unknown) => error);
++
++      assert(createError instanceof HTTPError);
++      expect(createError.response.status).toBe(422);
++      // eslint-disable-next-line no-await-in-loop -- read JSON error body per role type
++      expect(await createError.response.json()).toMatchObject({
++        code: 'role.management_api_scopes_not_assignable_to_organization_role',
++      });
++
++      // eslint-disable-next-line no-await-in-loop -- sequential role creation per role type
++      const role = await organizationApi.roleApi.create({
++        name,
++        type,
++        resourceScopeIds: [customerAllScope.id],
++      });
++
++      // eslint-disable-next-line no-await-in-loop -- sequential scope assignment test
++      const addError: unknown = await organizationApi.roleApi
++        .addResourceScopes(role.id, [managementApiAllScope.id])
++        .catch((error: unknown) => error);
++      assert(addError instanceof HTTPError);
++      expect(addError.response.status).toBe(422);
++      // eslint-disable-next-line no-await-in-loop -- read JSON error body
++      expect(await addError.response.json()).toMatchObject({
++        code: 'role.management_api_scopes_not_assignable_to_organization_role',
++      });
++
++      // eslint-disable-next-line no-await-in-loop -- sequential scope replacement test
++      const replaceError: unknown = await organizationApi.roleApi
++        .replaceResourceScopes(role.id, [customerAllScope.id, managementApiAllScope.id])
++        .catch((error: unknown) => error);
++      assert(replaceError instanceof HTTPError);
++      expect(replaceError.response.status).toBe(422);
++      // eslint-disable-next-line no-await-in-loop -- read JSON error body
++      expect(await replaceError.response.json()).toMatchObject({
++        code: 'role.management_api_scopes_not_assignable_to_organization_role',
++      });
++    }
++  });
++
++  it('strips Management API scopes and rejects organization-scoped tokens on the Management API', async () => {
++    const resources = await getResources();
++    const managementApiResource = resources.find(({ indicator }) => isManagementApi(indicator));
++    assert(managementApiResource, 'Expected tenant Management API resource');
++    const managementApiScopes = await getScopes(managementApiResource.id);
++    const managementApiAllScope = managementApiScopes.find(({ name }) => name === 'all');
++    assert(managementApiAllScope, 'Expected Management API `all` scope');
++
++    const organization = await organizationApi.create({ name: 'test-org-' + randomId() });
++    const app = await createApplicationWithSecret(
++      'test-m2m-' + randomId(),
++      ApplicationType.MachineToMachine
++    );
++    const role = await createRole({
++      name: 'test-mapi-role-' + randomId(),
++      type: RoleType.MachineToMachine,
++      scopeIds: [managementApiAllScope.id],
++    });
++    const organizationRole = await organizationApi.roleApi.create({
++      name: 'test-org-mapi-role-' + randomId(),
++      type: RoleType.MachineToMachine,
++    });
++
++    try {
++      await assignRolesToApplication(app.id, [role.id]);
++      await organizationApi.applications.add(organization.id, [app.id]);
++      // Seed a legacy/bypassed Management API scope relation directly in the database so this test
++      // exercises runtime OIDC scope stripping rather than an empty organization role.
++      await pool.query(sql`
++        insert into organization_role_resource_scope_relations (
++          tenant_id,
++          organization_role_id,
++          scope_id
++        )
++        values (
++          ${defaultTenantId},
++          ${organizationRole.id},
++          ${managementApiAllScope.id}
++        )
++      `);
++      await organizationApi.addApplicationRoles(organization.id, app.id, [organizationRole.id]);
++
++      // Sanity check: a global M2M token without `organization_id` still receives `all` and works.
++      const globalTokenResponse = await oidcApi
++        .post('token', {
++          body: new URLSearchParams({
++            client_id: app.id,
++            client_secret: app.secret,
++            grant_type: 'client_credentials',
++            resource: managementApiResource.indicator,
++            scope: 'all',
++          }),
++        })
++        .json<TokenResponse>();
++
++      expect(globalTokenResponse.scope).toBe('all');
++      const globalVerified = await jwtVerify(globalTokenResponse.access_token, jwkSet, {
++        audience: managementApiResource.indicator,
++      });
++      expect(globalVerified.payload.scope).toBe('all');
++      expect(globalVerified.payload.organization_id).toBeUndefined();
++
++      const globalResponse = await api.get('applications', {
++        headers: { authorization: `Bearer ${globalTokenResponse.access_token}` },
++      });
++      expect(globalResponse.status).toBe(200);
++
++      // Organization-scoped `client_credentials` targeting the Management API must strip
++      // Management API scopes and be rejected by Management API `koaAuth` with 403.
++      const orgTokenResponse = await oidcApi
++        .post('token', {
++          body: new URLSearchParams({
++            client_id: app.id,
++            client_secret: app.secret,
++            grant_type: 'client_credentials',
++            resource: managementApiResource.indicator,
++            organization_id: organization.id,
++            scope: 'all',
++          }),
++        })
++        .json<TokenResponse>();
++
++      expect(orgTokenResponse.scope).toBeUndefined();
++      const orgVerified = await jwtVerify(orgTokenResponse.access_token, jwkSet, {
++        audience: managementApiResource.indicator,
++      });
++      expect(orgVerified.payload.scope).toBeUndefined();
++      expect(orgVerified.payload.organization_id).toBe(organization.id);
++
++      await expectRejects(
++        api.get('applications', {
++          headers: { authorization: `Bearer ${orgTokenResponse.access_token}` },
++        }),
++        {
++          code: 'auth.forbidden',
++          status: 403,
++        }
++      );
++    } finally {
++      await Promise.all([deleteApplication(app.id), deleteRole(role.id)]);
++    }
++  });
++});
+diff --git a/packages/phrases/src/locales/ar/errors/role.ts b/packages/phrases/src/locales/ar/errors/role.ts
+index 1dcfee76e2e20b28dc39447b2cdf0705301ca07e..6fd92d71ea3667227a40000f83037363035a3446 100644
+--- a/packages/phrases/src/locales/ar/errors/role.ts
++++ b/packages/phrases/src/locales/ar/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'تمت إضافة معرف النطاق {{scopeId}} بالفعل إلى هذا الدور',
+   management_api_scopes_not_assignable_to_user_role:
+     'لا يمكن تعيين نطاقات واجهة برمجة التطبيقات لإدارة الدور لدور المستخدم.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'لا يمكن تعيين نطاقات واجهة برمجة تطبيقات الإدارة لدور المؤسسة.',
+   user_exists: 'تمت إضافة معرف المستخدم {{userId}} بالفعل إلى هذا الدور',
+   application_exists: 'تمت إضافة معرف التطبيق {{applicationId}} بالفعل إلى هذا الدور',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/de/errors/role.ts b/packages/phrases/src/locales/de/errors/role.ts
+index 4293b1446a575a0eb929a0c6a9696b147526f45c..82e614091d6ead36c63229bc68b98322d0ed9eec 100644
+--- a/packages/phrases/src/locales/de/errors/role.ts
++++ b/packages/phrases/src/locales/de/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'Die Scope-ID {{scopeId}} wurde bereits zu dieser Rolle hinzugefügt.',
+   management_api_scopes_not_assignable_to_user_role:
+     'Kann Management API Scopes nicht einem Benutzerrolle zuweisen.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'Management API Scopes können keiner Organisationsrolle zugewiesen werden.',
+   user_exists: 'Die Benutzer-ID {{userId}} wurde bereits zu dieser Rolle hinzugefügt.',
+   application_exists:
+     'Die Anwendungs-ID {{applicationId}} wurde bereits zu dieser Rolle hinzugefügt.',
+diff --git a/packages/phrases/src/locales/en/errors/role.ts b/packages/phrases/src/locales/en/errors/role.ts
+index c06d75a255ab3088ce000858e88b154efb2e6354..32c7dde33bb5a3ddeabb3cbcdbf4b24541038d82 100644
+--- a/packages/phrases/src/locales/en/errors/role.ts
++++ b/packages/phrases/src/locales/en/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'The scope id {{scopeId}} has already been added to this role',
+   management_api_scopes_not_assignable_to_user_role:
+     'Cannot assign Management API scopes to a user role.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'Cannot assign Management API scopes to an organization role.',
+   user_exists: 'The user id {{userId}} is already been added to this role',
+   application_exists: 'The application id {{applicationId}} is already been added to this role',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/es/errors/role.ts b/packages/phrases/src/locales/es/errors/role.ts
+index 391855bdcce06adfd5c302c5f43e9ad7a62cf521..929852b8810633cdb387078b73fa8623656549ef 100644
+--- a/packages/phrases/src/locales/es/errors/role.ts
++++ b/packages/phrases/src/locales/es/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'El id de alcance {{scopeId}} ya ha sido agregado a este rol',
+   management_api_scopes_not_assignable_to_user_role:
+     'No se pueden asignar alcances de API de gestión a un rol de usuario.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'No se pueden asignar alcances de API de gestión a un rol de organización.',
+   user_exists: 'El id de usuario {{userId}} ya ha sido agregado a este rol',
+   application_exists: 'El id de aplicación {{applicationId}} ya ha sido agregado a este rol',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/fa-ir/errors/role.ts b/packages/phrases/src/locales/fa-ir/errors/role.ts
+index d7b07e39db1aac023e5057d9e1bec789e9d6399c..8ddd8e29bd42aeb99a4669ad8ee3889195442c2c 100644
+--- a/packages/phrases/src/locales/fa-ir/errors/role.ts
++++ b/packages/phrases/src/locales/fa-ir/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'شناسه scope {{scopeId}} از قبل به این نقش اضافه شده است',
+   management_api_scopes_not_assignable_to_user_role:
+     'نمی‌توان scopeهای Management API را به نقش کاربر اختصاص داد.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'نمی‌توان scopeهای Management API را به نقش سازمان اختصاص داد.',
+   user_exists: 'شناسه کاربر {{userId}} از قبل به این نقش اضافه شده است',
+   application_exists: 'شناسه برنامه {{applicationId}} از قبل به این نقش اضافه شده است',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/fr/errors/role.ts b/packages/phrases/src/locales/fr/errors/role.ts
+index 86031d2d3e2f1c572ce9da4bb240f3a127b8e1f1..8a563288ba1ff533b7c8f87e8625e0c440235301 100644
+--- a/packages/phrases/src/locales/fr/errors/role.ts
++++ b/packages/phrases/src/locales/fr/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: "L'identifiant de portée {{scopeId}} a déjà été ajouté à ce rôle",
+   management_api_scopes_not_assignable_to_user_role:
+     "Impossible d'attribuer des portées d'API de gestion à un rôle utilisateur.",
++  management_api_scopes_not_assignable_to_organization_role:
++    "Impossible d'attribuer des portées d'API de gestion à un rôle d'organisation.",
+   user_exists: "L'identifiant d'utilisateur {{userId}} a déjà été ajouté à ce rôle",
+   application_exists: "L'identifiant d'application {{applicationId}} a déjà été ajouté à ce rôle",
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/it/errors/role.ts b/packages/phrases/src/locales/it/errors/role.ts
+index 99e5cd9225f2c037cff14eac24d160ddf87be7cc..345aafb8e250b6e9ef4e1e6191130d7a275ae111 100644
+--- a/packages/phrases/src/locales/it/errors/role.ts
++++ b/packages/phrases/src/locales/it/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: "L'identificatore di ambito {{scopeId}} è già stato aggiunto a questo ruolo",
+   management_api_scopes_not_assignable_to_user_role:
+     "Impossibile assegnare scope dell'API di gestione a un ruolo utente.",
++  management_api_scopes_not_assignable_to_organization_role:
++    "Impossibile assegnare scope dell'API di gestione a un ruolo dell'organizzazione.",
+   user_exists: "L'identificatore di utente {{userId}} è già stato aggiunto a questo ruolo",
+   application_exists:
+     "L'ID dell'applicazione {{applicationId}} è già stato aggiunto a questo ruolo",
+diff --git a/packages/phrases/src/locales/ja/errors/role.ts b/packages/phrases/src/locales/ja/errors/role.ts
+index a9915cd5add55ed29766c358667de58ca5fde7e1..100bd8f1011930741a51692ff913ef9b85216e09 100644
+--- a/packages/phrases/src/locales/ja/errors/role.ts
++++ b/packages/phrases/src/locales/ja/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'スコープID {{scopeId}}はすでにこのロールに追加されています',
+   management_api_scopes_not_assignable_to_user_role:
+     'ユーザーのロールに管理APIのスコープを割り当てることはできません。',
++  management_api_scopes_not_assignable_to_organization_role:
++    '組織ロールに管理APIのスコープを割り当てることはできません。',
+   user_exists: 'ユーザーID{{userId}}はすでにこのロールに追加されています',
+   application_exists: 'アプリケーション ID {{applicationId}} はすでにこのロールに追加されています',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/ko/errors/role.ts b/packages/phrases/src/locales/ko/errors/role.ts
+index 0750ce06f1feb525939363fb3309efd4ad3e5749..ebe115c50df0259f40746de145b451286f07e980 100644
+--- a/packages/phrases/src/locales/ko/errors/role.ts
++++ b/packages/phrases/src/locales/ko/errors/role.ts
+@@ -2,6 +2,8 @@ const role = {
+   name_in_use: '역할 이름 {{name}}이/가 이미 사용 중이에요.',
+   scope_exists: '범위 ID {{scopeId}}이/가 이미 이 역할에 추가되어 있어요.',
+   management_api_scopes_not_assignable_to_user_role: '用户角色无法分配管理 API 范围。',
++  management_api_scopes_not_assignable_to_organization_role:
++    '조직 역할에는 Management API 범위를 할당할 수 없어요.',
+   user_exists: '사용자 ID {{userId}}이/가 이미 이 역할에 추가되어 있어요.',
+   application_exists: '애플리케이션 ID {{applicationId}} 가 이미 이 역할에 추가되어 있어요.',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/pl-pl/errors/role.ts b/packages/phrases/src/locales/pl-pl/errors/role.ts
+index 343cdd318c2d707a433008234ee705f13bc4ebe1..73d633b5d0c1b0124f02cf74f821b1c9e24f36b7 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/role.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'Identyfikator zakresu {{scopeId}} został już dodany do tej roli',
+   management_api_scopes_not_assignable_to_user_role:
+     'Nie można przypisać zakresów API zarządzania do roli użytkownika.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'Nie można przypisać zakresów API zarządzania do roli organizacji.',
+   user_exists: 'Identyfikator użytkownika {{userId}} został już dodany do tej roli',
+   application_exists: 'Identyfikator aplikacji {{applicationId}} został już dodany do tej roli',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/pt-br/errors/role.ts b/packages/phrases/src/locales/pt-br/errors/role.ts
+index 0f79b3888d8b05ea45bdf5f073ca1a63a76362ae..e90728734271240006a5546b801cf5797d3b7a6f 100644
+--- a/packages/phrases/src/locales/pt-br/errors/role.ts
++++ b/packages/phrases/src/locales/pt-br/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'O id de escopo {{scopeId}} já foi adicionado a este papel',
+   management_api_scopes_not_assignable_to_user_role:
+     'Não é possível atribuir escopos da API de gerenciamento a uma função de usuário.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'Não é possível atribuir escopos da API de gerenciamento a uma função de organização.',
+   user_exists: 'O id de usuário {{userId}} já foi adicionado a este papel',
+   application_exists: 'O id do aplicativo {{applicationId}} já foi adicionado a este papel',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/pt-pt/errors/role.ts b/packages/phrases/src/locales/pt-pt/errors/role.ts
+index 575be29690eb149e53de1f8be0bca28d9e479071..a644abfa7b32d764e20067306c47f3db36cd2562 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/role.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'O id do escopo {{scopeId}} já foi adicionado a esta função',
+   management_api_scopes_not_assignable_to_user_role:
+     'Não é possível atribuir escopos da API de gestão a uma função de usuário.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'Não é possível atribuir escopos da API de gestão a uma função de organização.',
+   user_exists: 'O id do usuário {{userId}} já foi adicionado a esta função',
+   application_exists: 'O id de aplicação {{applicationId}} já foi adicionado a esta função',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/ru/errors/role.ts b/packages/phrases/src/locales/ru/errors/role.ts
+index b6113053e09313e4b90899fc92faf54af5e3f7ff..96c2a8680eba762263a446b03eb7152155669eda 100644
+--- a/packages/phrases/src/locales/ru/errors/role.ts
++++ b/packages/phrases/src/locales/ru/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'Идентификатор области действия {{scopeId}} уже был добавлен в эту роль',
+   management_api_scopes_not_assignable_to_user_role:
+     'Не удается назначить области управления API пользовательской роли.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'Не удается назначить области API управления роли организации.',
+   user_exists: 'Идентификатор пользователя {{userId}} уже был добавлен в эту роль',
+   application_exists: 'Идентификатор приложения {{applicationId}} уже был добавлен в эту роль',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/th/errors/role.ts b/packages/phrases/src/locales/th/errors/role.ts
+index 7b1dcf7030813593dd0b1a7c33cd8862bcaf41fd..54da57b83424ff93acc7afad1ca30fb11e2a0545 100644
+--- a/packages/phrases/src/locales/th/errors/role.ts
++++ b/packages/phrases/src/locales/th/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'ไอดีขอบเขต {{scopeId}} ได้ถูกเพิ่มในบทบาทนี้แล้ว',
+   management_api_scopes_not_assignable_to_user_role:
+     'ไม่สามารถกำหนด Management API scopes ให้กับบทบาทผู้ใช้ได้',
++  management_api_scopes_not_assignable_to_organization_role:
++    'ไม่สามารถกำหนด Management API scopes ให้กับบทบาทองค์กรได้',
+   user_exists: 'ไอดีผู้ใช้ {{userId}} ได้ถูกเพิ่มในบทบาทนี้แล้ว',
+   application_exists: 'ไอดีแอปพลิเคชัน {{applicationId}} ได้ถูกเพิ่มในบทบาทนี้แล้ว',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/tr-tr/errors/role.ts b/packages/phrases/src/locales/tr-tr/errors/role.ts
+index dba2e66d144f10517e9fdf95f48865704e6af56a..2005d1ee18148ee206e12e13ab8f5393b40cd000 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/role.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/role.ts
+@@ -3,6 +3,8 @@ const role = {
+   scope_exists: 'Bu kapsam kimliği {{scopeId}} zaten bu role eklendi',
+   management_api_scopes_not_assignable_to_user_role:
+     'Kullanıcı rolüne yönetim API kapsamları atanamaz.',
++  management_api_scopes_not_assignable_to_organization_role:
++    'Kuruluş rolüne yönetim API kapsamları atanamaz.',
+   user_exists: 'Bu kullanıcı kimliği {{userId}} zaten bu role eklendi',
+   application_exists: 'Bu uygulama kimliği {{applicationId}} zaten bu role eklendi',
+   default_role_missing:
+diff --git a/packages/phrases/src/locales/zh-cn/errors/role.ts b/packages/phrases/src/locales/zh-cn/errors/role.ts
+index 937456f9840bc37ee3051b7dbaf54e69d11af821..9f474d3a3d9460be2e04304ff216845617023e34 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/role.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/role.ts
+@@ -2,6 +2,8 @@ const role = {
+   name_in_use: '此角色名称 {{name}} 已被使用',
+   scope_exists: '作用域 ID {{scopeId}} 已添加到此角色',
+   management_api_scopes_not_assignable_to_user_role: '无法将管理 API 作用域分配给用户角色。',
++  management_api_scopes_not_assignable_to_organization_role:
++    '无法将管理 API 作用域分配给组织角色。',
+   user_exists: '用户 ID {{userId}} 已添加到此角色',
+   application_exists: '应用程序 ID {{applicationId}} 已添加到此角色',
+   default_role_missing: '某些默认角色名称在数据库中不存在，请确保先创建角色',
+diff --git a/packages/phrases/src/locales/zh-hk/errors/role.ts b/packages/phrases/src/locales/zh-hk/errors/role.ts
+index 2191992c2d680a635289f7649dd7c1ae3be7aa5c..1d840154f7e4da1f54f5652664f7641ab4389878 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/role.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/role.ts
+@@ -2,6 +2,8 @@ const role = {
+   name_in_use: '此角色名稱 {{name}} 已被使用',
+   scope_exists: '作用域 ID {{scopeId}} 已添加到此角色',
+   management_api_scopes_not_assignable_to_user_role: '無法將管理 API 作用域分配給用戶角色。',
++  management_api_scopes_not_assignable_to_organization_role:
++    '無法將管理 API 作用域分配給組織角色。',
+   user_exists: '用戶 ID {{userId}} 已添加到此角色',
+   application_exists: '應用程式 ID {{applicationId}} 已添加到此角色',
+   default_role_missing: '某些默認角色名稱在數據庫中不存在，請確保先創建角色',
+diff --git a/packages/phrases/src/locales/zh-tw/errors/role.ts b/packages/phrases/src/locales/zh-tw/errors/role.ts
+index 8b36a5cd2703477815b516885b9904a4ba198c0d..ceb5b38fa2d938e6a84c6e828204c02411a5551c 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/role.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/role.ts
+@@ -2,6 +2,8 @@ const role = {
+   name_in_use: '此角色名稱 {{name}} 已被使用',
+   scope_exists: '作用域 ID {{scopeId}} 已添加到此角色',
+   management_api_scopes_not_assignable_to_user_role: '無法將管理 API 作用域分配給用戶角色。',
++  management_api_scopes_not_assignable_to_organization_role:
++    '無法將管理 API 作用域分配給組織角色。',
+   user_exists: '用戶 ID {{userId}} 已添加到此角色',
+   application_exists: '已經將應用程式 ID {{applicationId}} 添加到此角色',
+   default_role_missing: '某些預設角色名稱在資料庫中不存在，請確保先創建角色',

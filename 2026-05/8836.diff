@@ -1,0 +1,1373 @@
+diff --git a/packages/core/src/libraries/user.ts b/packages/core/src/libraries/user.ts
+index ea2cb1dd644a708f23f35c7573ea5fc5b0f71390..66ed018f557ac93029123b0febcd43f9e3428766 100644
+--- a/packages/core/src/libraries/user.ts
++++ b/packages/core/src/libraries/user.ts
+@@ -308,7 +308,9 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+   // TODO: If the user's email is not verified, we should not provision the user into any organization.
+   /**
+    * Provision the user with JIT organizations and roles based on the user's email domain and the
+-   * enterprise SSO connector.
++   * enterprise SSO connector. When `isDevFeaturesEnabled` is on, returns only the JIT orgs where
++   * the user was newly added (so the caller emits accurate `addedUserIds`); otherwise returns
++   * every JIT org, preserving master's webhook behavior.
+    */
+   const provisionOrganizations = async ({
+     userId,
+@@ -328,11 +330,20 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+       return [];
+     }
+ 
++    // Snapshot pre-existing memberships before the insert; afterwards
++    // `getExistingOrganizationIds` cannot distinguish pre-existing from newly-added
++    // rows. Gated behind dev-features because the snapshot is only consulted by the
++    // dev-features branch of the return below; in production (dev-OFF) we return
++    // every JIT org unfiltered, so the snapshot would be unused DB work.
++    const jitOrganizationIds = jitOrganizations.map(({ organizationId }) => organizationId);
++    const existingOrganizationIds = EnvSet.values.isDevFeaturesEnabled
++      ? new Set(
++          await organizations.relations.users.getExistingOrganizationIds(userId, jitOrganizationIds)
++        )
++      : new Set<string>();
++
+     await organizations.relations.users.insert(
+-      ...jitOrganizations.map(({ organizationId }) => ({
+-        organizationId,
+-        userId,
+-      }))
++      ...jitOrganizationIds.map((organizationId) => ({ organizationId, userId }))
+     );
+ 
+     const data = jitOrganizations.flatMap(({ organizationId, organizationRoleIds }) =>
+@@ -346,7 +357,11 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+       await organizations.relations.usersRoles.insert(...data);
+     }
+ 
+-    return jitOrganizations;
++    return EnvSet.values.isDevFeaturesEnabled
++      ? jitOrganizations.filter(
++          ({ organizationId }) => !existingOrganizationIds.has(organizationId)
++        )
++      : jitOrganizations;
+   };
+ 
+   return {
+diff --git a/packages/core/src/queries/organization/user-relations.ts b/packages/core/src/queries/organization/user-relations.ts
+index df40c781697223c04ac8bcc4c049d3a43993519c..b26d34f4577413c21ac6fadedbfa06a61caec1b9 100644
+--- a/packages/core/src/queries/organization/user-relations.ts
++++ b/packages/core/src/queries/organization/user-relations.ts
+@@ -48,6 +48,23 @@ export class UserRelationQueries extends TwoRelationsQueries<typeof Organization
+     return rows.map((row) => row.userId);
+   }
+ 
++  /** Returns the subset of `organizationIds` that the user is already a member of. */
++  async getExistingOrganizationIds(userId: string, organizationIds: string[]): Promise<string[]> {
++    if (organizationIds.length === 0) {
++      return [];
++    }
++
++    const { fields } = convertToIdentifiers(OrganizationUserRelations, true);
++    const rows = await this.pool.any<{ organizationId: string }>(sql`
++      select ${fields.organizationId}
++      from ${this.table}
++      where ${fields.userId} = ${userId}
++        and ${fields.organizationId} = any(${sql.array(organizationIds, 'varchar')})
++    `);
++
++    return rows.map((row) => row.organizationId);
++  }
++
+   async isMember(organizationId: string, email: string): Promise<boolean> {
+     const users = convertToIdentifiers(Users, true);
+     const relations = convertToIdentifiers(OrganizationUserRelations, true);
+diff --git a/packages/core/src/routes/experience/classes/libraries/provision-library.ts b/packages/core/src/routes/experience/classes/libraries/provision-library.ts
+index 0ce50e789cabea78fee6fc7dd76fd5e255c7255c..cd5960cf49a1cfa1dd4cce8191d849194f47cf38 100644
+--- a/packages/core/src/routes/experience/classes/libraries/provision-library.ts
++++ b/packages/core/src/routes/experience/classes/libraries/provision-library.ts
+@@ -20,6 +20,7 @@ import { generateStandardId } from '@logto/shared';
+ import { condArray, conditional, conditionalArray, trySafe } from '@silverhand/essentials';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
++import { truncateMembershipDelta } from '#src/libraries/hook/utils.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
+ import { buildAppInsightsTelemetry } from '#src/utils/request.js';
+ import { getTenantId } from '#src/utils/tenant.js';
+@@ -154,6 +155,8 @@ export class ProvisionLibrary {
+     for (const { organizationId } of provisionedOrganizations) {
+       this.ctx.appendDataHookContext('Organization.Membership.Updated', {
+         organizationId,
++        ...(EnvSet.values.isDevFeaturesEnabled &&
++          truncateMembershipDelta({ addedUserIds: [payload.userId] })),
+       });
+     }
+ 
+diff --git a/packages/core/src/routes/organization-invitation/index.ts b/packages/core/src/routes/organization-invitation/index.ts
+index a34610e19407a259850ab66c0622e20f549bdbdc..ffbdbb8f29b0c32d6078636a40373ea067c35943 100644
+--- a/packages/core/src/routes/organization-invitation/index.ts
++++ b/packages/core/src/routes/organization-invitation/index.ts
+@@ -6,7 +6,9 @@ import {
+ } from '@logto/schemas';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { buildManagementApiContext, truncateMembershipDelta } from '#src/libraries/hook/utils.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import SchemaRouter from '#src/utils/SchemaRouter.js';
+ import assertThat from '#src/utils/assert-that.js';
+@@ -158,15 +160,43 @@ export default function organizationInvitationRoutes<T extends ManagementApiRout
+         })
+       );
+ 
++      // Snapshot pre-existing membership only when dev features are on. In production
++      // (dev-OFF) the webhook payload is the legacy `{ organizationId }`-only shape,
++      // so the snapshot would be unused DB work. The snapshot must run before
++      // `updateStatus` — the underlying insert uses ON CONFLICT DO NOTHING, so after
++      // it runs we cannot distinguish a real addition from a re-accept of an existing
++      // member. Returns the accurate `addedUserIds` for the webhook payload:
++      // `[acceptedUserId]` on a real addition, `[]` on a re-accept.
++      const addedUserIds = await (async (): Promise<string[]> => {
++        if (!EnvSet.values.isDevFeaturesEnabled) {
++          return [];
++        }
++        const invitation = await queries.organizations.invitations.findById(id);
++        const existingUserIds = await queries.organizations.relations.users.getExistingUserIds(
++          invitation.organizationId,
++          [acceptedUserId]
++        );
++        return existingUserIds.length > 0 ? [] : [acceptedUserId];
++      })();
++
+       const result = await organizationInvitations.updateStatus(id, status, acceptedUserId);
+ 
++      ctx.body = result;
++      // Set explicitly so `buildManagementApiContext(ctx)` captures 200 rather than the
++      // koa-default 404 in the webhook payload.
++      ctx.status = 200;
++
++      // Always emit, matching every other Organization.Membership.Updated trigger in
++      // this project: the dev-features gate lives inside the spread, and
++      // `truncateMembershipDelta` omits empty arrays so a re-accept (no real change)
++      // produces the legacy `{ organizationId }`-only shape, identical to dev-OFF.
+       const { organizationId } = result;
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
++        ...buildManagementApiContext(ctx),
+         organizationId,
++        ...(EnvSet.values.isDevFeaturesEnabled && truncateMembershipDelta({ addedUserIds })),
+       });
+ 
+-      ctx.body = result;
+-
+       return next();
+     }
+   );
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+index 12db7f605f7f9eee7e0ba797700f63a24f857ee4..e17fe2b4f6b42874dec49e13752fcb5af90807ef 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+@@ -1,108 +1,29 @@
+-import {
+-  ApplicationType,
+-  RoleType,
+-  hookEventGuard,
+-  hookEvents,
+-  jsonGuard,
+-  managementApiHooksRegistration,
+-  type Role,
+-} from '@logto/schemas';
+-import { assert, noop } from '@silverhand/essentials';
+-import { z } from 'zod';
++import { RoleType, type Role } from '@logto/schemas';
++import { assert } from '@silverhand/essentials';
+ 
+ import { authedAdminApi } from '#src/api/api.js';
+-import { createApplication, deleteApplication } from '#src/api/application.js';
+ import { createResource } from '#src/api/resource.js';
+ import { createScope } from '#src/api/scope.js';
+-import { isDevFeaturesEnabled } from '#src/constants.js';
+-import { getSupportedHookEvents, WebHookApiTest } from '#src/helpers/hook.js';
+-import {
+-  OrganizationApiTest,
+-  OrganizationRoleApiTest,
+-  OrganizationScopeApiTest,
+-} from '#src/helpers/organization.js';
+-import { UserApiTest, generateNewUser } from '#src/helpers/user.js';
+-import { generateName, waitFor } from '#src/utils.js';
++import { generateNewUser } from '#src/helpers/user.js';
++import { generateName } from '#src/utils.js';
+ 
+-import WebhookMockServer, { verifySignature } from './WebhookMockServer.js';
++import { verifySignature } from './WebhookMockServer.js';
+ import {
+-  organizationDataHookTestCases,
+-  organizationRoleDataHookTestCases,
+-  organizationScopeDataHookTestCases,
+   roleDataHookTestCases,
+   scopesDataHookTestCases,
+   userDataHookTestCases,
+-  type HookPayloadArgs,
+-  type SetupContext,
+ } from './test-cases.js';
++import { createDataHookFixture, partitionManagementApiHookKeys } from './webhook-fixtures.js';
+ 
+-const mockHookResponseGuard = z.object({
+-  signature: z.string(),
+-  payload: z
+-    .object({
+-      event: hookEventGuard,
+-      createdAt: z.string(),
+-      hookId: z.string(),
+-      data: jsonGuard.optional(),
+-      method: z
+-        .string()
+-        .optional()
+-        .transform((value) => value?.toUpperCase()),
+-      matchedRoute: z.string().optional(),
+-      status: z.number().optional(),
+-    })
+-    .catchall(z.any()),
+-  // Keep the raw payload for signature verification
+-  rawPayload: z.string(),
+-});
+-
+-type MockHookResponse = z.infer<typeof mockHookResponseGuard>;
+-
+-const hookName = 'management-api-hook';
+-const webhookResults = new Map<string, MockHookResponse>();
+-const webHookApi = new WebHookApiTest();
+-
+-// Record the hook response to the webhookResults map.
+-// Compare the webhookResults map with the managementApiHooksRegistration to verify all hook is triggered.
+-const webhookResponseHandler = (response: string) => {
+-  const result = mockHookResponseGuard.parse(JSON.parse(response));
+-  const { payload } = result;
+-
+-  // Use matchedRoute as the key
+-  if (payload.matchedRoute) {
+-    webhookResults.set(`${payload.method} ${payload.matchedRoute}`, result);
+-  }
+-};
+-
+-/**
+- * Get the webhook result by the key.
+- *
+- * @remark Since the webhook request is async, we need to wait for a while
+- * to ensure the webhook response is received.
+- */
+-const getWebhookResult = async (key: string) => {
+-  await waitFor(100);
+-
+-  return webhookResults.get(key);
+-};
+-
+-const webhookServer = new WebhookMockServer(9999, webhookResponseHandler);
++const fixture = createDataHookFixture(9999, 'management-api-hook');
++const { webHookApi, hookName, getWebhookResult } = fixture;
+ 
+ beforeAll(async () => {
+-  await webhookServer.listen();
+-
+-  await webHookApi.create({
+-    name: hookName,
+-    events: getSupportedHookEvents([...hookEvents]),
+-    config: {
+-      url: webhookServer.endpoint,
+-    },
+-  });
++  await fixture.start();
+ });
+ 
+ afterAll(async () => {
+-  await webHookApi.cleanUp();
+-  await webhookServer.close();
++  await fixture.cleanup();
+ });
+ 
+ describe('user data hook events', () => {
+@@ -216,194 +137,10 @@ describe('scope data hook events', () => {
+   );
+ });
+ 
+-describe('organization data hook events', () => {
+-  /* eslint-disable @silverhand/fp/no-let */
+-  let organizationId: string;
+-  let userId: string;
+-  let applicationId: string;
+-  let applicationIdB: string;
+-  /* eslint-enable @silverhand/fp/no-let */
+-
+-  const organizationApi = new OrganizationApiTest();
+-  const userApi = new UserApiTest();
+-
+-  beforeAll(async () => {
+-    const organization = await organizationApi.create({
+-      name: generateName(),
+-      description: 'organization data hook test organization.',
+-    });
+-
+-    const user = await userApi.create({ name: generateName() });
+-    const application = await createApplication(generateName(), ApplicationType.MachineToMachine);
+-    const applicationB = await createApplication(generateName(), ApplicationType.MachineToMachine);
+-
+-    /* eslint-disable @silverhand/fp/no-mutation */
+-    organizationId = organization.id;
+-    userId = user.id;
+-    applicationId = application.id;
+-    applicationIdB = applicationB.id;
+-    /* eslint-enable @silverhand/fp/no-mutation */
+-
+-    const organizationCreateHook = await getWebhookResult('POST /organizations');
+-    expect(organizationCreateHook?.payload.event).toBe('Organization.Created');
+-  });
+-
+-  afterAll(async () => {
+-    await Promise.all([
+-      userApi.cleanUp(),
+-      deleteApplication(applicationId).catch(noop),
+-      deleteApplication(applicationIdB).catch(noop),
+-    ]);
+-  });
+-
+-  it.each(organizationDataHookTestCases)(
+-    'test case %#: %p',
+-    async ({ route, event, method, endpoint, payload, hookPayload, setup }) => {
+-      if (setup) {
+-        const setupContext: SetupContext = {
+-          organizationApi,
+-          organizationId,
+-          userId,
+-          applicationId,
+-          applicationIdB,
+-        };
+-        await setup(setupContext);
+-      }
+-
+-      await authedAdminApi[method](
+-        endpoint
+-          .replace('{organizationId}', organizationId)
+-          .replace('{userId}', userId)
+-          .replace('{applicationIdB}', applicationIdB)
+-          .replace('{applicationId}', applicationId),
+-        {
+-          json: JSON.parse(
+-            JSON.stringify(payload)
+-              .replace('{userId}', userId)
+-              .replace('{applicationIdB}', applicationIdB)
+-              .replace('{applicationId}', applicationId)
+-          ),
+-        }
+-      );
+-      const hook = await getWebhookResult(route);
+-      expect(hook?.payload.event).toBe(event);
+-      if (hookPayload) {
+-        const resolved =
+-          typeof hookPayload === 'function'
+-            ? hookPayload({
+-                userId,
+-                organizationId,
+-                applicationId,
+-                applicationIdB,
+-                isDevFeaturesEnabled,
+-              } satisfies HookPayloadArgs)
+-            : hookPayload;
+-        expect(hook?.payload).toMatchObject(resolved);
+-        // `toMatchObject` is partial-match; assert absence of every delta field
+-        // a case did not declare so the dev-features gate and the omit-empty
+-        // contract are regression-protected end-to-end.
+-        for (const field of [
+-          'addedUserIds',
+-          'removedUserIds',
+-          'addedApplicationIds',
+-          'removedApplicationIds',
+-        ]) {
+-          if (!(field in resolved)) {
+-            expect(hook?.payload).not.toHaveProperty(field);
+-          }
+-        }
+-      }
+-    }
+-  );
+-});
+-
+-describe('organization scope data hook events', () => {
+-  /* eslint-disable @silverhand/fp/no-let */
+-  let scopeId: string;
+-  /* eslint-enable @silverhand/fp/no-let */
+-
+-  const organizationScopeApi = new OrganizationScopeApiTest();
+-
+-  beforeAll(async () => {
+-    const scope = await organizationScopeApi.create({
+-      name: generateName(),
+-      description: 'organization scope data hook test scope.',
+-    });
+-
+-    /* eslint-disable @silverhand/fp/no-mutation */
+-    scopeId = scope.id;
+-    /* eslint-enable @silverhand/fp/no-mutation */
+-
+-    const organizationScopeCreateHook = await getWebhookResult('POST /organization-scopes');
+-    expect(organizationScopeCreateHook?.payload.event).toBe('OrganizationScope.Created');
+-  });
+-
+-  afterAll(async () => {
+-    await organizationScopeApi.cleanUp();
+-  });
+-
+-  it.each(organizationScopeDataHookTestCases)(
+-    'test case %#: %p',
+-    async ({ route, event, method, endpoint, payload }) => {
+-      await authedAdminApi[method](endpoint.replace('{organizationScopeId}', scopeId), {
+-        json: payload,
+-      });
+-      const hook = await getWebhookResult(route);
+-      expect(hook?.payload.event).toBe(event);
+-    }
+-  );
+-});
+-
+-describe('organization role data hook events', () => {
+-  /* eslint-disable @silverhand/fp/no-let */
+-  let roleId: string;
+-  let scopeId: string;
+-  /* eslint-enable @silverhand/fp/no-let */
+-
+-  const organizationScopeApi = new OrganizationScopeApiTest();
+-  const roleApi = new OrganizationRoleApiTest();
+-
+-  beforeAll(async () => {
+-    const role = await roleApi.create({
+-      name: generateName(),
+-      description: 'organization role data hook test role.',
+-    });
+-
+-    const scope = await organizationScopeApi.create({
+-      name: generateName(),
+-      description: 'organization role data hook test scope.',
+-    });
+-
+-    /* eslint-disable @silverhand/fp/no-mutation */
+-    roleId = role.id;
+-    scopeId = scope.id;
+-    /* eslint-enable @silverhand/fp/no-mutation */
+-
+-    const organizationRoleCreateHook = await getWebhookResult('POST /organization-roles');
+-    expect(organizationRoleCreateHook?.payload.event).toBe('OrganizationRole.Created');
+-  });
+-
+-  afterAll(async () => {
+-    await Promise.all([organizationScopeApi.cleanUp(), roleApi.cleanUp()]);
+-  });
+-
+-  it.each(organizationRoleDataHookTestCases)(
+-    'test case %#: %p',
+-    async ({ route, event, method, endpoint, payload }) => {
+-      await authedAdminApi[method](
+-        endpoint.replace('{organizationRoleId}', roleId).replace('{scopeId}', scopeId),
+-        { json: JSON.parse(JSON.stringify(payload).replace('{scopeId}', scopeId)) }
+-      );
+-      const hook = await getWebhookResult(route);
+-      expect(hook?.payload.event).toBe(event);
+-    }
+-  );
+-});
+-
+-describe('data hook events coverage and signature verification', () => {
+-  const keys = Object.keys(managementApiHooksRegistration);
++describe('non-organization data hook events coverage and signature verification', () => {
++  const { nonOrganizationKeys } = partitionManagementApiHookKeys();
+ 
+-  it.each(keys)('should have test case for %s', async (key) => {
++  it.each(nonOrganizationKeys)('should have test case for %s', async (key) => {
+     const webhook = webHookApi.hooks.get(hookName)!;
+ 
+     const webhookResult = await getWebhookResult(key);
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8a6873bec6cb214d27437cf506559ea49912935
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.organization.test.ts
+@@ -0,0 +1,295 @@
++import { ApplicationType, OrganizationInvitationStatus } from '@logto/schemas';
++import { assert, noop } from '@silverhand/essentials';
++
++import { authedAdminApi } from '#src/api/api.js';
++import { createApplication, deleteApplication } from '#src/api/application.js';
++import { isDevFeaturesEnabled } from '#src/constants.js';
++import {
++  OrganizationApiTest,
++  OrganizationInvitationApiTest,
++  OrganizationRoleApiTest,
++  OrganizationScopeApiTest,
++} from '#src/helpers/organization.js';
++import { UserApiTest } from '#src/helpers/user.js';
++import { generateName } from '#src/utils.js';
++
++import { verifySignature } from './WebhookMockServer.js';
++import {
++  organizationDataHookTestCases,
++  organizationRoleDataHookTestCases,
++  organizationScopeDataHookTestCases,
++} from './test-cases-organization.js';
++import { type HookPayloadArgs, type SetupContext } from './test-cases.js';
++import { createDataHookFixture, partitionManagementApiHookKeys } from './webhook-fixtures.js';
++
++const fixture = createDataHookFixture(9999, 'org-membership-api-hook');
++const { webHookApi, hookName, webhookResults, getWebhookResult } = fixture;
++
++beforeAll(async () => {
++  await fixture.start();
++});
++
++afterAll(async () => {
++  await fixture.cleanup();
++});
++
++describe('organization data hook events', () => {
++  /* eslint-disable @silverhand/fp/no-let */
++  let organizationId: string;
++  let userId: string;
++  let applicationId: string;
++  let applicationIdB: string;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  const organizationApi = new OrganizationApiTest();
++  const userApi = new UserApiTest();
++
++  beforeAll(async () => {
++    const organization = await organizationApi.create({
++      name: generateName(),
++      description: 'organization data hook test organization.',
++    });
++
++    const user = await userApi.create({ name: generateName() });
++    const application = await createApplication(generateName(), ApplicationType.MachineToMachine);
++    const applicationB = await createApplication(generateName(), ApplicationType.MachineToMachine);
++
++    /* eslint-disable @silverhand/fp/no-mutation */
++    organizationId = organization.id;
++    userId = user.id;
++    applicationId = application.id;
++    applicationIdB = applicationB.id;
++    /* eslint-enable @silverhand/fp/no-mutation */
++
++    const organizationCreateHook = await getWebhookResult('POST /organizations');
++    expect(organizationCreateHook?.payload.event).toBe('Organization.Created');
++  });
++
++  afterAll(async () => {
++    await Promise.all([
++      userApi.cleanUp(),
++      deleteApplication(applicationId).catch(noop),
++      deleteApplication(applicationIdB).catch(noop),
++    ]);
++  });
++
++  it.each(organizationDataHookTestCases)(
++    'test case %#: %p',
++    async ({ route, event, method, endpoint, payload, hookPayload, setup }) => {
++      if (setup) {
++        const setupContext: SetupContext = {
++          organizationApi,
++          organizationId,
++          userId,
++          applicationId,
++          applicationIdB,
++        };
++        await setup(setupContext);
++      }
++
++      await authedAdminApi[method](
++        endpoint
++          .replace('{organizationId}', organizationId)
++          .replace('{userId}', userId)
++          .replace('{applicationIdB}', applicationIdB)
++          .replace('{applicationId}', applicationId),
++        {
++          json: JSON.parse(
++            JSON.stringify(payload)
++              .replace('{userId}', userId)
++              .replace('{applicationIdB}', applicationIdB)
++              .replace('{applicationId}', applicationId)
++          ),
++        }
++      );
++      const hook = await getWebhookResult(route);
++      expect(hook?.payload.event).toBe(event);
++      if (hookPayload) {
++        const resolved =
++          typeof hookPayload === 'function'
++            ? hookPayload({
++                userId,
++                organizationId,
++                applicationId,
++                applicationIdB,
++                isDevFeaturesEnabled,
++              } satisfies HookPayloadArgs)
++            : hookPayload;
++        expect(hook?.payload).toMatchObject(resolved);
++        // `toMatchObject` is partial-match; assert absence of every delta field
++        // a case did not declare so the dev-features gate and the omit-empty
++        // contract are regression-protected end-to-end.
++        for (const field of [
++          'addedUserIds',
++          'removedUserIds',
++          'addedApplicationIds',
++          'removedApplicationIds',
++        ]) {
++          if (!(field in resolved)) {
++            expect(hook?.payload).not.toHaveProperty(field);
++          }
++        }
++      }
++    }
++  );
++});
++
++describe('organization scope data hook events', () => {
++  // eslint-disable-next-line @silverhand/fp/no-let
++  let scopeId: string;
++
++  const organizationScopeApi = new OrganizationScopeApiTest();
++
++  beforeAll(async () => {
++    const scope = await organizationScopeApi.create({
++      name: generateName(),
++      description: 'organization scope data hook test scope.',
++    });
++
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    scopeId = scope.id;
++
++    const organizationScopeCreateHook = await getWebhookResult('POST /organization-scopes');
++    expect(organizationScopeCreateHook?.payload.event).toBe('OrganizationScope.Created');
++  });
++
++  afterAll(async () => {
++    await organizationScopeApi.cleanUp();
++  });
++
++  it.each(organizationScopeDataHookTestCases)(
++    'test case %#: %p',
++    async ({ route, event, method, endpoint, payload }) => {
++      await authedAdminApi[method](endpoint.replace('{organizationScopeId}', scopeId), {
++        json: payload,
++      });
++      const hook = await getWebhookResult(route);
++      expect(hook?.payload.event).toBe(event);
++    }
++  );
++});
++
++describe('organization role data hook events', () => {
++  /* eslint-disable @silverhand/fp/no-let */
++  let roleId: string;
++  let scopeId: string;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  const organizationScopeApi = new OrganizationScopeApiTest();
++  const roleApi = new OrganizationRoleApiTest();
++
++  beforeAll(async () => {
++    const role = await roleApi.create({
++      name: generateName(),
++      description: 'organization role data hook test role.',
++    });
++
++    const scope = await organizationScopeApi.create({
++      name: generateName(),
++      description: 'organization role data hook test scope.',
++    });
++
++    /* eslint-disable @silverhand/fp/no-mutation */
++    roleId = role.id;
++    scopeId = scope.id;
++    /* eslint-enable @silverhand/fp/no-mutation */
++
++    const organizationRoleCreateHook = await getWebhookResult('POST /organization-roles');
++    expect(organizationRoleCreateHook?.payload.event).toBe('OrganizationRole.Created');
++  });
++
++  afterAll(async () => {
++    await Promise.all([organizationScopeApi.cleanUp(), roleApi.cleanUp()]);
++  });
++
++  it.each(organizationRoleDataHookTestCases)(
++    'test case %#: %p',
++    async ({ route, event, method, endpoint, payload }) => {
++      await authedAdminApi[method](
++        endpoint.replace('{organizationRoleId}', roleId).replace('{scopeId}', scopeId),
++        { json: JSON.parse(JSON.stringify(payload).replace('{scopeId}', scopeId)) }
++      );
++      const hook = await getWebhookResult(route);
++      expect(hook?.payload.event).toBe(event);
++    }
++  );
++});
++
++describe('organization invitation membership webhook', () => {
++  const invitationApi = new OrganizationInvitationApiTest();
++  const organizationApi = new OrganizationApiTest();
++  const userApi = new UserApiTest();
++
++  afterEach(async () => {
++    await Promise.all([organizationApi.cleanUp(), invitationApi.cleanUp(), userApi.cleanUp()]);
++  });
++
++  it('emits Organization.Membership.Updated with addedUserIds on invitation accept', async () => {
++    const organization = await organizationApi.create({ name: generateName() });
++    const invitation = await invitationApi.create({
++      organizationId: organization.id,
++      invitee: `${generateName()}@example.com`,
++      expiresAt: Date.now() + 1_000_000,
++    });
++    const user = await userApi.create({ primaryEmail: invitation.invitee });
++
++    await invitationApi.updateStatus(invitation.id, OrganizationInvitationStatus.Accepted, user.id);
++
++    const hook = await getWebhookResult('PUT /organization-invitations/:id/status');
++    expect(hook?.payload.event).toBe('Organization.Membership.Updated');
++    if (isDevFeaturesEnabled) {
++      expect(hook?.payload).toMatchObject({
++        organizationId: organization.id,
++        addedUserIds: [user.id],
++      });
++    } else {
++      expect(hook?.payload).toMatchObject({ organizationId: organization.id });
++      expect(hook?.payload).not.toHaveProperty('addedUserIds');
++    }
++    expect(hook?.payload).not.toHaveProperty('removedUserIds');
++  });
++
++  it('emits Organization.Membership.Updated with no delta fields when the accepted user is already a member', async () => {
++    const organization = await organizationApi.create({ name: generateName() });
++    const invitation = await invitationApi.create({
++      organizationId: organization.id,
++      invitee: `${generateName()}@example.com`,
++      expiresAt: Date.now() + 1_000_000,
++    });
++    const user = await userApi.create({ primaryEmail: invitation.invitee });
++
++    // Pre-add the user so the invitation-accept insert no-ops.
++    await organizationApi.addUsers(organization.id, [user.id]);
++
++    // Clear any prior result so we can assert the freshly-emitted payload below.
++    webhookResults.delete('PUT /organization-invitations/:id/status');
++
++    await invitationApi.updateStatus(invitation.id, OrganizationInvitationStatus.Accepted, user.id);
++
++    // Re-accept of an already-member still emits (matches the project-wide
++    // "no-op still emits" contract used by every other Organization.Membership.Updated
++    // trigger), but with no delta fields because there was no real membership change.
++    // The shape is therefore identical in dev-on and dev-off modes.
++    const hook = await getWebhookResult('PUT /organization-invitations/:id/status');
++    expect(hook?.payload.event).toBe('Organization.Membership.Updated');
++    expect(hook?.payload).toMatchObject({ organizationId: organization.id });
++    expect(hook?.payload).not.toHaveProperty('addedUserIds');
++    expect(hook?.payload).not.toHaveProperty('removedUserIds');
++  });
++});
++
++describe('organization data hook events coverage and signature verification', () => {
++  const { organizationKeys } = partitionManagementApiHookKeys();
++
++  it.each(organizationKeys)('should have test case for %s', async (key) => {
++    const webhook = webHookApi.hooks.get(hookName)!;
++
++    const webhookResult = await getWebhookResult(key);
++    expect(webhookResult).toBeDefined();
++    expect(webhookResult?.payload.status).not.toBe(404);
++    assert(webhookResult, new Error('webhookResult is undefined'));
++
++    const { signature, rawPayload } = webhookResult;
++    expect(verifySignature(rawPayload, webhook.signingKey, signature)).toBeTruthy();
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/hook/test-cases-organization.ts b/packages/integration-tests/src/tests/api/hook/test-cases-organization.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a8e0a60f2bccb37a5e3b91a32f2d9cb4f494bbe
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/hook/test-cases-organization.ts
+@@ -0,0 +1,228 @@
++import { trySafe } from '@silverhand/essentials';
++
++import { generateName } from '#src/utils.js';
++
++import type { TestCase } from './test-cases.js';
++
++export const organizationDataHookTestCases: TestCase[] = [
++  {
++    route: 'PATCH /organizations/:id',
++    event: 'Organization.Data.Updated',
++    method: 'patch',
++    endpoint: `organizations/{organizationId}`,
++    payload: { description: 'new org description' },
++  },
++  {
++    route: 'POST /organizations/:id/users',
++    event: 'Organization.Membership.Updated',
++    method: 'post',
++    endpoint: `organizations/{organizationId}/users`,
++    payload: { userIds: ['{userId}'] },
++    setup: async ({ organizationApi, organizationId, userId }) => {
++      if (!organizationApi || !organizationId || !userId) {
++        return;
++      }
++      await trySafe(organizationApi.deleteUser(organizationId, userId));
++    },
++    hookPayload: ({ userId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        addedUserIds: [userId],
++      }),
++    }),
++  },
++  {
++    route: 'PUT /organizations/:id/users',
++    event: 'Organization.Membership.Updated',
++    method: 'put',
++    endpoint: `organizations/{organizationId}/users`,
++    payload: { userIds: ['{userId}'] },
++    setup: async ({ organizationApi, organizationId, userId }) => {
++      if (!organizationApi || !organizationId || !userId) {
++        return;
++      }
++      await trySafe(organizationApi.addUsers(organizationId, [userId]));
++    },
++    // No-op delta: helper omits both empty arrays, payload matches legacy shape.
++    hookPayload: { organizationId: expect.any(String) },
++  },
++  {
++    route: 'DELETE /organizations/:id/users/:userId',
++    event: 'Organization.Membership.Updated',
++    method: 'delete',
++    endpoint: `organizations/{organizationId}/users/{userId}`,
++    payload: {},
++    setup: async ({ organizationApi, organizationId, userId }) => {
++      if (!organizationApi || !organizationId || !userId) {
++        return;
++      }
++      await trySafe(organizationApi.addUsers(organizationId, [userId]));
++    },
++    hookPayload: ({ userId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        removedUserIds: [userId],
++      }),
++    }),
++  },
++  {
++    route: 'POST /organizations/:id/applications',
++    event: 'Organization.Membership.Updated',
++    method: 'post',
++    endpoint: `organizations/{organizationId}/applications`,
++    payload: { applicationIds: ['{applicationId}'] },
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.delete(organizationId, applicationId));
++    },
++    hookPayload: ({ applicationId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        addedApplicationIds: [applicationId],
++      }),
++    }),
++  },
++  {
++    // Re-POST of an already-member exercises the `getExistingApplicationIds` filter:
++    // the request body is a known-member, so `newApplicationIds` is empty and the
++    // helper omits `addedApplicationIds` from the payload. The setup uses `replace`
++    // (PUT route) rather than `add` (POST route) so the precondition does not
++    // overwrite the shared `POST /organizations/:id/applications` entry in the
++    // webhook-results map between the previous POST case and this one.
++    route: 'POST /organizations/:id/applications',
++    event: 'Organization.Membership.Updated',
++    method: 'post',
++    endpoint: `organizations/{organizationId}/applications`,
++    payload: { applicationIds: ['{applicationId}'] },
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.replace(organizationId, [applicationId]));
++    },
++    hookPayload: { organizationId: expect.any(String) },
++  },
++  {
++    route: 'PUT /organizations/:id/applications',
++    event: 'Organization.Membership.Updated',
++    method: 'put',
++    endpoint: `organizations/{organizationId}/applications`,
++    payload: { applicationIds: ['{applicationId}'] },
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
++    },
++    // No-op delta: helper omits both empty arrays, payload matches legacy shape.
++    hookPayload: { organizationId: expect.any(String) },
++  },
++  {
++    // Replace A with B exercises the `replaceWithDelta` plumbing end-to-end:
++    // both `added` and `removed` are non-empty, so both delta fields must be
++    // present in the payload (under the dev gate).
++    route: 'PUT /organizations/:id/applications',
++    event: 'Organization.Membership.Updated',
++    method: 'put',
++    endpoint: `organizations/{organizationId}/applications`,
++    payload: { applicationIds: ['{applicationIdB}'] },
++    setup: async ({ organizationApi, organizationId, applicationId, applicationIdB }) => {
++      if (!organizationApi || !organizationId || !applicationId || !applicationIdB) {
++        return;
++      }
++      // Ensure A is the sole pre-existing member; B is absent.
++      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
++      await trySafe(organizationApi.applications.delete(organizationId, applicationIdB));
++    },
++    hookPayload: ({ applicationId, applicationIdB, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        addedApplicationIds: [applicationIdB],
++        removedApplicationIds: [applicationId],
++      }),
++    }),
++  },
++  {
++    route: 'DELETE /organizations/:id/applications/:applicationId',
++    event: 'Organization.Membership.Updated',
++    method: 'delete',
++    endpoint: `organizations/{organizationId}/applications/{applicationId}`,
++    payload: {},
++    setup: async ({ organizationApi, organizationId, applicationId }) => {
++      if (!organizationApi || !organizationId || !applicationId) {
++        return;
++      }
++      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
++    },
++    hookPayload: ({ applicationId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        removedApplicationIds: [applicationId],
++      }),
++    }),
++  },
++  {
++    route: 'DELETE /organizations/:id',
++    event: 'Organization.Deleted',
++    method: 'delete',
++    endpoint: `organizations/{organizationId}`,
++    payload: {},
++  },
++];
++
++export const organizationScopeDataHookTestCases: TestCase[] = [
++  {
++    route: 'PATCH /organization-scopes/:id',
++    event: 'OrganizationScope.Data.Updated',
++    method: 'patch',
++    endpoint: `organization-scopes/{organizationScopeId}`,
++    payload: { description: 'new org scope description' },
++  },
++  {
++    route: 'DELETE /organization-scopes/:id',
++    event: 'OrganizationScope.Deleted',
++    method: 'delete',
++    endpoint: `organization-scopes/{organizationScopeId}`,
++    payload: {},
++  },
++];
++
++export const organizationRoleDataHookTestCases: TestCase[] = [
++  {
++    route: 'PATCH /organization-roles/:id',
++    event: 'OrganizationRole.Data.Updated',
++    method: 'patch',
++    endpoint: `organization-roles/{organizationRoleId}`,
++    payload: { name: generateName() },
++  },
++  {
++    route: 'POST /organization-roles/:id/scopes',
++    event: 'OrganizationRole.Scopes.Updated',
++    method: 'post',
++    endpoint: `organization-roles/{organizationRoleId}/scopes`,
++    payload: { organizationScopeIds: ['{scopeId}'] },
++  },
++  {
++    route: 'PUT /organization-roles/:id/scopes',
++    event: 'OrganizationRole.Scopes.Updated',
++    method: 'put',
++    endpoint: `organization-roles/{organizationRoleId}/scopes`,
++    payload: { organizationScopeIds: ['{scopeId}'] },
++  },
++  {
++    route: 'DELETE /organization-roles/:id/scopes/:organizationScopeId',
++    event: 'OrganizationRole.Scopes.Updated',
++    method: 'delete',
++    endpoint: `organization-roles/{organizationRoleId}/scopes/{scopeId}`,
++    payload: {},
++  },
++  {
++    route: 'DELETE /organization-roles/:id',
++    event: 'OrganizationRole.Deleted',
++    method: 'delete',
++    endpoint: `organization-roles/{organizationRoleId}`,
++    payload: {},
++  },
++];
+diff --git a/packages/integration-tests/src/tests/api/hook/test-cases.ts b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+index 2eee6faa0dfe180937dc182e001ae042ecb74d7c..73fed149d66f08620a9976c3eaa2ef3deba67bf1 100644
+--- a/packages/integration-tests/src/tests/api/hook/test-cases.ts
++++ b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+@@ -1,6 +1,3 @@
+-/* eslint-disable max-lines -- flat fixture file; splitting by domain would fragment related cases across imports for no readability benefit */
+-import { trySafe } from '@silverhand/essentials';
+-
+ import { type OrganizationApiTest } from '#src/helpers/organization.js';
+ import { generateName } from '#src/utils.js';
+ 
+@@ -124,227 +121,3 @@ export const scopesDataHookTestCases: TestCase[] = [
+     payload: {},
+   },
+ ];
+-
+-export const organizationDataHookTestCases: TestCase[] = [
+-  {
+-    route: 'PATCH /organizations/:id',
+-    event: 'Organization.Data.Updated',
+-    method: 'patch',
+-    endpoint: `organizations/{organizationId}`,
+-    payload: { description: 'new org description' },
+-  },
+-  {
+-    route: 'POST /organizations/:id/users',
+-    event: 'Organization.Membership.Updated',
+-    method: 'post',
+-    endpoint: `organizations/{organizationId}/users`,
+-    payload: { userIds: ['{userId}'] },
+-    setup: async ({ organizationApi, organizationId, userId }) => {
+-      if (!organizationApi || !organizationId || !userId) {
+-        return;
+-      }
+-      await trySafe(organizationApi.deleteUser(organizationId, userId));
+-    },
+-    hookPayload: ({ userId, isDevFeaturesEnabled }) => ({
+-      organizationId: expect.any(String),
+-      ...(isDevFeaturesEnabled && {
+-        addedUserIds: [userId],
+-      }),
+-    }),
+-  },
+-  {
+-    route: 'PUT /organizations/:id/users',
+-    event: 'Organization.Membership.Updated',
+-    method: 'put',
+-    endpoint: `organizations/{organizationId}/users`,
+-    payload: { userIds: ['{userId}'] },
+-    setup: async ({ organizationApi, organizationId, userId }) => {
+-      if (!organizationApi || !organizationId || !userId) {
+-        return;
+-      }
+-      await trySafe(organizationApi.addUsers(organizationId, [userId]));
+-    },
+-    // No-op delta: helper omits both empty arrays, payload matches legacy shape.
+-    hookPayload: { organizationId: expect.any(String) },
+-  },
+-  {
+-    route: 'DELETE /organizations/:id/users/:userId',
+-    event: 'Organization.Membership.Updated',
+-    method: 'delete',
+-    endpoint: `organizations/{organizationId}/users/{userId}`,
+-    payload: {},
+-    setup: async ({ organizationApi, organizationId, userId }) => {
+-      if (!organizationApi || !organizationId || !userId) {
+-        return;
+-      }
+-      await trySafe(organizationApi.addUsers(organizationId, [userId]));
+-    },
+-    hookPayload: ({ userId, isDevFeaturesEnabled }) => ({
+-      organizationId: expect.any(String),
+-      ...(isDevFeaturesEnabled && {
+-        removedUserIds: [userId],
+-      }),
+-    }),
+-  },
+-  {
+-    route: 'POST /organizations/:id/applications',
+-    event: 'Organization.Membership.Updated',
+-    method: 'post',
+-    endpoint: `organizations/{organizationId}/applications`,
+-    payload: { applicationIds: ['{applicationId}'] },
+-    setup: async ({ organizationApi, organizationId, applicationId }) => {
+-      if (!organizationApi || !organizationId || !applicationId) {
+-        return;
+-      }
+-      await trySafe(organizationApi.applications.delete(organizationId, applicationId));
+-    },
+-    hookPayload: ({ applicationId, isDevFeaturesEnabled }) => ({
+-      organizationId: expect.any(String),
+-      ...(isDevFeaturesEnabled && {
+-        addedApplicationIds: [applicationId],
+-      }),
+-    }),
+-  },
+-  {
+-    // Re-POST of an already-member exercises the `getExistingApplicationIds` filter:
+-    // the request body is a known-member, so `newApplicationIds` is empty and the
+-    // helper omits `addedApplicationIds` from the payload. The setup uses `replace`
+-    // (PUT route) rather than `add` (POST route) so the precondition does not
+-    // overwrite the shared `POST /organizations/:id/applications` entry in the
+-    // webhook-results map between the previous POST case and this one.
+-    route: 'POST /organizations/:id/applications',
+-    event: 'Organization.Membership.Updated',
+-    method: 'post',
+-    endpoint: `organizations/{organizationId}/applications`,
+-    payload: { applicationIds: ['{applicationId}'] },
+-    setup: async ({ organizationApi, organizationId, applicationId }) => {
+-      if (!organizationApi || !organizationId || !applicationId) {
+-        return;
+-      }
+-      await trySafe(organizationApi.applications.replace(organizationId, [applicationId]));
+-    },
+-    hookPayload: { organizationId: expect.any(String) },
+-  },
+-  {
+-    route: 'PUT /organizations/:id/applications',
+-    event: 'Organization.Membership.Updated',
+-    method: 'put',
+-    endpoint: `organizations/{organizationId}/applications`,
+-    payload: { applicationIds: ['{applicationId}'] },
+-    setup: async ({ organizationApi, organizationId, applicationId }) => {
+-      if (!organizationApi || !organizationId || !applicationId) {
+-        return;
+-      }
+-      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
+-    },
+-    // No-op delta: helper omits both empty arrays, payload matches legacy shape.
+-    hookPayload: { organizationId: expect.any(String) },
+-  },
+-  {
+-    // Replace A with B exercises the `replaceWithDelta` plumbing end-to-end:
+-    // both `added` and `removed` are non-empty, so both delta fields must be
+-    // present in the payload (under the dev gate).
+-    route: 'PUT /organizations/:id/applications',
+-    event: 'Organization.Membership.Updated',
+-    method: 'put',
+-    endpoint: `organizations/{organizationId}/applications`,
+-    payload: { applicationIds: ['{applicationIdB}'] },
+-    setup: async ({ organizationApi, organizationId, applicationId, applicationIdB }) => {
+-      if (!organizationApi || !organizationId || !applicationId || !applicationIdB) {
+-        return;
+-      }
+-      // Ensure A is the sole pre-existing member; B is absent.
+-      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
+-      await trySafe(organizationApi.applications.delete(organizationId, applicationIdB));
+-    },
+-    hookPayload: ({ applicationId, applicationIdB, isDevFeaturesEnabled }) => ({
+-      organizationId: expect.any(String),
+-      ...(isDevFeaturesEnabled && {
+-        addedApplicationIds: [applicationIdB],
+-        removedApplicationIds: [applicationId],
+-      }),
+-    }),
+-  },
+-  {
+-    route: 'DELETE /organizations/:id/applications/:applicationId',
+-    event: 'Organization.Membership.Updated',
+-    method: 'delete',
+-    endpoint: `organizations/{organizationId}/applications/{applicationId}`,
+-    payload: {},
+-    setup: async ({ organizationApi, organizationId, applicationId }) => {
+-      if (!organizationApi || !organizationId || !applicationId) {
+-        return;
+-      }
+-      await trySafe(organizationApi.applications.add(organizationId, [applicationId]));
+-    },
+-    hookPayload: ({ applicationId, isDevFeaturesEnabled }) => ({
+-      organizationId: expect.any(String),
+-      ...(isDevFeaturesEnabled && {
+-        removedApplicationIds: [applicationId],
+-      }),
+-    }),
+-  },
+-  {
+-    route: 'DELETE /organizations/:id',
+-    event: 'Organization.Deleted',
+-    method: 'delete',
+-    endpoint: `organizations/{organizationId}`,
+-    payload: {},
+-  },
+-];
+-
+-export const organizationScopeDataHookTestCases: TestCase[] = [
+-  {
+-    route: 'PATCH /organization-scopes/:id',
+-    event: 'OrganizationScope.Data.Updated',
+-    method: 'patch',
+-    endpoint: `organization-scopes/{organizationScopeId}`,
+-    payload: { description: 'new org scope description' },
+-  },
+-  {
+-    route: 'DELETE /organization-scopes/:id',
+-    event: 'OrganizationScope.Deleted',
+-    method: 'delete',
+-    endpoint: `organization-scopes/{organizationScopeId}`,
+-    payload: {},
+-  },
+-];
+-
+-export const organizationRoleDataHookTestCases: TestCase[] = [
+-  {
+-    route: 'PATCH /organization-roles/:id',
+-    event: 'OrganizationRole.Data.Updated',
+-    method: 'patch',
+-    endpoint: `organization-roles/{organizationRoleId}`,
+-    payload: { name: generateName() },
+-  },
+-  {
+-    route: 'POST /organization-roles/:id/scopes',
+-    event: 'OrganizationRole.Scopes.Updated',
+-    method: 'post',
+-    endpoint: `organization-roles/{organizationRoleId}/scopes`,
+-    payload: { organizationScopeIds: ['{scopeId}'] },
+-  },
+-  {
+-    route: 'PUT /organization-roles/:id/scopes',
+-    event: 'OrganizationRole.Scopes.Updated',
+-    method: 'put',
+-    endpoint: `organization-roles/{organizationRoleId}/scopes`,
+-    payload: { organizationScopeIds: ['{scopeId}'] },
+-  },
+-  {
+-    route: 'DELETE /organization-roles/:id/scopes/:organizationScopeId',
+-    event: 'OrganizationRole.Scopes.Updated',
+-    method: 'delete',
+-    endpoint: `organization-roles/{organizationRoleId}/scopes/{scopeId}`,
+-    payload: {},
+-  },
+-  {
+-    route: 'DELETE /organization-roles/:id',
+-    event: 'OrganizationRole.Deleted',
+-    method: 'delete',
+-    endpoint: `organization-roles/{organizationRoleId}`,
+-    payload: {},
+-  },
+-];
+-/* eslint-enable max-lines */
+diff --git a/packages/integration-tests/src/tests/api/hook/webhook-fixtures.ts b/packages/integration-tests/src/tests/api/hook/webhook-fixtures.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fb113640413ef92f87574a9e9f8b2a3bcb236e3
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/hook/webhook-fixtures.ts
+@@ -0,0 +1,110 @@
++import {
++  hookEventGuard,
++  hookEvents,
++  jsonGuard,
++  managementApiHooksRegistration,
++} from '@logto/schemas';
++import { z } from 'zod';
++
++import { WebHookApiTest, getSupportedHookEvents } from '#src/helpers/hook.js';
++import { waitFor } from '#src/utils.js';
++
++import WebhookMockServer from './WebhookMockServer.js';
++
++export const mockHookResponseGuard = z.object({
++  signature: z.string(),
++  payload: z
++    .object({
++      event: hookEventGuard,
++      createdAt: z.string(),
++      hookId: z.string(),
++      data: jsonGuard.optional(),
++      method: z
++        .string()
++        .optional()
++        .transform((value) => value?.toUpperCase()),
++      matchedRoute: z.string().optional(),
++      status: z.number().optional(),
++    })
++    .catchall(z.any()),
++  // Keep the raw payload for signature verification
++  rawPayload: z.string(),
++});
++
++export type MockHookResponse = z.infer<typeof mockHookResponseGuard>;
++
++export type DataHookFixture = {
++  webHookApi: WebHookApiTest;
++  hookName: string;
++  /** Exposed so tests can `.delete(key)` before asserting "no webhook fired". */
++  webhookResults: Map<string, MockHookResponse>;
++  getWebhookResult: (key: string) => Promise<MockHookResponse | undefined>;
++  start: () => Promise<void>;
++  cleanup: () => Promise<void>;
++};
++
++/**
++ * Webhook fixture for data-hook integration tests. Org and non-org test files share
++ * port 9999 — safe because integration tests run with `jest --runInBand`. Use a
++ * distinct port if running in parallel workers.
++ */
++export const createDataHookFixture = (port: number, hookName: string): DataHookFixture => {
++  const webhookResults = new Map<string, MockHookResponse>();
++  const webHookApi = new WebHookApiTest();
++
++  const webhookResponseHandler = (response: string) => {
++    const result = mockHookResponseGuard.parse(JSON.parse(response));
++    const { payload } = result;
++    if (payload.matchedRoute) {
++      webhookResults.set(`${payload.method} ${payload.matchedRoute}`, result);
++    }
++  };
++
++  /** Webhook delivery is async; sleeps 100ms before reading to let the request land. */
++  const getWebhookResult = async (key: string) => {
++    await waitFor(100);
++    return webhookResults.get(key);
++  };
++
++  const webhookServer = new WebhookMockServer(port, webhookResponseHandler);
++
++  const start = async () => {
++    await webhookServer.listen();
++    await webHookApi.create({
++      name: hookName,
++      events: getSupportedHookEvents([...hookEvents]),
++      config: { url: webhookServer.endpoint },
++    });
++  };
++
++  const cleanup = async () => {
++    await webHookApi.cleanUp();
++    await webhookServer.close();
++  };
++
++  return { webHookApi, hookName, webhookResults, getWebhookResult, start, cleanup };
++};
++
++const organizationEventPrefixes = ['Organization', 'OrganizationRole', 'OrganizationScope'];
++
++const isOrganizationEvent = (event: string): boolean =>
++  organizationEventPrefixes.some((prefix) => event.startsWith(prefix));
++
++/**
++ * Partition the `managementApiHooksRegistration` keys into organization-related
++ * and the rest. Coverage assertions are split between two test files; this
++ * partition must stay disjoint and complete — every registered key appears in
++ * exactly one bucket.
++ */
++export const partitionManagementApiHookKeys = (): {
++  organizationKeys: string[];
++  nonOrganizationKeys: string[];
++} => {
++  const entries = Object.entries(managementApiHooksRegistration);
++  return {
++    organizationKeys: entries.filter(([, event]) => isOrganizationEvent(event)).map(([key]) => key),
++    nonOrganizationKeys: entries
++      .filter(([, event]) => !isOrganizationEvent(event))
++      .map(([key]) => key),
++  };
++};

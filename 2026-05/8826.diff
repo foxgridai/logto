@@ -1,0 +1,138 @@
+diff --git a/.changeset/perf-list-org-users-lateral.md b/.changeset/perf-list-org-users-lateral.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1e863d4ad48d9aa4fd42e8778e0f327d63d8b90
+--- /dev/null
++++ b/.changeset/perf-list-org-users-lateral.md
+@@ -0,0 +1,9 @@
++---
++"@logto/core": patch
++---
++
++speed up `GET /organizations/:id/users` on large memberships by aggregating roles via `LATERAL`
++
++The entities query for `getUsersByOrganizationId` joined `organization_role_user_relations` and `organization_roles` before applying `GROUP BY users.id` + `LIMIT`. Postgres had to build the entire `members × roles_per_member` intermediate result on every paginated request, aggregate it, then slice. A 20-row page over a 10k-member org with 3 roles each materialized ~30k intermediate rows regardless of page size.
++
++The rewrite moves the role aggregation into a `LATERAL` subquery joined per user row. `LIMIT` now prunes the outer user set before the role-table lookups fire, so the aggregation runs `limit` times instead of once over the full join, and each lateral lookup hits `organization_role_user_relations__tenant_id_org_id_user_id` (added in the prior Phase 0.5 migration) directly. The row ordering, previously incidental under the `GROUP BY` plan, is now pinned by an explicit `ORDER BY` so pagination is deterministic across calls.
+diff --git a/packages/core/src/queries/organization/user-relations.ts b/packages/core/src/queries/organization/user-relations.ts
+index fc30ab8778daf37d8ac7c5a81418d80bbeef6a7b..df40c781697223c04ac8bcc4c049d3a43993519c 100644
+--- a/packages/core/src/queries/organization/user-relations.ts
++++ b/packages/core/src/queries/organization/user-relations.ts
+@@ -141,24 +141,40 @@ export class UserRelationQueries extends TwoRelationsQueries<typeof Organization
+         where ${fields.organizationId} = ${organizationId}
+         ${buildSearchSql(Users, search, sql`and `)}
+       `),
++      // Aggregate roles via LATERAL so the per-user role lookup runs at most `limit` times
++      // instead of once over the full join. `order by` is explicit because the prior
++      // GROUP BY's ordering was incidental (Postgres does not guarantee GROUP BY ordering)
++      // and the rewrite removes the implementation accident that made it appear stable.
+       this.pool.any<UserWithOrganizationRoles>(sql`
+         select
+           ${sql.join(
+             userInfoSelectFields.map((field) => users.fields[field]),
+             sql`, `
+           )},
+-          ${aggregateRoles()}
++          user_roles.${sql.identifier(['organizationRoles'])}
+         from ${this.table}
+         left join ${users.table}
+           on ${fields.userId} = ${users.fields.id}
+-        left join ${relations.table}
+-          on ${relations.fields.userId} = ${users.fields.id}
+-          and ${fields.organizationId} = ${relations.fields.organizationId}
+-        left join ${roles.table}
+-          on ${relations.fields.organizationRoleId} = ${roles.fields.id}
++        left join lateral (
++          select coalesce(
++            json_agg(
++              json_build_object(
++                'id', ${roles.fields.id},
++                'name', ${roles.fields.name}
++              )
++              order by ${roles.fields.name}
++            ),
++            '[]'::json
++          ) as ${sql.identifier(['organizationRoles'])}
++          from ${relations.table}
++          join ${roles.table}
++            on ${relations.fields.organizationRoleId} = ${roles.fields.id}
++          where ${relations.fields.organizationId} = ${organizationId}
++            and ${relations.fields.userId} = ${users.fields.id}
++        ) as user_roles on true
+         where ${fields.organizationId} = ${organizationId}
+         ${buildSearchSql(Users, search, sql`and `)}
+-        group by ${users.fields.id}
++        order by ${fields.userId}
+         limit ${limit}
+         offset ${offset}
+       `),
+diff --git a/packages/integration-tests/src/tests/api/organization/organization-user.test.ts b/packages/integration-tests/src/tests/api/organization/organization-user.test.ts
+index 8c645f4fbb006350ff8d0a9d8779e94a2271a013..d57a6ee522784cff67f3a0a4e484457fbbaa0dca 100644
+--- a/packages/integration-tests/src/tests/api/organization/organization-user.test.ts
++++ b/packages/integration-tests/src/tests/api/organization/organization-user.test.ts
+@@ -206,4 +206,66 @@ describe('organization user APIs', () => {
+       expect(users.map(({ id }) => id)).toEqual([user.id]);
+     });
+   });
++
++  describe('GET /organizations/:id/users role aggregation', () => {
++    // Self-contained coverage for the LATERAL role-aggregation rewrite. Each test builds
++    // its own organization + users + roles so test ordering is irrelevant.
++    const organizationApi = new OrganizationApiTest();
++    const userApi = new UserApiTest();
++
++    afterEach(async () => {
++      await Promise.all([organizationApi.cleanUp(), userApi.cleanUp()]);
++    });
++
++    it('should return an empty organizationRoles array for a member with no role assignments', async () => {
++      // The LATERAL subquery wraps `json_agg` in `coalesce(..., '[]'::json)`. A regression
++      // that drops the coalesce would surface here as `null` leaking into the response.
++      const organization = await organizationApi.create({ name: generateTestName() });
++      const user = await userApi.create({ username: generateTestName() });
++      await organizationApi.addUsers(organization.id, [user.id]);
++
++      const [users, totalCount] = await organizationApi.getUsers(organization.id);
++
++      expect(totalCount).toBe(1);
++      expect(users[0]!.organizationRoles).toEqual([]);
++    });
++
++    it('should correlate per-user role arrays correctly and sort each by role name', async () => {
++      // Three users on the same page with 2 / 1 / 0 role assignments. Two assertions in
++      // one test: (1) the LATERAL is correctly correlated (no crosswiring between rows),
++      // (2) `order by ${roles.fields.name}` is honored within each user's role array.
++      const organization = await organizationApi.create({ name: generateTestName() });
++      const [twoRoleUser, oneRoleUser, zeroRoleUser] = await Promise.all([
++        userApi.create({ username: generateTestName() }),
++        userApi.create({ username: generateTestName() }),
++        userApi.create({ username: generateTestName() }),
++      ]);
++      await organizationApi.addUsers(organization.id, [
++        twoRoleUser.id,
++        oneRoleUser.id,
++        zeroRoleUser.id,
++      ]);
++
++      // Name `roleB` with a `z-` prefix and `roleA` with an `a-` prefix so insertion order
++      // (B, then A) differs from name order (A, then B) — the assertion catches any
++      // accidental fallback to insertion ordering.
++      const roleB = await organizationApi.roleApi.create({ name: 'z-' + generateTestName() });
++      const roleA = await organizationApi.roleApi.create({ name: 'a-' + generateTestName() });
++      await organizationApi.addUserRoles(organization.id, twoRoleUser.id, [roleB.id, roleA.id]);
++      await organizationApi.addUserRoles(organization.id, oneRoleUser.id, [roleA.id]);
++
++      const [users, totalCount] = await organizationApi.getUsers(organization.id);
++      expect(totalCount).toBe(3);
++
++      const usersById = new Map(users.map((row) => [row.id, row]));
++      expect(usersById.get(twoRoleUser.id)!.organizationRoles).toEqual([
++        expect.objectContaining({ id: roleA.id, name: roleA.name }),
++        expect.objectContaining({ id: roleB.id, name: roleB.name }),
++      ]);
++      expect(usersById.get(oneRoleUser.id)!.organizationRoles).toEqual([
++        expect.objectContaining({ id: roleA.id, name: roleA.name }),
++      ]);
++      expect(usersById.get(zeroRoleUser.id)!.organizationRoles).toEqual([]);
++    });
++  });
+ });

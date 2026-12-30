@@ -1,0 +1,1246 @@
+diff --git a/packages/cli/src/commands/database/config-rotation.test.ts b/packages/cli/src/commands/database/config-rotation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c6593888b584894fc8666ddbfb4451ae0ee1561
+--- /dev/null
++++ b/packages/cli/src/commands/database/config-rotation.test.ts
+@@ -0,0 +1,55 @@
++import { describe, expect, it } from 'vitest';
++
++const { getEffectiveRotationGracePeriod, parseRotationGracePeriod } = await import(
++  './config-rotation.js'
++);
++const { LogtoOidcConfigKey } = await import('@logto/schemas');
++
++describe('parseRotationGracePeriod()', () => {
++  it('returns undefined when env is not set', () => {
++    expect(parseRotationGracePeriod()).toBeUndefined();
++    expect(parseRotationGracePeriod('   ')).toBeUndefined();
++  });
++
++  it('parses a valid non-negative integer', () => {
++    expect(parseRotationGracePeriod('14400')).toBe(14_400);
++  });
++
++  it('throws on malformed input instead of silently falling back to 0', () => {
++    expect(() => parseRotationGracePeriod('4h')).toThrow(
++      'Invalid PRIVATE_KEY_ROTATION_GRACE_PERIOD env value'
++    );
++    expect(() => parseRotationGracePeriod('-1')).toThrow(
++      'Invalid PRIVATE_KEY_ROTATION_GRACE_PERIOD env value'
++    );
++  });
++});
++
++describe('getEffectiveRotationGracePeriod()', () => {
++  it('uses the explicit private-key grace period when provided', () => {
++    expect(
++      getEffectiveRotationGracePeriod({
++        key: LogtoOidcConfigKey.PrivateKeys,
++        gracePeriod: 60,
++      })
++    ).toBe(60);
++  });
++
++  it('uses the env default for private keys when no explicit grace period is provided', () => {
++    expect(
++      getEffectiveRotationGracePeriod({
++        key: LogtoOidcConfigKey.PrivateKeys,
++        envGracePeriod: '120',
++      })
++    ).toBe(120);
++  });
++
++  it('rejects cookie-key grace period even when the explicit value is 0', () => {
++    expect(() =>
++      getEffectiveRotationGracePeriod({
++        key: LogtoOidcConfigKey.CookieKeys,
++        gracePeriod: 0,
++      })
++    ).toThrow(`${LogtoOidcConfigKey.CookieKeys} does not support grace period`);
++  });
++});
+diff --git a/packages/cli/src/commands/database/config-rotation.ts b/packages/cli/src/commands/database/config-rotation.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..047607714a2bee5a5f30682ce07395e9f4fbf8cb
+--- /dev/null
++++ b/packages/cli/src/commands/database/config-rotation.ts
+@@ -0,0 +1,223 @@
++import {
++  getSeededOidcPrivateKeys,
++  getImmediatelyRotatedOidcPrivateKeys,
++  getRotationStateForCacheInvalidation,
++  getRotationStateForStagedRotation,
++  getStagedRotatedOidcPrivateKeys,
++  getTrimmedOidcPrivateKeys,
++  LogtoOidcConfigKey,
++  LogtoTenantConfigKey,
++  normalizeOidcPrivateKeys,
++  type SupportedSigningKeyAlgorithm,
++  logtoConfigGuards,
++  type OidcConfigKey,
++  type OidcPrivateKey,
++  type SigningKeyRotationState,
++} from '@logto/schemas';
++import type { CommonQueryMethods } from '@silverhand/slonik';
++
++import { getRowsByKeys, updateValueByKey } from '../../queries/logto-config.js';
++import { consoleLog } from '../../utils.js';
++
++import { generateOidcCookieKey, generateOidcPrivateKey } from './utils.js';
++
++type RotateConfigResult = {
++  keys: OidcPrivateKey[] | OidcConfigKey[];
++};
++
++export const parseRotationGracePeriod = (value?: string): number | undefined => {
++  if (value === undefined || value.trim() === '') {
++    return;
++  }
++
++  const parsed = Number(value);
++
++  if (!Number.isInteger(parsed) || parsed < 0) {
++    throw new TypeError('Invalid PRIVATE_KEY_ROTATION_GRACE_PERIOD env value');
++  }
++
++  return parsed;
++};
++
++export const getEffectiveRotationGracePeriod = ({
++  key,
++  gracePeriod,
++  envGracePeriod,
++}: {
++  key: LogtoOidcConfigKey.PrivateKeys | LogtoOidcConfigKey.CookieKeys;
++  gracePeriod?: number;
++  envGracePeriod?: string;
++}): number => {
++  if (key === LogtoOidcConfigKey.CookieKeys) {
++    if (gracePeriod !== undefined) {
++      throw new TypeError(`${LogtoOidcConfigKey.CookieKeys} does not support grace period`);
++    }
++
++    return 0;
++  }
++
++  if (gracePeriod !== undefined) {
++    if (!Number.isInteger(gracePeriod) || gracePeriod < 0) {
++      throw new TypeError('Invalid grace period provided');
++    }
++
++    return gracePeriod;
++  }
++
++  return parseRotationGracePeriod(envGracePeriod) ?? 0;
++};
++
++const getRotationStateRow = (
++  rows: ReadonlyArray<{ key: string; value: unknown }>
++): SigningKeyRotationState | undefined => {
++  const row = rows.find(({ key }) => key === LogtoTenantConfigKey.SigningKeyRotationState);
++
++  if (!row) {
++    return undefined;
++  }
++
++  const parsed = logtoConfigGuards[LogtoTenantConfigKey.SigningKeyRotationState].safeParse(
++    row.value
++  );
++
++  return parsed.success ? parsed.data : undefined;
++};
++
++export const rotateConfigKey = async ({
++  connection,
++  tenantId,
++  key,
++  privateKeyType,
++  gracePeriod,
++}: {
++  connection: CommonQueryMethods;
++  tenantId: string;
++  key: LogtoOidcConfigKey.PrivateKeys | LogtoOidcConfigKey.CookieKeys;
++  privateKeyType: SupportedSigningKeyAlgorithm;
++  gracePeriod: number;
++}): Promise<RotateConfigResult> => {
++  const { rows } = await getRowsByKeys(connection, tenantId, [
++    key,
++    LogtoTenantConfigKey.SigningKeyRotationState,
++  ]);
++  const configRow = rows.find((row) => row.key === key);
++  const currentRotationState = getRotationStateRow(rows);
++
++  if (!configRow) {
++    consoleLog.warn('No key found, create a new one');
++  }
++
++  switch (key) {
++    case LogtoOidcConfigKey.PrivateKeys: {
++      const parsed = logtoConfigGuards[key].safeParse(configRow?.value);
++      const original = parsed.success ? parsed.data : [];
++      const hasExistingPrivateKeys = original.length > 0;
++      const newPrivateKey = await generateOidcPrivateKey(privateKeyType);
++      const rotatedPrivateKeys = hasExistingPrivateKeys
++        ? gracePeriod === 0
++          ? getImmediatelyRotatedOidcPrivateKeys(original, newPrivateKey)
++          : getStagedRotatedOidcPrivateKeys(original, newPrivateKey)
++        : getSeededOidcPrivateKeys([newPrivateKey]);
++      const rotationState =
++        !hasExistingPrivateKeys || gracePeriod === 0
++          ? getRotationStateForCacheInvalidation(currentRotationState)
++          : getRotationStateForStagedRotation(currentRotationState, gracePeriod);
++
++      await updateValueByKey(connection, tenantId, key, rotatedPrivateKeys);
++      await updateValueByKey(
++        connection,
++        tenantId,
++        LogtoTenantConfigKey.SigningKeyRotationState,
++        rotationState
++      );
++
++      return { keys: rotatedPrivateKeys };
++    }
++
++    case LogtoOidcConfigKey.CookieKeys: {
++      const parsed = logtoConfigGuards[key].safeParse(configRow?.value);
++      const original = parsed.success ? parsed.data : [];
++      const rotatedCookieKeys = [generateOidcCookieKey(), ...original];
++      const rotationState = getRotationStateForCacheInvalidation(currentRotationState);
++
++      await updateValueByKey(connection, tenantId, key, rotatedCookieKeys);
++      await updateValueByKey(
++        connection,
++        tenantId,
++        LogtoTenantConfigKey.SigningKeyRotationState,
++        rotationState
++      );
++
++      return { keys: rotatedCookieKeys };
++    }
++  }
++};
++
++export const trimConfigKey = async ({
++  connection,
++  tenantId,
++  key,
++  length,
++}: {
++  connection: CommonQueryMethods;
++  tenantId: string;
++  key: LogtoOidcConfigKey.PrivateKeys | LogtoOidcConfigKey.CookieKeys;
++  length: number;
++}): Promise<RotateConfigResult> => {
++  const { rows } = await getRowsByKeys(connection, tenantId, [
++    key,
++    LogtoTenantConfigKey.SigningKeyRotationState,
++  ]);
++  const configRow = rows.find((row) => row.key === key);
++  const currentRotationState = getRotationStateRow(rows);
++
++  if (!configRow) {
++    consoleLog.fatal('No key found');
++  }
++
++  switch (key) {
++    case LogtoOidcConfigKey.PrivateKeys: {
++      const value = normalizeOidcPrivateKeys(logtoConfigGuards[key].parse(configRow.value));
++      const trimmedPrivateKeys = getTrimmedOidcPrivateKeys(value, length);
++      const rotationState = getRotationStateForCacheInvalidation(currentRotationState);
++
++      if (trimmedPrivateKeys.length === 0) {
++        consoleLog.fatal(
++          `You should keep at least one key in the array, current length=${value.length}`
++        );
++      }
++
++      await updateValueByKey(connection, tenantId, key, trimmedPrivateKeys);
++      await updateValueByKey(
++        connection,
++        tenantId,
++        LogtoTenantConfigKey.SigningKeyRotationState,
++        rotationState
++      );
++
++      return { keys: trimmedPrivateKeys };
++    }
++
++    case LogtoOidcConfigKey.CookieKeys: {
++      const value = logtoConfigGuards[key].parse(configRow.value);
++      const rotationState = getRotationStateForCacheInvalidation(currentRotationState);
++
++      if (value.length - length < 1) {
++        consoleLog.fatal(
++          `You should keep at least one key in the array, current length=${value.length}`
++        );
++      }
++
++      const trimmedCookieKeys = value.slice(0, -length);
++      await updateValueByKey(connection, tenantId, key, trimmedCookieKeys);
++      await updateValueByKey(
++        connection,
++        tenantId,
++        LogtoTenantConfigKey.SigningKeyRotationState,
++        rotationState
++      );
++
++      return { keys: trimmedCookieKeys };
++    }
++  }
++};
+diff --git a/packages/cli/src/commands/database/config.ts b/packages/cli/src/commands/database/config.ts
+index 7ff6754376c0d20a1c8ab118faba2add8f74ceda..92b01496f2d914286a4cd3d14c4f5ca9d05815f5 100644
+--- a/packages/cli/src/commands/database/config.ts
++++ b/packages/cli/src/commands/database/config.ts
+@@ -14,7 +14,11 @@ import { createPoolFromConfig } from '../../database.js';
+ import { getRowsByKeys, updateValueByKey } from '../../queries/logto-config.js';
+ import { consoleLog } from '../../utils.js';
+ 
+-import { generateOidcCookieKey, generateOidcPrivateKey } from './utils.js';
++import {
++  getEffectiveRotationGracePeriod,
++  rotateConfigKey,
++  trimConfigKey,
++} from './config-rotation.js';
+ 
+ const validKeysDisplay = chalk.green(logtoConfigKeys.join(', '));
+ 
+@@ -75,6 +79,12 @@ const validatePrivateKeyType: ValidatePrivateKeyTypeFunction = (key) => {
+   }
+ };
+ 
++const getValidatedPrivateKeyType = (key: string): SupportedSigningKeyAlgorithm => {
++  validatePrivateKeyType(key);
++
++  return key;
++};
++
+ const getConfig: CommandModule<unknown, { key: string; keys: string[]; tenantId: string }> = {
+   command: 'get <key> [keys...]',
+   describe: 'Get config value(s) of the given key(s) in Logto database',
+@@ -153,10 +163,13 @@ const setConfig: CommandModule<unknown, { key: string; value: string; tenantId:
+   },
+ };
+ 
+-const rotateConfig: CommandModule<unknown, { key: string; tenantId: string; type: string }> = {
++const rotateConfig: CommandModule<
++  unknown,
++  { key: string; tenantId: string; type: string; gracePeriod?: number }
++> = {
+   command: 'rotate <key>',
+   describe:
+-    'Generate a new private or secret key for the given config key and prepend to the key array',
++    'Generate a new private or secret key for the given config key and update the key state',
+   builder: (yargs) =>
+     yargs
+       .positional('key', {
+@@ -175,36 +188,43 @@ const rotateConfig: CommandModule<unknown, { key: string; tenantId: string; type
+         }, one of ${validPrivateKeyTypes.join(', ')}`,
+         type: 'string',
+         default: 'ec',
++      })
++      .option('gracePeriod', {
++        describe: `Grace period in seconds for ${LogtoOidcConfigKey.PrivateKeys} staged rotation`,
++        type: 'number',
+       }),
+-  handler: async ({ key, tenantId, type }) => {
++  handler: async ({ key, tenantId, type, gracePeriod }) => {
+     const keyType = type.toUpperCase();
++    const privateKeyType =
++      key === LogtoOidcConfigKey.PrivateKeys
++        ? getValidatedPrivateKeyType(keyType)
++        : SupportedSigningKeyAlgorithm.EC;
+     validateRotateKey(key);
+-    validatePrivateKeyType(keyType);
+ 
+-    const pool = await createPoolFromConfig();
+-    const { rows } = await getRowsByKeys(pool, tenantId, [key]);
+-
+-    if (!rows[0]) {
+-      consoleLog.warn('No key found, create a new one');
+-    }
+-
+-    const getValue = async () => {
+-      const parsed = logtoConfigGuards[key].safeParse(rows[0]?.value);
+-      const original = parsed.success ? parsed.data : [];
+-
+-      // No need for default. It's already exhaustive
+-      switch (key) {
+-        case LogtoOidcConfigKey.PrivateKeys: {
+-          return [await generateOidcPrivateKey(keyType), ...original];
+-        }
+-
+-        case LogtoOidcConfigKey.CookieKeys: {
+-          return [generateOidcCookieKey(), ...original];
+-        }
++    const effectiveGracePeriod = (() => {
++      try {
++        return getEffectiveRotationGracePeriod({
++          key,
++          gracePeriod,
++          envGracePeriod: process.env.PRIVATE_KEY_ROTATION_GRACE_PERIOD,
++        });
++      } catch (error) {
++        return consoleLog.fatal(
++          error instanceof Error ? error.message : 'Invalid grace period provided'
++        );
+       }
+-    };
+-    const rotated = await getValue();
+-    await updateValueByKey(pool, tenantId, key, rotated);
++    })();
++
++    const pool = await createPoolFromConfig();
++    const { keys: rotated } = await pool.transaction(async (connection) =>
++      rotateConfigKey({
++        connection,
++        tenantId,
++        key,
++        privateKeyType,
++        gracePeriod: effectiveGracePeriod,
++      })
++    );
+     await pool.end();
+ 
+     consoleLog.info(`Rotate ${chalk.green(key)} succeeded, now it has ${rotated.length} keys`);
+@@ -240,26 +260,14 @@ const trimConfig: CommandModule<unknown, { key: string; length: number; tenantId
+     }
+ 
+     const pool = await createPoolFromConfig();
+-    const { rows } = await getRowsByKeys(pool, tenantId, [key]);
+-
+-    if (!rows[0]) {
+-      consoleLog.warn('No key found, create a new one');
+-    }
+-
+-    const getValue = async () => {
+-      const value = logtoConfigGuards[key].parse(rows[0]?.value);
+-
+-      if (value.length - length < 1) {
+-        await pool.end();
+-        consoleLog.fatal(
+-          `You should keep at least one key in the array, current length=${value.length}`
+-        );
+-      }
+-
+-      return value.slice(0, -length);
+-    };
+-    const trimmed = await getValue();
+-    await updateValueByKey(pool, tenantId, key, trimmed);
++    const { keys: trimmed } = await pool.transaction(async (connection) =>
++      trimConfigKey({
++        connection,
++        tenantId,
++        key,
++        length,
++      })
++    );
+     await pool.end();
+ 
+     consoleLog.info(`Trim ${chalk.green(key)} succeeded, now it has ${trimmed.length} keys`);
+diff --git a/packages/cli/src/commands/database/seed/oidc-config.ts b/packages/cli/src/commands/database/seed/oidc-config.ts
+index 91c67afc1c7b2f33105172cf357b77274a4cae2d..f98373ec220ceeff50ab2bc339ca32012ea5c1bd 100644
+--- a/packages/cli/src/commands/database/seed/oidc-config.ts
++++ b/packages/cli/src/commands/database/seed/oidc-config.ts
+@@ -1,7 +1,7 @@
+ import { readFile } from 'node:fs/promises';
+ 
+ import type { LogtoOidcConfigType } from '@logto/schemas';
+-import { LogtoOidcConfigKey, logtoConfigGuards } from '@logto/schemas';
++import { LogtoOidcConfigKey, getSeededOidcPrivateKeys, logtoConfigGuards } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+ import { getEnvAsStringArray } from '@silverhand/essentials';
+ import type { DatabaseTransactionConnection } from '@silverhand/slonik';
+@@ -100,9 +100,11 @@ export const oidcConfigReaders: {
+ 
+     if (privateKeys.length > 0) {
+       return {
+-        value: privateKeys.map((key) =>
+-          buildOidcKeyFromRawString(
+-            isBase64FormatPrivateKey(key) ? Buffer.from(key, 'base64').toString('utf8') : key
++        value: getSeededOidcPrivateKeys(
++          privateKeys.map((key) =>
++            buildOidcKeyFromRawString(
++              isBase64FormatPrivateKey(key) ? Buffer.from(key, 'base64').toString('utf8') : key
++            )
+           )
+         ),
+         fromEnv: true,
+@@ -117,13 +119,13 @@ export const oidcConfigReaders: {
+         privateKeyPaths.map(async (path) => readFile(path, 'utf8'))
+       );
+       return {
+-        value: privateKeys.map((key) => buildOidcKeyFromRawString(key)),
++        value: getSeededOidcPrivateKeys(privateKeys.map((key) => buildOidcKeyFromRawString(key))),
+         fromEnv: true,
+       };
+     }
+ 
+     return {
+-      value: [await generateOidcPrivateKey()],
++      value: getSeededOidcPrivateKeys([await generateOidcPrivateKey()]),
+       fromEnv: false,
+     };
+   },
+diff --git a/packages/core/src/env-set/oidc.ts b/packages/core/src/env-set/oidc.ts
+index 7ba405af11b86b5f15e8ed2e8a6df21511db036f..eb3736e522bed8f08f149d0ef8377c52a21763d9 100644
+--- a/packages/core/src/env-set/oidc.ts
++++ b/packages/core/src/env-set/oidc.ts
+@@ -1,14 +1,14 @@
+ import crypto from 'node:crypto';
+ 
+ import type { LogtoOidcConfigType } from '@logto/schemas';
+-import { LogtoOidcConfigKey } from '@logto/schemas';
+-import { conditional } from '@silverhand/essentials';
+-import { createLocalJWKSet } from 'jose';
+-
+ import {
++  LogtoOidcConfigKey,
+   getCurrentOidcPrivateKey,
+   getOidcProviderPrivateKeys,
+-} from '#src/libraries/oidc-private-key.js';
++} from '@logto/schemas';
++import { conditional } from '@silverhand/essentials';
++import { createLocalJWKSet } from 'jose';
++
+ import { exportJWK } from '#src/utils/jwks.js';
+ 
+ const loadOidcValues = async (issuer: string, configs: LogtoOidcConfigType) => {
+diff --git a/packages/core/src/libraries/logto-config.ts b/packages/core/src/libraries/logto-config.ts
+index f496333ea3da228be528d8b824ef078ebb8e8ff2..526ae92f17029a6740fc816945ded337fbad993c 100644
+--- a/packages/core/src/libraries/logto-config.ts
++++ b/packages/core/src/libraries/logto-config.ts
+@@ -10,6 +10,8 @@ import {
+   LogtoOidcConfigKey,
+   cloudApiIndicator,
+   cloudConnectionDataGuard,
++  normalizeOidcPrivateKeys,
++  rotateOidcPrivateKeyStatuses,
+   idTokenConfigGuard,
+   jwtCustomizerConfigGuard,
+   logtoOidcConfigGuard,
+@@ -19,10 +21,6 @@ import chalk from 'chalk';
+ import { ZodError, z } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+-import {
+-  normalizeOidcPrivateKeys,
+-  rotateOidcPrivateKeyStatuses,
+-} from '#src/libraries/oidc-private-key.js';
+ import { createLogtoConfigQueries } from '#src/queries/logto-config.js';
+ import type Queries from '#src/tenants/Queries.js';
+ 
+diff --git a/packages/core/src/libraries/oidc-private-key.ts b/packages/core/src/libraries/oidc-private-key.ts
+index 735c947659b88b38d1c3c8a16336f2d64b354045..f9607b446ff2da448487ccdb8c021229f66124c9 100644
+--- a/packages/core/src/libraries/oidc-private-key.ts
++++ b/packages/core/src/libraries/oidc-private-key.ts
+@@ -1,141 +1,34 @@
+-import type { LogtoOidcConfigType, OidcPrivateKey, SigningKeyRotationState } from '@logto/schemas';
+-import { OidcSigningKeyStatus } from '@logto/schemas';
++import type { OidcPrivateKey } from '@logto/schemas';
++import {
++  OidcSigningKeyStatus,
++  getCurrentOidcPrivateKey,
++  getImmediatelyRotatedOidcPrivateKeys,
++  getOidcPrivateKeysAfterDeletion,
++  getRotationStateForStagedRotation,
++  getStagedRotatedOidcPrivateKeys,
++  normalizeOidcPrivateKeys,
++} from '@logto/schemas';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { createLogtoConfigQueries } from '#src/queries/logto-config.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import { syncSigningKeyRotationStateCache } from '#src/tenants/signing-key-rotation-state.js';
+ 
+-type NormalizedOidcPrivateKey = OidcPrivateKey & {
+-  status: OidcSigningKeyStatus;
+-};
+-
+-const oidcPrivateKeyStatusOrder: Record<OidcSigningKeyStatus, number> = {
+-  [OidcSigningKeyStatus.Next]: 0,
+-  [OidcSigningKeyStatus.Current]: 1,
+-  [OidcSigningKeyStatus.Previous]: 2,
+-};
+-
+-const oidcProviderPrivateKeyOrder: Record<OidcSigningKeyStatus, number> = {
+-  [OidcSigningKeyStatus.Current]: 0,
+-  [OidcSigningKeyStatus.Next]: 1,
+-  [OidcSigningKeyStatus.Previous]: 2,
+-};
+-
+-const sortOidcPrivateKeys = (
+-  privateKeys: NormalizedOidcPrivateKey[],
+-  order: Record<OidcSigningKeyStatus, number>
+-): NormalizedOidcPrivateKey[] =>
+-  privateKeys.toSorted((left, right) => order[left.status] - order[right.status]);
+-
+-/**
+- * Normalize private signing keys from legacy index-based lifecycle semantics into explicit statuses.
+- */
+-export const normalizeOidcPrivateKeys = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
+-): NormalizedOidcPrivateKey[] => {
+-  const normalizedPrivateKeys = privateKeys.map((privateKey, index) => ({
+-    ...privateKey,
+-    status:
+-      privateKey.status ??
+-      (index === 0 ? OidcSigningKeyStatus.Current : OidcSigningKeyStatus.Previous),
+-  }));
+-
+-  const currentKeys = normalizedPrivateKeys.filter(
+-    ({ status }) => status === OidcSigningKeyStatus.Current
+-  );
+-  const nextKeys = normalizedPrivateKeys.filter(
+-    ({ status }) => status === OidcSigningKeyStatus.Next
+-  );
+-  const previousKeys = normalizedPrivateKeys.filter(
+-    ({ status }) => status === OidcSigningKeyStatus.Previous
+-  );
+-
+-  if (currentKeys.length !== 1 || nextKeys.length > 1 || previousKeys.length > 1) {
+-    throw new Error(
+-      'Malformed OIDC private key status configuration: expected exactly one Current key and at most one Next and Previous key.'
+-    );
+-  }
+-
+-  return normalizedPrivateKeys;
+-};
+-
+-/**
+- * Order private signing keys in the canonical business-state order.
+- */
+-export const getCanonicalOidcPrivateKeys = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
+-): OidcPrivateKey[] =>
+-  sortOidcPrivateKeys(normalizeOidcPrivateKeys(privateKeys), oidcPrivateKeyStatusOrder);
+-
+-/**
+- * Get the effective current signing key from normalized private key state.
+- */
+-export const getCurrentOidcPrivateKey = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
+-): OidcPrivateKey => {
+-  const currentKey = normalizeOidcPrivateKeys(privateKeys).find(
+-    ({ status }) => status === OidcSigningKeyStatus.Current
+-  );
+-
+-  if (!currentKey) {
+-    throw new Error('Malformed OIDC private key status configuration: missing Current key.');
+-  }
+-
+-  return currentKey;
+-};
+-
+-/**
+- * Order private signing keys the way oidc-provider should consume them.
+- */
+-export const getOidcProviderPrivateKeys = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
+-): OidcPrivateKey[] =>
+-  sortOidcPrivateKeys(normalizeOidcPrivateKeys(privateKeys), oidcProviderPrivateKeyOrder);
+-
+-/**
+- * Build the persisted private-key state for the current immediate-rotation flow.
+- */
+-export const getImmediatelyRotatedOidcPrivateKeys = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys'],
+-  newPrivateKey: OidcPrivateKey
+-): OidcPrivateKey[] => {
+-  const currentKey = getCurrentOidcPrivateKey(privateKeys);
+-
+-  return [
+-    { ...newPrivateKey, status: OidcSigningKeyStatus.Current },
+-    { ...currentKey, status: OidcSigningKeyStatus.Previous },
+-  ];
+-};
+-
+-/**
+- * Build the persisted private-key state for staged rotation.
+- * Replaces any existing Next key while preserving the current Current and Previous keys.
+- */
+-export const getStagedRotatedOidcPrivateKeys = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys'],
+-  newPrivateKey: OidcPrivateKey
+-): OidcPrivateKey[] => {
+-  const normalizedPrivateKeys = normalizeOidcPrivateKeys(privateKeys);
+-  const currentKey = getCurrentOidcPrivateKey(normalizedPrivateKeys);
+-  const previousKey = normalizedPrivateKeys.find(
+-    ({ status }) => status === OidcSigningKeyStatus.Previous
+-  );
+-
+-  return [
+-    { ...newPrivateKey, status: OidcSigningKeyStatus.Next },
+-    { ...currentKey, status: OidcSigningKeyStatus.Current },
+-    ...(previousKey ? [{ ...previousKey, status: OidcSigningKeyStatus.Previous }] : []),
+-  ];
+-};
++export {
++  getCanonicalOidcPrivateKeys,
++  getCurrentOidcPrivateKey,
++  getImmediatelyRotatedOidcPrivateKeys,
++  getOidcPrivateKeysAfterDeletion,
++  getOidcProviderPrivateKeys,
++  getStagedRotatedOidcPrivateKeys,
++  normalizeOidcPrivateKeys,
++} from '@logto/schemas';
+ 
+ /**
+  * Promote a staged Next key into Current and demote the previous Current to Previous.
+  * Returns the original normalized key set when no staged activation is pending.
+  */
+-export const rotateOidcPrivateKeyStatuses = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
+-): OidcPrivateKey[] => {
++export const rotateOidcPrivateKeyStatuses = (privateKeys: OidcPrivateKey[]): OidcPrivateKey[] => {
+   const normalizedPrivateKeys = normalizeOidcPrivateKeys(privateKeys);
+   const nextKey = normalizedPrivateKeys.find(({ status }) => status === OidcSigningKeyStatus.Next);
+ 
+@@ -151,15 +44,6 @@ export const rotateOidcPrivateKeyStatuses = (
+   ];
+ };
+ 
+-/**
+- * Rebuild the immediate-flow persisted private-key state after deleting a Previous key.
+- */
+-export const getOidcPrivateKeysAfterDeletion = (
+-  privateKeys: LogtoOidcConfigType['oidc.privateKeys'],
+-  deletedKeyId: string
+-): OidcPrivateKey[] =>
+-  getCanonicalOidcPrivateKeys(privateKeys).filter(({ id }) => id !== deletedKeyId);
+-
+ export class OidcPrivateKeyLibrary {
+   constructor(private readonly queries: Queries) {}
+ 
+@@ -239,7 +123,7 @@ export class OidcPrivateKeyLibrary {
+         );
+         const currentRotationState = await logtoConfigQueries.getSigningKeyRotationState();
+         const updatedPrivateKeys = getStagedRotatedOidcPrivateKeys(privateKeys, newPrivateKey);
+-        const signingKeyRotationState = getSigningKeyRotationStateForStagedRotation(
++        const signingKeyRotationState = getRotationStateForStagedRotation(
+           currentRotationState,
+           rotationGracePeriod
+         );
+@@ -260,13 +144,3 @@ export class OidcPrivateKeyLibrary {
+     return privateKeys;
+   }
+ }
+-
+-const getSigningKeyRotationStateForStagedRotation = (
+-  currentRotationState: SigningKeyRotationState | undefined,
+-  rotationGracePeriod: number
+-): SigningKeyRotationState => {
+-  return {
+-    ...currentRotationState,
+-    signingKeyRotationAt: Date.now() + rotationGracePeriod * 1000,
+-  };
+-};
+diff --git a/packages/schemas/src/utils/index.ts b/packages/schemas/src/utils/index.ts
+index a3617a25f4d9ce0dcf45e76b67b1dceb098095fc..65ed2363eb2b76dc0744a05dc7959e4302a91114 100644
+--- a/packages/schemas/src/utils/index.ts
++++ b/packages/schemas/src/utils/index.ts
+@@ -2,3 +2,4 @@ export * from './application.js';
+ export * from './role.js';
+ export * from './management-api.js';
+ export * from './domain.js';
++export * from './oidc-private-key.js';
+diff --git a/packages/schemas/src/utils/oidc-private-key.test.ts b/packages/schemas/src/utils/oidc-private-key.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..08a9451e07d348696547289327f4459315bf6c11
+--- /dev/null
++++ b/packages/schemas/src/utils/oidc-private-key.test.ts
+@@ -0,0 +1,200 @@
++import { describe, expect, it } from 'vitest';
++
++import { OidcSigningKeyStatus } from '../types/index.js';
++
++import {
++  getCanonicalOidcPrivateKeys,
++  getCurrentOidcPrivateKey,
++  getImmediatelyRotatedOidcPrivateKeys,
++  getOidcPrivateKeysAfterDeletion,
++  getOidcProviderPrivateKeys,
++  getRotationStateForCacheInvalidation,
++  getRotationStateForStagedRotation,
++  getSeededOidcPrivateKeys,
++  getStagedRotatedOidcPrivateKeys,
++  getTrimmedOidcPrivateKeys,
++  normalizeOidcPrivateKeys,
++  rotateOidcPrivateKeyStatuses,
++} from './oidc-private-key.js';
++
++const createPrivateKey = (id: string, createdAt: number, status?: OidcSigningKeyStatus) => ({
++  id,
++  value: `private-key-${id}`,
++  createdAt,
++  status,
++});
++
++describe('OIDC private key helpers', () => {
++  it('normalizes legacy private keys without status into Current and Previous', () => {
++    expect(
++      normalizeOidcPrivateKeys([createPrivateKey('current', 1), createPrivateKey('previous', 2)])
++    ).toEqual([
++      createPrivateKey('current', 1, OidcSigningKeyStatus.Current),
++      createPrivateKey('previous', 2, OidcSigningKeyStatus.Previous),
++    ]);
++  });
++
++  it('throws for malformed status configurations', () => {
++    expect(() =>
++      normalizeOidcPrivateKeys([
++        createPrivateKey('current-a', 1, OidcSigningKeyStatus.Current),
++        createPrivateKey('current-b', 2, OidcSigningKeyStatus.Current),
++      ])
++    ).toThrow('Malformed OIDC private key status configuration');
++  });
++
++  it('orders private keys in canonical business order', () => {
++    expect(
++      getCanonicalOidcPrivateKeys([
++        createPrivateKey('previous', 3, OidcSigningKeyStatus.Previous),
++        createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++        createPrivateKey('next', 1, OidcSigningKeyStatus.Next),
++      ])
++    ).toEqual([
++      createPrivateKey('next', 1, OidcSigningKeyStatus.Next),
++      createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++      createPrivateKey('previous', 3, OidcSigningKeyStatus.Previous),
++    ]);
++  });
++
++  it('orders private keys for oidc-provider consumption', () => {
++    expect(
++      getOidcProviderPrivateKeys([
++        createPrivateKey('previous', 3, OidcSigningKeyStatus.Previous),
++        createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++        createPrivateKey('next', 1, OidcSigningKeyStatus.Next),
++      ])
++    ).toEqual([
++      createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++      createPrivateKey('next', 1, OidcSigningKeyStatus.Next),
++      createPrivateKey('previous', 3, OidcSigningKeyStatus.Previous),
++    ]);
++  });
++
++  it('finds the current signing key by status', () => {
++    expect(
++      getCurrentOidcPrivateKey([
++        createPrivateKey('previous', 3, OidcSigningKeyStatus.Previous),
++        createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++        createPrivateKey('next', 1, OidcSigningKeyStatus.Next),
++      ])
++    ).toEqual(createPrivateKey('current', 2, OidcSigningKeyStatus.Current));
++  });
++
++  it('assigns statuses to seeded keys', () => {
++    expect(
++      getSeededOidcPrivateKeys([createPrivateKey('current', 2), createPrivateKey('previous', 1)])
++    ).toEqual([
++      createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++      createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++    ]);
++  });
++
++  it('rejects more than two seeded private keys', () => {
++    expect(() =>
++      getSeededOidcPrivateKeys([
++        createPrivateKey('current', 3),
++        createPrivateKey('previous-a', 2),
++        createPrivateKey('previous-b', 1),
++      ])
++    ).toThrow('CLI seed supports at most 2 OIDC private keys');
++  });
++
++  it('immediately rotates the new key into Current', () => {
++    expect(
++      getImmediatelyRotatedOidcPrivateKeys(
++        [
++          createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++          createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++        ],
++        createPrivateKey('new', 3)
++      )
++    ).toEqual([
++      createPrivateKey('new', 3, OidcSigningKeyStatus.Current),
++      createPrivateKey('current', 2, OidcSigningKeyStatus.Previous),
++    ]);
++  });
++
++  it('stages the new key as Next while preserving Current and Previous', () => {
++    expect(
++      getStagedRotatedOidcPrivateKeys(
++        [
++          createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++          createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++        ],
++        createPrivateKey('new', 3)
++      )
++    ).toEqual([
++      createPrivateKey('new', 3, OidcSigningKeyStatus.Next),
++      createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++      createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++    ]);
++  });
++
++  it('promotes Next to Current during activation', () => {
++    expect(
++      rotateOidcPrivateKeyStatuses([
++        createPrivateKey('next', 3, OidcSigningKeyStatus.Next),
++        createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++        createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++      ])
++    ).toEqual([
++      createPrivateKey('next', 3, OidcSigningKeyStatus.Current),
++      createPrivateKey('current', 2, OidcSigningKeyStatus.Previous),
++    ]);
++  });
++
++  it('preserves status order when deleting Previous', () => {
++    expect(
++      getOidcPrivateKeysAfterDeletion(
++        [
++          createPrivateKey('next', 3, OidcSigningKeyStatus.Next),
++          createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++          createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++        ],
++        'previous'
++      )
++    ).toEqual([
++      createPrivateKey('next', 3, OidcSigningKeyStatus.Next),
++      createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++    ]);
++  });
++
++  it('only trims Previous keys', () => {
++    expect(
++      getTrimmedOidcPrivateKeys(
++        [
++          createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++          createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++        ],
++        1
++      )
++    ).toEqual([createPrivateKey('current', 2, OidcSigningKeyStatus.Current)]);
++  });
++
++  it('trims the Previous key even when the input order is not canonical', () => {
++    expect(
++      getTrimmedOidcPrivateKeys(
++        [
++          createPrivateKey('previous', 1, OidcSigningKeyStatus.Previous),
++          createPrivateKey('current', 2, OidcSigningKeyStatus.Current),
++        ],
++        1
++      )
++    ).toEqual([createPrivateKey('current', 2, OidcSigningKeyStatus.Current)]);
++  });
++
++  it('creates invalidation-only state', () => {
++    expect(getRotationStateForCacheInvalidation({ signingKeyRotationAt: 456 }, 123)).toEqual({
++      tenantCacheExpiresAt: 123,
++      signingKeyRotationAt: 456,
++    });
++  });
++
++  it('creates staged rotation state with tenant invalidation and activation timestamps', () => {
++    expect(getRotationStateForStagedRotation({ tenantCacheExpiresAt: 1 }, 60, 123)).toEqual({
++      tenantCacheExpiresAt: 123,
++      signingKeyRotationAt: 60_123,
++    });
++  });
++});
+diff --git a/packages/schemas/src/utils/oidc-private-key.ts b/packages/schemas/src/utils/oidc-private-key.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..95add0d53dfee92963f4ef66cad5c21b0a0e5127
+--- /dev/null
++++ b/packages/schemas/src/utils/oidc-private-key.ts
+@@ -0,0 +1,257 @@
++import type {
++  LogtoOidcConfigType,
++  OidcPrivateKey,
++  SigningKeyRotationState,
++} from '../types/index.js';
++import { OidcSigningKeyStatus } from '../types/index.js';
++
++export type NormalizedOidcPrivateKey = OidcPrivateKey & {
++  status: OidcSigningKeyStatus;
++};
++
++const oidcPrivateKeyStatusOrder: Record<OidcSigningKeyStatus, number> = {
++  [OidcSigningKeyStatus.Next]: 0,
++  [OidcSigningKeyStatus.Current]: 1,
++  [OidcSigningKeyStatus.Previous]: 2,
++};
++
++const oidcProviderPrivateKeyOrder: Record<OidcSigningKeyStatus, number> = {
++  [OidcSigningKeyStatus.Current]: 0,
++  [OidcSigningKeyStatus.Next]: 1,
++  [OidcSigningKeyStatus.Previous]: 2,
++};
++
++const sortOidcPrivateKeys = (
++  privateKeys: NormalizedOidcPrivateKey[],
++  order: Record<OidcSigningKeyStatus, number>
++): NormalizedOidcPrivateKey[] =>
++  privateKeys.toSorted((leftKey, rightKey) => order[leftKey.status] - order[rightKey.status]);
++
++/**
++ * Normalize OIDC private signing keys into an explicit status-based model.
++ *
++ * Legacy keys without `status` are interpreted by index order:
++ * the first key becomes `Current` and the second key becomes `Previous`.
++ * The helper also validates that the key set contains exactly one `Current`
++ * and at most one `Next` and `Previous`.
++ */
++export const normalizeOidcPrivateKeys = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
++): NormalizedOidcPrivateKey[] => {
++  const normalizedPrivateKeys = privateKeys.map((privateKey, index) => ({
++    ...privateKey,
++    status:
++      privateKey.status ??
++      (index === 0 ? OidcSigningKeyStatus.Current : OidcSigningKeyStatus.Previous),
++  }));
++
++  const currentKeys = normalizedPrivateKeys.filter(
++    ({ status }) => status === OidcSigningKeyStatus.Current
++  );
++  const nextKeys = normalizedPrivateKeys.filter(
++    ({ status }) => status === OidcSigningKeyStatus.Next
++  );
++  const previousKeys = normalizedPrivateKeys.filter(
++    ({ status }) => status === OidcSigningKeyStatus.Previous
++  );
++
++  if (currentKeys.length !== 1 || nextKeys.length > 1 || previousKeys.length > 1) {
++    throw new Error(
++      'Malformed OIDC private key status configuration: expected exactly one Current key and at most one Next and Previous key.'
++    );
++  }
++
++  return normalizedPrivateKeys;
++};
++
++/**
++ * Return private keys in canonical business order: `Next`, then `Current`, then `Previous`.
++ *
++ * This order is useful when the caller wants a stable persisted view of key lifecycle state.
++ */
++export const getCanonicalOidcPrivateKeys = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
++): OidcPrivateKey[] =>
++  sortOidcPrivateKeys(normalizeOidcPrivateKeys(privateKeys), oidcPrivateKeyStatusOrder);
++
++/**
++ * Return the currently active signing key from a private-key set.
++ *
++ * This helper reads explicit key status rather than relying on array index.
++ */
++export const getCurrentOidcPrivateKey = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
++): OidcPrivateKey => {
++  const currentKey = normalizeOidcPrivateKeys(privateKeys).find(
++    ({ status }) => status === OidcSigningKeyStatus.Current
++  );
++
++  if (!currentKey) {
++    throw new Error('Malformed OIDC private key status configuration: missing Current key.');
++  }
++
++  return currentKey;
++};
++
++/**
++ * Return private keys in the order expected by `oidc-provider` for signing and JWKS exposure.
++ *
++ * The active `Current` key comes first, followed by `Next`, then `Previous`.
++ */
++export const getOidcProviderPrivateKeys = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
++): OidcPrivateKey[] =>
++  sortOidcPrivateKeys(normalizeOidcPrivateKeys(privateKeys), oidcProviderPrivateKeyOrder);
++
++/**
++ * Normalize seeded private keys into the explicit status model used by core and CLI.
++ *
++ * Seeding only supports the legacy one-key or two-key layout, so the helper rejects
++ * larger key arrays instead of trying to infer a more complex state machine.
++ */
++export const getSeededOidcPrivateKeys = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
++): OidcPrivateKey[] => {
++  if (privateKeys.length > 2) {
++    throw new TypeError('CLI seed supports at most 2 OIDC private keys');
++  }
++
++  return normalizeOidcPrivateKeys(privateKeys);
++};
++
++/**
++ * Build the persisted private-key state for immediate rotation.
++ *
++ * The new key becomes `Current`, the previous `Current` key becomes `Previous`,
++ * and any older `Previous` key is dropped.
++ */
++export const getImmediatelyRotatedOidcPrivateKeys = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys'],
++  newPrivateKey: OidcPrivateKey
++): OidcPrivateKey[] => {
++  const normalizedPrivateKeys = normalizeOidcPrivateKeys(privateKeys);
++
++  if (normalizedPrivateKeys.some(({ status }) => status === OidcSigningKeyStatus.Next)) {
++    throw new TypeError(
++      'Immediate OIDC private key rotation is not allowed when a Next key exists'
++    );
++  }
++
++  const currentKey = getCurrentOidcPrivateKey(normalizedPrivateKeys);
++
++  return [
++    { ...newPrivateKey, status: OidcSigningKeyStatus.Current },
++    { ...currentKey, status: OidcSigningKeyStatus.Previous },
++  ];
++};
++
++/**
++ * Build the persisted private-key state for staged rotation.
++ *
++ * The new key becomes `Next`, the existing `Current` key stays `Current`,
++ * and the existing `Previous` key is preserved when present.
++ */
++export const getStagedRotatedOidcPrivateKeys = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys'],
++  newPrivateKey: OidcPrivateKey
++): OidcPrivateKey[] => {
++  const normalizedPrivateKeys = normalizeOidcPrivateKeys(privateKeys);
++  const currentKey = getCurrentOidcPrivateKey(normalizedPrivateKeys);
++  const previousKey = normalizedPrivateKeys.find(
++    ({ status }) => status === OidcSigningKeyStatus.Previous
++  );
++
++  return [
++    { ...newPrivateKey, status: OidcSigningKeyStatus.Next },
++    { ...currentKey, status: OidcSigningKeyStatus.Current },
++    ...(previousKey ? [{ ...previousKey, status: OidcSigningKeyStatus.Previous }] : []),
++  ];
++};
++
++/**
++ * Promote a staged `Next` key into `Current` and demote the previous `Current` key into `Previous`.
++ *
++ * If no staged rotation is pending, the helper returns the original key array when it already
++ * uses explicit statuses, or the normalized array when the input is still in legacy form.
++ */
++export const rotateOidcPrivateKeyStatuses = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys']
++): OidcPrivateKey[] => {
++  const normalizedPrivateKeys = normalizeOidcPrivateKeys(privateKeys);
++  const nextKey = normalizedPrivateKeys.find(({ status }) => status === OidcSigningKeyStatus.Next);
++
++  if (!nextKey) {
++    return privateKeys.every(({ status }) => status) ? privateKeys : normalizedPrivateKeys;
++  }
++
++  const currentKey = getCurrentOidcPrivateKey(normalizedPrivateKeys);
++
++  return [
++    { ...nextKey, status: OidcSigningKeyStatus.Current },
++    { ...currentKey, status: OidcSigningKeyStatus.Previous },
++  ];
++};
++
++/**
++ * Remove a single private key from the canonical key set after delete validation has already passed.
++ *
++ * The helper keeps the remaining keys in canonical status order and does not attempt to infer
++ * new lifecycle transitions beyond dropping the deleted key.
++ */
++export const getOidcPrivateKeysAfterDeletion = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys'],
++  deletedKeyId: string
++): OidcPrivateKey[] =>
++  getCanonicalOidcPrivateKeys(privateKeys).filter(({ id }) => id !== deletedKeyId);
++
++/**
++ * Trim one or more `Previous` private keys from the end of the normalized key set.
++ *
++ * Only `Previous` keys are trim-able; attempting to trim past the available `Previous`
++ * keys indicates an invalid operation.
++ */
++export const getTrimmedOidcPrivateKeys = (
++  privateKeys: LogtoOidcConfigType['oidc.privateKeys'],
++  length: number
++): OidcPrivateKey[] => {
++  const normalizedPrivateKeys = normalizeOidcPrivateKeys(privateKeys);
++  const previousKeys = normalizedPrivateKeys.filter(
++    ({ status }) => status === OidcSigningKeyStatus.Previous
++  );
++
++  if (length > previousKeys.length) {
++    throw new TypeError('Only Previous OIDC private keys can be trimmed');
++  }
++
++  return getCanonicalOidcPrivateKeys(normalizedPrivateKeys).slice(0, -length);
++};
++
++/**
++ * Build rotation state for immediate tenant cache invalidation.
++ *
++ * This records when a tenant instance should be considered stale so the next reload
++ * can pick up newly written signing key data.
++ */
++export const getRotationStateForCacheInvalidation = (
++  currentRotationState: SigningKeyRotationState | undefined,
++  now = Date.now()
++): SigningKeyRotationState => ({
++  ...currentRotationState,
++  tenantCacheExpiresAt: now,
++});
++
++/**
++ * Build rotation state for staged private-key rotation.
++ *
++ * In addition to immediate tenant invalidation, this records the future activation time
++ * when the staged `Next` key should be promoted to `Current`.
++ */
++export const getRotationStateForStagedRotation = (
++  currentRotationState: SigningKeyRotationState | undefined,
++  rotationGracePeriod: number,
++  now = Date.now()
++): SigningKeyRotationState => ({
++  ...currentRotationState,
++  tenantCacheExpiresAt: now,
++  signingKeyRotationAt: now + rotationGracePeriod * 1000,
++});
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index c60372dc2c26c7d3679f78597ac3527d4ac557d8..5849616be4ae0d9e96050c26c5333f899b91d351 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -18731,7 +18731,7 @@ snapshots:
+       eslint-import-resolver-typescript: 3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0)
+       eslint-plugin-consistent-default-export-name: 0.0.15
+       eslint-plugin-eslint-comments: 3.2.0(eslint@8.57.0)
+-      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
++      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
+       eslint-plugin-n: 17.2.1(eslint@8.57.0)
+       eslint-plugin-no-use-extend-native: 0.5.0
+       eslint-plugin-prettier: 5.1.3(eslint-config-prettier@9.1.0(eslint@8.57.0))(eslint@8.57.0)(prettier@3.5.3)
+@@ -22305,7 +22305,7 @@ snapshots:
+       enhanced-resolve: 5.16.0
+       eslint: 8.57.0
+       eslint-module-utils: 2.8.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-node@0.3.9)(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
+-      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0)
++      eslint-plugin-import: 2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0)
+       fast-glob: 3.3.2
+       get-tsconfig: 4.7.3
+       is-core-module: 2.13.1
+@@ -22373,7 +22373,7 @@ snapshots:
+       eslint: 8.57.0
+       ignore: 5.3.1
+ 
+-  eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1)(eslint@8.57.0):
++  eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-import-resolver-typescript@3.6.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint-plugin-import@2.29.1(@typescript-eslint/parser@7.7.0(eslint@8.57.0)(typescript@5.5.3))(eslint@8.57.0))(eslint@8.57.0))(eslint@8.57.0):
+     dependencies:
+       array-includes: 3.1.8
+       array.prototype.findlastindex: 1.2.5

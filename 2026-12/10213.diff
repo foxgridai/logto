@@ -1,0 +1,2145 @@
+diff --git a/.scripts/compare-database.js b/.scripts/compare-database.js
+index c81a4c4096c9ba9532f55bac030667ae674d81b0..de7867866f38d339e7a337c500596b05e3f1f013 100644
+--- a/.scripts/compare-database.js
++++ b/.scripts/compare-database.js
+@@ -57,7 +57,8 @@ const queryDatabaseManifest = async (database) => {
+     inner join pg_catalog.pg_namespace nsp
+     on nsp.oid = connamespace
+     where nsp.nspname = 'public'
+-    order by conname asc, def asc, conrelid::regclass asc;
++    -- Table OIDs depend on creation order and can differ between fresh and migrated databases.
++    order by conname asc, def asc, rel.relname asc;
+   `);
+ 
+   const { rows: indexes } = await pool.query(/* sql */ `
+diff --git a/packages/core/src/libraries/provider-token.database.test.ts b/packages/core/src/libraries/provider-token.database.test.ts
+index c53c89866a5b0cddd6d38734690f1f9630b261af..97a0be59b104f39e384b7edbf9c2e6479b8c817e 100644
+--- a/packages/core/src/libraries/provider-token.database.test.ts
++++ b/packages/core/src/libraries/provider-token.database.test.ts
+@@ -25,6 +25,7 @@ const withStoredGrants = async (
+   run: (fixture: {
+     secrets: SecretQueries;
+     account: SocialTokenSetSecret;
++    backend: SocialTokenSetSecret;
+     sso: EnterpriseSsoTokenSetSecret;
+     pool: DatabasePool;
+     onLockAttempt: () => void;
+@@ -86,6 +87,10 @@ const withStoredGrants = async (
+       sql`insert into secret_social_connector_relations values ('secret','github','123','github-app')`
+     );
+     const account = await secrets.findSocialTokenSetSecretByUserIdAndTarget('alice', 'github');
++    const backend = await secrets.findSocialTokenSetSecretByUserIdAndTarget('alice', 'github', {
++      connectorId: 'github-app',
++      identityId: '123',
++    });
+     await secrets.upsertEnterpriseSsoTokenSetSecret(
+       { id: 'sso-secret', userId: 'alice', metadata, ...tokenSecret },
+       { issuer: 'https://idp.example.com', identityId: '456', ssoConnectorId: 'oidc' }
+@@ -94,11 +99,11 @@ const withStoredGrants = async (
+       'alice',
+       'oidc'
+     );
+-    if (!account || !sso) {
++    if (!account || !backend || !sso) {
+       throw new Error('Missing test grant');
+     }
+ 
+-    await run({ secrets, pool, account, sso, onLockAttempt });
++    await run({ secrets, pool, account, backend, sso, onLockAttempt });
+   } finally {
+     stub.restore();
+     await pool.end();
+@@ -111,8 +116,9 @@ const withStoredGrants = async (
+   it.each(['social', 'sso'] as const)(
+     'shares a slow %s refresh locally and returns 429 across instances after the lock wait',
+     async (provider) =>
+-      withStoredGrants(async ({ secrets, pool, account, sso, onLockAttempt }) => {
++      withStoredGrants(async ({ secrets, pool, account, backend, sso, onLockAttempt }) => {
+         const grant = provider === 'social' ? account : sso;
++        const concurrentGrant = provider === 'social' ? backend : sso;
+         const otherGrant = provider === 'social' ? sso : account;
+         const started = barrier();
+         const release = barrier();
+@@ -142,11 +148,14 @@ const withStoredGrants = async (
+         }, 4000);
+         try {
+           // A local caller shares the pending promise without taking another pool connection.
+-          const localReaders = Promise.allSettled([winner, local.retrieveAccessToken(grant)]);
++          const localReaders = Promise.allSettled([
++            winner,
++            local.retrieveAccessToken(concurrentGrant),
++          ]);
+           await Promise.all([
+             // A burst for different rows in one process cannot take the last pool connection either.
+             expect(local.retrieveAccessToken(otherGrant)).rejects.toMatchObject({ status: 429 }),
+-            expect(remote.retrieveAccessToken(grant)).rejects.toMatchObject({
++            expect(remote.retrieveAccessToken(concurrentGrant)).rejects.toMatchObject({
+               code: 'request.rate_limited',
+               status: 429,
+             }),
+@@ -163,7 +172,7 @@ const withStoredGrants = async (
+           for (const result of await localReaders) {
+             expect(result).toMatchObject({
+               status: 'fulfilled',
+-              value: { access_token: 'new-access' },
++              value: { access_token: 'new-access', identity_id: grant.identityId },
+             });
+           }
+         } finally {
+@@ -171,8 +180,9 @@ const withStoredGrants = async (
+           release.resolve();
+         }
+         // A client retry re-reads the committed token without a second provider call.
+-        await expect(remote.retrieveAccessToken(grant)).resolves.toMatchObject({
++        await expect(remote.retrieveAccessToken(concurrentGrant)).resolves.toMatchObject({
+           access_token: 'new-access',
++          identity_id: grant.identityId,
+         });
+         expect(refresh).toHaveBeenCalledTimes(1);
+         expect(decryptTokens(await secrets.findById(grant.id))).toEqual({
+@@ -211,6 +221,7 @@ const withStoredGrants = async (
+             written.promise.then(async () => reader.retrieveAccessToken(account))
+           ).resolves.toMatchObject({
+             access_token: 'new-access',
++            identity_id: account.identityId,
+           }),
+         ]);
+       } finally {
+@@ -219,8 +230,25 @@ const withStoredGrants = async (
+       expect(refresh).not.toHaveBeenCalled();
+     }));
+ 
++  it.each([
++    ['alice', 'github-app', 'old-identity'],
++    ['alice', 'other-app', '123'],
++    ['bob', 'github-app', '123'],
++  ])(
++    'excludes a mismatched vault record for %s / %s / %s',
++    async (userId, connectorId, identityId) =>
++      withStoredGrants(async ({ secrets, backend }) => {
++        await expect(
++          secrets.findSocialTokenSetSecretByUserIdAndTarget(userId, backend.target, {
++            connectorId,
++            identityId,
++          })
++        ).resolves.toBeNull();
++      })
++  );
++
+   it('shares a failure and starts a fresh attempt after settlement', async () =>
+-    withStoredGrants(async ({ secrets, account }) => {
++    withStoredGrants(async ({ secrets, account, backend }) => {
+       const upstreamError = new Error('provider temporarily unavailable');
+       const refresh = jest
+         .fn(async () => ({
+@@ -236,7 +264,7 @@ const withStoredGrants = async (
+ 
+       await Promise.all([
+         expect(local.retrieveAccessToken(account)).rejects.toBe(upstreamError),
+-        expect(local.retrieveAccessToken(account)).rejects.toBe(upstreamError),
++        expect(local.retrieveAccessToken(backend)).rejects.toBe(upstreamError),
+       ]);
+       expect(refresh).toHaveBeenCalledTimes(1);
+       expect(decryptTokens(await secrets.findById(account.id)).refresh_token).toBe(
+@@ -254,6 +282,6 @@ const withStoredGrants = async (
+ 
+       // A settled promise must never serve a token from a removed vault record.
+       await secrets.deleteById(account.id);
+-      await expect(local.retrieveAccessToken(account)).rejects.toMatchObject({ status: 404 });
++      await expect(local.retrieveAccessToken(backend)).rejects.toMatchObject({ status: 404 });
+     }));
+ });
+diff --git a/packages/core/src/libraries/provider-token.ts b/packages/core/src/libraries/provider-token.ts
+index a0e10559edd8fac217009d89922796e137e08e96..e954517e16e1889cd94245249d94ab9abcdf1e22 100644
+--- a/packages/core/src/libraries/provider-token.ts
++++ b/packages/core/src/libraries/provider-token.ts
+@@ -17,6 +17,7 @@ export type ProviderTokenSetSecret = SocialTokenSetSecret | EnterpriseSsoTokenSe
+ 
+ export const formatTokenResponse = (
+   access_token: string,
++  identityId: string,
+   metadata: TokenSetMetadata,
+   now = Math.floor(Date.now() / 1000)
+ ) => {
+@@ -26,6 +27,7 @@ export const formatTokenResponse = (
+ 
+   return {
+     access_token,
++    identity_id: identityId,
+     ...conditional(scope && { scope }),
+     ...conditional(tokenType && { token_type: tokenType }),
+     ...conditional(expires_in && { expires_in }),
+@@ -39,13 +41,14 @@ export const createProviderTokenLibrary = (
+   socials: Pick<Libraries['socials'], 'getTokenSetRefresher'>,
+   ssoConnectors: Pick<Libraries['ssoConnectors'], 'getTokenSetRefresher'>
+ ) => {
++  // Both APIs authorize independently before reaching this tenant's in-flight refreshes.
+   const pendingRefreshes = new Map<string, Promise<ProviderTokenResponse>>();
+ 
+   // Leave pool capacity for other requests while a provider is slow.
+   const maxConcurrentRefreshes = Math.max(1, Math.floor(EnvSet.values.databasePoolSize / 4));
+ 
+   const rotateToken = async (secret: ProviderTokenSetSecret) => {
+-    const { id } = secret;
++    const { id, identityId } = secret;
+     const refresh =
+       'ssoConnectorId' in secret
+         ? await ssoConnectors.getTokenSetRefresher(secret.ssoConnectorId)
+@@ -56,11 +59,11 @@ export const createProviderTokenLibrary = (
+       const transactionSecrets = new SecretQueries(transaction);
+       const locked = await transactionSecrets.findTokenSetForUpdate(id);
+       assertThat(locked, 'secrets.third_party_token_set.token_not_found', 404);
+-      // A concurrent request may already have rotated this grant.
++      // A concurrent Account or Management API request may already have rotated this grant.
+       const current = decryptTokens(locked);
+       const metadata = tokenSetMetadataGuard.parse(locked.metadata);
+       if (!metadata.expiresAt || metadata.expiresAt > Math.floor(Date.now() / 1000)) {
+-        return formatTokenResponse(current.access_token, metadata);
++        return formatTokenResponse(current.access_token, identityId, metadata);
+       }
+       assertThat(current.refresh_token, 'secrets.third_party_token_set.access_token_expired', 401);
+       const refreshed = await refresh(current.refresh_token);
+@@ -70,14 +73,14 @@ export const createProviderTokenLibrary = (
+         refresh_token: refreshed.refresh_token ?? current.refresh_token,
+       });
+       await transactionSecrets.updateById(id, { ...tokenSecret, metadata: refreshedMetadata });
+-      return formatTokenResponse(refreshed.access_token, refreshedMetadata);
++      return formatTokenResponse(refreshed.access_token, identityId, refreshedMetadata);
+     }, 0);
+   };
+ 
+   const retrieveAccessToken = async (
+     tokenSetSecret: ProviderTokenSetSecret
+   ): Promise<ProviderTokenResponse> => {
+-    const { id, metadata } = tokenSetSecret;
++    const { id, identityId, metadata } = tokenSetSecret;
+     const { access_token, refresh_token } = decryptTokens(tokenSetSecret);
+ 
+     if (!access_token) {
+@@ -91,7 +94,7 @@ export const createProviderTokenLibrary = (
+     const now = Math.floor(Date.now() / 1000);
+ 
+     if (!expiresAt || now < expiresAt) {
+-      return formatTokenResponse(access_token, metadata, now);
++      return formatTokenResponse(access_token, identityId, metadata, now);
+     }
+ 
+     if (!refresh_token) {
+diff --git a/packages/core/src/middleware/koa-audit-log.ts b/packages/core/src/middleware/koa-audit-log.ts
+index 05a53fd4afef0e6ba93b8476c96091ac7db74ad3..7e426597251c646b2e8cafd44cf9366b513fa5a5 100644
+--- a/packages/core/src/middleware/koa-audit-log.ts
++++ b/packages/core/src/middleware/koa-audit-log.ts
+@@ -169,6 +169,15 @@ export default function koaAuditLog<StateT, ContextT extends IRouterParamContext
+           continue;
+         }
+ 
++        // Provider errors can echo credentials in arbitrary fields or free-form messages.
++        if (entry.key === 'ProviderToken.Retrieve') {
++          entry.append({
++            result: LogResult.Error,
++            error: error instanceof RequestError ? { code: error.code } : undefined,
++          });
++          continue;
++        }
++
+         entry.append({
+           result: LogResult.Error,
+           error:
+diff --git a/packages/core/src/middleware/koa-log-provider-token-retrieval.ts b/packages/core/src/middleware/koa-log-provider-token-retrieval.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..295ca9cd2fb354d793eadf4ddfedf77675a0cf10
+--- /dev/null
++++ b/packages/core/src/middleware/koa-log-provider-token-retrieval.ts
+@@ -0,0 +1,27 @@
++import { providerToken } from '@logto/schemas';
++import type { MiddlewareType } from 'koa';
++
++import { getClientIdentifierPayload } from '#src/oidc/cimd/index.js';
++
++import type { WithLogContext } from './koa-audit-log.js';
++import type { WithAuthContext } from './koa-auth/index.js';
++
++/** Record one retrieval event per request, even when requests share a token refresh. */
++export default function koaLogProviderTokenRetrieval(
++  api: 'account' | 'management'
++): MiddlewareType<unknown, WithLogContext<WithAuthContext>> {
++  return async (ctx, next) => {
++    const { target, connectorId } = ctx.params;
++    ctx.createLog(`${providerToken.prefix}.${providerToken.Type.Retrieve}`).append({
++      api,
++      method: ctx.method,
++      ...(api === 'account'
++        ? { userId: ctx.auth.id, ...getClientIdentifierPayload(ctx.auth.clientId) }
++        : { applicationId: ctx.auth.type === 'app' ? ctx.auth.id : undefined }),
++      target,
++      connectorId,
++    });
++
++    return next();
++  };
++}
+diff --git a/packages/core/src/queries/application-provider-token-grants.ts b/packages/core/src/queries/application-provider-token-grants.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c078bf448657bc3555c99a38cebf4801b5739c9c
+--- /dev/null
++++ b/packages/core/src/queries/application-provider-token-grants.ts
+@@ -0,0 +1,31 @@
++import { ApplicationProviderTokenGrants } from '@logto/schemas';
++import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++
++import { convertToIdentifiers } from '#src/utils/sql.js';
++
++const { table, fields } = convertToIdentifiers(ApplicationProviderTokenGrants);
++
++export const createApplicationProviderTokenGrantQueries = (pool: CommonQueryMethods) => ({
++  list: async (applicationId: string) =>
++    pool.any<{ connectorId: string }>(sql`
++      select ${fields.connectorId} from ${table}
++      where ${fields.applicationId} = ${applicationId}
++      order by ${fields.connectorId}
++    `),
++  has: async (applicationId: string, connectorId: string) =>
++    pool.exists(sql`
++      select 1 from ${table}
++      where ${fields.applicationId} = ${applicationId} and ${fields.connectorId} = ${connectorId}
++    `),
++  grant: async (applicationId: string, connectorId: string) =>
++    pool.query(sql`
++      insert into ${table} (${fields.applicationId}, ${fields.connectorId})
++      values (${applicationId}, ${connectorId})
++      on conflict (${fields.tenantId}, ${fields.applicationId}, ${fields.connectorId}) do nothing
++    `),
++  revoke: async (applicationId: string, connectorId: string) =>
++    pool.query(sql`
++      delete from ${table}
++      where ${fields.applicationId} = ${applicationId} and ${fields.connectorId} = ${connectorId}
++    `),
++});
+diff --git a/packages/core/src/queries/secret.ts b/packages/core/src/queries/secret.ts
+index b23c0b709743cd5117fe99ae3c6c17d24c56fb71..b0ea8230d1226bce8a8263384a270d4586223ab6 100644
+--- a/packages/core/src/queries/secret.ts
++++ b/packages/core/src/queries/secret.ts
+@@ -78,7 +78,11 @@ class SecretQueries extends SchemaQueries<SecretKeys, CreateSecret, Secret> {
+   /**
+    * For user federated token exchange use, we need to find the secret by user id and social target.
+    */
+-  public async findSocialTokenSetSecretByUserIdAndTarget(userId: string, target: string) {
++  public async findSocialTokenSetSecretByUserIdAndTarget(
++    userId: string,
++    target: string,
++    filters?: Pick<SecretSocialConnectorRelationPayload, 'connectorId' | 'identityId'>
++  ) {
+     return this.pool.maybeOne<SocialTokenSetSecret>(sql`
+         select ${sql.join(Object.values(secrets.fields), sql`, `)},
+           ${secretSocialConnectorRelations.fields.connectorId},
+@@ -90,6 +94,12 @@ class SecretQueries extends SchemaQueries<SecretKeys, CreateSecret, Secret> {
+         where ${secrets.fields.userId} = ${userId}
+           and ${secrets.fields.type} = ${SecretType.FederatedTokenSet}
+           and ${secretSocialConnectorRelations.fields.target} = ${target}
++          ${
++            filters
++              ? sql`and ${secretSocialConnectorRelations.fields.identityId} = ${filters.identityId}
++                and ${secretSocialConnectorRelations.fields.connectorId} = ${filters.connectorId}`
++              : sql``
++          }
+     `);
+   }
+ 
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index 6922a718a27b252fbf878c9617c49cfad95e7661..c329b61f8ee349dde2d0660907ac93ccc1ae8f28 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -746,10 +746,22 @@
+       "get": {
+         "operationId": "GetSocialIdentityAccessToken",
+         "summary": "Retrieve the access token issued by a third-party social provider",
+-        "description": "This API retrieves the access token issued by a third-party social provider for a given social target. \nAccess is only available if token storage is enabled for the corresponding social connector.\nWhen a user authenticates through a social provider, Logto automatically stores the provider’s tokens in an encrypted form.\nYou can use this API to securely retrieve the stored access token and use it to access third-party APIs on behalf of the user.",
++        "description": "This API retrieves the access token issued by a third-party social provider for a given social target. \nAccess is only available if token storage is enabled for the corresponding social connector.\nWhen a user authenticates through a social provider, Logto automatically stores the provider’s tokens in an encrypted form.\nYou can use this API to securely retrieve the stored access token and use it to access third-party APIs on behalf of the user. If the access token has expired and no refresh token was stored, Logto removes the unusable vault record. The user's linked identity is preserved. When provider token auditing is enabled, this request records a ProviderToken.Retrieve event in the audit log.",
+         "responses": {
+           "200": {
+-            "description": "The access token was retrieved successfully."
++            "description": "The access token was retrieved successfully.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "properties": {
++                    "identity_id": {
++                      "description": "User ID assigned by the provider for this connector.",
++                      "x-logto-dev-feature": true
++                    }
++                  }
++                }
++              }
++            }
+           },
+           "404": {
+             "description": "The social identity does not exist or the access token is not available."
+@@ -777,10 +789,22 @@
+       "put": {
+         "operationId": "UpdateSocialIdentityAccessTokenByVerificationId",
+         "summary": "Update the access token for a social identity by verification ID",
+-        "description": "This API updates the token storage for a social identity by a given social verification ID. \nIt is used to fetch a new access token from the social provider and store it securely in Logto.",
++        "description": "This API updates the token storage for a social identity by a given social verification ID. \nIt is used to fetch a new access token from the social provider and store it securely in Logto. When provider token auditing is enabled, this request records a ProviderToken.Retrieve event in the audit log.",
+         "responses": {
+           "200": {
+-            "description": "The token storage was updated successfully. The new access token is returned in the response body."
++            "description": "The token storage was updated successfully. The new access token is returned in the response body.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "properties": {
++                    "identity_id": {
++                      "description": "User ID assigned by the provider for this connector.",
++                      "x-logto-dev-feature": true
++                    }
++                  }
++                }
++              }
++            }
+           },
+           "422": {
+             "description": "The verification record is invalid; the social identity does not exist; or the access token is not available."
+@@ -795,10 +819,22 @@
+       "get": {
+         "operationId": "GetEnterpriseSsoIdentityAccessToken",
+         "summary": "Retrieve the access token issued by a third-party enterprise SSO provider",
+-        "description": "This API retrieves the access token issued by a third-party enterprise SSO provider for a given SSO connector ID. \nAccess is only available if token storage is enabled for the corresponding connector.\nWhen a user authenticates through a SSO provider, Logto automatically stores the provider’s tokens in an encrypted form.\nYou can use this API to securely retrieve the stored access token and use it to access third-party APIs on behalf of the user.",
++        "description": "This API retrieves the access token issued by a third-party enterprise SSO provider for a given SSO connector ID. \nAccess is only available if token storage is enabled for the corresponding connector.\nWhen a user authenticates through a SSO provider, Logto automatically stores the provider’s tokens in an encrypted form.\nYou can use this API to securely retrieve the stored access token and use it to access third-party APIs on behalf of the user. When provider token auditing is enabled, this request records a ProviderToken.Retrieve event in the audit log.",
+         "responses": {
+           "200": {
+-            "description": "The access token was retrieved successfully."
++            "description": "The access token was retrieved successfully.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "properties": {
++                    "identity_id": {
++                      "description": "User ID assigned by the provider for this connector.",
++                      "x-logto-dev-feature": true
++                    }
++                  }
++                }
++              }
++            }
+           },
+           "404": {
+             "description": "The SSO connector does not exist or the access token is not available."
+diff --git a/packages/core/src/routes/account/third-party-tokens.test.ts b/packages/core/src/routes/account/third-party-tokens.test.ts
+index 0c934c0e81b4d80ff980a67400b5afd5585fab1a..7e3b858a490f7b4da701346b37038f2d30f8480f 100644
+--- a/packages/core/src/routes/account/third-party-tokens.test.ts
++++ b/packages/core/src/routes/account/third-party-tokens.test.ts
+@@ -8,6 +8,7 @@ import koaErrorHandler from '#src/middleware/koa-error-handler.js';
+ import koaI18next from '#src/middleware/koa-i18next.js';
+ import type Libraries from '#src/tenants/Libraries.js';
+ import type Queries from '#src/tenants/Queries.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
+ import { MockTenant, type Partial2 } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
+@@ -32,8 +33,10 @@ const findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId = jest.fn(
+     Queries['secrets']['findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId']
+   > => null
+ );
++const insertLog = jest.fn<Promise<void>, Parameters<Queries['logs']['insertLog']>>();
+ 
+ const mockedQueries = {
++  logs: { insertLog },
+   secrets: {
+     findSocialTokenSetSecretByUserIdAndTarget,
+     findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId,
+@@ -45,7 +48,10 @@ const mockedQueries = {
+ 
+ const mockedLibraries = {
+   providerTokens: {
+-    retrieveAccessToken: jest.fn(async () => ({ access_token: 'access-token' })),
++    retrieveAccessToken: jest.fn(async () => ({
++      access_token: 'access-token',
++      identity_id: 'identity',
++    })),
+   },
+   socials: {
+     upsertSocialTokenSetSecret: jest.fn(),
+@@ -73,9 +79,18 @@ describe('account third-party token route authorization', () => {
+     });
+ 
+   afterEach(() => {
++    resetDevFeaturesEnabled();
+     jest.clearAllMocks();
+   });
+ 
++  it('keeps retrieval available without auditing when dev features are disabled', async () => {
++    setDevFeaturesEnabled(false);
++    const request = buildRequester(new Set([UserScope.Identities]));
++    await request.get('/my-account/identities/google/access-token').expect(404);
++    expect(findSocialTokenSetSecretByUserIdAndTarget).toHaveBeenCalledWith(mockUser.id, 'google');
++    expect(insertLog).not.toHaveBeenCalled();
++  });
++
+   describe('without the identities scope (openid only)', () => {
+     const request = buildRequester(new Set(['openid']));
+ 
+@@ -108,6 +123,21 @@ describe('account third-party token route authorization', () => {
+   describe('with the identities scope', () => {
+     const request = buildRequester(new Set(['openid', UserScope.Identities]));
+ 
++    it('audits a malformed token update before validation rejects it', async () => {
++      await request.put('/my-account/identities/google/access-token').send({}).expect(400);
++      expect(insertLog).toHaveBeenCalledTimes(1);
++      expect(insertLog.mock.calls[0]?.[0]).toMatchObject({
++        key: 'ProviderToken.Retrieve',
++        payload: {
++          api: 'account',
++          method: 'PUT',
++          target: 'google',
++          result: 'Error',
++          error: { code: 'guard.invalid_input' },
++        },
++      });
++    });
++
+     it('passes the scope gate for GET social access-token', async () => {
+       const response = await request.get('/my-account/identities/google/access-token');
+ 
+@@ -154,9 +184,90 @@ describe('account third-party token route authorization', () => {
+           .expect(429)
+           .expect('Retry-After', '1');
+         expect(response.body).toHaveProperty('code', 'request.rate_limited');
++        expect(insertLog).toHaveBeenCalledTimes(1);
++        expect(insertLog.mock.calls[0]?.[0]).toMatchObject({
++          key: 'ProviderToken.Retrieve',
++          payload: {
++            api: 'account',
++            method: 'GET',
++            result: 'Error',
++            userId: mockUser.id,
++            ...(path === 'identities/google' ? { target: 'google' } : { connectorId: 'sso-conn' }),
++            error: { code: 'request.rate_limited' },
++          },
++        });
+       }
+     );
+ 
++    it.each([true, false])(
++      'returns SSO token identity metadata and audits only with dev features (%s)',
++      async (enabled) => {
++        setDevFeaturesEnabled(enabled);
++        findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId.mockResolvedValueOnce({
++          id: 'secret',
++          tenantId: 'tenant',
++          type: SecretType.FederatedTokenSet,
++          userId: mockUser.id,
++          ssoConnectorId: 'sso-conn',
++          issuer: 'https://issuer.example',
++          identityId: 'identity',
++          encryptedDek: Buffer.alloc(0),
++          iv: Buffer.alloc(0),
++          authTag: Buffer.alloc(0),
++          ciphertext: Buffer.alloc(0),
++          metadata: { hasRefreshToken: true },
++          createdAt: 0,
++          updatedAt: 0,
++        });
++        const client = buildRequester(new Set([UserScope.Identities]), 'first-party');
++        await client
++          .get('/my-account/sso-identities/sso-conn/access-token')
++          .expect(
++            200,
++            enabled
++              ? { access_token: 'access-token', identity_id: 'identity' }
++              : { access_token: 'access-token' }
++          );
++        if (!enabled) {
++          expect(insertLog).not.toHaveBeenCalled();
++          return;
++        }
++        expect(insertLog).toHaveBeenCalledTimes(1);
++        expect(insertLog.mock.calls[0]?.[0]).toMatchObject({
++          key: 'ProviderToken.Retrieve',
++          payload: {
++            api: 'account',
++            method: 'GET',
++            result: 'Success',
++            userId: mockUser.id,
++            applicationId: 'first-party',
++            connectorId: 'sso-conn',
++          },
++        });
++        expect(JSON.stringify(insertLog.mock.calls)).not.toContain('access-token');
++      }
++    );
++
++    it.each([
++      new RequestError(
++        { code: 'secrets.third_party_token_set.access_token_expired', status: 401 },
++        { detail: 'provider-credential' }
++      ),
++      new Error('unexpected provider-credential'),
++    ])('keeps provider error details out of the audit log', async (error) => {
++      findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId.mockRejectedValueOnce(error);
++      await request
++        .get('/my-account/sso-identities/sso-conn/access-token')
++        .expect(error instanceof RequestError ? 401 : 500);
++      expect(insertLog).toHaveBeenCalledTimes(1);
++      const payload = insertLog.mock.calls[0]?.[0].payload;
++      expect(payload).toMatchObject({ result: 'Error', connectorId: 'sso-conn' });
++      expect(payload?.error).toEqual(
++        error instanceof RequestError ? { code: error.code } : undefined
++      );
++      expect(JSON.stringify(payload)).not.toContain('provider-credential');
++    });
++
+     it('passes the scope gate for GET enterprise SSO access-token', async () => {
+       const response = await request.get('/my-account/sso-identities/sso-conn/access-token');
+ 
+diff --git a/packages/core/src/routes/account/third-party-tokens.ts b/packages/core/src/routes/account/third-party-tokens.ts
+index 15480138a24470f10b23d09fbd1e25bbcafae26b..68c43fbd68a0fe08dc563daca8f27481bb6cd1d4 100644
+--- a/packages/core/src/routes/account/third-party-tokens.ts
++++ b/packages/core/src/routes/account/third-party-tokens.ts
+@@ -4,12 +4,16 @@ import {
+   VerificationType,
+   tokenSetMetadataGuard,
+ } from '@logto/schemas';
++import compose from 'koa-compose';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { formatTokenResponse } from '#src/libraries/provider-token.js';
+ import { buildVerificationRecordByIdAndType } from '#src/libraries/verification.js';
++import koaAuditLog from '#src/middleware/koa-audit-log.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
++import koaLogProviderTokenRetrieval from '#src/middleware/koa-log-provider-token-retrieval.js';
+ import { assertFirstPartyClient } from '#src/utils/assert-first-party-client.js';
+ import assertThat from '#src/utils/assert-that.js';
+ import { decryptTokens } from '#src/utils/secret-encryption.js';
+@@ -31,14 +35,27 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+     socials: { upsertSocialTokenSetSecret },
+   } = libraries;
+ 
++  // Provider token auditing is in development. Existing Account API routes remain available.
++  const audit = compose(
++    EnvSet.values.isDevFeaturesEnabled
++      ? [koaAuditLog(queries), koaLogProviderTokenRetrieval('account')]
++      : []
++  );
++
++  // Provider token identity metadata is in development. Preserve the released response shape.
++  const response = EnvSet.values.isDevFeaturesEnabled
++    ? getThirdPartyAccessTokenResponseGuard.required({ identity_id: true })
++    : getThirdPartyAccessTokenResponseGuard.omit({ identity_id: true });
++
+   router.get(
+     `${accountApiPrefix}/identities/:target/access-token`,
++    audit,
+     koaGuard({
+       params: z.object({
+         target: z.string().min(1),
+       }),
+       status: [200, 404, 403, 401, 422, 429, 502],
+-      response: getThirdPartyAccessTokenResponseGuard,
++      response,
+     }),
+     async (ctx, next) => {
+       const { id: userId, scopes, clientId } = ctx.auth;
+@@ -72,12 +89,13 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+ 
+   router.get(
+     `${accountApiPrefix}/sso-identities/:connectorId/access-token`,
++    audit,
+     koaGuard({
+       params: z.object({
+         connectorId: z.string().min(1),
+       }),
+       status: [200, 404, 403, 401, 429],
+-      response: getThirdPartyAccessTokenResponseGuard,
++      response,
+     }),
+     async (ctx, next) => {
+       const { id: userId, scopes, clientId } = ctx.auth;
+@@ -109,6 +127,7 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+ 
+   router.put(
+     `${accountApiPrefix}/identities/:target/access-token`,
++    audit,
+     koaGuard({
+       params: z.object({
+         target: z.string().min(1),
+@@ -117,7 +136,7 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+         verificationRecordId: z.string().min(1),
+       }),
+       status: [200, 403, 401, 422],
+-      response: getThirdPartyAccessTokenResponseGuard,
++      response,
+     }),
+     async (ctx, next) => {
+       const { id: userId, scopes, clientId } = ctx.auth;
+@@ -185,7 +204,11 @@ export default function thirdPartyTokensRoutes<T extends UserRouter>(
+ 
+       // Validate the token metadata format, make typescript happy
+       const socialTokenSetMetadata = tokenSetMetadataGuard.parse(metadata);
+-      ctx.body = formatTokenResponse(access_token, socialTokenSetMetadata);
++      ctx.body = formatTokenResponse(
++        access_token,
++        tokenSecret.socialConnectorRelationPayload.identityId,
++        socialTokenSetMetadata
++      );
+ 
+       return next();
+     }
+diff --git a/packages/core/src/routes/admin-user/index.ts b/packages/core/src/routes/admin-user/index.ts
+index 615a52695bf1803f749bd229059a9cb940a2a043..c9995aeb6c6cd96005316687c596c664e9333530 100644
+--- a/packages/core/src/routes/admin-user/index.ts
++++ b/packages/core/src/routes/admin-user/index.ts
+@@ -6,6 +6,7 @@ import adminUserGrantRoutes from './grants.js';
+ import adminUserMfaVerificationsRoutes from './mfa-verifications.js';
+ import adminUserOrganizationRoutes from './organization.js';
+ import adminUserPersonalAccessTokenRoutes from './personal-access-token.js';
++import providerTokenRoutes from './provider-token.js';
+ import adminUserRoleRoutes from './role.js';
+ import adminUserSearchRoutes from './search.js';
+ import adminUserSessionRoutes from './session.js';
+@@ -17,6 +18,7 @@ export default function adminUserRoutes<T extends ManagementApiRouter>(...args:
+   adminUserRoleRoutes(...args);
+   adminUserSearchRoutes(...args);
+   adminUserSocialRoutes(...args);
++  providerTokenRoutes(...args);
+   adminUserOrganizationRoutes(...args);
+   adminUserGrantRoutes(...args);
+   adminUserMfaVerificationsRoutes(...args);
+diff --git a/packages/core/src/routes/admin-user/management-api-scopes.test.ts b/packages/core/src/routes/admin-user/management-api-scopes.test.ts
+index c9c7b6d3617fbe34ae29ad928d0f1be0a66a2270..f3c5ae3a49b18b87659aac180aa1cd3c82f55fad 100644
+--- a/packages/core/src/routes/admin-user/management-api-scopes.test.ts
++++ b/packages/core/src/routes/admin-user/management-api-scopes.test.ts
+@@ -31,6 +31,7 @@ const { All } = PredefinedScope;
+ const expectedRouteScopes: Readonly<
+   Record<string, ManagementApiScope | PredefinedScope.All | undefined>
+ > = {
++  'GET /users/:userId/social-connectors/:connectorId/access-token': All,
+   'GET /users': ReadUsers,
+   'POST /users': CreateUsers,
+   'GET /users/:userId': ReadUsers,
+diff --git a/packages/core/src/routes/admin-user/provider-token.openapi.test.ts b/packages/core/src/routes/admin-user/provider-token.openapi.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed69f0114a842f057b2d03d60ee6625f88cff109
+--- /dev/null
++++ b/packages/core/src/routes/admin-user/provider-token.openapi.test.ts
+@@ -0,0 +1,64 @@
++import Koa from 'koa';
++import request from 'supertest';
++
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++
++import { createRouters } from '../init.js';
++
++afterEach(resetDevFeaturesEnabled);
++
++it.each([false, true])(
++  'documents provider token retrieval only when enabled (%s)',
++  async (enabled) => {
++    setDevFeaturesEnabled(enabled);
++    const router = createRouters(new MockTenant())[3];
++    if (!router) {
++      throw new Error('Missing public documentation router');
++    }
++    const response = await request(new Koa().use(router.routes()).callback()).get(
++      '/.well-known/management.openapi.json'
++    );
++    expect(response.status).toBe(200);
++    const serialized = JSON.stringify(response.body);
++    const retrieval = '/api/users/{userId}/social-connectors/{connectorId}/access-token';
++    expect(Boolean(response.body.paths[retrieval]?.get)).toBe(enabled);
++    expect(response.body.paths[retrieval]?.post).toBeUndefined();
++    if (enabled) {
++      expect(response.body.paths[retrieval].get.requestBody).toBeUndefined();
++      expect(response.body.paths[retrieval].get.responses).not.toHaveProperty('409');
++      expect(
++        response.body.paths[retrieval].get.responses['200'].content['application/json'].schema
++          .required
++      ).toContain('identity_id');
++    }
++    const account = await request(new Koa().use(router.routes()).callback())
++      .get('/.well-known/user.openapi.json')
++      .expect(200);
++    const social = '/api/my-account/identities/{target}/access-token';
++    const sso = '/api/my-account/sso-identities/{connectorId}/access-token';
++    for (const [path, method] of [
++      [social, 'get'],
++      [social, 'put'],
++      [sso, 'get'],
++    ] as const) {
++      expect(
++        account.body.paths[path][method].responses['200'].content['application/json'].schema
++          .properties.identity_id !== undefined
++      ).toBe(enabled);
++      expect(
++        account.body.paths[path][method].responses['200'].content['application/json'].schema
++          .required
++      ).toEqual(
++        enabled
++          ? expect.arrayContaining(['identity_id'])
++          : expect.not.arrayContaining(['identity_id'])
++      );
++    }
++    const collection = '/api/applications/{applicationId}/provider-token-grants';
++    expect(response.body.paths[collection]?.get !== undefined).toBe(enabled);
++    expect(response.body.paths[collection + '/{connectorId}']?.put !== undefined).toBe(enabled);
++    expect(response.body.paths[collection + '/{connectorId}']?.delete !== undefined).toBe(enabled);
++    expect(serialized).not.toContain('providerTokenConnectorIds');
++  }
++);
+diff --git a/packages/core/src/routes/admin-user/provider-token.test.ts b/packages/core/src/routes/admin-user/provider-token.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..28409e40d5648d182f44451a1d4cf9f83181cd19
+--- /dev/null
++++ b/packages/core/src/routes/admin-user/provider-token.test.ts
+@@ -0,0 +1,239 @@
++import {
++  PredefinedScope,
++  ConnectorType,
++  ManagementApiScope,
++  readOnlyAccessHeader,
++  type SocialTokenSetSecret,
++  SecretType,
++} from '@logto/schemas';
++import { type Nullable } from '@silverhand/essentials';
++import Sinon from 'sinon';
++
++import { mockUser, mockConnector, mockMetadata, mockLogtoConnector } from '#src/__mocks__/index.js';
++import { EnvSet } from '#src/env-set/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import koaErrorHandler from '#src/middleware/koa-error-handler.js';
++import koaI18next from '#src/middleware/koa-i18next.js';
++import koaReadOnlyAccess from '#src/middleware/koa-read-only-access.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { encryptTokenResponse } from '#src/utils/secret-encryption.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++import providerTokenRoutes from './provider-token.js';
++
++const { jest } = import.meta;
++const url = '/users/alice/social-connectors/connector/access-token';
++const connector = {
++  ...mockLogtoConnector,
++  type: ConnectorType.Social as const,
++  dbEntry: { ...mockConnector, enableTokenStorage: true },
++  metadata: { ...mockMetadata, target: 'github', isTokenStorageSupported: true },
++};
++
++const setup = (scopes: string[] = [PredefinedScope.All], type: 'app' | 'user' = 'app') => {
++  const { tokenSecret, metadata } = encryptTokenResponse({
++    access_token: 'provider-access',
++    refresh_token: 'provider-refresh',
++    id_token: 'provider-id',
++    token_type: 'bearer',
++  });
++  const secret: SocialTokenSetSecret = {
++    ...tokenSecret,
++    metadata,
++    type: SecretType.FederatedTokenSet,
++    id: 'secret',
++    tenantId: 'tenant',
++    userId: 'alice',
++    identityId: '123',
++    target: 'github',
++    connectorId: 'connector',
++    createdAt: 0,
++    updatedAt: 0,
++  };
++  const findSecret = jest.fn(async (): Promise<Nullable<SocialTokenSetSecret>> => secret);
++  const hasGrant = jest.fn(async () => true);
++  const findUser = jest.fn(async () => ({
++    ...mockUser,
++    id: 'alice',
++    identities: { github: { userId: '123', details: {} } },
++  }));
++  const getConnector = jest.fn(async () => connector);
++  const insertLog = jest.fn();
++  const tenant = new MockTenant(
++    undefined,
++    {
++      applicationProviderTokenGrants: { has: hasGrant },
++      users: { findUserById: findUser },
++      secrets: { findSocialTokenSetSecretByUserIdAndTarget: findSecret },
++      logs: { insertLog },
++    },
++    undefined,
++    { socials: { getConnector } }
++  );
++  const request = createRequester({
++    tenantContext: tenant,
++    middlewares: [koaI18next(), koaErrorHandler()],
++    authedRoutes: [
++      (router) => {
++        router.use(async (ctx, next) => {
++          ctx.auth = {
++            id: 'worker',
++            type,
++            scopes: new Set(scopes),
++            isManagementApi: true,
++          };
++          return next();
++        });
++        router.use(koaReadOnlyAccess());
++      },
++      providerTokenRoutes,
++    ],
++  });
++  return {
++    retrieveAccessToken: jest.spyOn(tenant.libraries.providerTokens, 'retrieveAccessToken'),
++    get: () => request.get(url),
++    findSecret,
++    hasGrant,
++    getConnector,
++    findUser,
++    insertLog,
++    secret,
++  };
++};
++
++beforeEach(() => {
++  Sinon.stub(EnvSet, 'values').value({
++    ...EnvSet.values,
++    secretVaultKek: Buffer.alloc(32).toString('base64'),
++  });
++});
++afterEach(() => {
++  resetDevFeaturesEnabled();
++  Sinon.restore();
++});
++
++it('returns only the access token and public metadata, and audits the caller, subject and connector', async () => {
++  const { get, findSecret, insertLog } = setup();
++  const response = await get();
++  expect(response.status).toBe(200);
++  expect(response.headers['cache-control']).toBe('no-store');
++  expect(response.body).toEqual({
++    access_token: 'provider-access',
++    identity_id: '123',
++    token_type: 'bearer',
++  });
++  expect(findSecret).toHaveBeenCalledWith('alice', 'github', {
++    connectorId: 'connector',
++    identityId: '123',
++  });
++  expect(insertLog.mock.calls[0]?.[0]).toMatchObject({
++    key: 'ProviderToken.Retrieve',
++    payload: {
++      result: 'Success',
++      api: 'management',
++      method: 'GET',
++      applicationId: 'worker',
++      userId: 'alice',
++      connectorId: 'connector',
++    },
++  });
++  expect(JSON.stringify(insertLog.mock.calls)).not.toMatch(/provider-(?:access|refresh|id)/);
++});
++
++it.each([
++  { type: 'app', scope: ManagementApiScope.ReadUsers },
++  { type: 'user', scope: PredefinedScope.All },
++] as const)(
++  'rejects a $type token with $scope before reading grants or secrets',
++  async ({ type, scope }) => {
++    const { get, hasGrant, findSecret } = setup([scope], type);
++    await get().expect(403);
++    expect(hasGrant).not.toHaveBeenCalled();
++    expect(findSecret).not.toHaveBeenCalled();
++  }
++);
++
++it('denies read-only credential access before reading grants or secrets and audits the denial', async () => {
++  const { get, hasGrant, findSecret, insertLog } = setup();
++  await get().set(readOnlyAccessHeader, 'true').expect(403);
++  expect(findSecret).not.toHaveBeenCalled();
++  expect(hasGrant).not.toHaveBeenCalled();
++  expect(insertLog).toHaveBeenCalledTimes(1);
++  expect(insertLog.mock.calls[0]?.[0]).toMatchObject({
++    key: 'ProviderToken.Retrieve',
++    payload: { api: 'management', result: 'Error', error: { code: 'auth.read_only_access' } },
++  });
++});
++
++it('returns a retry delay only for refresh contention', async () => {
++  const { get, retrieveAccessToken, findSecret } = setup();
++  retrieveAccessToken
++    .mockRejectedValueOnce(new RequestError({ code: 'request.rate_limited', status: 429 }))
++    .mockRejectedValueOnce(
++      new RequestError({ code: 'connector.social_provider_unreachable', status: 502 })
++    );
++  const busy = await get().expect(429).expect('Retry-After', '1');
++  expect(busy.body).toHaveProperty('code', 'request.rate_limited');
++  const upstream = await get().expect(502);
++  expect(upstream.headers).not.toHaveProperty('retry-after');
++
++  // The same error outside token retrieval has no known retry delay.
++  findSecret.mockRejectedValueOnce(new RequestError({ code: 'request.rate_limited', status: 429 }));
++  const unrelated = await get().expect(429);
++  expect(unrelated.headers).not.toHaveProperty('retry-after');
++});
++
++it('requires explicit connector opt-in', async () => {
++  const { get, hasGrant, findSecret, insertLog } = setup();
++  hasGrant.mockResolvedValueOnce(false);
++  await get().expect(403);
++  expect(hasGrant).toHaveBeenCalledWith('worker', 'connector');
++  expect(insertLog.mock.calls[0]?.[0].payload).not.toHaveProperty('userId');
++  expect(findSecret).not.toHaveBeenCalled();
++});
++
++it('rejects suspended users before reading credentials', async () => {
++  const { get, findUser, findSecret, insertLog } = setup();
++  findUser.mockResolvedValueOnce({ ...(await findUser()), isSuspended: true });
++  await get().expect(403);
++  expect(findSecret).not.toHaveBeenCalled();
++  expect(insertLog.mock.calls[0]?.[0]).toMatchObject({
++    payload: { result: 'Error', userId: 'alice' },
++  });
++});
++
++it('returns the currently linked provider identity after relinking', async () => {
++  const { get, findUser, findSecret, secret } = setup();
++  findUser.mockResolvedValueOnce({
++    ...mockUser,
++    id: 'alice',
++    identities: { github: { userId: '456', details: {} } },
++  });
++  findSecret.mockResolvedValueOnce({ ...secret, identityId: '456' });
++  const response = await get().expect(200);
++  expect(findSecret).toHaveBeenCalledWith('alice', 'github', {
++    connectorId: 'connector',
++    identityId: '456',
++  });
++  expect(response.body.identity_id).toBe('456');
++});
++
++it('rejects disabled token storage and missing vault records', async () => {
++  const { get, getConnector, findSecret } = setup();
++  getConnector.mockResolvedValueOnce({
++    ...connector,
++    dbEntry: { ...connector.dbEntry, enableTokenStorage: false },
++  });
++  await get().expect(422);
++  expect(findSecret).not.toHaveBeenCalled();
++  findSecret.mockResolvedValueOnce(null);
++  await get().expect(404);
++});
++
++it('does not mount without dev features', async () => {
++  setDevFeaturesEnabled(false);
++  const { get, findSecret } = setup();
++  await get().expect(404);
++  expect(findSecret).not.toHaveBeenCalled();
++});
+diff --git a/packages/core/src/routes/admin-user/provider-token.ts b/packages/core/src/routes/admin-user/provider-token.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..55f4c255487fec8e3e17eb3988292596419523bc
+--- /dev/null
++++ b/packages/core/src/routes/admin-user/provider-token.ts
+@@ -0,0 +1,73 @@
++import {
++  ConnectorType,
++  getThirdPartyAccessTokenResponseGuard,
++  PredefinedScope,
++} from '@logto/schemas';
++import { z } from 'zod';
++
++import { EnvSet } from '#src/env-set/index.js';
++import koaAuditLog from '#src/middleware/koa-audit-log.js';
++import koaGuard from '#src/middleware/koa-guard.js';
++import koaLogProviderTokenRetrieval from '#src/middleware/koa-log-provider-token-retrieval.js';
++import koaManagementApiPermission from '#src/middleware/koa-management-api-permission.js';
++import { assertNotReadOnly } from '#src/middleware/koa-read-only-access.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import type { ManagementApiRouter, RouterInitArgs } from '../types.js';
++import { getProviderAccessToken } from '../utils/get-provider-access-token.js';
++
++export default function providerTokenRoutes<T extends ManagementApiRouter>(
++  ...[router, { queries, libraries }]: RouterInitArgs<T>
++) {
++  // Management API retrieval of stored provider access tokens.
++  if (!EnvSet.values.isDevFeaturesEnabled) {
++    return;
++  }
++
++  router.get(
++    '/users/:userId/social-connectors/:connectorId/access-token',
++    koaManagementApiPermission(PredefinedScope.All),
++    koaAuditLog(queries),
++    koaLogProviderTokenRetrieval('management'),
++    koaGuard({
++      params: z.object({ userId: z.string().min(1), connectorId: z.string().min(1) }),
++      response: getThirdPartyAccessTokenResponseGuard.required({ identity_id: true }),
++      status: [200, 401, 403, 404, 422, 429, 502],
++    }),
++    async (ctx, next) => {
++      const { userId, connectorId } = ctx.guard.params;
++      ctx.set('Cache-Control', 'no-store');
++      assertNotReadOnly(ctx.auth);
++      assertThat(
++        ctx.auth.type === 'app' &&
++          (await queries.applicationProviderTokenGrants.has(ctx.auth.id, connectorId)),
++        'auth.forbidden',
++        403
++      );
++
++      const connector = await libraries.socials.getConnector(connectorId);
++      assertThat(
++        connector.type === ConnectorType.Social &&
++          connector.metadata.isTokenStorageSupported &&
++          connector.dbEntry.enableTokenStorage,
++        'connector.token_storage_not_supported',
++        422
++      );
++
++      const user = await queries.users.findUserById(userId);
++      ctx.prependAllLogEntries({ userId: user.id });
++      assertThat(!user.isSuspended, 'user.suspended', 403);
++      const identity = user.identities[connector.metadata.target];
++      assertThat(identity, 'user.identity_not_exist', 404);
++
++      const secret = await queries.secrets.findSocialTokenSetSecretByUserIdAndTarget(
++        user.id,
++        connector.metadata.target,
++        { connectorId, identityId: identity.userId }
++      );
++      assertThat(secret, 'secrets.third_party_token_set.token_not_found', 404);
++      ctx.body = await getProviderAccessToken(ctx, libraries.providerTokens, secret);
++      return next();
++    }
++  );
++}
+diff --git a/packages/core/src/routes/admin-user/social.openapi.json b/packages/core/src/routes/admin-user/social.openapi.json
+index c217f1e6df3f6c2d95ed302c7e2775aaa5416232..fcbebdd0eb46692e9cc955ce7a4a09896a78c248 100644
+--- a/packages/core/src/routes/admin-user/social.openapi.json
++++ b/packages/core/src/routes/admin-user/social.openapi.json
+@@ -115,6 +115,62 @@
+           }
+         }
+       }
++    },
++    "/api/users/{userId}/social-connectors/{connectorId}/access-token": {
++      "get": {
++        "operationId": "RetrieveUserProviderAccessToken",
++        "tags": ["Dev feature"],
++        "summary": "Retrieve a user’s provider access token",
++        "description": "Use the client credentials grant to request a Management API access token with the all scope. Grant the M2M application access to the connector using PUT /api/applications/{applicationId}/provider-token-grants/{connectorId} and enable token storage on the social connector. Logto returns the stored provider access token, refreshing it if needed. Refresh tokens never leave Secret Vault. A user session is not required. The ProviderToken.Retrieve audit event records the calling application, user, connector, and outcome. The calling service is responsible for authorizing the operation on behalf of the user. To pin a task to a provider account, compare the returned identity_id with the provider user ID saved when the task started before using the token. If the access token has expired and no refresh token was stored, Logto removes the unusable vault record. The user's linked identity is preserved.",
++        "responses": {
++          "200": {
++            "description": "Provider access token, provider user ID, and available expiry, scope, and token type.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "properties": {
++                    "identity_id": {
++                      "description": "User ID assigned by the provider for this connector."
++                    }
++                  }
++                }
++              }
++            },
++            "headers": {
++              "Cache-Control": {
++                "schema": {
++                  "type": "string",
++                  "example": "no-store"
++                }
++              }
++            }
++          },
++          "401": {
++            "description": "Invalid Management API credentials, or an expired provider grant. Inspect the error code before requesting reconnection."
++          },
++          "403": {
++            "description": "Retrieval requires an app token with the all scope, a grant for this connector, and an active user. Read-only requests are denied."
++          },
++          "404": {
++            "description": "User, linked identity, or token set not found."
++          },
++          "422": {
++            "description": "Connector is invalid or token storage is unavailable."
++          },
++          "429": {
++            "description": "Token refresh is busy. Logto briefly waits for a concurrent refresh of the same token. If the wait times out or refresh capacity is exhausted, retry after the indicated delay.",
++            "headers": {
++              "Retry-After": {
++                "description": "Minimum number of seconds to wait before retrying.",
++                "schema": { "type": "integer", "example": 1 }
++              }
++            }
++          },
++          "502": {
++            "description": "The provider could not be reached or returned an unexpected response."
++          }
++        }
++      }
+     }
+   }
+ }
+diff --git a/packages/core/src/routes/applications/application-provider-token-grant.openapi.json b/packages/core/src/routes/applications/application-provider-token-grant.openapi.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccf5a2337388b368589c91340cdfa0efbaffe2c1
+--- /dev/null
++++ b/packages/core/src/routes/applications/application-provider-token-grant.openapi.json
+@@ -0,0 +1,68 @@
++{
++  "paths": {
++    "/api/applications/{applicationId}/provider-token-grants": {
++      "get": {
++        "operationId": "ListApplicationProviderTokenGrants",
++        "tags": ["Dev feature"],
++        "summary": "List provider token grants",
++        "description": "Lists the connector IDs granted to this first-party M2M application, including grants that are inactive because token storage is disabled or the application lacks the all Management API permission.",
++        "responses": {
++          "200": {
++            "description": "The granted connector IDs, sorted by ID."
++          },
++          "403": {
++            "description": "The caller lacks the required Management API permission."
++          },
++          "404": {
++            "description": "The application was not found."
++          },
++          "422": {
++            "description": "The application is not a first-party M2M application."
++          }
++        }
++      }
++    },
++    "/api/applications/{applicationId}/provider-token-grants/{connectorId}": {
++      "put": {
++        "operationId": "GrantApplicationProviderTokenAccess",
++        "tags": ["Dev feature"],
++        "summary": "Grant access to provider tokens for one connector",
++        "description": "Requires the all Management API permission. For retrieval, the application must use its own credentials to request a Management API token with the all scope. Token storage must also be enabled on the connector. Repeating this request leaves the existing grant unchanged.",
++        "responses": {
++          "204": {
++            "description": "The connector grant is present."
++          },
++          "403": {
++            "description": "The caller lacks the required Management API permission."
++          },
++          "404": {
++            "description": "The application or referenced connector was not found."
++          },
++          "422": {
++            "description": "The application is not a first-party M2M application. The connector must be a social connector that supports token storage."
++          }
++        }
++      },
++      "delete": {
++        "operationId": "RevokeApplicationProviderTokenAccess",
++        "tags": ["Dev feature"],
++        "summary": "Revoke access to provider tokens for one connector",
++        "description": "Requires the all Management API permission. The revocation applies to subsequent retrievals, including those made with an already-issued M2M token. It does not invalidate access tokens already issued by the provider. Repeating this request succeeds.",
++        "responses": {
++          "204": {
++            "description": "The connector grant is absent."
++          },
++          "403": {
++            "description": "The caller lacks the required Management API permission."
++          },
++          "404": {
++            "description": "The application was not found."
++          },
++          "422": {
++            "description": "The application is not a first-party M2M application."
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/packages/core/src/routes/applications/application-provider-token-grant.test.ts b/packages/core/src/routes/applications/application-provider-token-grant.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..346009922b8eee03f959c3b5481ab1208d7d5521
+--- /dev/null
++++ b/packages/core/src/routes/applications/application-provider-token-grant.test.ts
+@@ -0,0 +1,135 @@
++import {
++  ApplicationType,
++  ConnectorType,
++  ManagementApiScope,
++  PredefinedScope,
++} from '@logto/schemas';
++
++import {
++  mockApplication,
++  mockConnector,
++  mockLogtoConnector,
++  mockMetadata,
++} from '#src/__mocks__/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import { resetDevFeaturesEnabled, setDevFeaturesEnabled } from '#src/test-utils/dev-features.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++import routes from './application-provider-token-grant.js';
++
++const { jest } = import.meta;
++const collection = '/applications/worker/provider-token-grants';
++const member = collection + '/connector';
++const setup = (scope: string = PredefinedScope.All) => {
++  const findApplicationById = jest.fn(async () => ({
++    ...mockApplication,
++    type: ApplicationType.MachineToMachine,
++    isThirdParty: false,
++  }));
++  const connector = {
++    ...mockLogtoConnector,
++    dbEntry: mockConnector,
++    metadata: { ...mockMetadata, isTokenStorageSupported: true },
++    type: ConnectorType.Social as const,
++  };
++  const getLogtoConnectorById = jest.fn(async () => connector);
++  const list = jest.fn(async () => [{ connectorId: 'connector' }]);
++  const grant = jest.fn();
++  const revoke = jest.fn();
++  const insertLog = jest.fn();
++  const tenant = new MockTenant(
++    undefined,
++    {
++      applications: { findApplicationById },
++      applicationProviderTokenGrants: { list, grant, revoke },
++      logs: { insertLog },
++    },
++    { getLogtoConnectorById }
++  );
++  const request = createRequester({
++    tenantContext: tenant,
++    authedRoutes: [
++      (router) => {
++        router.use(async (ctx, next) => {
++          ctx.auth = { type: 'app', id: 'operator', scopes: new Set([scope]) };
++          return next();
++        });
++      },
++      routes,
++    ],
++  });
++  return {
++    request,
++    findApplicationById,
++    getLogtoConnectorById,
++    connector,
++    list,
++    grant,
++    revoke,
++    insertLog,
++  };
++};
++
++afterEach(resetDevFeaturesEnabled);
++
++it('lists grants with read:applications but requires all to change them', async () => {
++  const { request, list, grant, revoke } = setup(ManagementApiScope.ReadApplications);
++  await request.get(collection).expect(200, [{ connectorId: 'connector' }]);
++  expect(list).toHaveBeenCalledWith('worker');
++  await request.put(member).expect(403);
++  await request.delete(member).expect(403);
++  expect(grant).not.toHaveBeenCalled();
++  expect(revoke).not.toHaveBeenCalled();
++});
++
++it.each([
++  { type: ApplicationType.Traditional, isThirdParty: false },
++  { type: ApplicationType.MachineToMachine, isThirdParty: true },
++])('rejects ineligible apps ($type, third party = $isThirdParty)', async (app) => {
++  const { request, findApplicationById, getLogtoConnectorById, list, revoke } = setup();
++  findApplicationById.mockResolvedValue({ ...mockApplication, ...app });
++  await request.get(collection).expect(422);
++  await request.put(member).expect(422);
++  await request.delete(member).expect(422);
++  expect(getLogtoConnectorById).not.toHaveBeenCalled();
++  expect(list).not.toHaveBeenCalled();
++  expect(revoke).not.toHaveBeenCalled();
++});
++
++it('requires an existing social connector that supports token storage', async () => {
++  const { request, connector, getLogtoConnectorById, grant } = setup();
++  getLogtoConnectorById.mockRejectedValueOnce(
++    new RequestError({ code: 'entity.not_found', status: 404 })
++  );
++  await request.put(member).expect(404);
++  getLogtoConnectorById.mockResolvedValueOnce({
++    ...connector,
++    metadata: { ...connector.metadata, isTokenStorageSupported: false },
++  });
++  await request.put(member).expect(422);
++  expect(grant).not.toHaveBeenCalled();
++});
++
++it('audits grant and revocation and can revoke without loading the connector', async () => {
++  const { request, getLogtoConnectorById, grant, revoke, insertLog } = setup();
++  await request.put(member).expect(204);
++  await request.delete(member).expect(204);
++  expect(grant).toHaveBeenCalledWith('worker', 'connector');
++  expect(revoke).toHaveBeenCalledWith('worker', 'connector');
++  expect(getLogtoConnectorById).toHaveBeenCalledTimes(1);
++  expect(insertLog.mock.calls.map(([entry]) => entry)).toMatchObject(
++    ['ProviderToken.Grant', 'ProviderToken.Revoke'].map((key) => ({
++      key,
++      payload: { actorId: 'operator', applicationId: 'worker', connectorId: 'connector' },
++    }))
++  );
++});
++
++it('does not mount grant administration when dev features are off', async () => {
++  setDevFeaturesEnabled(false);
++  const { request } = setup();
++  await request.get(collection).expect(404);
++  await request.put(member).expect(404);
++  await request.delete(member).expect(404);
++});
+diff --git a/packages/core/src/routes/applications/application-provider-token-grant.ts b/packages/core/src/routes/applications/application-provider-token-grant.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a23b01aa325287495f6c5812d6fa9920dfea9806
+--- /dev/null
++++ b/packages/core/src/routes/applications/application-provider-token-grant.ts
+@@ -0,0 +1,98 @@
++import {
++  ApplicationType,
++  ConnectorType,
++  ManagementApiScope,
++  providerToken,
++  PredefinedScope,
++} from '@logto/schemas';
++import { z } from 'zod';
++
++import { EnvSet } from '#src/env-set/index.js';
++import koaAuditLog from '#src/middleware/koa-audit-log.js';
++import koaGuard from '#src/middleware/koa-guard.js';
++import koaManagementApiPermission from '#src/middleware/koa-management-api-permission.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import type { ManagementApiRouter, RouterInitArgs } from '../types.js';
++
++export default function applicationProviderTokenGrantRoutes<T extends ManagementApiRouter>(
++  ...[router, { queries, connectors }]: RouterInitArgs<T>
++) {
++  // Management API retrieval of stored provider access tokens.
++  if (!EnvSet.values.isDevFeaturesEnabled) {
++    return;
++  }
++
++  const grants = queries.applicationProviderTokenGrants;
++  const collection = '/applications/:applicationId/provider-token-grants';
++  const member = collection + '/:connectorId';
++  const params = z.object({ applicationId: z.string().min(1) });
++  const grant = z.object({ connectorId: z.string().min(1) });
++  const memberParams = params.merge(grant);
++  const assertFirstPartyM2m = async (id: string) => {
++    const app = await queries.applications.findApplicationById(id);
++    assertThat(
++      app.type === ApplicationType.MachineToMachine && !app.isThirdParty,
++      'application.invalid_type',
++      422
++    );
++  };
++
++  router.get(
++    collection,
++    koaManagementApiPermission(ManagementApiScope.ReadApplications),
++    koaGuard({ params, response: grant.array(), status: [200, 403, 404, 422] }),
++    async (ctx, next) => {
++      const { applicationId } = ctx.guard.params;
++      await assertFirstPartyM2m(applicationId);
++      ctx.body = await grants.list(applicationId);
++      return next();
++    }
++  );
++
++  router.put(
++    member,
++    koaManagementApiPermission(PredefinedScope.All),
++    koaGuard({ params: memberParams, status: [204, 403, 404, 422] }),
++    koaAuditLog(queries),
++    async (ctx, next) => {
++      const { applicationId, connectorId } = ctx.guard.params;
++      ctx.createLog(`${providerToken.prefix}.${providerToken.Type.Grant}`).append({
++        applicationId,
++        connectorId,
++        actorId: ctx.auth.id,
++        actorType: ctx.auth.type,
++      });
++      await assertFirstPartyM2m(applicationId);
++      const connector = await connectors.getLogtoConnectorById(connectorId);
++      assertThat(
++        connector.type === ConnectorType.Social && connector.metadata.isTokenStorageSupported,
++        'connector.token_storage_not_supported',
++        422
++      );
++      await grants.grant(applicationId, connectorId);
++      ctx.status = 204;
++      return next();
++    }
++  );
++
++  router.delete(
++    member,
++    koaManagementApiPermission(PredefinedScope.All),
++    koaGuard({ params: memberParams, status: [204, 403, 404, 422] }),
++    koaAuditLog(queries),
++    async (ctx, next) => {
++      const { applicationId, connectorId } = ctx.guard.params;
++      ctx.createLog(`${providerToken.prefix}.${providerToken.Type.Revoke}`).append({
++        applicationId,
++        connectorId,
++        actorId: ctx.auth.id,
++        actorType: ctx.auth.type,
++      });
++      await assertFirstPartyM2m(applicationId);
++      await grants.revoke(applicationId, connectorId);
++      ctx.status = 204;
++      return next();
++    }
++  );
++}
+diff --git a/packages/core/src/routes/applications/application.ts b/packages/core/src/routes/applications/application.ts
+index d4e72f7b39c2040dd3edb8c88a7914637693652d..20e96a5a6392ab44daa2e61ae01b40bac91944d5 100644
+--- a/packages/core/src/routes/applications/application.ts
++++ b/packages/core/src/routes/applications/application.ts
+@@ -33,6 +33,7 @@ import applicationAccessControlRoutes from './application-access-control.js';
+ import applicationCustomDataRoutes from './application-custom-data.js';
+ import applicationOrganizationRoutes from './application-organization.js';
+ import applicationProtectedAppMetadataRoutes from './application-protected-app-metadata.js';
++import applicationProviderTokenGrantRoutes from './application-provider-token-grant.js';
+ import { omitInternalApplicationSecret } from './application-response.js';
+ import applicationRoleRoutes from './application-role.js';
+ import applicationSecretRoutes, { generateInternalSecret } from './application-secret.js';
+@@ -507,6 +508,7 @@ export default function applicationRoutes<T extends ManagementApiRouter>(
+   applicationCustomDataRoutes(router, tenant);
+ 
+   applicationAccessControlRoutes(router, tenant);
++  applicationProviderTokenGrantRoutes(router, tenant);
+   applicationRoleRoutes(router, tenant);
+   applicationProtectedAppMetadataRoutes(router, tenant);
+   applicationOrganizationRoutes(router, tenant);
+diff --git a/packages/core/src/routes/init.management-api-policy.test.ts b/packages/core/src/routes/init.management-api-policy.test.ts
+index 03b4206df29b4da4ce8b57ecec9b51b911f3f5e5..4493c5d38f317130952393a728c13d519554de64 100644
+--- a/packages/core/src/routes/init.management-api-policy.test.ts
++++ b/packages/core/src/routes/init.management-api-policy.test.ts
+@@ -52,11 +52,10 @@ const getManagementRouter = (tenant: MockTenant) => {
+  */
+ const readScopeNonGetAllowlist = new Set<string>(['POST /sign-in-exp/default/check-password']);
+ 
+-/**
+- * Mounted Management API GET routes explicitly allowed to stay `all`-only (for example, a future
+- * credential-only GET endpoint). Keep empty unless an exception is explicitly added here.
+- */
+-const allOnlyGetAllowlist = new Set<string>();
++// Credential retrieval requires full Management API access even though it uses GET.
++const allOnlyGetAllowlist = new Set<string>([
++  'GET /users/:userId/social-connectors/:connectorId/access-token',
++]);
+ 
+ /**
+  * Allowed scope resource suffixes per route path prefix (first path segment).
+diff --git a/packages/core/src/routes/log.test.ts b/packages/core/src/routes/log.test.ts
+index af9dc021d0c8af4c85b3fd0cc64d65fcbc609055..b0d23ec3c54a89b641346564414cece0b6547c48 100644
+--- a/packages/core/src/routes/log.test.ts
++++ b/packages/core/src/routes/log.test.ts
+@@ -6,6 +6,7 @@ import {
+   LogKeyUnknown,
+   jwtCustomizer,
+   saml,
++  providerToken,
+   trustedDevice,
+ } from '@logto/schemas';
+ import type { Log, LogResponse } from '@logto/schemas';
+@@ -78,6 +79,7 @@ describe('logRoutes', () => {
+             jwtCustomizer.prefix,
+             saml.prefix,
+             action.prefix,
++            providerToken.prefix,
+             trustedDevice.prefix,
+             LogKeyUnknown,
+           ],
+@@ -97,6 +99,7 @@ describe('logRoutes', () => {
+           jwtCustomizer.prefix,
+           saml.prefix,
+           action.prefix,
++          providerToken.prefix,
+           trustedDevice.prefix,
+           LogKeyUnknown,
+         ],
+diff --git a/packages/core/src/routes/log.ts b/packages/core/src/routes/log.ts
+index a0664e8b29a8a9b284503c6ca7d179020b6a8e1d..a19f3d52b3e8ac29ae34f084e91eb141f52b5500 100644
+--- a/packages/core/src/routes/log.ts
++++ b/packages/core/src/routes/log.ts
+@@ -7,6 +7,7 @@ import {
+   LogKeyUnknown,
+   jwtCustomizer,
+   saml,
++  providerToken,
+   trustedDevice,
+   type AuditLogPrefix,
+ } from '@logto/schemas';
+@@ -55,6 +56,7 @@ const auditLogKeyPrefixes: AuditLogPrefix[] = [
+   jwtCustomizer.prefix,
+   saml.prefix,
+   action.prefix,
++  providerToken.prefix,
+   trustedDevice.prefix,
+   LogKeyUnknown,
+ ];
+diff --git a/packages/core/src/routes/read-only.management-api-scopes.test.ts b/packages/core/src/routes/read-only.management-api-scopes.test.ts
+index ecbef5c406caa009caee75a32ce6a2e330749f50..923fb94765a7e418ff75a59510be178113d6222d 100644
+--- a/packages/core/src/routes/read-only.management-api-scopes.test.ts
++++ b/packages/core/src/routes/read-only.management-api-scopes.test.ts
+@@ -46,7 +46,7 @@ const { All } = PredefinedScope;
+ const expectedRouteScopes: Readonly<
+   Record<string, ManagementApiScope | PredefinedScope.All | undefined>
+ > = {
+-  // Applications, SAML applications & CIMD (13 GETs + 28 all-only writes)
++  // Applications, SAML applications & CIMD (14 GETs + 30 all-only writes)
+   'GET /applications': ReadApplications,
+   'POST /applications': All,
+   'GET /applications/:id': ReadApplications,
+@@ -60,6 +60,9 @@ const expectedRouteScopes: Readonly<
+   'GET /applications/:id/organizations': ReadApplications,
+   'GET /applications/:applicationId/access-control': ReadApplications,
+   'PUT /applications/:applicationId/access-control': All,
++  'GET /applications/:applicationId/provider-token-grants': ReadApplications,
++  'PUT /applications/:applicationId/provider-token-grants/:connectorId': All,
++  'DELETE /applications/:applicationId/provider-token-grants/:connectorId': All,
+   'GET /applications/:applicationId/sign-in-experience': ReadApplications,
+   'PUT /applications/:applicationId/sign-in-experience': All,
+   'GET /applications/:applicationId/user-consent-scopes': ReadApplications,
+diff --git a/packages/core/src/tenants/Queries.ts b/packages/core/src/tenants/Queries.ts
+index 4ec089fa3968dd08d7b748d9b3bb8600c770195a..726997fcb04807daccac2a8b6cba9a4f559d014d 100644
+--- a/packages/core/src/tenants/Queries.ts
++++ b/packages/core/src/tenants/Queries.ts
+@@ -2,6 +2,7 @@ import type { CommonQueryMethods } from '@silverhand/slonik';
+ 
+ import { type WellKnownCache } from '#src/caches/well-known.js';
+ import { createApplicationAccessControlQueries } from '#src/queries/application-access-control.js';
++import { createApplicationProviderTokenGrantQueries } from '#src/queries/application-provider-token-grants.js';
+ import { ApplicationSecretQueries } from '#src/queries/application-secrets.js';
+ import createApplicationSignInExperienceQueries from '#src/queries/application-sign-in-experience.js';
+ import { createApplicationQueries } from '#src/queries/application.js';
+@@ -55,6 +56,7 @@ import { VerificationRecordQueries } from '../queries/verification-records.js';
+ export default class Queries {
+   applications = createApplicationQueries(this.pool);
+   applicationAccessControl = createApplicationAccessControlQueries(this.pool);
++  applicationProviderTokenGrants = createApplicationProviderTokenGrantQueries(this.pool);
+   applicationSecrets = new ApplicationSecretQueries(this.pool);
+   applicationSignInExperiences = createApplicationSignInExperienceQueries(this.pool);
+   connectors = createConnectorQueries(this.pool, this.wellKnownCache);
+diff --git a/packages/integration-tests/src/helpers/management-api.ts b/packages/integration-tests/src/helpers/management-api.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..90477a0b7368fc9470f063f2c54813dd311ff47c
+--- /dev/null
++++ b/packages/integration-tests/src/helpers/management-api.ts
+@@ -0,0 +1,34 @@
++import assert from 'node:assert';
++
++import { defaultManagementApi } from '@logto/schemas';
++
++import { oidcApi } from '#src/api/api.js';
++import { getScopes } from '#src/api/scope.js';
++
++export const findManagementApiScope = async (name: string) => {
++  const scopes = await getScopes(defaultManagementApi.resource.id, {
++    searchParams: { 'search.name': name },
++  });
++  const scope = scopes.find((scope) => scope.name === name);
++  assert(scope, 'expected the provisioned scope ' + name);
++  return scope;
++};
++
++export const requestManagementApiToken = async (
++  application: { id: string; secret: string },
++  ...scopes: string[]
++) => {
++  const token = await oidcApi
++    .post('token', {
++      body: new URLSearchParams({
++        grant_type: 'client_credentials',
++        client_id: application.id,
++        client_secret: application.secret,
++        resource: defaultManagementApi.resource.indicator,
++        scope: scopes.join(' '),
++      }),
++    })
++    .json<{ access_token: string; scope: string }>();
++  expect(new Set(token.scope.split(' '))).toEqual(new Set(scopes));
++  return token.access_token;
++};
+diff --git a/packages/integration-tests/src/tests/api/account/social-test-utils.ts b/packages/integration-tests/src/tests/api/account/social-test-utils.ts
+index cd771bdb6301160b3b0ce3ce514cda0d0bb61938..9663bdc4b6b908ad8d980c4cf9d6ec49852dac42 100644
+--- a/packages/integration-tests/src/tests/api/account/social-test-utils.ts
++++ b/packages/integration-tests/src/tests/api/account/social-test-utils.ts
+@@ -1,6 +1,14 @@
+-import { type SignInIdentifier } from '@logto/schemas';
++import assert from 'node:assert';
++
++import {
++  demoAppApplicationId,
++  LogResult,
++  providerToken,
++  type SignInIdentifier,
++} from '@logto/schemas';
+ import { type KyInstance } from 'ky';
+ 
++import { getAuditLogs } from '#src/api/logs.js';
+ import { updateIdentities } from '#src/api/my-account.js';
+ import { updateSignInExperience } from '#src/api/sign-in-experience.js';
+ import {
+@@ -8,6 +16,48 @@ import {
+   createVerificationRecordByPassword,
+   verifySocialAuthorization,
+ } from '#src/api/verification-record.js';
++import { isDevFeaturesEnabled } from '#src/constants.js';
++
++export const expectAccountTokenAuditLogs = async (userId: string, target: string) => {
++  const rows = await getAuditLogs(
++    new URLSearchParams({ userId, logKey: 'ProviderToken.Retrieve' })
++  );
++  if (!isDevFeaturesEnabled) {
++    expect(rows).toHaveLength(0);
++    return;
++  }
++  expect(rows).toHaveLength(3);
++  expect(rows.filter(({ payload }) => payload.method === 'GET')).toHaveLength(2);
++  expect(rows.filter(({ payload }) => payload.method === 'PUT')).toHaveLength(1);
++  for (const { payload } of rows) {
++    expect(payload).toMatchObject({
++      userId,
++      applicationId: demoAppApplicationId,
++      api: 'account',
++      target,
++      result: 'Success',
++    });
++  }
++};
++
++export const expectManagementTokenAuditLogs = async (applicationId: string) => {
++  await Promise.all(
++    Object.values(providerToken.Type).map(async (event) => {
++      const logKey = `${providerToken.prefix}.${event}`;
++      const rows = await getAuditLogs(new URLSearchParams({ applicationId, logKey }));
++      const entry = rows.find(({ payload }) => payload.result === LogResult.Success);
++      assert(entry, 'expected ' + logKey + ' in the paginated audit log');
++      const cursorRows = await getAuditLogs(
++        new URLSearchParams({
++          pagination: 'cursor',
++          start_time: String(entry.createdAt),
++          end_time: String(entry.createdAt),
++        })
++      );
++      expect(cursorRows.map(({ id }) => id)).toContain(entry.id);
++    })
++  );
++};
+ 
+ export const socialVerificationState = 'fake_state';
+ export const socialVerificationRedirectUri = 'http://localhost:3000/redirect';
+diff --git a/packages/integration-tests/src/tests/api/account/social.test.ts b/packages/integration-tests/src/tests/api/account/social.test.ts
+index 36d93757b5c99acf461a8e70fec180e27473fab9..a532c5adb9f75749525834889ae748a783745f99 100644
+--- a/packages/integration-tests/src/tests/api/account/social.test.ts
++++ b/packages/integration-tests/src/tests/api/account/social.test.ts
+@@ -1,5 +1,16 @@
++import assert from 'node:assert';
++
+ import { UserScope } from '@logto/core-kit';
+-import { ConnectorType } from '@logto/schemas';
++import {
++  ApplicationType,
++  ConnectorType,
++  LogResult,
++  ManagementApiScope,
++  PredefinedScope,
++  RoleType,
++  SessionGrantRevokeTarget,
++  type GetThirdPartyAccessTokenResponse,
++} from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+ 
+ import {
+@@ -8,25 +19,36 @@ import {
+   mockSocialConnectorTarget,
+ } from '#src/__mocks__/connectors-mock.js';
+ import { enableAllAccountCenterFields } from '#src/api/account-center.js';
+-import { getUserIdentity } from '#src/api/admin-user.js';
++import { getUserIdentity, getUserSessions, revokeUserSession } from '#src/api/admin-user.js';
++import managementApi, { authedAdminApi } from '#src/api/api.js';
++import {
++  assignRolesToApplication,
++  createApplicationWithSecret,
++  deleteApplication,
++  updateApplication,
++} from '#src/api/application.js';
+ import { updateConnectorConfig } from '#src/api/connector.js';
++import { getAuditLogs } from '#src/api/logs.js';
+ import {
+   getSocialAccessToken,
+   getUserInfo,
+   updateIdentities,
+   updateSocialAccessToken,
+ } from '#src/api/my-account.js';
++import { createRole, deleteRole } from '#src/api/role.js';
+ import {
+   createSocialVerificationRecord,
+   createVerificationRecordByPassword,
+   verifySocialAuthorization,
+ } from '#src/api/verification-record.js';
++import { isDevFeaturesEnabled } from '#src/constants.js';
+ import {
+   clearConnectorsByTypes,
+   setEmailConnector,
+   setSocialConnector,
+ } from '#src/helpers/connector.js';
+ import { expectRejects } from '#src/helpers/index.js';
++import { findManagementApiScope, requestManagementApiToken } from '#src/helpers/management-api.js';
+ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+@@ -34,8 +56,11 @@ import {
+   signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { devFeatureTest } from '#src/utils.js';
+ 
+ import {
++  expectAccountTokenAuditLogs,
++  expectManagementTokenAuditLogs,
+   socialVerificationAuthorizationCode,
+   socialVerificationRedirectUri,
+   socialVerificationState,
+@@ -211,6 +236,133 @@ describe('my-account (social)', () => {
+     });
+   });
+ 
++  devFeatureTest.it(
++    'retrieves a stored provider token with an M2M token carrying all after sign-out',
++    async () => {
++      const connectorId = connectorIdMap.get(mockSocialConnectorId);
++      assert(connectorId);
++      const [readUsers, all] = await Promise.all([
++        findManagementApiScope(ManagementApiScope.ReadUsers),
++        findManagementApiScope(PredefinedScope.All),
++      ]);
++
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const worker = await createApplicationWithSecret(
++        'provider-token-worker',
++        ApplicationType.MachineToMachine
++      );
++      const role = await createRole({
++        type: RoleType.MachineToMachine,
++        scopeIds: [readUsers.id, all.id],
++      });
++      try {
++        const collection = 'applications/' + worker.id + '/provider-token-grants';
++        const grant = collection + '/' + connectorId;
++        await expect(authedAdminApi.get(collection).json()).resolves.toEqual([]);
++        await assignRolesToApplication(worker.id, [role.id]);
++        const account = await signInAndGetUserApi(username, password, {
++          scopes: [UserScope.Profile, UserScope.Identities],
++        });
++        const providerUserId = generateStandardId();
++        const { verificationRecordId } = await createSocialVerificationRecord(
++          account,
++          connectorId,
++          socialVerificationState,
++          socialVerificationRedirectUri
++        );
++        await verifySocialAuthorization(account, verificationRecordId, {
++          code: socialVerificationAuthorizationCode,
++          userId: providerUserId,
++          tokenResponse: {
++            access_token: 'stored-provider-token',
++            expires_in: 3600,
++            refresh_token: 'vault-only',
++            scope: 'profile',
++          },
++        });
++        await updateIdentities(
++          account,
++          await createVerificationRecordByPassword(account, password),
++          verificationRecordId
++        );
++
++        const accountToken = await getSocialAccessToken(account, mockSocialConnectorTarget);
++        expect(accountToken.identity_id).toBe(providerUserId);
++
++        const { sessions } = await getUserSessions(user.id);
++        expect(sessions).toHaveLength(1);
++        await revokeUserSession(user.id, sessions[0]!.payload.uid, SessionGrantRevokeTarget.All);
++        await expect(getUserSessions(user.id)).resolves.toMatchObject({ sessions: [] });
++
++        const token = await requestManagementApiToken(worker, all.name);
++        const retrieve = async (id: string, accessToken = token) =>
++          managementApi.get(`users/${user.id}/social-connectors/${id}/access-token`, {
++            headers: { authorization: `Bearer ${accessToken}` },
++          });
++        await expectRejects(retrieve(connectorId), { code: 'auth.forbidden', status: 403 });
++
++        await managementApi.put(grant, { headers: { authorization: `Bearer ${token}` } });
++        await authedAdminApi.put(grant);
++        await expect(authedAdminApi.get(collection).json()).resolves.toEqual([{ connectorId }]);
++        await expectRejects(
++          managementApi.get(
++            `users/${'x'.repeat(129)}/social-connectors/${connectorId}/access-token`,
++            {
++              headers: { authorization: `Bearer ${token}` },
++            }
++          ),
++          { code: 'entity.not_found', status: 404 }
++        );
++        const deniedRetrievals = await getAuditLogs(
++          new URLSearchParams({ applicationId: worker.id, logKey: 'ProviderToken.Retrieve' })
++        );
++        expect(deniedRetrievals).toHaveLength(2);
++        for (const { payload } of deniedRetrievals) {
++          expect(payload).toMatchObject({ result: LogResult.Error, connectorId });
++          expect(payload).not.toHaveProperty('userId');
++        }
++
++        await expectRejects(retrieve('not-allowed'), { code: 'auth.forbidden', status: 403 });
++        const readToken = await requestManagementApiToken(worker, readUsers.name);
++        await expectRejects(retrieve(connectorId, readToken), {
++          code: 'auth.forbidden',
++          status: 403,
++        });
++        const response = await retrieve(connectorId);
++        expect(response.headers.get('cache-control')).toBe('no-store');
++        const result = await response.json<GetThirdPartyAccessTokenResponse>();
++        expect(result.identity_id).toBe(accountToken.identity_id);
++        expect(result.access_token).toBe('stored-provider-token');
++        expect(result).not.toHaveProperty('refresh_token');
++
++        await updateConnectorConfig(connectorId, { enableTokenStorage: false });
++        try {
++          await expect(authedAdminApi.get(collection).json()).resolves.toEqual([{ connectorId }]);
++          await expectRejects(retrieve(connectorId), {
++            code: 'connector.token_storage_not_supported',
++            status: 422,
++          });
++          await authedAdminApi.delete(grant);
++          await authedAdminApi.delete(grant);
++          // An unrelated settings save must never restore a revoked grant.
++          await updateApplication(worker.id, { customClientMetadata: worker.customClientMetadata });
++          await expect(authedAdminApi.get(collection).json()).resolves.toEqual([]);
++        } finally {
++          await updateConnectorConfig(connectorId, { enableTokenStorage: true });
++        }
++        await expectRejects(retrieve(connectorId), { code: 'auth.forbidden', status: 403 });
++
++        await expectManagementTokenAuditLogs(worker.id);
++      } finally {
++        await Promise.all([
++          deleteDefaultTenantUser(user.id),
++          deleteApplication(worker.id),
++          deleteRole(role.id),
++        ]);
++      }
++    }
++  );
++
+   describe('/my-account/identities/:target/access-token', () => {
+     it('should update user identities and get access token', async () => {
+       const socialIdentityId = generateStandardId();
+@@ -285,17 +437,18 @@ describe('my-account (social)', () => {
+         tokenResponse: updateMockTokenResponse,
+       });
+ 
+-      await updateSocialAccessToken(
++      const updated = await updateSocialAccessToken(
+         api,
+         mockSocialConnectorTarget,
+         updateSocialVerificationRecordId
+       );
+ 
+-      const { access_token: updatedAccessToken, scope: updatedAccessTokenScope } =
+-        await getSocialAccessToken(api, mockSocialConnectorTarget);
++      expect(updated.identity_id).toBe(isDevFeaturesEnabled ? socialIdentityId : undefined);
+ 
+-      expect(updatedAccessToken).toBe(updateMockTokenResponse.access_token);
+-      expect(updatedAccessTokenScope).toBe(updateMockTokenResponse.scope);
++      const stored = await getSocialAccessToken(api, mockSocialConnectorTarget);
++      expect(stored.access_token).toBe(updateMockTokenResponse.access_token);
++      expect(stored.scope).toBe(updateMockTokenResponse.scope);
++      await expectAccountTokenAuditLogs(user.id, mockSocialConnectorTarget);
+ 
+       await deleteDefaultTenantUser(user.id);
+     });
+diff --git a/packages/integration-tests/src/tests/api/application/application-provider-token-grants.test.ts b/packages/integration-tests/src/tests/api/application/application-provider-token-grants.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cb781f329aa9397053e7d79a00a667c0342b0fd
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/application/application-provider-token-grants.test.ts
+@@ -0,0 +1,33 @@
++import { defaultTenantId } from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assertEnv } from '@silverhand/essentials';
++import { createPool, sql } from '@silverhand/slonik';
++
++import { runAsTenant } from '#src/helpers/tenant-role.js';
++
++it('rejects a provider-token grant for a first-party SPA at the database boundary', async () => {
++  const pool = await createPool(assertEnv('DB_URL'));
++  const applicationId = generateStandardId();
++  const connectorId = generateStandardId();
++  try {
++    await expect(
++      runAsTenant(pool, defaultTenantId, async (transaction) => {
++        await transaction.query(sql`
++          insert into applications (id, name, secret, type, oidc_client_metadata)
++          values (${applicationId}, 'Test SPA', '', 'SPA', '{}')
++        `);
++        await transaction.query(sql`
++          insert into connectors (id, connector_id) values (${connectorId}, 'test-social')
++        `);
++        await transaction.query(sql`
++          insert into application_provider_token_grants (application_id, connector_id)
++          values (${applicationId}, ${connectorId})
++        `);
++        // Roll back the fixtures even if a regression allows the grant.
++        throw new Error('The database accepted a provider-token grant for a SPA');
++      })
++    ).rejects.toMatchObject({ constraint: 'application_type' });
++  } finally {
++    await pool.end();
++  }
++});
+diff --git a/packages/schemas/alterations/next-1796854646-add-application-provider-token-grants.ts b/packages/schemas/alterations/next-1796854646-add-application-provider-token-grants.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..230b38671ebbd8d4685ab813f8e7cc37c11b29d2
+--- /dev/null
++++ b/packages/schemas/alterations/next-1796854646-add-application-provider-token-grants.ts
+@@ -0,0 +1,33 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++import { applyTableRls, dropTableRls } from './utils/1704934999-tables.js';
++
++const alteration: AlterationScript = {
++  async up(connection) {
++    await connection.query(sql`
++      create table application_provider_token_grants (
++        tenant_id varchar(64) not null
++          references tenants (id) on update cascade on delete cascade,
++        application_id varchar(64) not null
++          references applications (id) on update cascade on delete cascade,
++        connector_id varchar(128) not null
++          references connectors (id) on update cascade on delete cascade,
++        primary key (tenant_id, application_id, connector_id),
++        constraint application_type
++          check (check_application_type(application_id, 'MachineToMachine'))
++      );
++
++      create index application_provider_token_grants__connector_id
++        on application_provider_token_grants (connector_id);
++    `);
++    await applyTableRls(connection, 'application_provider_token_grants');
++  },
++  async down(connection) {
++    await dropTableRls(connection, 'application_provider_token_grants');
++    await connection.query(sql`drop table application_provider_token_grants`);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/src/types/log/index.ts b/packages/schemas/src/types/log/index.ts
+index e1e654f5b32af2a39de890d8086bbcbc44aef092..cd4a3f44640edca04b1513bede4854d0df9af4a2 100644
+--- a/packages/schemas/src/types/log/index.ts
++++ b/packages/schemas/src/types/log/index.ts
+@@ -6,6 +6,7 @@ import type * as action from './action.js';
+ import type * as hook from './hook.js';
+ import type * as interaction from './interaction.js';
+ import type * as jwtCustomizer from './jwt-customizer.js';
++import type * as providerToken from './provider-token.js';
+ import type * as saml from './saml.js';
+ import type * as token from './token.js';
+ import type * as trustedDevice from './trusted-device.js';
+@@ -15,6 +16,7 @@ export * as token from './token.js';
+ export * as hook from './hook.js';
+ export * as action from './action.js';
+ export * as jwtCustomizer from './jwt-customizer.js';
++export * as providerToken from './provider-token.js';
+ export * as saml from './saml.js';
+ export * as trustedDevice from './trusted-device.js';
+ 
+@@ -26,6 +28,7 @@ export type TokenLogKey = token.LogKey;
+ export type WebhookLogKey = hook.LogKey;
+ export type ActionLogKey = action.LogKey;
+ export type JwtCustomizerLogKey = jwtCustomizer.LogKey;
++export type ProviderTokenLogKey = providerToken.LogKey;
+ export type SamlLogKey = saml.LogKey;
+ export type TrustedDeviceLogKey = trustedDevice.LogKey;
+ 
+@@ -42,7 +45,8 @@ export type AuditLogKey =
+   | SamlLogKey
+   | ActionLogKey
+   | JwtCustomizerLogKey
+-  | TrustedDeviceLogKey;
++  | TrustedDeviceLogKey
++  | ProviderTokenLogKey;
+ 
+ /**
+  * The union type of all available log keys.
+@@ -56,6 +60,7 @@ export type AuditLogPrefix =
+   | saml.Prefix
+   | action.Prefix
+   | jwtCustomizer.Prefix
++  | providerToken.Prefix
+   | trustedDevice.Prefix
+   | typeof LogKeyUnknown;
+ 
+diff --git a/packages/schemas/src/types/log/provider-token.ts b/packages/schemas/src/types/log/provider-token.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6d0b675be5f1af0986bba913093d320f4f7582a
+--- /dev/null
++++ b/packages/schemas/src/types/log/provider-token.ts
+@@ -0,0 +1,10 @@
++export const prefix = 'ProviderToken';
++export type Prefix = typeof prefix;
++
++export enum Type {
++  Retrieve = 'Retrieve',
++  Grant = 'Grant',
++  Revoke = 'Revoke',
++}
++
++export type LogKey = `${Prefix}.${Type}`;
+diff --git a/packages/schemas/src/types/secrets.ts b/packages/schemas/src/types/secrets.ts
+index 8779d3ca32adc83cf62f6b7b28569a64ac19372a..3f74c5eb3593b52de3641ddc848c97cd6b0f0cca 100644
+--- a/packages/schemas/src/types/secrets.ts
++++ b/packages/schemas/src/types/secrets.ts
+@@ -132,6 +132,7 @@ export const getThirdPartyAccessTokenResponseGuard = tokenResponseGuard
+   })
+   .extend({
+     access_token: z.string(),
++    identity_id: z.string().optional(),
+   });
+ 
+ export type GetThirdPartyAccessTokenResponse = z.infer<
+diff --git a/packages/schemas/tables/application_provider_token_grants.sql b/packages/schemas/tables/application_provider_token_grants.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ec182e0ce9a5621fcaec90e4bb4acd556f1d088
+--- /dev/null
++++ b/packages/schemas/tables/application_provider_token_grants.sql
+@@ -0,0 +1,17 @@
++/* init_order = 2 */
++
++/** Social connectors from which a first-party M2M application may retrieve provider access tokens. */
++create table application_provider_token_grants (
++  tenant_id varchar(64) not null
++    references tenants (id) on update cascade on delete cascade,
++  application_id varchar(64) not null
++    references applications (id) on update cascade on delete cascade,
++  connector_id varchar(128) not null
++    references connectors (id) on update cascade on delete cascade,
++  primary key (tenant_id, application_id, connector_id),
++  constraint application_type
++    check (check_application_type(application_id, 'MachineToMachine'))
++);
++
++create index application_provider_token_grants__connector_id
++  on application_provider_token_grants (connector_id);

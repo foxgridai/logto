@@ -1,0 +1,450 @@
+diff --git a/packages/core/src/queries/application-user-consent-organizations.test.ts b/packages/core/src/queries/application-user-consent-organizations.test.ts
+index 916b35046b36b5860c5eaeabfcc2001620cd265f..a0c01a26f0e916675b1c1eb948b602eed5fcf4d7 100644
+--- a/packages/core/src/queries/application-user-consent-organizations.test.ts
++++ b/packages/core/src/queries/application-user-consent-organizations.test.ts
+@@ -75,4 +75,79 @@ describe('ApplicationUserConsentOrganizationsQuery', () => {
+       JSON.stringify(['manage:member']),
+     ]);
+   });
++
++  it('replace() locks user, deletes only removed orgs, and inserts orgs with on conflict do nothing', async () => {
++    const { pool, captured } = createCapturingPool([{ id: 'user-1' }, {}, {}]);
++    const query = new ApplicationUserConsentOrganizationsQuery(pool);
++
++    await query.replace('app-1', 'user-1', ['org-keep', 'org-new'], {
++      resourceScopes: { 'https://api.example.com': ['read:project'] },
++      organizationScopes: ['manage:member'],
++    });
++
++    expect(captured).toHaveLength(3);
++    expectSqlAssert(
++      captured[0]?.sql ?? '',
++      sql`
++        select id
++        from "users"
++        where "id" = $1
++        for update
++      `.sql
++    );
++    expectSqlAssert(
++      captured[1]?.sql ?? '',
++      sql`
++        delete from "application_user_consent_organizations"
++        where "application_id" = $1
++        and "user_id" = $2
++        and not ("organization_id" = any($3::"varchar"[]))
++      `.sql
++    );
++    expect(captured[1]?.values).toEqual(['app-1', 'user-1', ['org-keep', 'org-new']]);
++    expectSqlAssert(
++      captured[2]?.sql ?? '',
++      sql`
++        insert into "application_user_consent_organizations" (
++          "application_id",
++          "organization_id",
++          "user_id",
++          "resource_scopes",
++          "organization_scopes"
++        ) values ($1, $2, $3, $4::jsonb, $5::jsonb), ($6, $7, $8, $9::jsonb, $10::jsonb)
++        on conflict do nothing
++      `.sql
++    );
++    expect(captured[2]?.values).toEqual([
++      'app-1',
++      'org-keep',
++      'user-1',
++      JSON.stringify({ 'https://api.example.com': ['read:project'] }),
++      JSON.stringify(['manage:member']),
++      'app-1',
++      'org-new',
++      'user-1',
++      JSON.stringify({ 'https://api.example.com': ['read:project'] }),
++      JSON.stringify(['manage:member']),
++    ]);
++  });
++
++  it('replace() deletes all orgs and skips insert when organizationIds is empty', async () => {
++    const { pool, captured } = createCapturingPool([{ id: 'user-1' }, {}]);
++    const query = new ApplicationUserConsentOrganizationsQuery(pool);
++
++    await query.replace('app-1', 'user-1', [], { resourceScopes: {}, organizationScopes: [] });
++
++    expect(captured).toHaveLength(2);
++    expectSqlAssert(
++      captured[1]?.sql ?? '',
++      sql`
++        delete from "application_user_consent_organizations"
++        where "application_id" = $1
++        and "user_id" = $2
++        and not ("organization_id" = any($3::"varchar"[]))
++      `.sql
++    );
++    expect(captured[1]?.values).toEqual(['app-1', 'user-1', []]);
++  });
+ });
+diff --git a/packages/core/src/queries/application-user-consent-organizations.ts b/packages/core/src/queries/application-user-consent-organizations.ts
+index dc2f78c5bd292faf3067c39d0d8f0c964384337b..1406fdf22b6bfecbde492d75a4aee55a7a89fed6 100644
+--- a/packages/core/src/queries/application-user-consent-organizations.ts
++++ b/packages/core/src/queries/application-user-consent-organizations.ts
+@@ -75,8 +75,18 @@ class ApplicationUserConsentOrganizationsQuery extends RelationQueries<
+     `);
+   }
+ 
+-  /** Replace the organizations of a user consented for the application */
+-  async replace(applicationId: string, userId: string, organizationIds: string[]) {
++  /**
++   * Replace the organizations of a user consented for the application.
++   *
++   * Deletes deselected organization rows and inserts newly added rows (`on conflict do nothing`),
++   * preserving existing `resource_scopes` and `organization_scopes` on retained rows.
++   */
++  async replace(
++    applicationId: string,
++    userId: string,
++    organizationIds: readonly string[],
++    { resourceScopes, organizationScopes }: ApplicationUserConsentOrganizationScopes
++  ) {
+     const users = convertToIdentifiers(Users);
+     const relations = convertToIdentifiers(ApplicationUserConsentOrganizations);
+ 
+@@ -89,29 +99,36 @@ class ApplicationUserConsentOrganizationsQuery extends RelationQueries<
+         for update
+       `);
+ 
+-      // Delete existing relations
++      // Delete removed relations while keeping retained rows and their consented scopes intact
+       await transaction.query(sql`
+         delete from ${relations.table}
+         where ${relations.fields.applicationId} = ${applicationId}
+         and ${relations.fields.userId} = ${userId}
++        and not (${relations.fields.organizationId} = any(${sql.array(organizationIds, 'varchar')}))
+       `);
+ 
+-      // Insert new relations
+       if (organizationIds.length === 0) {
+         return;
+       }
+ 
++      // Insert newly added relations; existing retained rows and duplicate input ids are ignored on conflict
+       await transaction.query(sql`
+         insert into ${relations.table} (
+           ${relations.fields.applicationId},
+           ${relations.fields.organizationId},
+-          ${relations.fields.userId}
++          ${relations.fields.userId},
++          ${relations.fields.resourceScopes},
++          ${relations.fields.organizationScopes}
+         ) values ${sql.join(
+           organizationIds.map(
+-            (organizationId) => sql`(${applicationId}, ${organizationId}, ${userId})`
++            (organizationId) =>
++              sql`(${applicationId}, ${organizationId}, ${userId}, ${sql.jsonb(
++                resourceScopes
++              )}, ${sql.jsonb(organizationScopes)})`
+           ),
+           sql`, `
+         )}
++        on conflict do nothing
+       `);
+     });
+   }
+diff --git a/packages/core/src/routes/applications/application-user-consent-organization.test.ts b/packages/core/src/routes/applications/application-user-consent-organization.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c749f1b1fcfa3e39592e5e209dc770c2e472601
+--- /dev/null
++++ b/packages/core/src/routes/applications/application-user-consent-organization.test.ts
+@@ -0,0 +1,85 @@
++import { pickDefault } from '@logto/shared/esm';
++
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++const { jest } = import.meta;
++
++const applicationUserConsentOrganizationRoutes = await pickDefault(
++  import('./application-user-consent-organization.js')
++);
++
++describe('application user consent organization routes', () => {
++  const applicationId = 'third-party-app-id';
++  const userId = 'user-id';
++
++  const setup = () => {
++    const findUserById = jest.fn().mockResolvedValue({ id: userId });
++    const validateThirdPartyApplicationById = jest.fn();
++    const validateUserConsentOrganizationMembership = jest.fn();
++    const getApplicationEnabledOrganizationConsentScopes = jest.fn().mockResolvedValue({
++      resourceScopes: { 'https://api.example.com': ['read:project'] },
++      organizationScopes: ['manage:member'],
++    });
++
++    const tenantContext = new MockTenant(undefined, { users: { findUserById } }, undefined, {
++      applications: {
++        validateThirdPartyApplicationById,
++        validateUserConsentOrganizationMembership,
++        getApplicationEnabledOrganizationConsentScopes,
++      },
++    });
++
++    const replace = jest
++      .spyOn(tenantContext.queries.applications.userConsentOrganizations, 'replace')
++      .mockResolvedValue();
++
++    const requester = createRequester({
++      authedRoutes: applicationUserConsentOrganizationRoutes,
++      tenantContext,
++    });
++
++    return {
++      requester,
++      replace,
++      validateUserConsentOrganizationMembership,
++      getApplicationEnabledOrganizationConsentScopes,
++    };
++  };
++
++  it('PUT skips loading enabled scopes when organizationIds is empty', async () => {
++    const {
++      requester,
++      replace,
++      validateUserConsentOrganizationMembership,
++      getApplicationEnabledOrganizationConsentScopes,
++    } = setup();
++
++    const response = await requester
++      .put(`/applications/${applicationId}/users/${userId}/consent-organizations`)
++      .send({ organizationIds: [] });
++
++    expect(response.status).toBe(204);
++    expect(validateUserConsentOrganizationMembership).toHaveBeenCalledWith(userId, []);
++    expect(getApplicationEnabledOrganizationConsentScopes).not.toHaveBeenCalled();
++    expect(replace).toHaveBeenCalledWith(applicationId, userId, [], {
++      resourceScopes: {},
++      organizationScopes: [],
++    });
++  });
++
++  it('PUT loads enabled scopes and passes them to replace() when organizationIds is non-empty', async () => {
++    const { requester, replace, getApplicationEnabledOrganizationConsentScopes } = setup();
++
++    const response = await requester
++      .put(`/applications/${applicationId}/users/${userId}/consent-organizations`)
++      .send({ organizationIds: ['org-1', 'org-2'] });
++
++    expect(response.status).toBe(204);
++    expect(getApplicationEnabledOrganizationConsentScopes).toHaveBeenCalledWith(applicationId);
++    expect(replace).toHaveBeenCalledWith(applicationId, userId, ['org-1', 'org-2'], {
++      resourceScopes: { 'https://api.example.com': ['read:project'] },
++      organizationScopes: ['manage:member'],
++    });
++  });
++});
+diff --git a/packages/core/src/routes/applications/application-user-consent-organization.ts b/packages/core/src/routes/applications/application-user-consent-organization.ts
+index d74df357669ce663bf8b1467d23ed58176275653..a17b61de05005326aee699c16c961bcf00542c08 100644
+--- a/packages/core/src/routes/applications/application-user-consent-organization.ts
++++ b/packages/core/src/routes/applications/application-user-consent-organization.ts
+@@ -81,7 +81,17 @@ export default function applicationUserConsentOrganizationRoutes<T extends Manag
+       // Assert that user is a member of all organizations
+       await validateUserConsentOrganizationMembership(userId, organizationIds);
+ 
+-      await applications.userConsentOrganizations.replace(id, userId, organizationIds);
++      const defaultScopes =
++        organizationIds.length > 0
++          ? await getApplicationEnabledOrganizationConsentScopes(id)
++          : { resourceScopes: {}, organizationScopes: [] };
++
++      await applications.userConsentOrganizations.replace(
++        id,
++        userId,
++        organizationIds,
++        defaultScopes
++      );
+ 
+       ctx.status = 204;
+       return next();
+diff --git a/packages/integration-tests/src/tests/api/application/application-user-consent-organization.test.ts b/packages/integration-tests/src/tests/api/application/application-user-consent-organization.test.ts
+index 70b5f573de6dc9e99b0644020e18fcb7f91e1534..81e6074c006d9492bb23352d3dba39cd7f364fb1 100644
+--- a/packages/integration-tests/src/tests/api/application/application-user-consent-organization.test.ts
++++ b/packages/integration-tests/src/tests/api/application/application-user-consent-organization.test.ts
+@@ -255,7 +255,7 @@ describe('assign user consent organizations to application', () => {
+       await pool.end();
+     });
+ 
+-    it('POST populates empty [] and {} when the app has no enabled org-level consent scopes', async () => {
++    it('populates empty [] and {} when the app has no enabled org-level consent scopes', async () => {
+       const app = await createApplication(
+         `${testPrefix}:empty-scopes-app`,
+         ApplicationType.Traditional,
+@@ -265,6 +265,7 @@ describe('assign user consent organizations to application', () => {
+       );
+       const adminUser = userIds.get('adminUser')!;
+       const adminOrg = organizations.get('adminOrganization')!;
++      const guestOrg = organizations.get('guestOrganization')!;
+ 
+       try {
+         await postApplicationUserConsentOrganization(app.id, adminUser, {
+@@ -272,35 +273,54 @@ describe('assign user consent organizations to application', () => {
+         });
+ 
+         await expect(findConsentRow(app.id, adminUser, adminOrg.id)).resolves.toEqual({
++          organizationScopes: [],
+           resourceScopes: {},
++        });
++
++        await putApplicationUserConsentOrganization(app.id, adminUser, {
++          organizationIds: [guestOrg.id],
++        });
++
++        await expect(findConsentRow(app.id, adminUser, adminOrg.id)).resolves.toBeNull();
++        await expect(findConsentRow(app.id, adminUser, guestOrg.id)).resolves.toEqual({
+           organizationScopes: [],
++          resourceScopes: {},
+         });
+       } finally {
+         await deleteApplication(app.id);
+       }
+     });
+ 
+-    it('POST populates enabled org-level scopes and excludes personal-only scopes', async () => {
++    it('populates enabled org-level scopes on POST and preserves scopes on retained orgs on PUT', async () => {
+       const app = await createApplication(
+         `${testPrefix}:configured-scopes-app`,
+         ApplicationType.Traditional,
+         { isThirdParty: true }
+       );
+       const organizationScopeApi = new OrganizationScopeApi();
+-      const orgScope = await organizationScopeApi.create({ name: generateScopeName() });
++      const [orgScope1, orgScope2] = await Promise.all([
++        organizationScopeApi.create({ name: generateScopeName() }),
++        organizationScopeApi.create({ name: generateScopeName() }),
++      ]);
+       const resource = await createResource(generateResourceName(), generateResourceIndicator());
+-      const [orgResourceScope, personalOnlyScope] = await Promise.all([
++      const [orgResourceScope1, orgResourceScope2, personalOnlyScope] = await Promise.all([
++        createScope(resource.id, generateScopeName()),
+         createScope(resource.id, generateScopeName()),
+         createScope(resource.id, generateScopeName()),
+       ]);
++      const thirdOrg = await organizationApi.create({
++        name: `${testPrefix}:third-organization`,
++      });
+       const adminUser = userIds.get('adminUser')!;
+       const adminOrg = organizations.get('adminOrganization')!;
+       const guestOrg = organizations.get('guestOrganization')!;
++      await organizationApi.addUsers(thirdOrg.id, [adminUser]);
+ 
+       try {
++        // Configure initial org-level scopes plus a personal-only resource scope (which must be excluded).
+         await assignUserConsentScopes(app.id, {
+-          organizationScopes: [orgScope.id],
+-          organizationResourceScopes: [orgResourceScope.id],
++          organizationScopes: [orgScope1.id],
++          organizationResourceScopes: [orgResourceScope1.id],
+           resourceScopes: [personalOnlyScope.id],
+         });
+ 
+@@ -308,20 +328,98 @@ describe('assign user consent organizations to application', () => {
+           organizationIds: [adminOrg.id, guestOrg.id],
+         });
+ 
+-        const expected = {
+-          resourceScopes: { [resource.indicator]: [orgResourceScope.name] },
+-          organizationScopes: [orgScope.name],
++        const expectedInitial = {
++          organizationScopes: [orgScope1.name],
++          resourceScopes: { [resource.indicator]: [orgResourceScope1.name] },
+         };
+ 
+-        await expect(findConsentRow(app.id, adminUser, adminOrg.id)).resolves.toEqual(expected);
+-        await expect(findConsentRow(app.id, adminUser, guestOrg.id)).resolves.toEqual(expected);
++        await expect(findConsentRow(app.id, adminUser, adminOrg.id)).resolves.toEqual(
++          expectedInitial
++        );
++        await expect(findConsentRow(app.id, adminUser, guestOrg.id)).resolves.toEqual(
++          expectedInitial
++        );
++
++        // Expand app-enabled org-level scopes, then replace [adminOrg, guestOrg] with [adminOrg, thirdOrg].
++        await assignUserConsentScopes(app.id, {
++          organizationScopes: [orgScope2.id],
++          organizationResourceScopes: [orgResourceScope2.id],
++        });
++
++        await putApplicationUserConsentOrganization(app.id, adminUser, {
++          organizationIds: [adminOrg.id, thirdOrg.id],
++        });
++
++        // Removed org is deleted.
++        await expect(findConsentRow(app.id, adminUser, guestOrg.id)).resolves.toBeNull();
++
++        // Retained org preserves its previously stored scopes untouched.
++        await expect(findConsentRow(app.id, adminUser, adminOrg.id)).resolves.toEqual(
++          expectedInitial
++        );
++
++        // Newly added org receives the app's currently enabled org-level scopes.
++        const thirdOrgRow = await findConsentRow(app.id, adminUser, thirdOrg.id);
++        expect(thirdOrgRow?.organizationScopes).toHaveLength(2);
++        expect(thirdOrgRow?.organizationScopes).toEqual(
++          expect.arrayContaining([orgScope1.name, orgScope2.name])
++        );
++        expect(Object.keys(thirdOrgRow?.resourceScopes ?? {})).toEqual([resource.indicator]);
++        expect(thirdOrgRow?.resourceScopes?.[resource.indicator]).toHaveLength(2);
++        expect(thirdOrgRow?.resourceScopes?.[resource.indicator]).toEqual(
++          expect.arrayContaining([orgResourceScope1.name, orgResourceScope2.name])
++        );
+       } finally {
+         await Promise.all([
+           deleteApplication(app.id),
+-          organizationScopeApi.delete(orgScope.id),
++          organizationApi.delete(thirdOrg.id),
++          organizationScopeApi.delete(orgScope1.id),
++          organizationScopeApi.delete(orgScope2.id),
+           deleteResource(resource.id),
+         ]);
+       }
+     });
++
++    it('PUT preserves NULL scopes on a retained legacy row while populating new organizations', async () => {
++      const app = await createApplication(
++        `${testPrefix}:legacy-null-row-app`,
++        ApplicationType.Traditional,
++        { isThirdParty: true }
++      );
++      const adminUser = userIds.get('adminUser')!;
++      const adminOrg = organizations.get('adminOrganization')!;
++      const guestOrg = organizations.get('guestOrganization')!;
++
++      try {
++        await postApplicationUserConsentOrganization(app.id, adminUser, {
++          organizationIds: [adminOrg.id],
++        });
++
++        // Simulate a legacy row created before the scope columns were populated.
++        await pool.query(sql`
++          update application_user_consent_organizations
++          set resource_scopes = null, organization_scopes = null
++          where tenant_id = ${defaultTenantId}
++            and application_id = ${app.id}
++            and user_id = ${adminUser}
++            and organization_id = ${adminOrg.id}
++        `);
++
++        await putApplicationUserConsentOrganization(app.id, adminUser, {
++          organizationIds: [adminOrg.id, guestOrg.id],
++        });
++
++        await expect(findConsentRow(app.id, adminUser, adminOrg.id)).resolves.toEqual({
++          resourceScopes: null,
++          organizationScopes: null,
++        });
++        await expect(findConsentRow(app.id, adminUser, guestOrg.id)).resolves.toEqual({
++          resourceScopes: {},
++          organizationScopes: [],
++        });
++      } finally {
++        await deleteApplication(app.id);
++      }
++    });
+   });
+ });

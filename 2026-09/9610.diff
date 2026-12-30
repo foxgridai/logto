@@ -1,0 +1,300 @@
+diff --git a/packages/core/src/libraries/subscription.test.ts b/packages/core/src/libraries/subscription.test.ts
+index 5f03d9c0b5c8d26020f44dca4d346e90e5d3ca3f..228e4d9528b393d296dd6d53f67d1da277ac053a 100644
+--- a/packages/core/src/libraries/subscription.test.ts
++++ b/packages/core/src/libraries/subscription.test.ts
+@@ -1,5 +1,6 @@
+-import { ReservedPlanId } from '@logto/schemas';
+-import { createMockUtils } from '@logto/shared/esm';
++import { ReservedPlanId, ossDefaultQuota, resolveLicenseQuota } from '@logto/schemas';
++import { TtlCache } from '@logto/shared';
++import { createMockUtils, pickDefault } from '@logto/shared/esm';
+ 
+ import { mockSubscriptionData } from '#src/__mocks__/cloud-connection.js';
+ 
+@@ -28,6 +29,18 @@ await mockEsmWithActual('#src/utils/subscription/index.js', () => ({
+ }));
+ 
+ const { MockTenant } = await import('#src/test-utils/tenant.js');
++const { EnvSet } = await import('#src/env-set/index.js');
++const { buildLicensePayload } = await import('#src/test-utils/license.js');
++const { SubscriptionLibrary } = await import('./subscription.js');
++const LicenseReader = await pickDefault(import('#src/license/LicenseReader.js'));
++
++/** The reader is the source of the license; stubbing it keeps the database out of these tests. */
++const readLicense = jest.spyOn(LicenseReader.shared, 'read');
++
++beforeEach(() => {
++  mockGetTenantSubscription.mockClear();
++  readLicense.mockReset();
++});
+ 
+ describe('get subscription data', () => {
+   const { subscription } = new MockTenant(undefined);
+@@ -162,6 +175,92 @@ describe('get subscription data with cache expiration', () => {
+   });
+ });
+ 
++describe('get self-hosted subscription data', () => {
++  const { subscription } = new MockTenant(undefined);
++
++  it('should derive the subscription from the installed license', async () => {
++    const payload = buildLicensePayload({
++      plan: ReservedPlanId.SelfHostedPro,
++      quota: { hideLogtoBranding: true, samlApplicationsLimit: null },
++    });
++    readLicense.mockResolvedValueOnce({
++      payload,
++      installedAt: '2026-09-14T00:00:00.000Z',
++      quota: resolveLicenseQuota(payload.quota),
++    });
++
++    const subscriptionData = await subscription.getSelfHostedSubscription();
++
++    expect(subscriptionData).toEqual({
++      planId: ReservedPlanId.SelfHostedPro,
++      currentPeriodStart: new Date(payload.iat * 1000).toISOString(),
++      currentPeriodEnd: new Date(payload.exp * 1000).toISOString(),
++      isEnterprisePlan: false,
++      status: 'active',
++      quota: {
++        ...ossDefaultQuota,
++        hideLogtoBranding: true,
++        samlApplicationsLimit: null,
++      },
++      systemLimit: {},
++    });
++    // The license belongs to the deployment rather than to a tenant, so it is read through the
++    // shared pool, which is the only one that can reach the global `systems` table.
++    expect(readLicense).toHaveBeenCalledWith(await EnvSet.sharedPool);
++  });
++
++  it('should mark the self-hosted enterprise plan', async () => {
++    readLicense.mockResolvedValueOnce({
++      payload: buildLicensePayload({ plan: ReservedPlanId.SelfHostedEnterprise }),
++      installedAt: '2026-09-14T00:00:00.000Z',
++      quota: resolveLicenseQuota(),
++    });
++
++    const { planId, isEnterprisePlan } = await subscription.getSelfHostedSubscription();
++
++    expect(planId).toBe(ReservedPlanId.SelfHostedEnterprise);
++    expect(isEnterprisePlan).toBe(true);
++  });
++
++  it('should fall back to the OSS defaults without a license', async () => {
++    // eslint-disable-next-line unicorn/no-useless-undefined -- `undefined` is the reader's answer for a deployment with no license key installed, not a redundant argument.
++    readLicense.mockResolvedValueOnce(undefined);
++
++    const subscriptionData = await subscription.getSelfHostedSubscription();
++
++    expect(subscriptionData).toMatchObject({
++      planId: ReservedPlanId.Development,
++      isEnterprisePlan: false,
++      status: 'active',
++      quota: ossDefaultQuota,
++      systemLimit: {},
++    });
++  });
++
++  it('should leave the tenant subscription cache alone', async () => {
++    const cache = new TtlCache<string, string>(60_000);
++    const getFromCache = jest.spyOn(cache, 'get');
++    const setToCache = jest.spyOn(cache, 'set');
++    const library = new SubscriptionLibrary(
++      subscription.tenantId,
++      subscription.queries,
++      subscription.cloudConnection,
++      cache
++    );
++
++    // eslint-disable-next-line unicorn/no-useless-undefined -- `undefined` is the reader's answer for a deployment with no license key installed, not a redundant argument.
++    readLicense.mockResolvedValue(undefined);
++    await library.getSelfHostedSubscription();
++    await library.getSelfHostedSubscription();
++
++    expect(getFromCache).not.toHaveBeenCalled();
++    expect(setToCache).not.toHaveBeenCalled();
++    expect(mockGetTenantSubscription).not.toHaveBeenCalled();
++    // Caching outside Cloud is the reader's job; it keeps its own in-memory copy of the key.
++    expect(readLicense).toHaveBeenCalledTimes(2);
++  });
++});
++
+ describe('get tenant token usage', () => {
+   const { subscription } = new MockTenant(undefined, {
+     dailyTokenUsage: {
+diff --git a/packages/core/src/libraries/subscription.ts b/packages/core/src/libraries/subscription.ts
+index db2c0d791aa218f0e08fe3dce36a211591c50855..65500a8e23fa9df93d32bedbf98dbc171a5348c0 100644
+--- a/packages/core/src/libraries/subscription.ts
++++ b/packages/core/src/libraries/subscription.ts
+@@ -1,13 +1,15 @@
+-import { SubscriptionRedisCacheKey } from '@logto/schemas';
++import { ReservedPlanId, SubscriptionRedisCacheKey, ossDefaultQuota } from '@logto/schemas';
+ import { TtlCache } from '@logto/shared';
+ 
+ import { TenantSubscriptionCache } from '#src/caches/tenant-subscription.js';
+ import { type CacheStore } from '#src/caches/types.js';
+ import { cacheConsole } from '#src/caches/utils.js';
++import { EnvSet } from '#src/env-set/index.js';
++import LicenseReader from '#src/license/LicenseReader.js';
+ import { type TokenUsageCounts, tokenUsageCountsGuard } from '#src/queries/daily-token-usage.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import { getTenantSubscription } from '#src/utils/subscription/index.js';
+-import { type Subscription } from '#src/utils/subscription/types.js';
++import { type SelfHostedSubscription, type Subscription } from '#src/utils/subscription/types.js';
+ 
+ import { type CloudConnectionLibrary } from './cloud-connection.js';
+ 
+@@ -44,11 +46,12 @@ const getTokenUsageCacheTtl = (to: Date) => {
+ 
+ export class SubscriptionLibrary {
+   /**
+-   * Get the subscription data for the tenant with caching.
++   * Get the Cloud subscription of this tenant with caching.
+    *
+    * @remarks
+-   * This method will retrieve the subscription data (without usages) from the Cloud service
+-   * with redis caching.
++   * Cloud only, and every caller is already behind an `isCloud` check: outside Cloud there is no
++   * tenant subscription to fetch. Callers that also run on a self-hosted deployment read
++   * {@link getSelfHostedSubscription} instead.
+    *
+    * - The cache will be automatically invalidated when the subscription period ends.
+    * - Any tenant subscription updates at the Cloud service side will also invalidate the cache.
+@@ -84,6 +87,58 @@ export class SubscriptionLibrary {
+     );
+   }
+ 
++  /**
++   * Get the entitlements of this self-hosted deployment, derived from the license installed on it.
++   *
++   * @remarks
++   * Outside Cloud only: on Cloud the tenant subscription is the entitlement source, read through
++   * {@link getSubscriptionData}. Without a license the deployment is plain OSS: the fixed defaults
++   * in `ossDefaultQuota` under the development plan, which is what every quota guard already assumes
++   * outside Cloud, since all of them short-circuit before reading a subscription there.
++   *
++   * The license belongs to the deployment rather than to a tenant, so this never touches the
++   * Redis-backed `TenantSubscriptionCache`. `LicenseReader` caches the verified key in memory, and
++   * that read is the only work involved.
++   */
++  public async getSelfHostedSubscription(): Promise<SelfHostedSubscription> {
++    /**
++     * The license lives in the global `systems` table, which only the shared pool can reach: a tenant
++     * pool connects as the row-level-security restricted role, which has no privileges on it.
++     */
++    const license = await LicenseReader.shared.read(await EnvSet.sharedPool);
++
++    if (!license) {
++      const now = new Date().toISOString();
++
++      // There is no period without a license; the values only keep the envelope complete.
++      return {
++        planId: ReservedPlanId.Development,
++        currentPeriodStart: now,
++        currentPeriodEnd: now,
++        isEnterprisePlan: false,
++        status: 'active',
++        quota: { ...ossDefaultQuota },
++        systemLimit: {},
++      };
++    }
++
++    const { plan, iat, exp } = license.payload;
++
++    return {
++      planId: plan,
++      /**
++       * A license carries no period of its own. `iat` is when the key was signed and `exp` is the end
++       * of the yearly period it covers, so the pair is the closest thing to a period the payload has.
++       */
++      currentPeriodStart: new Date(iat * 1000).toISOString(),
++      currentPeriodEnd: new Date(exp * 1000).toISOString(),
++      isEnterprisePlan: plan === ReservedPlanId.SelfHostedEnterprise,
++      status: 'active',
++      quota: license.quota,
++      systemLimit: {},
++    };
++  }
++
+   /**
+    * Get the tenant token usage for the given period.
+    * This method will use the local TTL cache to reduce the number of queries to the database.
+diff --git a/packages/core/src/routes/system.test.ts b/packages/core/src/routes/system.test.ts
+index d1740150c278730f8c38d198309b0af1c9667b86..afc67ba423bceeaf8bebb6971c2508f67c5a3a73 100644
+--- a/packages/core/src/routes/system.test.ts
++++ b/packages/core/src/routes/system.test.ts
+@@ -12,8 +12,6 @@ import {
+   signLicenseKey,
+ } from '#src/test-utils/license.js';
+ import { mockIdGenerators } from '#src/test-utils/nanoid.js';
+-import { createMockQuotaLibrary } from '#src/test-utils/quota.js';
+-import { MockTenant } from '#src/test-utils/tenant.js';
+ 
+ const { jest } = import.meta;
+ const { mockEsm } = createMockUtils(jest);
+@@ -37,6 +35,14 @@ mockEsm('#src/queries/system.js', () => ({
+   createSystemsQuery: () => ({ findSystemByKey, upsertSystem }),
+ }));
+ 
++/**
++ * Imported after the mocks: `mockEsm` only affects modules imported afterwards, and the tenant
++ * builds a `SubscriptionLibrary` whose self-hosted accessor reads the installed license, so it
++ * pulls in the public key the reader verifies against.
++ */
++const { MockTenant } = await import('#src/test-utils/tenant.js');
++const { createMockQuotaLibrary } = await import('#src/test-utils/quota.js');
++
+ /**
+  * Imported after the mocks: `mockEsm` only affects modules imported afterwards, and the reader
+  * pulls in the public key it verifies against.
+diff --git a/packages/core/src/utils/subscription/types.ts b/packages/core/src/utils/subscription/types.ts
+index 184ede694fe182024cc7c539075c6a5c5e1ec173..cb1c69bd032847d572c7cf3e77df9a8d5b35de2a 100644
+--- a/packages/core/src/utils/subscription/types.ts
++++ b/packages/core/src/utils/subscription/types.ts
+@@ -1,5 +1,6 @@
+ import type router from '@logto/cloud/routes';
+ import { type ToZodObject } from '@logto/connector-kit';
++import { type LicenseQuota, type ReservedPlanId, type SelfHostedPlanId } from '@logto/schemas';
+ import { type RouterRoutes } from '@withtyped/client';
+ import { z, type ZodType } from 'zod';
+ 
+@@ -46,6 +47,38 @@ export type Subscription = Omit<
+   quota: SubscriptionQuota;
+ };
+ 
++/**
++ * The entitlements of a self-hosted deployment, derived from the license installed on it instead of
++ * fetched from the Cloud. Read through `SubscriptionLibrary.getSelfHostedSubscription()`; the Cloud
++ * shape stays with `SubscriptionLibrary.getSubscriptionData()`.
++ *
++ * The envelope mirrors {@link Subscription}, so a caller that only reads `planId`,
++ * `isEnterprisePlan` or `status` can treat either source the same. The quota deliberately does not:
++ * a license grants a small, fixed set of self-hosted entitlements rather than a Cloud SKU quota, and
++ * the two vocabularies are disjoint apart from `samlApplicationsLimit`. The names follow the license
++ * payload (`bringYourUi`, not `bringYourUiEnabled`), and `licenseQuotaGuard` in `@logto/schemas` is
++ * their single definition.
++ */
++export type SelfHostedSubscription = {
++  /** The self-hosted plan a license grants, or the OSS default without one. */
++  planId: SelfHostedPlanId | ReservedPlanId.Development;
++  /**
++   * When the installed key was signed, in ISO 8601 format. Without a license there is no period: both
++   * ends are the time of the read rather than a window, so no entitlement can be read out of them.
++   */
++  currentPeriodStart: string;
++  /** When the installed key expires, in ISO 8601 format. Without a license, the time of the read. */
++  currentPeriodEnd: string;
++  /** Whether the plan is the self-hosted Enterprise one. */
++  isEnterprisePlan: boolean;
++  /** An installed license keeps its entitlements until the refresh grace runs out. */
++  status: 'active';
++  /** The effective entitlements: the OSS defaults with the key's overrides applied. */
++  quota: LicenseQuota;
++  /** Empty: system limits only exist on Cloud. Carried so the envelope matches {@link Subscription}. */
++  systemLimit: SystemLimit;
++};
++
+ export type SubscriptionUsage = Omit<
+   CompleteSubscriptionUsage['usage'],
+   // Drop once `@logto/cloud` no longer declares the legacy Actions quota key.

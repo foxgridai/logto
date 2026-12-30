@@ -1,0 +1,245 @@
+diff --git a/packages/core/src/event-listeners/index.ts b/packages/core/src/event-listeners/index.ts
+index d932dfd9095e60e042d19c1f3a7cf3b4a7a49c9f..0ac3f10a5966714ad966230066fc5388601eba2f 100644
+--- a/packages/core/src/event-listeners/index.ts
++++ b/packages/core/src/event-listeners/index.ts
+@@ -6,6 +6,7 @@ import { getConsoleLogFromContext } from '#src/utils/console.js';
+ import { grantListener, grantRevocationListener } from './grant.js';
+ import { interactionEndedListener, interactionStartedListener } from './interaction.js';
+ import { recordActiveUsers } from './record-active-users.js';
++import { deleteSessionExtensions } from './session.js';
+ 
+ /**
+  * @see {@link https://github.com/panva/node-oidc-provider/blob/v7.x/docs/README.md#im-getting-a-client-authentication-failed-error-with-no-details Getting auth error with no details?}
+@@ -30,6 +31,20 @@ export const addOidcEventListeners = (provider: Provider, queries: Queries) => {
+     getConsoleLogFromContext(ctx).error('server_error:', error);
+   });
+ 
++  /**
++   * Cascade delete OIDC session extensions by uid on session destroy.
++   *
++   * @remark
++   * Since the session ID (jti) can be rotated, we have to use the session UID as the unique identifier.
++   * @see {@link https://github.com/panva/node-oidc-provider/blob/main/lib/models/session.js#L117} for more details.
++   *
++   * Session UID was stored as an jsonb field in the `oidc_model_instances` table. We can not use it as a foreign key constraint
++   * Need to manually delete the session extensions when the session is destroyed.
++   */
++  provider.addListener('session.destroyed', async (session) => {
++    return deleteSessionExtensions(queries, session);
++  });
++
+   // Record token usage.
+   for (const event of [
+     'access_token.saved',
+diff --git a/packages/core/src/event-listeners/session.test.ts b/packages/core/src/event-listeners/session.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a57170b85f23055fbce4baadfd1cecba027b33d6
+--- /dev/null
++++ b/packages/core/src/event-listeners/session.test.ts
+@@ -0,0 +1,23 @@
++import { type Session } from 'oidc-provider';
++
++import { MockQueries } from '#src/test-utils/tenant.js';
++
++import { deleteSessionExtensions } from './session.js';
++
++const { jest } = import.meta;
++const deleteBySessionUid = jest.fn();
++const queries = new MockQueries({
++  oidcSessionExtensions: { deleteBySessionUid },
++});
++
++describe('deleteSessionExtensions()', () => {
++  afterEach(() => {
++    deleteBySessionUid.mockClear();
++  });
++
++  it('should call deleteBySessionUid with session uid', async () => {
++    const session = { uid: 'sessionUid' } as unknown as Session;
++    await deleteSessionExtensions(queries, session);
++    expect(deleteBySessionUid).toHaveBeenCalledWith('sessionUid');
++  });
++});
+diff --git a/packages/core/src/event-listeners/session.ts b/packages/core/src/event-listeners/session.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6dbbde44731d37c81043abb993e4df98ef8865a5
+--- /dev/null
++++ b/packages/core/src/event-listeners/session.ts
+@@ -0,0 +1,12 @@
++import { type Session } from 'oidc-provider';
++
++import type Queries from '#src/tenants/Queries.js';
++
++export const deleteSessionExtensions = async (
++  { oidcSessionExtensions }: Queries,
++  session: Session
++) => {
++  const { uid } = session;
++
++  await oidcSessionExtensions.deleteBySessionUid(uid);
++};
+diff --git a/packages/core/src/libraries/session.ts b/packages/core/src/libraries/session.ts
+index be073dfcfc6c1bee8879910d4bb1795526e30b2c..be429813f76bccf6361becbdb6e75e626569edeb 100644
+--- a/packages/core/src/libraries/session.ts
++++ b/packages/core/src/libraries/session.ts
+@@ -1,3 +1,4 @@
++import { jsonObjectGuard } from '@logto/schemas';
+ import { conditional } from '@silverhand/essentials';
+ import type { Context } from 'koa';
+ import type { InteractionResults, PromptDetail, Provider } from 'oidc-provider';
+@@ -67,6 +68,51 @@ export const getMissingScopes = (prompt: PromptDetail) => {
+   return missingScopesGuard.parse(prompt.details);
+ };
+ 
++/**
++ * Persists the interaction's `lastSubmission` information to the session for future reference.
++ *
++ * @remarks
++ * Interaction lifecycle:
++ * 1. User visits the /authorization endpoint. No session is found, so a new `login` interaction is created and the user is prompted to log in.
++ * 2. The user completes and submits the `login` interaction with their authenticated `accountId` and interaction details.
++ * 3. The `login` interaction is destroyed and removed from the `oidc_model_instances` database.
++ * 4. A new authentication session is created with the `accountId` and saved to the `oidc_model_instances` database.
++ * 5. If no grant is found, a new `consent` interaction is created and the user is prompted to provide consent.
++ * 6. The user completes the consent form or is auto-consented for the requested scopes, then submits the `consent` interaction with the `grantId`.
++ * 7. The `consent` interaction is destroyed and removed from the `oidc_model_instances` database.
++ * 8. A new `Grant` is created and saved to the database, and the session is updated with the grant information.
++ *
++ * In the OIDC provider implementation, a user authentication session is created only after a successful `login` interaction submission.
++ * The original interaction instance is then destroyed and removed from the `oidc_model_instances` database, making it impossible to retrieve the user's original interaction details for the active session.
++ * To address this, we manually persist the `lastSubmission` information from the interaction details to the session.
++ *
++ * This function should be called at the user consent step, after the authentication session is created
++ * and before the `consent` interaction is destroyed. It retrieves both the session uid and `lastSubmission` from the interaction details,
++ * and stores them in the `oidc_session_extensions` table.
++ */
++const saveInteractionLastSubmissionToSession = async (
++  queries: Queries,
++  interactionDetails: Awaited<ReturnType<Provider['interactionDetails']>>
++) => {
++  const { session, lastSubmission } = interactionDetails;
++
++  if (!session || !lastSubmission) {
++    return;
++  }
++
++  const { oidcSessionExtensions } = queries;
++  const result = jsonObjectGuard.safeParse(lastSubmission);
++
++  if (result.success) {
++    // Persist the last submission to the session extensions
++    await oidcSessionExtensions.insert({
++      sessionUid: session.uid,
++      accountId: session.accountId,
++      lastSubmission: result.data,
++    });
++  }
++};
++
+ export const consent = async ({
+   ctx,
+   provider,
+@@ -98,7 +144,10 @@ export const consent = async ({
+     conditional(grantId && (await provider.Grant.find(grantId))) ??
+     new provider.Grant({ accountId, clientId: String(client_id) });
+ 
+-  await saveUserFirstConsentedAppId(queries, accountId, String(client_id));
++  await Promise.all([
++    saveUserFirstConsentedAppId(queries, accountId, String(client_id)),
++    saveInteractionLastSubmissionToSession(queries, interactionDetails),
++  ]);
+ 
+   // Fulfill missing scopes
+   if (missingOIDCScopes.length > 0) {
+diff --git a/packages/core/src/libraries/user.ts b/packages/core/src/libraries/user.ts
+index d2d790f49bfb12631dc26b5ad0acb8509c255d83..ab6f4ed90529c475b55cc46d132b5ce425a8181e 100644
+--- a/packages/core/src/libraries/user.ts
++++ b/packages/core/src/libraries/user.ts
+@@ -42,6 +42,7 @@ export const createUserLibrary = (queries: Queries) => {
+     organizations,
+     oidcModelInstances: { revokeInstanceByUserId },
+     userSsoIdentities,
++    oidcSessionExtensions,
+   } = queries;
+ 
+   const generateUserId = async (retries = 500) =>
+@@ -244,6 +245,7 @@ export const createUserLibrary = (queries: Queries) => {
+       revokeInstanceByUserId('AccessToken', userId),
+       revokeInstanceByUserId('RefreshToken', userId),
+       revokeInstanceByUserId('Session', userId),
++      oidcSessionExtensions.deleteByAccountId(userId),
+     ]);
+   };
+ 
+diff --git a/packages/core/src/queries/oidc-session-extensions.ts b/packages/core/src/queries/oidc-session-extensions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e0c8accb6c46940f7ae26647317c49cbe3d36df
+--- /dev/null
++++ b/packages/core/src/queries/oidc-session-extensions.ts
+@@ -0,0 +1,33 @@
++import { OidcSessionExtensions } from '@logto/schemas';
++import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++
++import { buildInsertIntoWithPool } from '../database/insert-into.js';
++import { convertToIdentifiers } from '../utils/sql.js';
++
++const { table, fields } = convertToIdentifiers(OidcSessionExtensions);
++
++export class OidcSessionExtensionsQueries {
++  public readonly insert = buildInsertIntoWithPool(this.pool)(OidcSessionExtensions, {
++    onConflict: {
++      fields: [fields.tenantId, fields.sessionUid],
++      setExcludedFields: [fields.lastSubmission, fields.updatedAt, fields.accountId],
++    },
++    returning: true,
++  });
++
++  constructor(public readonly pool: CommonQueryMethods) {}
++
++  async deleteBySessionUid(sessionUid: string) {
++    await this.pool.query(sql`
++      delete from ${table}
++        where ${fields.sessionUid} = ${sessionUid}
++    `);
++  }
++
++  async deleteByAccountId(accountId: string) {
++    await this.pool.query(sql`
++      delete from ${table}
++        where ${fields.accountId} = ${accountId}
++    `);
++  }
++}
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index c229cfe0eea56aa3edb8b3d3ffd94b2908502dce..f5a7112340921e25748940d20040f24a6a1199b0 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -549,6 +549,8 @@ export default class ExperienceInteraction {
+ 
+     const redirectTo = await provider.interactionResult(this.ctx.req, this.ctx.res, {
+       login: { accountId: user.id },
++      // Persist the interaction status to the OIDC session after interaction submission
++      ...this.toJson(),
+     });
+ 
+     this.ctx.body = { redirectTo };
+diff --git a/packages/core/src/tenants/Queries.ts b/packages/core/src/tenants/Queries.ts
+index a509ad6352737dc353e6c6f89b431a0ad0d3e577..9072f56bf0dc8e5479c00c231b9b1618b6a0927b 100644
+--- a/packages/core/src/tenants/Queries.ts
++++ b/packages/core/src/tenants/Queries.ts
+@@ -37,6 +37,7 @@ import { createVerificationStatusQueries } from '#src/queries/verification-statu
+ import { AccountCenterQueries } from '../queries/account-center.js';
+ import { CaptchaProviderQueries } from '../queries/captcha-providers.js';
+ import EmailTemplatesQueries from '../queries/email-templates.js';
++import { OidcSessionExtensionsQueries } from '../queries/oidc-session-extensions.js';
+ import { PersonalAccessTokensQueries } from '../queries/personal-access-tokens.js';
+ import { createSentinelActivitiesQueries } from '../queries/sentinel-activities.js';
+ import TenantUsageQuery from '../queries/tenant-usage/index.js';
+@@ -82,6 +83,7 @@ export default class Queries {
+   emailTemplates = new EmailTemplatesQueries(this.pool, this.wellKnownCache);
+   captchaProviders = new CaptchaProviderQueries(this.pool);
+   sentinelActivities = createSentinelActivitiesQueries(this.pool);
++  oidcSessionExtensions = new OidcSessionExtensionsQueries(this.pool);
+ 
+   constructor(
+     public readonly pool: CommonQueryMethods,

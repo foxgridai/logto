@@ -1,0 +1,210 @@
+diff --git a/.changeset/saml-sso-validator-memory-leak.md b/.changeset/saml-sso-validator-memory-leak.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..9af34fa1eeb5c8d27a40cea94f3449a0d0c70c3d
+--- /dev/null
++++ b/.changeset/saml-sso-validator-memory-leak.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": patch
++---
++
++fix a memory leak when validating SAML responses for enterprise SSO connectors
++
++Each SAML response validated by an enterprise SSO SAML connector kept memory that was never released, so instances with steady SAML sign-in traffic grew until they ran out of memory. SAML responses are still validated against the SAML 2.0 XML schemas, now with a validator that releases its memory after each response.
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 72d22a8f5535f35dc0e2fe3ae0aab43737935714..e2ee91dd6276d04e7fc88bc8a4efc78c0053965f 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -27,7 +27,7 @@
+     "test:report": "codecov -F core"
+   },
+   "dependencies": {
+-    "@authenio/samlify-node-xmllint": "^2.0.0",
++    "@authenio/samlify-xmllint-wasm": "^1.0.1",
+     "@aws-sdk/client-s3": "^3.556.0",
+     "@azure/storage-blob": "^12.17.0",
+     "@google-cloud/storage": "^7.10.0",
+@@ -89,6 +89,7 @@
+     "oidc-provider": "github:logto-io/node-oidc-provider#4b5e973a2d682bfce089d669f6bd9dc22bf922b7",
+     "openapi-types": "^12.1.3",
+     "otplib": "^12.0.1",
++    "p-limit": "^6.0.0",
+     "p-map": "^7.0.2",
+     "p-retry": "^6.0.0",
+     "pg-protocol": "^1.6.0",
+diff --git a/packages/core/src/include.d/samlify-xmllint-wasm.d.ts b/packages/core/src/include.d/samlify-xmllint-wasm.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a010243c6eb68597ae1d1b27a2a4e8fce079c90f
+--- /dev/null
++++ b/packages/core/src/include.d/samlify-xmllint-wasm.d.ts
+@@ -0,0 +1,3 @@
++declare module '@authenio/samlify-xmllint-wasm' {
++  export const validate: (xml: string) => Promise<true>;
++}
+diff --git a/packages/core/src/sso/SamlConnector/index.ts b/packages/core/src/sso/SamlConnector/index.ts
+index 03d008b7b30c4167d539ea56ae8761933f06601e..617eeeed49a6227f62515d9d20d94ec90b58a4e1 100644
+--- a/packages/core/src/sso/SamlConnector/index.ts
++++ b/packages/core/src/sso/SamlConnector/index.ts
+@@ -340,7 +340,7 @@ class SamlConnector {
+ 
+     if (idpMetadataXml) {
+       // Samlify validator swallows the error, validate the XML metadata on our own.
+-      // Other appearance of SAML metadata validator is using '@authenio/samlify-node-xmllint',
++      // Other appearance of SAML metadata validator is using '@authenio/samlify-xmllint-wasm',
+       // but this validator failed to resolve a valid XML file. Align the use of validator later on.
+       try {
+         XMLValidator.validate(idpMetadataXml, {
+diff --git a/packages/core/src/sso/SamlConnector/utils.test.ts b/packages/core/src/sso/SamlConnector/utils.test.ts
+index b7768ef6ce8e2ae7520806e320ad0790f75ee414..51c6cbde62d6359b1cdba1bc1cff5b42c3a75921 100644
+--- a/packages/core/src/sso/SamlConnector/utils.test.ts
++++ b/packages/core/src/sso/SamlConnector/utils.test.ts
+@@ -201,4 +201,26 @@ describe('handleSamlAssertion', () => {
+       data: { ssoErrorCode: 'authorization_failed', message: 'Invalid SAML assertion' },
+     });
+   });
++
++  it('should reject a response that fails schema validation', async () => {
++    const invalid = Buffer.from(
++      Buffer.from(await createSamlResponse([spEntityId]), 'base64')
++        .toString()
++        .replace(' Version="2.0"', '')
++    ).toString('base64');
++
++    await expect(handle(invalid)).rejects.toMatchObject({
++      data: { message: 'Invalid SAML assertion', error: { message: 'ERR_EXCEPTION_VALIDATE_XML' } },
++    });
++  });
++
++  it('should not leave process listeners behind', async () => {
++    const uncaughtExceptionListeners = process.listenerCount('uncaughtException');
++    const stdoutDrainListeners = process.stdout.listenerCount('drain');
++
++    await handle(await createSamlResponse([spEntityId]));
++
++    expect(process.listenerCount('uncaughtException')).toBe(uncaughtExceptionListeners);
++    expect(process.stdout.listenerCount('drain')).toBe(stdoutDrainListeners);
++  });
+ });
+diff --git a/packages/core/src/sso/SamlConnector/utils.ts b/packages/core/src/sso/SamlConnector/utils.ts
+index 18b5181edea3f74e040b33fd69e8491083851be7..b3a095ae09ead0500d938365ddf9a7bbebbf90b1 100644
+--- a/packages/core/src/sso/SamlConnector/utils.ts
++++ b/packages/core/src/sso/SamlConnector/utils.ts
+@@ -1,10 +1,11 @@
+ import { X509Certificate } from 'node:crypto';
+ 
+-import * as validator from '@authenio/samlify-node-xmllint';
++import * as xmllintValidator from '@authenio/samlify-xmllint-wasm';
+ import { ssoSamlAssertionContentGuard, type SsoSamlAssertionContent } from '@logto/schemas';
+ import { type Optional, appendPath, tryThat } from '@silverhand/essentials';
+ import { conditional } from '@silverhand/essentials';
+ import { HTTPError } from 'got';
++import pLimit from 'p-limit';
+ import * as saml from 'samlify';
+ import { z } from 'zod';
+ 
+@@ -28,6 +29,13 @@ import {
+ 
+ type ESamlHttpRequest = Parameters<saml.ServiceProviderInstance['parseLoginResponse']>[2];
+ 
++// Each validation starts its own xmllint worker thread, so cap how many run at once.
++const limitSchemaValidation = pLimit(2);
++const validator = {
++  validate: async (xml: string) =>
++    limitSchemaValidation(async () => xmllintValidator.validate(xml)),
++};
++
+ /**
+  * Return the parsed SAML metadata using SAML identity provider initiated with SAML metadata.
+  *
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 36a718649363a4043abd75002201f0ebc8f22530..300c70b541ac7e8a8773fff2f06bb7f1c7e556f4 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -4199,9 +4199,9 @@ importers:
+ 
+   packages/core:
+     dependencies:
+-      '@authenio/samlify-node-xmllint':
+-        specifier: ^2.0.0
+-        version: 2.0.0(samlify@2.13.1)
++      '@authenio/samlify-xmllint-wasm':
++        specifier: ^1.0.1
++        version: 1.0.1
+       '@aws-sdk/client-s3':
+         specifier: ^3.556.0
+         version: 3.556.0
+@@ -4385,6 +4385,9 @@ importers:
+       otplib:
+         specifier: ^12.0.1
+         version: 12.0.1
++      p-limit:
++        specifier: ^6.0.0
++        version: 6.0.0
+       p-map:
+         specifier: ^7.0.2
+         version: 7.0.2
+@@ -5716,10 +5719,8 @@ packages:
+     peerDependencies:
+       openapi-types: '>=7'
+ 
+-  '@authenio/samlify-node-xmllint@2.0.0':
+-    resolution: {integrity: sha512-V9cQ0CHqu3JwOmbSecGPUnzIES5kHxD00FEZKnWh90ksQUJG5/TscV2r9XLbKp7MlRMOSUfWxecM35xPSLFdSg==}
+-    peerDependencies:
+-      samlify: '>= 2.6.0'
++  '@authenio/samlify-xmllint-wasm@1.0.1':
++    resolution: {integrity: sha512-JteF//iv+VTpDTW3IjI+4lCr2COTWIlgioBOMRt17jsOe/B/ixCG2Uq0Rs+CGm0+9U4hWbxXgwi4SLgXMnOfRA==}
+ 
+   '@authenio/xml-encryption@2.0.2':
+     resolution: {integrity: sha512-cTlrKttbrRHEw3W+0/I609A2Matj5JQaRvfLtEIGZvlN0RaPi+3ANsMeqAyCAVlH/lUIW2tmtBlSMni74lcXeg==}
+@@ -13194,9 +13195,6 @@ packages:
+   node-rsa@1.1.1:
+     resolution: {integrity: sha512-Jd4cvbJMryN21r5HgxQOpMEqv+ooke/korixNNK3mGqfGJmy0M77WDDzo/05969+OkMy3XW1UuZsSmW9KQm7Fw==}
+ 
+-  node-xmllint@1.0.0:
+-    resolution: {integrity: sha512-71UV2HRUP+djvHpdyatiuv+Y1o8hI4ZI7bMfuuoACMLR1JJCErM4WXAclNeHd6BgHXkqeqnnAk3wpDkSQWmFXw==}
+-
+   nodemailer@10.2.1:
+     resolution: {integrity: sha512-ZrDNsPFoDMwefNs7sJwrYiEJ/CG4ClJWDZv05iNJsEBWa8GRDry1QJHTJxsuTAY9eDDKjX4k+q3SxslXJOao7w==}
+     engines: {node: '>=20.0.0'}
+@@ -15779,6 +15777,10 @@ packages:
+   xmlchars@2.2.0:
+     resolution: {integrity: sha512-JZnDKK8B0RCDw84FNdDAIpZK+JuJw+s7Lz8nksI7SIuU3UXJJslUthsi+uWBUYOwPFwW7W7PRLRfUKpxjtjFCw==}
+ 
++  xmllint-wasm@4.0.2:
++    resolution: {integrity: sha512-tJxQzA9krv9gaQxYFJ/NVrpLf/wpWYPKjweCLMNbjooBTsW7/O26pyc3Pd0Lp0oTLUMFir/MEX3ybY/hhRjIpw==}
++    engines: {node: '>=12.4.0'}
++
+   xpath@0.0.32:
+     resolution: {integrity: sha512-rxMJhSIoiO8vXcWvSifKqhvV96GjiD5wYb8/QHdoRyQvraTpp4IEv944nhGausZZ3u7dhQXteZuZbaqfpB7uYw==}
+     engines: {node: '>=0.6.0'}
+@@ -15901,10 +15903,9 @@ snapshots:
+       call-me-maybe: 1.0.2
+       openapi-types: 12.1.3
+ 
+-  '@authenio/samlify-node-xmllint@2.0.0(samlify@2.13.1)':
++  '@authenio/samlify-xmllint-wasm@1.0.1':
+     dependencies:
+-      node-xmllint: 1.0.0
+-      samlify: 2.13.1
++      xmllint-wasm: 4.0.2
+ 
+   '@authenio/xml-encryption@2.0.2':
+     dependencies:
+@@ -26531,8 +26532,6 @@ snapshots:
+     dependencies:
+       asn1: 0.2.6
+ 
+-  node-xmllint@1.0.0: {}
+-
+   nodemailer@10.2.1: {}
+ 
+   nodemon@3.1.7:
+@@ -29413,6 +29412,8 @@ snapshots:
+ 
+   xmlchars@2.2.0: {}
+ 
++  xmllint-wasm@4.0.2: {}
++
+   xpath@0.0.32: {}
+ 
+   xpath@0.0.33: {}

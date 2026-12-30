@@ -1,0 +1,4625 @@
+diff --git a/packages/experience/src/App.tsx b/packages/experience/src/App.tsx
+index 789c3405636e76f4468bac82252bb36505671490..1ca2fc26f336b91c58a4e804a1ad9e7112d95d58 100644
+--- a/packages/experience/src/App.tsx
++++ b/packages/experience/src/App.tsx
+@@ -1,6 +1,7 @@
+ import { MfaFactor, experience } from '@logto/schemas';
+ import { Route, Routes, BrowserRouter } from 'react-router-dom';
+ 
++import { isDevFeaturesEnabled } from '@/constants/env';
+ import { handleSearchParametersData } from '@/shared/utils/search-parameters';
+ 
+ import AppLayout from './Layout/AppLayout';
+@@ -11,6 +12,7 @@ import PageContextProvider from './Providers/PageContextProvider';
+ import SettingsProvider from './Providers/SettingsProvider';
+ import UserInteractionContextProvider from './Providers/UserInteractionContextProvider';
+ import DevelopmentTenantNotification from './containers/DevelopmentTenantNotification';
++import StepUpGuard from './containers/StepUpGuard';
+ import Callback from './pages/Callback';
+ import Consent from './pages/Consent';
+ import Continue from './pages/Continue';
+@@ -51,6 +53,7 @@ import SingleSignOnLanding from './pages/SingleSignOnLanding';
+ import SocialLanding from './pages/SocialLanding';
+ import SocialLinkAccount from './pages/SocialLinkAccount';
+ import SocialSignInWebCallback from './pages/SocialSignInWebCallback';
++import StepUp from './pages/StepUp';
+ import SwitchAccount from './pages/SwitchAccount';
+ import TrustedDevice from './pages/TrustedDevice';
+ import VerificationCode from './pages/VerificationCode';
+@@ -177,6 +180,18 @@ const App = () => {
+                         <Route path=":method" element={<Continue />} />
+                       </Route>
+ 
++                      {/*
++                       * Step-up: an authenticated session proves the missing assurance. The guard
++                       * loads the server-driven context; the pinned-user first-factor pages are
++                       * registered under this tree by the slices that implement them. Dev-only
++                       * feature: remove the flag when the flow is released.
++                       */}
++                      {isDevFeaturesEnabled && (
++                        <Route path={experience.routes.stepUp} element={<StepUpGuard />}>
++                          <Route index element={<StepUp />} />
++                        </Route>
++                      )}
++
+                       {/* Social sign-in pages */}
+                       <Route path="social">
+                         <Route path="link/:connectorId" element={<SocialLinkAccount />} />
+diff --git a/packages/experience/src/Providers/StepUpContextProvider/StepUpContext.tsx b/packages/experience/src/Providers/StepUpContextProvider/StepUpContext.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..508245ca4d01b424e7e651b43dffda100e1a45db
+--- /dev/null
++++ b/packages/experience/src/Providers/StepUpContextProvider/StepUpContext.tsx
+@@ -0,0 +1,38 @@
++import { type InteractionAuthenticationContext } from '@logto/schemas';
++import { createContext } from 'react';
++
++export type StepUpContextType = {
++  /**
++   * The authentication context the server computed for this interaction: the selected class,
++   * the methods that can still contribute to it, and the masked identifiers. `undefined` until
++   * the first load settles, and when the interaction is gone or carries no context.
++   */
++  authenticationContext?: InteractionAuthenticationContext;
++  /**
++   * Whether a load is in flight. The landing page waits for it before dispatching, so a stale
++   * context never decides where the user goes.
++   */
++  isLoading: boolean;
++  /** Whether a load has settled at least once. */
++  isLoaded: boolean;
++  /**
++   * Load the authoritative context from interaction storage.
++   *
++   * @param shouldInitialize Whether to initialize the interaction with `PUT /experience` if
++   * storage holds nothing yet (404). Only the landing page sets this.
++   */
++  load: (shouldInitialize?: boolean) => Promise<boolean>;
++  /** Re-read the authoritative context from interaction storage. */
++  refetch: () => Promise<void>;
++};
++
++export default createContext<StepUpContextType>({
++  authenticationContext: undefined,
++  isLoading: false,
++  isLoaded: false,
++  load: async () => false,
++  refetch: async () => {
++    // eslint-disable-next-line unicorn/no-useless-undefined -- the default no-op must resolve to a promise
++    return undefined;
++  },
++});
+diff --git a/packages/experience/src/Providers/StepUpContextProvider/index.tsx b/packages/experience/src/Providers/StepUpContextProvider/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfdfdfd259f92a0f9c70330eed1fd9c6ae43ae6a
+--- /dev/null
++++ b/packages/experience/src/Providers/StepUpContextProvider/index.tsx
+@@ -0,0 +1,184 @@
++import { type LogtoErrorCode } from '@logto/phrases';
++import { type InteractionAuthenticationContext, type RequestErrorBody } from '@logto/schemas';
++import { HTTPError } from 'ky';
++import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
++
++import { getStepUpContext, initStepUp } from '@/apis/experience';
++import { stepUpSessionGoneErrorCodes } from '@/constants/step-up';
++import useApi from '@/hooks/use-api';
++import useErrorHandler from '@/hooks/use-error-handler';
++import useGlobalRedirectTo from '@/hooks/use-global-redirect-to';
++
++import StepUpContext, { type StepUpContextType } from './StepUpContext';
++
++type Props = {
++  readonly children: ReactNode;
++};
++
++/** The interaction storage holds nothing for this interaction yet, so it has to be created. */
++const interactionNotFoundCode: LogtoErrorCode = 'session.interaction_not_found';
++
++const sessionGoneErrorCodes: ReadonlySet<string> = new Set(stepUpSessionGoneErrorCodes);
++
++/** Read the Logto error code from a failed request without consuming the response body. */
++const getErrorCode = async (error: unknown): Promise<string | undefined> => {
++  if (!(error instanceof HTTPError)) {
++    return;
++  }
++
++  try {
++    const { code } = await error.response.clone().json<RequestErrorBody>();
++
++    return code;
++  } catch {
++    // A response without a JSON body carries no Logto error code.
++  }
++};
++
++/**
++ * Loads the server-driven step-up state for the `/step-up` route tree and exposes it through
++ * {@link StepUpContext}.
++ *
++ * Interaction storage is the single source of state, so the provider never reads flow state from
++ * `location.state`:
++ *
++ * - Every arrival at the landing page re-reads the context, and creates the interaction with
++ *   `PUT /experience { interactionEvent: SignIn }` only when storage holds nothing for it yet. A
++ *   refresh, or a return to the method list after a rejected submission, therefore keeps the
++ *   proofs the interaction already recorded instead of starting over.
++ * - A child route reads the context once when it mounts, so a refresh recovers the same state.
++ * - When the interaction cannot proceed, `PUT /experience` answers `200 { redirectTo }` and the
++ *   client is sent back to the application with `window.location.replace()`.
++ */
++const StepUpContextProvider = ({ children }: Props) => {
++  const [authenticationContext, setAuthenticationContext] =
++    useState<InteractionAuthenticationContext>();
++  const [isFetching, setIsFetching] = useState(false);
++  const [isLoaded, setIsLoaded] = useState(false);
++  /** The id of the latest load; an older load that settles later must not overwrite it. */
++  const loadIdRef = useRef(0);
++
++  const asyncGetStepUpContext = useApi(getStepUpContext);
++  const asyncInitStepUp = useApi(initStepUp);
++  const handleError = useErrorHandler();
++  const redirectTo = useGlobalRedirectTo();
++
++  /**
++   * Load the context, creating the interaction first when asked and storage holds nothing for
++   * it. Resolves with whether this load was still the latest one when it settled: a load that a
++   * newer one superseded writes nothing, so the state always reflects the latest arrival.
++   */
++  const load = useCallback(
++    async (shouldInitialize = false): Promise<boolean> => {
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- bump the latest load id to invalidate stale arrivals
++      loadIdRef.current += 1;
++      const loadId = loadIdRef.current;
++      const isCurrent = () => loadIdRef.current === loadId;
++      const settle = (context?: InteractionAuthenticationContext) => {
++        if (isCurrent()) {
++          setAuthenticationContext(context);
++          setIsFetching(false);
++          setIsLoaded(true);
++        }
++
++        return isCurrent();
++      };
++      const fail = async (error: unknown) => {
++        const code = await getErrorCode(error);
++        const isSessionGone =
++          code === interactionNotFoundCode ||
++          (code !== undefined && sessionGoneErrorCodes.has(code));
++
++        // A superseded load reports nothing: the newer load owns the screen and its errors.
++        // A session that is gone lands on the invalid-session page silently; anything else also toasts.
++        if (isCurrent() && !isSessionGone) {
++          await handleError(error);
++        }
++
++        // Only clear the context if the session is gone. For transient failures (5xx, network error),
++        // preserve the previous context so child pages don't swap to the invalid session error page.
++        if (isSessionGone) {
++          return settle(undefined);
++        }
++
++        if (isCurrent()) {
++          setIsFetching(false);
++          setIsLoaded(true);
++        }
++
++        return isCurrent();
++      };
++
++      setIsFetching(true);
++
++      const [error, context] = await asyncGetStepUpContext();
++
++      if (!error) {
++        return settle(context);
++      }
++
++      if (!shouldInitialize || (await getErrorCode(error)) !== interactionNotFoundCode) {
++        return fail(error);
++      }
++
++      // A newer load started while this one was reading: initializing now would overwrite the
++      // interaction storage the newer flow is building.
++      if (!isCurrent()) {
++        return false;
++      }
++
++      const [initError, result] = await asyncInitStepUp();
++
++      if (initError) {
++        return fail(initError);
++      }
++
++      if (result?.redirectTo) {
++        // The interaction was finished with `unmet_authentication_requirements`; the application
++        // explains it. The redirect unloads the page, so this never resolves.
++        if (isCurrent()) {
++          await redirectTo(result.redirectTo);
++        }
++
++        return false;
++      }
++
++      const [contextError, initializedContext] = await asyncGetStepUpContext();
++
++      if (contextError) {
++        return fail(contextError);
++      }
++
++      return settle(initializedContext);
++    },
++    [asyncGetStepUpContext, asyncInitStepUp, handleError, redirectTo]
++  );
++
++  const refetch = useCallback(async () => {
++    await load(false);
++  }, [load]);
++
++  useEffect(
++    () => () => {
++      // Invalidate any in-flight load, so one that settles after unmount cannot toast or redirect.
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- invalidate in-flight loads on unmount
++      loadIdRef.current += 1;
++    },
++    []
++  );
++
++  const stepUpContext = useMemo<StepUpContextType>(
++    () => ({
++      authenticationContext,
++      isLoading: isFetching,
++      isLoaded,
++      load,
++      refetch,
++    }),
++    [authenticationContext, isFetching, isLoaded, load, refetch]
++  );
++
++  return <StepUpContext.Provider value={stepUpContext}>{children}</StepUpContext.Provider>;
++};
++
++export default StepUpContextProvider;
+diff --git a/packages/experience/src/apis/experience/index.ts b/packages/experience/src/apis/experience/index.ts
+index d045c5b04d0c2cc6b0891f0203c753060f46e8f5..c9f7ff37515a6337f5d4f77695df9864925eb6bb 100644
+--- a/packages/experience/src/apis/experience/index.ts
++++ b/packages/experience/src/apis/experience/index.ts
+@@ -32,6 +32,7 @@ export * from './mfa';
+ export * from './social';
+ export * from './one-time-token';
+ export * from './passkey-sign-in';
++export * from './step-up';
+ 
+ /**
+  * For sign-in flow user identity not found error handling use.
+diff --git a/packages/experience/src/apis/experience/step-up.test.ts b/packages/experience/src/apis/experience/step-up.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..53b6a793082e02352ee937f09a70c1f6dc418f4a
+--- /dev/null
++++ b/packages/experience/src/apis/experience/step-up.test.ts
+@@ -0,0 +1,187 @@
++import {
++  AuthenticationContextMode,
++  InteractionEvent,
++  LogtoAcr,
++  MfaFactor,
++  MissingProfile,
++  SignInIdentifier,
++  VerificationType,
++  type InteractionAuthenticationContext,
++} from '@logto/schemas';
++
++import api from '../api';
++
++import { experienceApiRoutes } from './const';
++import { getStepUpContext, initStepUp, sendStepUpVerificationCode } from './step-up';
++
++jest.mock('../api', () => ({
++  __esModule: true,
++  default: {
++    put: jest.fn(),
++    get: jest.fn(),
++    post: jest.fn(),
++  },
++}));
++
++const mockedApiPut = api.put as jest.MockedFunction<typeof api.put>;
++const mockedApiGet = api.get as jest.MockedFunction<typeof api.get>;
++const mockedApiPost = api.post as jest.MockedFunction<typeof api.post>;
++
++/** The fields the guard requires; `selectedAcr` and `mode` are optional on the wire. */
++const requiredContext = {
++  requestedAcrValues: [LogtoAcr.Mfa, LogtoAcr.FirstFactor],
++  availableMethods: [VerificationType.Password, VerificationType.EmailVerificationCode],
++  establishableMethods: [MissingProfile.password],
++  enrollableFactors: [MfaFactor.TOTP],
++  subjectProofConnectors: [{ type: 'social', connectorId: 'github' }],
++  maskedIdentifiers: { email: 'f***@logto.io', phone: '+1 ***5678' },
++} satisfies InteractionAuthenticationContext;
++
++const authenticationContext = {
++  ...requiredContext,
++  selectedAcr: LogtoAcr.Mfa,
++  mode: AuthenticationContextMode.StepUp,
++} satisfies InteractionAuthenticationContext;
++
++const mockPutResponse = (status: number, body?: unknown) => {
++  const json = jest.fn().mockResolvedValue(body);
++  mockedApiPut.mockResolvedValueOnce({ status, json } as unknown as Awaited<
++    ReturnType<typeof api.put>
++  >);
++
++  return json;
++};
++
++const mockGetInteraction = (body: unknown) => {
++  const json = jest.fn().mockResolvedValue(body);
++  mockedApiGet.mockReturnValueOnce({ json } as unknown as ReturnType<typeof api.get>);
++
++  return json;
++};
++
++describe('step-up experience APIs', () => {
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  describe('initStepUp', () => {
++    it('creates the sign-in interaction with only the interaction event', async () => {
++      mockPutResponse(204);
++
++      await initStepUp();
++
++      expect(mockedApiPut).toBeCalledTimes(1);
++      const [url, options] = mockedApiPut.mock.calls[0] ?? [];
++      expect(url).toBe(experienceApiRoutes.prefix);
++      // Pinned strictly: nothing that identifies the user may ride along.
++      expect(options).toStrictEqual({ json: { interactionEvent: InteractionEvent.SignIn } });
++    });
++
++    it('resolves with an empty result on 204 without reading a body', async () => {
++      const json = mockPutResponse(204);
++
++      await expect(initStepUp()).resolves.toStrictEqual({});
++
++      expect(json).not.toBeCalled();
++    });
++
++    it('resolves with the redirect target on 200', async () => {
++      const json = mockPutResponse(200, { redirectTo: 'https://app.example/callback' });
++
++      await expect(initStepUp()).resolves.toStrictEqual({
++        redirectTo: 'https://app.example/callback',
++      });
++
++      expect(json).toBeCalledTimes(1);
++    });
++  });
++
++  describe('getStepUpContext', () => {
++    it('reads the interaction and returns the parsed authentication context', async () => {
++      const json = mockGetInteraction({ authenticationContext });
++
++      await expect(getStepUpContext()).resolves.toStrictEqual(authenticationContext);
++
++      expect(mockedApiGet).toBeCalledTimes(1);
++      expect(mockedApiGet).toBeCalledWith(experienceApiRoutes.interaction);
++      expect(json).toBeCalledTimes(1);
++    });
++
++    it('strips unknown fields from the authentication context', async () => {
++      mockGetInteraction({
++        authenticationContext: {
++          ...authenticationContext,
++          unexpected: 'field',
++          maskedIdentifiers: { ...authenticationContext.maskedIdentifiers, username: 'foo' },
++        },
++      });
++
++      const result = await getStepUpContext();
++
++      expect(result).toStrictEqual(authenticationContext);
++      expect(result).not.toHaveProperty('unexpected');
++      expect(result?.maskedIdentifiers).not.toHaveProperty('username');
++    });
++
++    it('keeps optional fields absent when the server omits them', async () => {
++      mockGetInteraction({ authenticationContext: requiredContext });
++
++      const result = await getStepUpContext();
++
++      expect(result).toStrictEqual(requiredContext);
++      expect(result).not.toHaveProperty('selectedAcr');
++      expect(result).not.toHaveProperty('mode');
++    });
++
++    it('returns undefined when the interaction carries no authentication context', async () => {
++      mockGetInteraction({});
++
++      await expect(getStepUpContext()).resolves.toBeUndefined();
++    });
++
++    it.each([
++      ['availableMethods holds an unknown type', { availableMethods: ['Unknown'] }],
++      ['requestedAcrValues holds a non-Logto ACR', { requestedAcrValues: ['urn:custom:acr'] }],
++      ['selectedAcr is not a Logto ACR', { selectedAcr: 'urn:custom:acr' }],
++      ['mode is unknown', { mode: 'signIn' }],
++      ['enrollableFactors holds an unknown factor', { enrollableFactors: ['Unknown'] }],
++      ['establishableMethods holds an unknown profile', { establishableMethods: ['unknown'] }],
++      [
++        'subjectProofConnectors holds an unknown connector type',
++        { subjectProofConnectors: [{ type: 'oidc', connectorId: 'okta' }] },
++      ],
++      ['maskedIdentifiers is missing', { maskedIdentifiers: undefined }],
++      ['availableMethods is missing', { availableMethods: undefined }],
++    ])('returns undefined when %s', async (_, override) => {
++      mockGetInteraction({ authenticationContext: { ...authenticationContext, ...override } });
++
++      await expect(getStepUpContext()).resolves.toBeUndefined();
++    });
++  });
++
++  describe('sendStepUpVerificationCode', () => {
++    it.each([SignInIdentifier.Email, SignInIdentifier.Phone] as const)(
++      'sends the %s verification code by identifier type only and returns the verification ID',
++      async (type) => {
++        const response = { verificationId: 'verification-id' };
++        const json = jest.fn().mockResolvedValue(response);
++        mockedApiPost.mockReturnValueOnce({ json } as unknown as ReturnType<typeof api.post>);
++
++        await expect(sendStepUpVerificationCode(type)).resolves.toEqual(response);
++
++        expect(mockedApiPost).toBeCalledTimes(1);
++        expect(mockedApiPost).toBeCalledWith(
++          `${experienceApiRoutes.verification}/verification-code`,
++          { json: { interactionEvent: InteractionEvent.SignIn, identifier: { type } } }
++        );
++        expect(json).toBeCalledTimes(1);
++
++        const [, options] = mockedApiPost.mock.calls[0] ?? [];
++        // `toBeCalledWith` uses recursive equality, so pin the exact shape: no identifier value.
++        expect(options).toStrictEqual({
++          json: { interactionEvent: InteractionEvent.SignIn, identifier: { type } },
++        });
++      }
++    );
++  });
++});
+diff --git a/packages/experience/src/apis/experience/step-up.ts b/packages/experience/src/apis/experience/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..47ede11172229a1fc2ad454119d2f4d37e230b83
+--- /dev/null
++++ b/packages/experience/src/apis/experience/step-up.ts
+@@ -0,0 +1,64 @@
++import {
++  InteractionEvent,
++  type InteractionAuthenticationContext,
++  interactionAuthenticationContextGuard,
++} from '@logto/schemas';
++
++import { type VerificationCodeIdentifier } from '@/types';
++
++import api from '../api';
++
++import { experienceApiRoutes, type VerificationResponse } from './const';
++
++type StepUpInitResult = {
++  /**
++   * Present when the step-up cannot proceed: Core finished the interaction with
++   * `unmet_authentication_requirements` and the client is sent back to the application.
++   */
++  redirectTo?: string;
++};
++
++/**
++ * Create the step-up interaction with `PUT /experience { interactionEvent: SignIn }`. Core
++ * detects the step-up from the login prompt details and pins the subject from the OIDC session;
++ * the SPA sends nothing that identifies the user.
++ *
++ * Resolves with `{}` on 204 (the interaction proceeds), or with `{ redirectTo }` on 200.
++ */
++export const initStepUp = async (): Promise<StepUpInitResult> => {
++  const response = await api.put(experienceApiRoutes.prefix, {
++    json: { interactionEvent: InteractionEvent.SignIn },
++  });
++
++  return response.status === 200 ? response.json<Required<StepUpInitResult>>() : {};
++};
++
++type InteractionResponse = {
++  authenticationContext?: unknown;
++};
++
++/**
++ * Read the authoritative step-up state from `GET /experience/interaction`: the selected class,
++ * the methods that can still contribute to it, and the masked identifiers. Resolves with
++ * `undefined` when the interaction carries no authentication context or the payload is malformed.
++ */
++export const getStepUpContext = async (): Promise<InteractionAuthenticationContext | undefined> => {
++  const { authenticationContext } = await api
++    .get(experienceApiRoutes.interaction)
++    .json<InteractionResponse>();
++  const result = interactionAuthenticationContextGuard.safeParse(authenticationContext);
++
++  return result.success ? result.data : undefined;
++};
++
++/**
++ * Send a verification code to the pinned subject's primary email or phone. Only the identifier
++ * type is sent: Core resolves the value from the subject, and the raw identifier never reaches
++ * the browser.
++ */
++export const sendStepUpVerificationCode = async (type: VerificationCodeIdentifier) =>
++  api
++    .post(`${experienceApiRoutes.verification}/verification-code`, {
++      json: { interactionEvent: InteractionEvent.SignIn, identifier: { type } },
++    })
++    .json<VerificationResponse>();
+diff --git a/packages/experience/src/components/Button/StepUpMethodButton.tsx b/packages/experience/src/components/Button/StepUpMethodButton.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..cea053447d52050ab5ae35ccf629ff7102bdb494
+--- /dev/null
++++ b/packages/experience/src/components/Button/StepUpMethodButton.tsx
+@@ -0,0 +1,72 @@
++import { MfaFactor, VerificationType } from '@logto/schemas';
++import classNames from 'classnames';
++
++import LockIcon from '@/assets/icons/lock.svg?react';
++import ArrowNext from '@/shared/assets/icons/arrow-next.svg?react';
++import styles from '@/shared/components/Button/index.module.scss';
++import DynamicT from '@/shared/components/DynamicT';
++import FlipOnRtl from '@/shared/components/FlipOnRtl';
++import { type StepUpMethod, stepUpMethodToMfaFactor } from '@/utils/step-up';
++
++import MfaFactorButton from './MfaFactorButton';
++import factorButtonStyles from './MfaFactorButton.module.scss';
++
++export type Props = {
++  readonly method: StepUpMethod;
++  /** The masked email or phone the code goes to; shown as the subtitle of a code method. */
++  readonly maskedIdentifier?: string;
++  readonly onClick?: () => void;
++};
++
++const stepUpMethodToFactor: Readonly<Partial<Record<StepUpMethod, MfaFactor>>> = Object.freeze({
++  ...stepUpMethodToMfaFactor,
++  [VerificationType.EmailVerificationCode]: MfaFactor.EmailVerificationCode,
++  [VerificationType.PhoneVerificationCode]: MfaFactor.PhoneVerificationCode,
++});
++
++/**
++ * One entry of the step-up method list, rendered via `MfaFactorButton` for the MFA and code
++ * variants, and with a dedicated password button for `VerificationType.Password`.
++ */
++const StepUpMethodButton = ({ method, maskedIdentifier, onClick }: Props) => {
++  const factor = stepUpMethodToFactor[method];
++
++  if (factor) {
++    return (
++      <MfaFactorButton
++        factor={factor}
++        isBinding={false}
++        maskedIdentifier={maskedIdentifier}
++        onClick={onClick}
++      />
++    );
++  }
++
++  return (
++    <button
++      className={classNames(
++        styles.button,
++        styles.secondary,
++        styles.large,
++        factorButtonStyles.mfaFactorButton
++      )}
++      type="button"
++      onClick={onClick}
++    >
++      <LockIcon className={factorButtonStyles.icon} />
++      <div className={factorButtonStyles.title}>
++        <div className={factorButtonStyles.name}>
++          <DynamicT forKey="step_up.password" />
++        </div>
++        <div className={factorButtonStyles.description}>
++          <DynamicT forKey="step_up.password_description" />
++        </div>
++      </div>
++      <FlipOnRtl>
++        <ArrowNext className={factorButtonStyles.icon} />
++      </FlipOnRtl>
++    </button>
++  );
++};
++
++export default StepUpMethodButton;
+diff --git a/packages/experience/src/constants/step-up.ts b/packages/experience/src/constants/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd72ef9f4344036ba6e29d5511aea408f77cc51b
+--- /dev/null
++++ b/packages/experience/src/constants/step-up.ts
+@@ -0,0 +1,28 @@
++import { type LogtoErrorCode } from '@logto/phrases';
++import { experience } from '@logto/schemas';
++
++/**
++ * The pages of the `/step-up` route tree. The landing runs the server-driven dispatch; the
++ * pinned-user first-factor pages are registered by the slices that implement them, and they are
++ * also where `session.step_up.require_verification` sends a sign-in with requested ACR.
++ */
++export const stepUpRoutes = Object.freeze({
++  landing: `/${experience.routes.stepUp}`,
++  password: `/${experience.routes.stepUp}/password`,
++  verificationCode: `/${experience.routes.stepUp}/verification-code`,
++});
++
++/** The route that renders the invalid-session error page (registered in `App.tsx`). */
++export const unknownSessionRoute = '/unknown-session';
++
++/**
++ * The errors that mean the OIDC interaction, the step-up interaction, or the subject it pins is
++ * gone. Nothing on the client can recover from them: the guard and the step-up error handlers
++ * both land on the invalid-session page, and the guard shows no toast for them.
++ */
++export const stepUpSessionGoneErrorCodes = Object.freeze([
++  'session.not_found',
++  'session.interaction_not_found',
++  'session.step_up.subject_not_found',
++  'session.step_up.invalid_interaction_event',
++] as const satisfies readonly LogtoErrorCode[]);
+diff --git a/packages/experience/src/containers/StepUpGuard/index.test.tsx b/packages/experience/src/containers/StepUpGuard/index.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..defc210066f8c4b3fc45993d1cfa8cc34e6d2f8f
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpGuard/index.test.tsx
+@@ -0,0 +1,417 @@
++import {
++  AuthenticationContextMode,
++  type InteractionAuthenticationContext,
++  LogtoAcr,
++  VerificationType,
++} from '@logto/schemas';
++import { act, fireEvent, screen, waitFor } from '@testing-library/react';
++import { HTTPError } from 'ky';
++import { useEffect, useState } from 'react';
++import { Link, Route, Routes, useNavigate } from 'react-router-dom';
++
++import StepUpContextProvider from '@/Providers/StepUpContextProvider';
++import renderWithPageContext from '@/__mocks__/RenderWithPageContext';
++import { getStepUpContext, initStepUp } from '@/apis/experience';
++import { stepUpRoutes } from '@/constants/step-up';
++import useStepUpContext from '@/hooks/use-step-up-context';
++
++import StepUpGuard from '.';
++
++const mockRedirectTo = jest.fn();
++const mockHandleError = jest.fn();
++/** Every text the landing rendered, in order, so a stale render can be caught. */
++const mockLandingRender = jest.fn<void, [string]>();
++/** Called once per mount of the child page. */
++const mockChildMount = jest.fn();
++
++jest.mock('@/apis/experience', () => ({
++  getStepUpContext: jest.fn(),
++  initStepUp: jest.fn(),
++}));
++
++jest.mock('@/hooks/use-global-redirect-to', () => ({
++  __esModule: true,
++  default: () => mockRedirectTo,
++}));
++
++jest.mock('@/hooks/use-error-handler', () => ({
++  __esModule: true,
++  default: () => mockHandleError,
++}));
++
++const mockedGetStepUpContext = getStepUpContext as jest.MockedFunction<typeof getStepUpContext>;
++const mockedInitStepUp = initStepUp as jest.MockedFunction<typeof initStepUp>;
++
++const stepUpContext: InteractionAuthenticationContext = {
++  requestedAcrValues: [LogtoAcr.Mfa],
++  selectedAcr: LogtoAcr.Mfa,
++  mode: AuthenticationContextMode.StepUp,
++  availableMethods: [VerificationType.Password, VerificationType.EmailVerificationCode],
++  establishableMethods: [],
++  enrollableFactors: [],
++  subjectProofConnectors: [],
++  maskedIdentifiers: { email: 'f***@logto.io' },
++};
++
++/** The context after the interaction recorded a proof: one method is left. */
++const refreshedStepUpContext: InteractionAuthenticationContext = {
++  ...stepUpContext,
++  availableMethods: [VerificationType.Password],
++};
++
++/**
++ * Build a ky `HTTPError` carrying a Logto error code. `Response` is not a global in the jsdom
++ * test environment, so a minimal fake is enough: the provider reads
++ * `error.response.clone().json()` and the constructor only reads `status` / `statusText`.
++ */
++const createRequestError = (code: string, status = 404) => {
++  const body = { code, message: code };
++  const response = {
++    status,
++    statusText: status === 404 ? 'Not Found' : 'Internal Server Error',
++    json: async () => body,
++    clone: () => ({ json: async () => body }),
++  } as unknown as Response;
++
++  return new HTTPError(response, {} as Request, {} as never);
++};
++
++const renderMethods = (context?: InteractionAuthenticationContext) =>
++  context?.availableMethods.join(',') ?? 'none';
++
++/** Mirrors the real landing page: it loads on mount and waits for it before reading the context. */
++const Landing = () => {
++  const { authenticationContext, isLoading, load } = useStepUpContext();
++  const [isLandingLoading, setIsLandingLoading] = useState(true);
++
++  useEffect(() => {
++    const init = async () => {
++      setIsLandingLoading(true);
++      await load(true);
++      setIsLandingLoading(false);
++    };
++    void init();
++  }, [load]);
++
++  const isCurrentLoading = isLoading || isLandingLoading;
++  const text = isCurrentLoading
++    ? 'landing:loading'
++    : `landing:${renderMethods(authenticationContext)}`;
++  mockLandingRender(text);
++
++  if (isCurrentLoading || !authenticationContext) {
++    return null;
++  }
++
++  return <div>{text}</div>;
++};
++
++const Child = () => {
++  const { authenticationContext, load, refetch } = useStepUpContext();
++
++  useEffect(() => {
++    mockChildMount();
++  }, []);
++
++  useEffect(() => {
++    if (!authenticationContext) {
++      void load(false);
++    }
++  }, [authenticationContext, load]);
++
++  return (
++    <div>
++      <div>{`child:${renderMethods(authenticationContext)}`}</div>
++      <Link to={stepUpRoutes.landing}>back to landing</Link>
++      <button
++        type="button"
++        onClick={() => {
++          void refetch();
++        }}
++      >
++        refetch
++      </button>
++    </div>
++  );
++};
++
++/** Arrives at the landing page again while the previous arrival may still be loading. */
++const NavigateToLandingAgain = () => {
++  const navigate = useNavigate();
++  const { load } = useStepUpContext();
++
++  useEffect(() => {
++    void load(true);
++  }, [load]);
++
++  return (
++    <button
++      type="button"
++      onClick={() => {
++        void load(true);
++        navigate(`${stepUpRoutes.landing}?again=1`);
++      }}
++    >
++      arrive again
++    </button>
++  );
++};
++
++const renderGuard = (initialEntry: string) =>
++  renderWithPageContext(
++    <Routes>
++      <Route path={stepUpRoutes.landing} element={<StepUpGuard />}>
++        <Route index element={<Landing />} />
++        <Route path="password" element={<Child />} />
++      </Route>
++    </Routes>,
++    { initialEntries: [initialEntry] }
++  );
++
++describe('StepUpGuard', () => {
++  afterEach(() => {
++    jest.resetAllMocks();
++  });
++
++  describe('landing route', () => {
++    it('creates the interaction only after a 404 interaction_not_found, then re-reads the context', async () => {
++      mockedGetStepUpContext
++        .mockRejectedValueOnce(createRequestError('session.interaction_not_found'))
++        .mockResolvedValueOnce(stepUpContext);
++      mockedInitStepUp.mockResolvedValue({});
++
++      renderGuard(stepUpRoutes.landing);
++
++      expect(await screen.findByText('landing:Password,EmailVerificationCode')).not.toBeNull();
++
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(2);
++      expect(mockedInitStepUp).toHaveBeenCalledTimes(1);
++      expect(mockedInitStepUp).toHaveBeenCalledWith();
++
++      // Call order: GET, PUT, GET.
++      const [firstGet, secondGet] = mockedGetStepUpContext.mock.invocationCallOrder;
++      const [put] = mockedInitStepUp.mock.invocationCallOrder;
++      expect(firstGet).toBeLessThan(put ?? 0);
++      expect(put).toBeLessThan(secondGet ?? 0);
++
++      expect(mockHandleError).not.toHaveBeenCalled();
++      expect(mockRedirectTo).not.toHaveBeenCalled();
++    });
++
++    it('does not initialize again when a newer arrival superseded the load', async () => {
++      mockedGetStepUpContext
++        // The first arrival reads slowly, so the second arrival settles before it does.
++        .mockImplementationOnce(async () => {
++          await new Promise((resolve) => {
++            setTimeout(resolve, 0);
++          });
++          throw createRequestError('session.interaction_not_found');
++        })
++        .mockRejectedValueOnce(createRequestError('session.interaction_not_found'))
++        .mockResolvedValueOnce(stepUpContext);
++      mockedInitStepUp.mockResolvedValue({});
++
++      renderWithPageContext(
++        <Routes>
++          <Route
++            path={stepUpRoutes.landing}
++            element={
++              <StepUpContextProvider>
++                <NavigateToLandingAgain />
++              </StepUpContextProvider>
++            }
++          />
++        </Routes>,
++        { initialEntries: [stepUpRoutes.landing] }
++      );
++
++      fireEvent.click(screen.getByText('arrive again'));
++
++      await waitFor(() => {
++        expect(mockedInitStepUp).toHaveBeenCalledTimes(1);
++      });
++
++      // Let the superseded arrival resume after the newer one created the interaction.
++      await act(async () => {
++        await new Promise((resolve) => {
++          setTimeout(resolve, 0);
++        });
++      });
++
++      // It must not initialize again (the PUT overwrites interaction storage) nor report its
++      // stale error.
++      expect(mockedInitStepUp).toHaveBeenCalledTimes(1);
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++
++    it('keeps the existing interaction on refresh and never calls initStepUp', async () => {
++      mockedGetStepUpContext.mockResolvedValue(stepUpContext);
++
++      renderGuard(stepUpRoutes.landing);
++
++      expect(await screen.findByText('landing:Password,EmailVerificationCode')).not.toBeNull();
++
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++      expect(mockedInitStepUp).not.toHaveBeenCalled();
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++
++    it('renders the invalid-session page when the interaction carries no authentication context', async () => {
++      mockedGetStepUpContext.mockResolvedValue(undefined);
++
++      renderGuard(stepUpRoutes.landing);
++
++      expect(await screen.findByText('error.invalid_session')).not.toBeNull();
++
++      expect(screen.queryByText(/^landing:/)).toBeNull();
++      expect(mockedInitStepUp).not.toHaveBeenCalled();
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++
++    it('follows the redirectTo returned by initStepUp without reading the context again', async () => {
++      const redirectUrl = 'https://app.example/callback?error=unmet_authentication_requirements';
++      mockedGetStepUpContext.mockRejectedValueOnce(
++        createRequestError('session.interaction_not_found')
++      );
++      mockedInitStepUp.mockResolvedValue({ redirectTo: redirectUrl });
++
++      renderGuard(stepUpRoutes.landing);
++
++      await waitFor(() => {
++        expect(mockRedirectTo).toHaveBeenCalledWith(redirectUrl);
++      });
++
++      expect(mockRedirectTo).toHaveBeenCalledTimes(1);
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++      expect(mockedInitStepUp).toHaveBeenCalledTimes(1);
++      // The redirect unloads the page: neither the landing nor the error page is shown.
++      expect(screen.queryByText(/^landing:/)).toBeNull();
++      expect(screen.queryByText('error.invalid_session')).toBeNull();
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++
++    it.each([
++      ['a 500 with a Logto error code', createRequestError('guard.invalid_input', 500)],
++      ['a plain Error', new Error('network down')],
++    ])(
++      'surfaces %s through the error handler and renders the invalid-session page',
++      async (_, error) => {
++        mockedGetStepUpContext.mockRejectedValue(error);
++
++        renderGuard(stepUpRoutes.landing);
++
++        expect(await screen.findByText('error.invalid_session')).not.toBeNull();
++
++        expect(mockHandleError).toHaveBeenCalledTimes(1);
++        expect(mockHandleError).toHaveBeenCalledWith(error);
++        // Only `session.interaction_not_found` creates the interaction.
++        expect(mockedInitStepUp).not.toHaveBeenCalled();
++        expect(mockRedirectTo).not.toHaveBeenCalled();
++      }
++    );
++
++    it('does not create the interaction or toast when the subject is gone', async () => {
++      mockedGetStepUpContext.mockRejectedValue(
++        createRequestError('session.step_up.subject_not_found')
++      );
++
++      renderGuard(stepUpRoutes.landing);
++
++      expect(await screen.findByText('error.invalid_session')).not.toBeNull();
++
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++      expect(mockedInitStepUp).not.toHaveBeenCalled();
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++
++    it('surfaces a failed initStepUp through the error handler', async () => {
++      const initError = createRequestError('guard.invalid_input', 500);
++      mockedGetStepUpContext.mockRejectedValueOnce(
++        createRequestError('session.interaction_not_found')
++      );
++      mockedInitStepUp.mockRejectedValue(initError);
++
++      renderGuard(stepUpRoutes.landing);
++
++      expect(await screen.findByText('error.invalid_session')).not.toBeNull();
++
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++      expect(mockedInitStepUp).toHaveBeenCalledTimes(1);
++      expect(mockHandleError).toHaveBeenCalledWith(initError);
++      expect(mockRedirectTo).not.toHaveBeenCalled();
++    });
++  });
++
++  describe('child route', () => {
++    it('reads the context once and never calls initStepUp', async () => {
++      mockedGetStepUpContext.mockResolvedValue(stepUpContext);
++
++      renderGuard(stepUpRoutes.password);
++
++      expect(await screen.findByText('child:Password,EmailVerificationCode')).not.toBeNull();
++
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++      expect(mockedInitStepUp).not.toHaveBeenCalled();
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++
++    it('renders the invalid-session page without a toast when the interaction is gone', async () => {
++      mockedGetStepUpContext.mockRejectedValue(createRequestError('session.interaction_not_found'));
++
++      renderGuard(stepUpRoutes.password);
++
++      expect(await screen.findByText('error.invalid_session')).not.toBeNull();
++
++      expect(screen.queryByText(/^child:/)).toBeNull();
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++      // A child route never creates the interaction, even on 404.
++      expect(mockedInitStepUp).not.toHaveBeenCalled();
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++
++    it('re-reads the context on refetch while keeping the page mounted', async () => {
++      mockedGetStepUpContext
++        .mockResolvedValueOnce(stepUpContext)
++        .mockResolvedValueOnce(refreshedStepUpContext);
++
++      renderGuard(stepUpRoutes.password);
++
++      expect(await screen.findByText('child:Password,EmailVerificationCode')).not.toBeNull();
++
++      fireEvent.click(screen.getByText('refetch'));
++
++      expect(await screen.findByText('child:Password')).not.toBeNull();
++
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(2);
++      expect(mockedInitStepUp).not.toHaveBeenCalled();
++      expect(screen.queryByText('error.invalid_session')).toBeNull();
++      // The guard kept the page mounted through the refetch instead of remounting it.
++      expect(mockChildMount).toHaveBeenCalledTimes(1);
++    });
++
++    it('loads the context again when navigating back to the landing', async () => {
++      mockedGetStepUpContext
++        .mockResolvedValueOnce(stepUpContext)
++        .mockResolvedValueOnce(refreshedStepUpContext);
++
++      renderGuard(stepUpRoutes.password);
++
++      expect(await screen.findByText('child:Password,EmailVerificationCode')).not.toBeNull();
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++
++      fireEvent.click(screen.getByText('back to landing'));
++
++      expect(await screen.findByText('landing:Password')).not.toBeNull();
++
++      // A new arrival at the landing is loading from its very first render, even though the
++      // context of the previous visit is still present: it never rendered the stale methods.
++      const landingRenders = mockLandingRender.mock.calls.map(([text]) => text);
++      expect(landingRenders[0]).toBe('landing:loading');
++      expect(landingRenders).not.toContain('landing:Password,EmailVerificationCode');
++
++      expect(mockedGetStepUpContext).toHaveBeenCalledTimes(2);
++      expect(mockedInitStepUp).not.toHaveBeenCalled();
++      expect(mockHandleError).not.toHaveBeenCalled();
++    });
++  });
++});
+diff --git a/packages/experience/src/containers/StepUpGuard/index.tsx b/packages/experience/src/containers/StepUpGuard/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..8458c6c71741b9fdb9b345c1d185a30b9e8d525d
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpGuard/index.tsx
+@@ -0,0 +1,32 @@
++import { Outlet } from 'react-router-dom';
++
++import StepUpContextProvider from '@/Providers/StepUpContextProvider';
++import useStepUpContext from '@/hooks/use-step-up-context';
++import ErrorPage from '@/pages/ErrorPage';
++
++const StepUpOutlet = () => {
++  const { authenticationContext, isLoaded, isLoading } = useStepUpContext();
++
++  if (isLoaded && !isLoading && !authenticationContext) {
++    // The interaction is gone (404 `session.interaction_not_found`), or it carries no
++    // authentication context: neither can enter the route tree. This is the page the
++    // `unknown-session` route renders, where the step-up error handlers also land.
++    return <ErrorPage message="error.invalid_session" />;
++  }
++
++  // A later refetch keeps the current page mounted; the pages read the fresh context themselves.
++  return <Outlet />;
++};
++
++/**
++ * The route wrapper of the `/step-up` tree: loads the server-driven context and renders the
++ * invalid-session page when the interaction is gone or carries no `authenticationContext`. This
++ * is the server-driven analogue of the `useMfaFlowState` guard on the MFA pages.
++ */
++const StepUpGuard = () => (
++  <StepUpContextProvider>
++    <StepUpOutlet />
++  </StepUpContextProvider>
++);
++
++export default StepUpGuard;
+diff --git a/packages/experience/src/containers/StepUpMethodList/index.module.scss b/packages/experience/src/containers/StepUpMethodList/index.module.scss
+new file mode 100644
+index 0000000000000000000000000000000000000000..27e4c394b7d8ed69ad0c2d86962b9fcac2c7adca
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpMethodList/index.module.scss
+@@ -0,0 +1,6 @@
++@use '@/shared/scss/underscore' as _;
++
++.methodList {
++  @include _.flex-column;
++  gap: _.unit(3);
++}
+diff --git a/packages/experience/src/containers/StepUpMethodList/index.test.tsx b/packages/experience/src/containers/StepUpMethodList/index.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e7b093cfbbde13371fac4b3876e8ea295fdc552
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpMethodList/index.test.tsx
+@@ -0,0 +1,433 @@
++import {
++  MfaFactor,
++  type RequestErrorBody,
++  SignInIdentifier,
++  VerificationType,
++} from '@logto/schemas';
++import { noop } from '@silverhand/essentials';
++import { act, fireEvent, screen, waitFor } from '@testing-library/react';
++
++import UserInteractionContext, {
++  type UserInteractionContextType,
++} from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
++import renderWithPageContext from '@/__mocks__/RenderWithPageContext';
++import { sendStepUpVerificationCode } from '@/apis/experience';
++import { type ErrorHandlers } from '@/hooks/use-error-handler';
++import type useSendMfaVerificationCode from '@/hooks/use-send-mfa-verification-code';
++import type useStartWebAuthnProcessing from '@/hooks/use-start-webauthn-processing';
++import { UserMfaFlow } from '@/types';
++import { type MfaFlowState } from '@/types/guard';
++import { type StepUpMethod } from '@/utils/step-up';
++
++import StepUpMethodList from '.';
++
++const mockedNavigate = jest.fn();
++const mockedHandleError = jest.fn<Promise<void>, [unknown, ErrorHandlers?]>();
++const mockedSetVerificationId = jest.fn();
++const mockedStartWebAuthnProcessing = jest.fn();
++const mockedSendMfaVerificationCode = jest.fn();
++const mockedUseStartWebAuthnProcessing = jest.fn<
++  void,
++  Parameters<typeof useStartWebAuthnProcessing>
++>();
++const mockedUseSendMfaVerificationCode = jest.fn<
++  void,
++  Parameters<typeof useSendMfaVerificationCode>
++>();
++
++jest.mock('react-i18next', () => ({
++  useTranslation: () => ({
++    // Surface the interpolation options so the masked identifier can be asserted on.
++    t: (key: string, options?: Record<string, unknown>) =>
++      options && Object.keys(options).length > 0 ? `${key}:${JSON.stringify(options)}` : key,
++    i18n: { dir: () => 'ltr' },
++  }),
++}));
++
++jest.mock('@/hooks/use-navigate-with-preserved-search-params', () => ({
++  __esModule: true,
++  default: () => mockedNavigate,
++}));
++
++jest.mock('@/hooks/use-error-handler', () => ({
++  __esModule: true,
++  default: () => mockedHandleError,
++}));
++
++jest.mock('@/apis/experience', () => ({
++  ...jest.requireActual('@/apis/experience'),
++  sendStepUpVerificationCode: jest.fn(),
++}));
++
++jest.mock('@/hooks/use-start-webauthn-processing', () => ({
++  __esModule: true,
++  default: (...args: Parameters<typeof useStartWebAuthnProcessing>) => {
++    mockedUseStartWebAuthnProcessing(...args);
++    return mockedStartWebAuthnProcessing;
++  },
++}));
++
++jest.mock('@/hooks/use-send-mfa-verification-code', () => ({
++  __esModule: true,
++  default: (...args: Parameters<typeof useSendMfaVerificationCode>) => {
++    mockedUseSendMfaVerificationCode(...args);
++    return { onSubmit: mockedSendMfaVerificationCode };
++  },
++}));
++
++const mockedSendStepUpVerificationCode = sendStepUpVerificationCode as jest.MockedFunction<
++  typeof sendStepUpVerificationCode
++>;
++
++const email = 'f***@logto.io';
++const phone = '+1******1234';
++const bothIdentifiers = { email, phone };
++const verificationId = 'vid';
++
++/** The error codes `useStepUpErrorHandler` handles; every step-up call composes them. */
++const stepUpErrorCodes = new Set([
++  'session.not_found',
++  'session.interaction_not_found',
++  'session.step_up.subject_not_found',
++  'session.step_up.invalid_interaction_event',
++  'session.identity_conflict',
++  'session.step_up.forbidden_route',
++  'session.step_up.acr_not_satisfied',
++]);
++
++const userInteractionContext: UserInteractionContextType = {
++  availableSsoConnectorsMap: new Map(),
++  setSsoEmail: noop,
++  ssoConnectors: [],
++  setSsoConnectors: noop,
++  setIdentifierInputValue: noop,
++  setForgotPasswordIdentifierInputValue: noop,
++  verificationIdsMap: {},
++  setVerificationId: mockedSetVerificationId,
++  clearInteractionContextSessionStorage: noop,
++  hasBoundPasskey: false,
++  setHasBoundPasskey: noop,
++};
++
++/** Every method family, in the canonical server order. */
++const allMethods: StepUpMethod[] = [
++  VerificationType.Password,
++  VerificationType.EmailVerificationCode,
++  VerificationType.PhoneVerificationCode,
++  VerificationType.TOTP,
++  VerificationType.WebAuthn,
++  VerificationType.BackupCode,
++  VerificationType.MfaEmailVerificationCode,
++  VerificationType.MfaPhoneVerificationCode,
++];
++
++/** The pinned-user first factors; their name keys are unique within this list. */
++const firstFactorMethods: StepUpMethod[] = [
++  VerificationType.Password,
++  VerificationType.EmailVerificationCode,
++  VerificationType.PhoneVerificationCode,
++];
++
++/** A first factor plus every enrolled MFA factor; the MFA code name keys are unique here. */
++const mfaMethods: StepUpMethod[] = [
++  VerificationType.Password,
++  VerificationType.TOTP,
++  VerificationType.WebAuthn,
++  VerificationType.BackupCode,
++  VerificationType.MfaEmailVerificationCode,
++  VerificationType.MfaPhoneVerificationCode,
++];
++
++/** What the MFA pages receive when {@link mfaMethods} are displayed with both identifiers. */
++const mfaFlowState: MfaFlowState = {
++  availableFactors: [
++    MfaFactor.TOTP,
++    MfaFactor.WebAuthn,
++    MfaFactor.BackupCode,
++    MfaFactor.EmailVerificationCode,
++    MfaFactor.PhoneVerificationCode,
++  ],
++  maskedIdentifiers: {
++    [MfaFactor.EmailVerificationCode]: email,
++    [MfaFactor.PhoneVerificationCode]: phone,
++  },
++};
++
++/** The text of one button: its name key followed by its description. */
++const label = (name: string, description: string) => `${name}${description}`;
++
++/** The subtitle of a code method, as the mocked `t` renders the interpolated identifier. */
++const sendTo = (key: 'mfa.send_to_email' | 'mfa.send_to_phone', identifier: string) =>
++  `${key}:${JSON.stringify({ identifier })}`;
++
++const renderList = (
++  methods: readonly StepUpMethod[],
++  maskedIdentifiers: { email?: string; phone?: string } = bothIdentifiers
++) =>
++  renderWithPageContext(
++    <UserInteractionContext.Provider value={userInteractionContext}>
++      <StepUpMethodList methods={methods} authenticationContext={{ maskedIdentifiers }} />
++    </UserInteractionContext.Provider>
++  );
++
++/** The rendered text of every button, in DOM order. */
++const getRenderedButtons = () => screen.getAllByRole('button').map((button) => button.textContent);
++
++const clickMethod = async (nameKey: string) => {
++  await act(async () => {
++    fireEvent.click(screen.getByText(nameKey));
++  });
++};
++
++describe('StepUpMethodList', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    mockedSendStepUpVerificationCode.mockResolvedValue({ verificationId });
++  });
++
++  describe('rendering', () => {
++    it('renders one button per method in the given order with its name and description', () => {
++      renderList(allMethods, {});
++
++      expect(getRenderedButtons()).toEqual([
++        label('step_up.password', 'step_up.password_description'),
++        label('mfa.email_verification_code', 'mfa.verify_email_verification_code_description'),
++        label('mfa.phone_verification_code', 'mfa.verify_phone_verification_code_description'),
++        label('mfa.totp', 'mfa.verify_totp_description'),
++        label('mfa.webauthn', 'mfa.verify_webauthn_description'),
++        label('mfa.backup_code', 'mfa.verify_backup_code_description'),
++        label('mfa.email_verification_code', 'mfa.verify_email_verification_code_description'),
++        label('mfa.phone_verification_code', 'mfa.verify_phone_verification_code_description'),
++      ]);
++    });
++
++    it('keeps the server order rather than the canonical one', () => {
++      renderList([VerificationType.BackupCode, VerificationType.Password], {});
++
++      expect(getRenderedButtons()).toEqual([
++        label('mfa.backup_code', 'mfa.verify_backup_code_description'),
++        label('step_up.password', 'step_up.password_description'),
++      ]);
++    });
++
++    it('renders nothing when no method is given', () => {
++      renderList([]);
++
++      expect(screen.queryAllByRole('button')).toHaveLength(0);
++    });
++
++    it('shows the masked identifier as the subtitle of the code methods', () => {
++      renderList(allMethods);
++
++      expect(getRenderedButtons()).toEqual([
++        label('step_up.password', 'step_up.password_description'),
++        label('mfa.email_verification_code', sendTo('mfa.send_to_email', email)),
++        label('mfa.phone_verification_code', sendTo('mfa.send_to_phone', phone)),
++        label('mfa.totp', 'mfa.verify_totp_description'),
++        label('mfa.webauthn', 'mfa.verify_webauthn_description'),
++        label('mfa.backup_code', 'mfa.verify_backup_code_description'),
++        label('mfa.email_verification_code', sendTo('mfa.send_to_email', email)),
++        label('mfa.phone_verification_code', sendTo('mfa.send_to_phone', phone)),
++      ]);
++      expect(screen.queryByText('mfa.verify_email_verification_code_description')).toBeNull();
++      expect(screen.queryByText('mfa.verify_phone_verification_code_description')).toBeNull();
++    });
++
++    it('falls back to the generic description of a code method without an identifier', () => {
++      renderList(
++        [
++          VerificationType.EmailVerificationCode,
++          VerificationType.MfaEmailVerificationCode,
++          VerificationType.PhoneVerificationCode,
++          VerificationType.MfaPhoneVerificationCode,
++        ],
++        { phone }
++      );
++
++      expect(getRenderedButtons()).toEqual([
++        label('mfa.email_verification_code', 'mfa.verify_email_verification_code_description'),
++        label('mfa.email_verification_code', 'mfa.verify_email_verification_code_description'),
++        label('mfa.phone_verification_code', sendTo('mfa.send_to_phone', phone)),
++        label('mfa.phone_verification_code', sendTo('mfa.send_to_phone', phone)),
++      ]);
++      expect(screen.queryByText(/^mfa\.send_to_email/)).toBeNull();
++    });
++  });
++
++  describe('selecting a first factor', () => {
++    it('opens the step-up password page for Password', async () => {
++      renderList(firstFactorMethods);
++
++      await clickMethod('step_up.password');
++
++      expect(mockedNavigate).toHaveBeenCalledTimes(1);
++      expect(mockedNavigate).toHaveBeenCalledWith('/step-up/password', { replace: undefined });
++      expect(mockedSendStepUpVerificationCode).not.toHaveBeenCalled();
++      expect(mockedSetVerificationId).not.toHaveBeenCalled();
++    });
++
++    it.each([
++      {
++        method: VerificationType.EmailVerificationCode,
++        nameKey: 'mfa.email_verification_code',
++        identifier: SignInIdentifier.Email,
++      },
++      {
++        method: VerificationType.PhoneVerificationCode,
++        nameKey: 'mfa.phone_verification_code',
++        identifier: SignInIdentifier.Phone,
++      },
++    ])(
++      'sends the pinned-user code by type only, stores its id, then opens the code page for $method',
++      async ({ method, nameKey, identifier }) => {
++        renderList(firstFactorMethods);
++
++        await clickMethod(nameKey);
++
++        await waitFor(() => {
++          expect(mockedNavigate).toHaveBeenCalledWith('/step-up/verification-code', {
++            replace: undefined,
++          });
++        });
++        expect(mockedNavigate).toHaveBeenCalledTimes(1);
++        expect(mockedSendStepUpVerificationCode).toHaveBeenCalledTimes(1);
++        expect(mockedSendStepUpVerificationCode).toHaveBeenCalledWith(identifier);
++        expect(mockedSetVerificationId).toHaveBeenCalledTimes(1);
++        expect(mockedSetVerificationId).toHaveBeenCalledWith(method, verificationId);
++        // The next page reads the id from the context, so it must be stored before navigating.
++        const [storedAt] = mockedSetVerificationId.mock.invocationCallOrder;
++        const [navigatedAt] = mockedNavigate.mock.invocationCallOrder;
++        expect(storedAt).toBeLessThan(navigatedAt ?? Number.NaN);
++        expect(mockedHandleError).not.toHaveBeenCalled();
++      }
++    );
++
++    it('hands a failed code request to the error handler with the step-up handlers and stays', async () => {
++      const error = new Error('Failed to send the code');
++      mockedSendStepUpVerificationCode.mockRejectedValueOnce(error);
++      renderList(firstFactorMethods);
++
++      await clickMethod('mfa.email_verification_code');
++
++      await waitFor(() => {
++        expect(mockedHandleError).toHaveBeenCalledTimes(1);
++      });
++      const [handledError, errorHandlers] = mockedHandleError.mock.calls[0] ?? [];
++      expect(handledError).toBe(error);
++      expect(new Set(Object.keys(errorHandlers ?? {}))).toEqual(stepUpErrorCodes);
++      expect(mockedNavigate).not.toHaveBeenCalled();
++      expect(mockedSetVerificationId).not.toHaveBeenCalled();
++
++      // A gone session is handled by the step-up handlers, not by the default toast.
++      await errorHandlers?.['session.interaction_not_found']?.({
++        code: 'session.interaction_not_found',
++        message: 'Interaction not found.',
++        data: {},
++      });
++
++      expect(mockedNavigate).toHaveBeenCalledTimes(1);
++      expect(mockedNavigate).toHaveBeenCalledWith('/unknown-session', { replace: true });
++    });
++  });
++
++  describe('selecting an MFA factor', () => {
++    it.each([
++      { nameKey: 'mfa.totp', factor: MfaFactor.TOTP },
++      { nameKey: 'mfa.backup_code', factor: MfaFactor.BackupCode },
++    ])(
++      'opens the MFA verification page of $factor with the flow state of the displayed methods',
++      async ({ nameKey, factor }) => {
++        renderList(mfaMethods);
++
++        await clickMethod(nameKey);
++
++        expect(mockedNavigate).toHaveBeenCalledTimes(1);
++        expect(mockedNavigate).toHaveBeenCalledWith(`/${UserMfaFlow.MfaVerification}/${factor}`, {
++          replace: undefined,
++          state: mfaFlowState,
++        });
++        expect(mockedStartWebAuthnProcessing).not.toHaveBeenCalled();
++        expect(mockedSendMfaVerificationCode).not.toHaveBeenCalled();
++        expect(mockedSendStepUpVerificationCode).not.toHaveBeenCalled();
++      }
++    );
++
++    it('starts the WebAuthn verification ceremony with the flow state', async () => {
++      renderList(mfaMethods);
++
++      await clickMethod('mfa.webauthn');
++
++      expect(mockedStartWebAuthnProcessing).toHaveBeenCalledTimes(1);
++      expect(mockedStartWebAuthnProcessing).toHaveBeenCalledWith(
++        UserMfaFlow.MfaVerification,
++        mfaFlowState,
++        undefined
++      );
++      expect(mockedNavigate).not.toHaveBeenCalled();
++      expect(mockedSendMfaVerificationCode).not.toHaveBeenCalled();
++    });
++
++    it.each([
++      { nameKey: 'mfa.email_verification_code', identifier: SignInIdentifier.Email },
++      { nameKey: 'mfa.phone_verification_code', identifier: SignInIdentifier.Phone },
++    ])(
++      'sends the MFA code for $identifier through the MFA hook with the flow state',
++      async ({ nameKey, identifier }) => {
++        renderList(mfaMethods);
++
++        await clickMethod(nameKey);
++
++        expect(mockedSendMfaVerificationCode).toHaveBeenCalledTimes(1);
++        expect(mockedSendMfaVerificationCode).toHaveBeenCalledWith(identifier, mfaFlowState);
++        // The pinned-user code API is not used for an enrolled MFA factor.
++        expect(mockedSendStepUpVerificationCode).not.toHaveBeenCalled();
++        expect(mockedNavigate).not.toHaveBeenCalled();
++        expect(mockedStartWebAuthnProcessing).not.toHaveBeenCalled();
++      }
++    );
++
++    it('omits the identifiers the server did not provide from the flow state', async () => {
++      renderList([VerificationType.TOTP, VerificationType.MfaEmailVerificationCode], { phone });
++
++      await clickMethod('mfa.totp');
++
++      expect(mockedNavigate).toHaveBeenCalledWith(
++        `/${UserMfaFlow.MfaVerification}/${MfaFactor.TOTP}`,
++        {
++          replace: undefined,
++          state: {
++            availableFactors: [MfaFactor.TOTP, MfaFactor.EmailVerificationCode],
++            maskedIdentifiers: {},
++          },
++        }
++      );
++    });
++  });
++
++  describe('error handling of the MFA hooks', () => {
++    const acrNotSatisfied: RequestErrorBody = {
++      code: 'session.step_up.acr_not_satisfied',
++      message: 'The selected class is not satisfied.',
++      data: {},
++    };
++
++    it('wires the step-up error handlers into the WebAuthn and MFA code hooks', async () => {
++      renderList(mfaMethods);
++
++      const [webAuthnOptions] = mockedUseStartWebAuthnProcessing.mock.calls[0] ?? [];
++      const [mfaCodeOptions] = mockedUseSendMfaVerificationCode.mock.calls[0] ?? [];
++
++      expect(new Set(Object.keys(webAuthnOptions?.errorHandlers ?? {}))).toEqual(stepUpErrorCodes);
++      // The list passes no `replace`, and both hooks share the one memoized handler set.
++      expect(mfaCodeOptions).toEqual({ errorHandlers: webAuthnOptions?.errorHandlers });
++      expect(mfaCodeOptions?.errorHandlers).toBe(webAuthnOptions?.errorHandlers);
++
++      await webAuthnOptions?.errorHandlers?.['session.step_up.acr_not_satisfied']?.(
++        acrNotSatisfied
++      );
++
++      expect(mockedNavigate).toHaveBeenCalledTimes(1);
++      expect(mockedNavigate).toHaveBeenCalledWith('/step-up', { replace: true });
++    });
++  });
++});
+diff --git a/packages/experience/src/containers/StepUpMethodList/index.tsx b/packages/experience/src/containers/StepUpMethodList/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca67fb4c3c18f6a774a6a7c0a2d3ce025af93a9e
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpMethodList/index.tsx
+@@ -0,0 +1,39 @@
++import { type InteractionAuthenticationContext } from '@logto/schemas';
++
++import StepUpMethodButton from '@/components/Button/StepUpMethodButton';
++import { getMaskedIdentifier, type StepUpMethod } from '@/utils/step-up';
++
++import styles from './index.module.scss';
++import useSelectStepUpMethod from './use-select-step-up-method';
++
++type Props = {
++  /** The methods to offer, in the server's order. */
++  readonly methods: readonly StepUpMethod[];
++  readonly authenticationContext: Pick<InteractionAuthenticationContext, 'maskedIdentifiers'>;
++};
++
++/**
++ * The step-up method chooser, modeled on `MfaFactorList`: one button per method Core offers,
++ * with the server-provided masked identifier as the subtitle of a code method. The list renders
++ * only what it is given; it never decides which methods are eligible.
++ */
++const StepUpMethodList = ({ methods, authenticationContext }: Props) => {
++  const selectMethod = useSelectStepUpMethod({ methods, authenticationContext });
++
++  return (
++    <div className={styles.methodList}>
++      {methods.map((method) => (
++        <StepUpMethodButton
++          key={method}
++          method={method}
++          maskedIdentifier={getMaskedIdentifier(method, authenticationContext.maskedIdentifiers)}
++          onClick={async () => {
++            await selectMethod(method);
++          }}
++        />
++      ))}
++    </div>
++  );
++};
++
++export default StepUpMethodList;
+diff --git a/packages/experience/src/containers/StepUpMethodList/use-select-step-up-method.ts b/packages/experience/src/containers/StepUpMethodList/use-select-step-up-method.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa9e6a1bd0e4ae2c5a2c5dddc2155f602d56318e
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpMethodList/use-select-step-up-method.ts
+@@ -0,0 +1,134 @@
++import {
++  type InteractionAuthenticationContext,
++  MfaFactor,
++  SignInIdentifier,
++  VerificationType,
++} from '@logto/schemas';
++import { useCallback, useContext, useMemo } from 'react';
++
++import UserInteractionContext from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
++import { sendStepUpVerificationCode } from '@/apis/experience';
++import { stepUpRoutes } from '@/constants/step-up';
++import useApi from '@/hooks/use-api';
++import useErrorHandler from '@/hooks/use-error-handler';
++import useNavigateWithPreservedSearchParams from '@/hooks/use-navigate-with-preserved-search-params';
++import useSendMfaVerificationCode from '@/hooks/use-send-mfa-verification-code';
++import useStartWebAuthnProcessing from '@/hooks/use-start-webauthn-processing';
++import useStepUpErrorHandler from '@/hooks/use-step-up-error-handler';
++import { UserMfaFlow, type VerificationCodeIdentifier } from '@/types';
++import { codeVerificationTypeMap } from '@/utils/sign-in-experience';
++import { type StepUpMethod, toMfaFlowState } from '@/utils/step-up';
++
++type Options = {
++  /** The displayed methods; the MFA pages receive them as their available factors. */
++  methods: readonly StepUpMethod[];
++  authenticationContext: Pick<InteractionAuthenticationContext, 'maskedIdentifiers'>;
++  /** Whether to replace the current page in the history stack on navigation. */
++  replace?: boolean;
++};
++
++/**
++ * Start the verification of a step-up method:
++ *
++ * - The pinned-user password and primary code go to the `/step-up` pages; a code is sent first
++ *   through the pinned variant, so the raw identifier never leaves the server.
++ * - The enrolled MFA factors reuse the existing `/mfa-verification/:factor` pages exactly as the
++ *   MFA error handler starts them.
++ */
++const useSelectStepUpMethod = ({ methods, authenticationContext, replace }: Options) => {
++  const navigate = useNavigateWithPreservedSearchParams();
++  const handleError = useErrorHandler();
++  const stepUpErrorHandlers = useStepUpErrorHandler();
++  const asyncSendStepUpVerificationCode = useApi(sendStepUpVerificationCode);
++  const { setVerificationId } = useContext(UserInteractionContext);
++  const startWebAuthnProcessing = useStartWebAuthnProcessing({
++    errorHandlers: stepUpErrorHandlers,
++  });
++  const { onSubmit: sendMfaVerificationCode } = useSendMfaVerificationCode({
++    replace,
++    errorHandlers: stepUpErrorHandlers,
++  });
++
++  const mfaFlowState = useMemo(
++    () => toMfaFlowState(methods, authenticationContext),
++    [authenticationContext, methods]
++  );
++
++  const sendPrimaryCode = useCallback(
++    async (type: VerificationCodeIdentifier) => {
++      const [error, result] = await asyncSendStepUpVerificationCode(type);
++
++      if (error) {
++        await handleError(error, stepUpErrorHandlers);
++        return;
++      }
++
++      if (result) {
++        setVerificationId(codeVerificationTypeMap[type], result.verificationId);
++        navigate(stepUpRoutes.verificationCode, { replace });
++      }
++    },
++    [
++      asyncSendStepUpVerificationCode,
++      handleError,
++      navigate,
++      replace,
++      setVerificationId,
++      stepUpErrorHandlers,
++    ]
++  );
++
++  return useCallback(
++    async (method: StepUpMethod) => {
++      switch (method) {
++        case VerificationType.Password: {
++          navigate(stepUpRoutes.password, { replace });
++          return;
++        }
++        case VerificationType.EmailVerificationCode: {
++          await sendPrimaryCode(SignInIdentifier.Email);
++          return;
++        }
++        case VerificationType.PhoneVerificationCode: {
++          await sendPrimaryCode(SignInIdentifier.Phone);
++          return;
++        }
++        case VerificationType.WebAuthn: {
++          await startWebAuthnProcessing(UserMfaFlow.MfaVerification, mfaFlowState, replace);
++          return;
++        }
++        case VerificationType.MfaEmailVerificationCode: {
++          await sendMfaVerificationCode(SignInIdentifier.Email, mfaFlowState);
++          return;
++        }
++        case VerificationType.MfaPhoneVerificationCode: {
++          await sendMfaVerificationCode(SignInIdentifier.Phone, mfaFlowState);
++          return;
++        }
++        case VerificationType.TOTP: {
++          navigate(`/${UserMfaFlow.MfaVerification}/${MfaFactor.TOTP}`, {
++            replace,
++            state: mfaFlowState,
++          });
++          return;
++        }
++        case VerificationType.BackupCode: {
++          navigate(`/${UserMfaFlow.MfaVerification}/${MfaFactor.BackupCode}`, {
++            replace,
++            state: mfaFlowState,
++          });
++        }
++      }
++    },
++    [
++      mfaFlowState,
++      navigate,
++      replace,
++      sendMfaVerificationCode,
++      sendPrimaryCode,
++      startWebAuthnProcessing,
++    ]
++  );
++};
++
++export default useSelectStepUpMethod;
+diff --git a/packages/experience/src/containers/StepUpSubjectProofList/index.module.scss b/packages/experience/src/containers/StepUpSubjectProofList/index.module.scss
+new file mode 100644
+index 0000000000000000000000000000000000000000..e972d9f42449777f10097e15e3ae968d470facbd
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpSubjectProofList/index.module.scss
+@@ -0,0 +1,6 @@
++@use '@/shared/scss/underscore' as _;
++
++.connectorList {
++  @include _.flex-column;
++  gap: _.unit(4);
++}
+diff --git a/packages/experience/src/containers/StepUpSubjectProofList/index.test.tsx b/packages/experience/src/containers/StepUpSubjectProofList/index.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..93f5538662cdda99a73ab6fe3249f52345738250
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpSubjectProofList/index.test.tsx
+@@ -0,0 +1,154 @@
++import { type SsoConnectorMetadata } from '@logto/schemas';
++import { act, fireEvent, screen, within } from '@testing-library/react';
++
++import renderWithPageContext from '@/__mocks__/RenderWithPageContext';
++import SettingsProvider from '@/__mocks__/RenderWithPageContext/SettingsProvider';
++import { mockSignInExperienceSettings, socialConnectors } from '@/__mocks__/logto';
++import { type ResolvedSubjectProofConnector } from '@/hooks/use-connectors';
++import { type SignInExperienceResponse } from '@/types';
++
++import StepUpSubjectProofList from '.';
++
++const mockedInvokeSocialSignIn = jest.fn();
++const mockedInvokeSso = jest.fn();
++
++jest.mock('@/containers/SocialSignInList/use-social', () => ({
++  __esModule: true,
++  default: () => ({
++    invokeSocialSignIn: mockedInvokeSocialSignIn,
++    theme: 'light',
++    socialConnectors: [],
++  }),
++}));
++
++jest.mock('@/hooks/use-single-sign-on', () => ({
++  __esModule: true,
++  default: () => mockedInvokeSso,
++}));
++
++jest.mock('@/hooks/use-native-message-listener', () => ({
++  __esModule: true,
++  default: jest.fn(),
++}));
++
++const ssoConnector: SsoConnectorMetadata = {
++  id: 'sso-1',
++  connectorName: 'Okta',
++  logo: 'https://logo/okta.png',
++  darkLogo: undefined,
++};
++
++// The GitHub connector from the mocked sign-in experience settings.
++const githubConnector = socialConnectors[0]!;
++
++const settings: SignInExperienceResponse = {
++  ...mockSignInExperienceSettings,
++  ssoConnectors: [ssoConnector],
++};
++
++const socialProof: ResolvedSubjectProofConnector = { type: 'social', connector: githubConnector };
++const ssoProof: ResolvedSubjectProofConnector = { type: 'sso', connector: ssoConnector };
++
++const renderList = (connectors: readonly ResolvedSubjectProofConnector[]) =>
++  renderWithPageContext(
++    <SettingsProvider settings={settings}>
++      <StepUpSubjectProofList connectors={connectors} />
++    </SettingsProvider>
++  );
++
++/** The connector logo the button renders: `alt` is the target (social) or connector name (sso). */
++const getButtonLogo = (button: HTMLElement) => {
++  const image = within(button).getByRole('img');
++
++  return { alt: image.getAttribute('alt'), src: image.getAttribute('src') };
++};
++
++describe('StepUpSubjectProofList', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('renders one button per resolvable connector in the given order (social then sso)', () => {
++    renderList([socialProof, ssoProof]);
++
++    const buttons = screen.getAllByRole('button');
++    expect(buttons).toHaveLength(2);
++
++    const [socialButton, ssoButton] = buttons;
++
++    expect(socialButton?.textContent).toBe('action.sign_in_with');
++    expect(getButtonLogo(socialButton!)).toEqual({
++      alt: githubConnector.target,
++      src: githubConnector.logo,
++    });
++
++    expect(ssoButton?.textContent).toBe('action.sign_in_with');
++    expect(getButtonLogo(ssoButton!)).toEqual({
++      alt: ssoConnector.connectorName,
++      src: ssoConnector.logo,
++    });
++  });
++
++  it('keeps the server order when sso comes before social', () => {
++    renderList([ssoProof, socialProof]);
++
++    const buttons = screen.getAllByRole('button');
++    expect(buttons.map((button) => getButtonLogo(button).alt)).toEqual([
++      ssoConnector.connectorName,
++      githubConnector.target,
++    ]);
++  });
++
++  it('renders every social connector the sign-in experience knows', () => {
++    const proofs = socialConnectors.map<ResolvedSubjectProofConnector>((connector) => ({
++      type: 'social',
++      connector,
++    }));
++
++    renderList(proofs);
++
++    const buttons = screen.getAllByRole('button');
++    expect(buttons).toHaveLength(socialConnectors.length);
++    expect(buttons.map((button) => getButtonLogo(button).alt)).toEqual(
++      socialConnectors.map(({ target }) => target)
++    );
++  });
++
++  it('invokes social sign-in with the full connector object from the settings', async () => {
++    renderList([socialProof, ssoProof]);
++
++    const [socialButton] = screen.getAllByRole('button');
++
++    await act(async () => {
++      fireEvent.click(socialButton!);
++    });
++
++    expect(mockedInvokeSocialSignIn).toHaveBeenCalledTimes(1);
++    expect(mockedInvokeSocialSignIn).toHaveBeenCalledWith(githubConnector);
++    // The very object from the settings is forwarded, not a re-shaped copy.
++    expect(mockedInvokeSocialSignIn.mock.calls[0]?.[0]).toBe(githubConnector);
++    expect(mockedInvokeSso).not.toHaveBeenCalled();
++  });
++
++  it('invokes single sign-on with the sso connector id', async () => {
++    renderList([socialProof, ssoProof]);
++
++    const [, ssoButton] = screen.getAllByRole('button');
++
++    await act(async () => {
++      fireEvent.click(ssoButton!);
++    });
++
++    expect(mockedInvokeSso).toHaveBeenCalledTimes(1);
++    expect(mockedInvokeSso).toHaveBeenCalledWith(ssoConnector.id);
++    expect(mockedInvokeSocialSignIn).not.toHaveBeenCalled();
++  });
++
++  it('renders an empty list for an empty connectors prop', () => {
++    const { container } = renderList([]);
++
++    expect(screen.queryByRole('button')).toBeNull();
++    expect(container.querySelector('.connectorList')).not.toBeNull();
++    expect(container.querySelector('.connectorList')?.childElementCount).toBe(0);
++  });
++});
+diff --git a/packages/experience/src/containers/StepUpSubjectProofList/index.tsx b/packages/experience/src/containers/StepUpSubjectProofList/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..aeb883c9eb0a869eb19b591be71f48bddbc5c80c
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpSubjectProofList/index.tsx
+@@ -0,0 +1,54 @@
++import { useState } from 'react';
++
++import SocialLinkButton from '@/components/Button/SocialLinkButton';
++import useSocial from '@/containers/SocialSignInList/use-social';
++import useConnectors, { type ResolvedSubjectProofConnector } from '@/hooks/use-connectors';
++import useNativeMessageListener from '@/hooks/use-native-message-listener';
++import useSingleSignOn from '@/hooks/use-single-sign-on';
++
++import styles from './index.module.scss';
++
++type Props = {
++  /** The resolved connectors Core offers as subject proof, in the server's order. */
++  readonly connectors: readonly ResolvedSubjectProofConnector[];
++};
++
++/**
++ * The social / enterprise SSO connectors a user with no verifiable method can re-run as subject
++ * proof before establishing a method. The buttons reuse the existing social / SSO redirects
++ * and callback pages.
++ */
++const StepUpSubjectProofList = ({ connectors }: Props) => {
++  const { getConnectorLogo } = useConnectors();
++  const { invokeSocialSignIn } = useSocial();
++  const invokeSingleSignOn = useSingleSignOn();
++  const [loadingConnectorId, setLoadingConnectorId] = useState<string>();
++  useNativeMessageListener();
++
++  return (
++    <div className={styles.connectorList}>
++      {connectors.map((resolved) => {
++        const { connector, type } = resolved;
++        const { id } = connector;
++
++        return (
++          <SocialLinkButton
++            key={id}
++            // I18n support for the SSO connector name is not supported yet, always display the plain text
++            name={type === 'social' ? connector.name : { en: connector.connectorName }}
++            target={type === 'social' ? connector.target : connector.connectorName}
++            logo={getConnectorLogo(resolved)}
++            isLoading={loadingConnectorId === id}
++            onClick={async () => {
++              setLoadingConnectorId(id);
++              await (type === 'social' ? invokeSocialSignIn(connector) : invokeSingleSignOn(id));
++              setLoadingConnectorId(undefined);
++            }}
++          />
++        );
++      })}
++    </div>
++  );
++};
++
++export default StepUpSubjectProofList;
+diff --git a/packages/experience/src/hooks/use-connectors.ts b/packages/experience/src/hooks/use-connectors.ts
+index bf03e0cc82184caf836f1a37fa764dcd2224bc64..a30b356cda895f5cb40d4141094c2b065d20f3e2 100644
+--- a/packages/experience/src/hooks/use-connectors.ts
++++ b/packages/experience/src/hooks/use-connectors.ts
+@@ -6,7 +6,7 @@ import PageContext from '@/Providers/PageContextProvider/PageContext';
+ 
+ import { useSieMethods } from './use-sie';
+ 
+-type FindConnectorByIdResult =
++export type FindConnectorByIdResult =
+   | {
+       connector: ExperienceSocialConnector;
+       type: 'social';
+@@ -16,6 +16,8 @@ type FindConnectorByIdResult =
+       type: 'sso';
+     };
+ 
++export type ResolvedSubjectProofConnector = FindConnectorByIdResult;
++
+ const useConnectors = () => {
+   const { socialConnectors, ssoConnectors } = useSieMethods();
+   const { theme } = useContext(PageContext);
+diff --git a/packages/experience/src/hooks/use-send-mfa-verification-code.ts b/packages/experience/src/hooks/use-send-mfa-verification-code.ts
+index 5a26a8b88ac9fb32059385c34c4895fb9c4064e0..91080a2023776d72ee44ed503ea0093cfd79c259 100644
+--- a/packages/experience/src/hooks/use-send-mfa-verification-code.ts
++++ b/packages/experience/src/hooks/use-send-mfa-verification-code.ts
+@@ -4,7 +4,7 @@ import { useCallback, useContext, useState } from 'react';
+ import UserInteractionContext from '@/Providers/UserInteractionContextProvider/UserInteractionContext';
+ import { sendMfaVerificationCode } from '@/apis/experience';
+ import useApi from '@/hooks/use-api';
+-import useErrorHandler from '@/hooks/use-error-handler';
++import useErrorHandler, { type ErrorHandlers } from '@/hooks/use-error-handler';
+ import useNavigateWithPreservedSearchParams from '@/hooks/use-navigate-with-preserved-search-params';
+ import { type VerificationCodeIdentifier } from '@/types';
+ import { type MfaFlowState } from '@/types/guard';
+@@ -13,9 +13,11 @@ import { codeVerificationTypeMap } from '@/utils/sign-in-experience';
+ type Options = {
+   /** Whether to replace the current page in the history stack on navigation. */
+   replace?: boolean;
++  /** Handlers for the errors of sending the code, on top of the default toast. */
++  errorHandlers?: ErrorHandlers;
+ };
+ 
+-const useSendMfaVerificationCode = ({ replace }: Options = {}) => {
++const useSendMfaVerificationCode = ({ replace, errorHandlers }: Options = {}) => {
+   const [errorMessage, setErrorMessage] = useState<string>();
+   const navigate = useNavigateWithPreservedSearchParams();
+ 
+@@ -32,7 +34,7 @@ const useSendMfaVerificationCode = ({ replace }: Options = {}) => {
+       const [error, result] = await asyncSendVerificationCode(identifier);
+ 
+       if (error) {
+-        await handleError(error);
++        await handleError(error, errorHandlers);
+ 
+         return;
+       }
+@@ -47,7 +49,7 @@ const useSendMfaVerificationCode = ({ replace }: Options = {}) => {
+         );
+       }
+     },
+-    [asyncSendVerificationCode, handleError, navigate, replace, setVerificationId]
++    [asyncSendVerificationCode, errorHandlers, handleError, navigate, replace, setVerificationId]
+   );
+ 
+   return {
+diff --git a/packages/experience/src/hooks/use-start-webauthn-processing.ts b/packages/experience/src/hooks/use-start-webauthn-processing.ts
+index 31be2560c7dd9e8c6215bfaa10c99dea1680731b..adf5648133a3a566e07613930f267398bcbfde05 100644
+--- a/packages/experience/src/hooks/use-start-webauthn-processing.ts
++++ b/packages/experience/src/hooks/use-start-webauthn-processing.ts
+@@ -8,9 +8,14 @@ import { UserMfaFlow } from '@/types';
+ import { type WebAuthnState, type MfaFlowState } from '@/types/guard';
+ 
+ import useApi from './use-api';
+-import useErrorHandler from './use-error-handler';
++import useErrorHandler, { type ErrorHandlers } from './use-error-handler';
+ 
+-const useStartWebAuthnProcessing = () => {
++type Options = {
++  /** Handlers for the errors of creating the WebAuthn options, on top of the default toast. */
++  errorHandlers?: ErrorHandlers;
++};
++
++const useStartWebAuthnProcessing = ({ errorHandlers }: Options = {}) => {
+   const navigate = useNavigateWithPreservedSearchParams();
+   const asyncCreateRegistrationOptions = useApi(createWebAuthnRegistration);
+   const asyncGenerateAuthnOptions = useApi(createWebAuthnAuthentication);
+@@ -25,7 +30,7 @@ const useStartWebAuthnProcessing = () => {
+           : await asyncGenerateAuthnOptions();
+ 
+       if (error) {
+-        await handleError(error);
++        await handleError(error, errorHandlers);
+         return;
+       }
+ 
+@@ -44,6 +49,7 @@ const useStartWebAuthnProcessing = () => {
+     [
+       asyncCreateRegistrationOptions,
+       asyncGenerateAuthnOptions,
++      errorHandlers,
+       handleError,
+       navigate,
+       setVerificationId,
+diff --git a/packages/experience/src/hooks/use-step-up-context.ts b/packages/experience/src/hooks/use-step-up-context.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce521093c21007b8cbfa24b6b0629fbffcd2ec35
+--- /dev/null
++++ b/packages/experience/src/hooks/use-step-up-context.ts
+@@ -0,0 +1,8 @@
++import { useContext } from 'react';
++
++import StepUpContext from '@/Providers/StepUpContextProvider/StepUpContext';
++
++/** The server-driven step-up state loaded by the `/step-up` route guard. */
++const useStepUpContext = () => useContext(StepUpContext);
++
++export default useStepUpContext;
+diff --git a/packages/experience/src/hooks/use-step-up-error-handler.test.tsx b/packages/experience/src/hooks/use-step-up-error-handler.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..20c553fd4a6e7814972da06d3c53d3bb942fabad
+--- /dev/null
++++ b/packages/experience/src/hooks/use-step-up-error-handler.test.tsx
+@@ -0,0 +1,95 @@
++import { type LogtoErrorCode } from '@logto/phrases';
++import { type RequestErrorBody } from '@logto/schemas';
++import { act, renderHook } from '@testing-library/react';
++
++import useStepUpErrorHandler from './use-step-up-error-handler';
++
++const mockedNavigate = jest.fn();
++
++jest.mock('./use-navigate-with-preserved-search-params', () => ({
++  __esModule: true,
++  default: () => mockedNavigate,
++}));
++
++const buildError = (code: LogtoErrorCode): RequestErrorBody => ({
++  code,
++  message: `Server message for ${code}`,
++  data: {},
++});
++
++describe('useStepUpErrorHandler', () => {
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it.each<LogtoErrorCode>([
++    'session.not_found',
++    'session.interaction_not_found',
++    'session.step_up.subject_not_found',
++    'session.step_up.invalid_interaction_event',
++    'session.identity_conflict',
++    'session.step_up.forbidden_route',
++  ])('replaces the current entry with the invalid-session page on %s', async (code) => {
++    const { result } = renderHook(() => useStepUpErrorHandler());
++    const handler = result.current[code];
++
++    expect(handler).toBeDefined();
++
++    await act(async () => {
++      await handler?.(buildError(code));
++    });
++
++    expect(mockedNavigate).toHaveBeenCalledTimes(1);
++    expect(mockedNavigate).toHaveBeenCalledWith('/unknown-session', { replace: true });
++  });
++
++  it('sends the user back to the step-up landing when the selected class is not satisfied', async () => {
++    const { result } = renderHook(() => useStepUpErrorHandler());
++    const handler = result.current['session.step_up.acr_not_satisfied'];
++
++    expect(handler).toBeDefined();
++
++    await act(async () => {
++      await handler?.(buildError('session.step_up.acr_not_satisfied'));
++    });
++
++    expect(mockedNavigate).toHaveBeenCalledTimes(1);
++    expect(mockedNavigate).toHaveBeenCalledWith('/step-up', { replace: true });
++  });
++
++  it.each<LogtoErrorCode>([
++    'session.verification_blocked_too_many_attempts',
++    'session.mfa.require_mfa_verification',
++  ])('leaves %s to its existing handling', (code) => {
++    const { result } = renderHook(() => useStepUpErrorHandler());
++
++    expect(result.current).not.toHaveProperty(code);
++    expect(result.current[code]).toBeUndefined();
++  });
++
++  it('only registers the step-up specific codes and no global fallback', () => {
++    const { result } = renderHook(() => useStepUpErrorHandler());
++
++    expect(new Set(Object.keys(result.current))).toEqual(
++      new Set([
++        'session.identity_conflict',
++        'session.interaction_not_found',
++        'session.not_found',
++        'session.step_up.acr_not_satisfied',
++        'session.step_up.forbidden_route',
++        'session.step_up.invalid_interaction_event',
++        'session.step_up.subject_not_found',
++      ])
++    );
++    expect(result.current.global).toBeUndefined();
++  });
++
++  it('returns the same handlers object across rerenders', () => {
++    const { result, rerender } = renderHook(() => useStepUpErrorHandler());
++    const firstResult = result.current;
++
++    rerender();
++
++    expect(result.current).toBe(firstResult);
++  });
++});
+diff --git a/packages/experience/src/hooks/use-step-up-error-handler.ts b/packages/experience/src/hooks/use-step-up-error-handler.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5eeaf73306cf476b087617391501762a4d48887
+--- /dev/null
++++ b/packages/experience/src/hooks/use-step-up-error-handler.ts
+@@ -0,0 +1,50 @@
++import { useMemo } from 'react';
++
++import {
++  stepUpRoutes,
++  stepUpSessionGoneErrorCodes,
++  unknownSessionRoute,
++} from '@/constants/step-up';
++
++import type { ErrorHandlers } from './use-error-handler';
++import useNavigateWithPreservedSearchParams from './use-navigate-with-preserved-search-params';
++
++/**
++ * The errors that land on the invalid-session page: a session that is gone, and a session that
++ * the request cannot belong to (the verified identity is not the pinned subject, or the route is
++ * not allowed in step-up).
++ */
++const invalidSessionErrorCodes = Object.freeze([
++  ...stepUpSessionGoneErrorCodes,
++  'session.identity_conflict',
++  'session.step_up.forbidden_route',
++] as const);
++
++/**
++ * The error handlers shared by the step-up screens. Compose them into the handlers of every call
++ * a step-up screen makes; the sentinel lockout errors and the MFA / profile errors keep their
++ * existing handling.
++ *
++ * - The interaction is gone, the verified identity is not the pinned subject, or the route is not
++ *   allowed in step-up: the invalid-session page. Nothing on the screen can recover from these.
++ * - The completed verification does not satisfy the selected class: back to the method list,
++ *   which refetches the authoritative context, so the user can add the missing verification.
++ */
++const useStepUpErrorHandler = (): ErrorHandlers => {
++  const navigate = useNavigateWithPreservedSearchParams();
++
++  return useMemo(() => {
++    const showInvalidSession = () => {
++      navigate(unknownSessionRoute, { replace: true });
++    };
++
++    return {
++      ...Object.fromEntries(invalidSessionErrorCodes.map((code) => [code, showInvalidSession])),
++      'session.step_up.acr_not_satisfied': () => {
++        navigate(stepUpRoutes.landing, { replace: true });
++      },
++    };
++  }, [navigate]);
++};
++
++export default useStepUpErrorHandler;
+diff --git a/packages/experience/src/hooks/use-submit-interaction-error-handler.test.tsx b/packages/experience/src/hooks/use-submit-interaction-error-handler.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..76dadbc710c24b0e3557fc4e62de9cf738c74319
+--- /dev/null
++++ b/packages/experience/src/hooks/use-submit-interaction-error-handler.test.tsx
+@@ -0,0 +1,182 @@
++import { InteractionEvent, type RequestErrorBody } from '@logto/schemas';
++import { act, renderHook } from '@testing-library/react';
++
++import { type ErrorHandlers } from './use-error-handler';
++import useSubmitInteractionErrorHandler from './use-submit-interaction-error-handler';
++
++const mockedNavigate = jest.fn();
++
++const mockRequiredProfileHandler = jest.fn();
++const mockMfaHandler = jest.fn();
++const mockEmailBlockedHandler = jest.fn();
++const mockMissingPasskeyHandler = jest.fn();
++const mockTrustedDeviceOptInHandler = jest.fn();
++
++/**
++ * Stable marker objects so that the memoized result of the hook under test only changes when one
++ * of the composed handlers actually changes.
++ */
++const mockRequiredProfileHandlers: ErrorHandlers = {
++  'user.missing_profile': mockRequiredProfileHandler,
++};
++const mockMfaHandlers: ErrorHandlers = {
++  'user.missing_mfa': mockMfaHandler,
++};
++const mockEmailBlockedHandlers: ErrorHandlers = {
++  'session.email_blocklist.email_not_allowed': mockEmailBlockedHandler,
++};
++const mockMissingPasskeyHandlers: ErrorHandlers = {
++  'user.passkey_preferred': mockMissingPasskeyHandler,
++};
++const mockTrustedDeviceOptInHandlers: ErrorHandlers = {
++  'session.trusted_device_suggest_opt_in': mockTrustedDeviceOptInHandler,
++};
++
++const mockUseRequiredProfileErrorHandler = jest.fn<ErrorHandlers, unknown[]>(
++  () => mockRequiredProfileHandlers
++);
++const mockUseMfaErrorHandler = jest.fn<ErrorHandlers, unknown[]>(() => mockMfaHandlers);
++const mockUseEmailBlockedErrorHandler = jest.fn<ErrorHandlers, unknown[]>(
++  () => mockEmailBlockedHandlers
++);
++const mockUseMissingPasskeyErrorHandler = jest.fn<ErrorHandlers, unknown[]>(
++  () => mockMissingPasskeyHandlers
++);
++const mockUseTrustedDeviceOptInErrorHandler = jest.fn<ErrorHandlers, unknown[]>(
++  () => mockTrustedDeviceOptInHandlers
++);
++
++jest.mock('./use-navigate-with-preserved-search-params', () => ({
++  __esModule: true,
++  default: () => mockedNavigate,
++}));
++
++jest.mock('./use-required-profile-error-handler', () => ({
++  __esModule: true,
++  default: (...args: unknown[]) => mockUseRequiredProfileErrorHandler(...args),
++}));
++
++jest.mock('./use-mfa-error-handler', () => ({
++  __esModule: true,
++  default: (...args: unknown[]) => mockUseMfaErrorHandler(...args),
++}));
++
++jest.mock('./use-email-blocked-error-handler', () => ({
++  __esModule: true,
++  default: (...args: unknown[]) => mockUseEmailBlockedErrorHandler(...args),
++}));
++
++jest.mock('./use-missing-passkey-error-handler', () => ({
++  __esModule: true,
++  default: (...args: unknown[]) => mockUseMissingPasskeyErrorHandler(...args),
++}));
++
++jest.mock('./use-trusted-device-opt-in-error-handler', () => ({
++  __esModule: true,
++  default: (...args: unknown[]) => mockUseTrustedDeviceOptInErrorHandler(...args),
++}));
++
++describe('useSubmitInteractionErrorHandler', () => {
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('navigates to the step-up landing with nothing in the location state on require_verification', async () => {
++    const { result } = renderHook(() => useSubmitInteractionErrorHandler(InteractionEvent.SignIn));
++    const handler = result.current['session.step_up.require_verification'];
++    const error: RequestErrorBody = {
++      code: 'session.step_up.require_verification',
++      message: 'Verification is required.',
++      data: { availableMethods: ['Password'], futureField: 'ignored' },
++    };
++
++    expect(handler).toBeDefined();
++
++    await act(async () => {
++      await handler?.(error);
++    });
++
++    expect(mockedNavigate).toHaveBeenCalledTimes(1);
++    expect(mockedNavigate).toHaveBeenCalledWith('/step-up', { replace: true });
++    // The navigation must be exactly `(landing, { replace: true })`: nothing from the error is
++    // carried in `location.state`, so the continuation is refresh-safe.
++    expect(mockedNavigate.mock.calls[0]).toHaveLength(2);
++    expect(mockedNavigate.mock.calls[0]?.[1]).toStrictEqual({ replace: true });
++  });
++
++  it('keeps the composed handlers of the sibling hooks', () => {
++    const { result } = renderHook(() => useSubmitInteractionErrorHandler(InteractionEvent.SignIn));
++
++    expect(result.current['user.missing_profile']).toBe(mockRequiredProfileHandler);
++    expect(result.current['user.missing_mfa']).toBe(mockMfaHandler);
++    expect(result.current['session.email_blocklist.email_not_allowed']).toBe(
++      mockEmailBlockedHandler
++    );
++    expect(result.current['user.passkey_preferred']).toBe(mockMissingPasskeyHandler);
++    expect(result.current['session.trusted_device_suggest_opt_in']).toBe(
++      mockTrustedDeviceOptInHandler
++    );
++    expect(typeof result.current['session.step_up.require_verification']).toBe('function');
++    expect(new Set(Object.keys(result.current))).toEqual(
++      new Set([
++        'session.email_blocklist.email_not_allowed',
++        'session.step_up.require_verification',
++        'session.trusted_device_suggest_opt_in',
++        'user.missing_mfa',
++        'user.missing_profile',
++        'user.passkey_preferred',
++      ])
++    );
++  });
++
++  it('forwards the interaction event and options to the sibling hooks', () => {
++    const onEmailBlocked = jest.fn();
++
++    renderHook(() =>
++      useSubmitInteractionErrorHandler(InteractionEvent.Register, {
++        replace: true,
++        linkSocial: 'github',
++        onEmailBlocked,
++      })
++    );
++
++    expect(mockUseRequiredProfileErrorHandler).toHaveBeenCalledWith({
++      replace: true,
++      linkSocial: 'github',
++      interactionEvent: InteractionEvent.Register,
++    });
++    expect(mockUseMfaErrorHandler).toHaveBeenCalledWith({ replace: true });
++    expect(mockUseEmailBlockedErrorHandler).toHaveBeenCalledWith({ onConfirm: onEmailBlocked });
++    expect(mockUseMissingPasskeyErrorHandler).toHaveBeenCalledWith(InteractionEvent.Register);
++    expect(mockUseTrustedDeviceOptInErrorHandler).toHaveBeenCalledWith(InteractionEvent.Register);
++  });
++
++  it('returns a referentially stable handlers object when the inputs do not change', () => {
++    const { result, rerender } = renderHook(() =>
++      useSubmitInteractionErrorHandler(InteractionEvent.SignIn)
++    );
++    const firstResult = result.current;
++
++    rerender();
++    rerender();
++
++    expect(result.current).toBe(firstResult);
++  });
++
++  it('recomputes the handlers when a composed handler changes', () => {
++    const { result, rerender } = renderHook(() =>
++      useSubmitInteractionErrorHandler(InteractionEvent.SignIn)
++    );
++    const firstResult = result.current;
++    const replacementMfaHandler = jest.fn();
++    const replacementMfaHandlers: ErrorHandlers = { 'user.missing_mfa': replacementMfaHandler };
++
++    mockUseMfaErrorHandler.mockReturnValueOnce(replacementMfaHandlers);
++    rerender();
++
++    expect(result.current).not.toBe(firstResult);
++    expect(result.current['user.missing_mfa']).toBe(replacementMfaHandler);
++    // Untouched siblings are still spread into the recomputed object.
++    expect(result.current['user.missing_profile']).toBe(mockRequiredProfileHandler);
++  });
++});
+diff --git a/packages/experience/src/hooks/use-submit-interaction-error-handler.ts b/packages/experience/src/hooks/use-submit-interaction-error-handler.ts
+index 3343cb63024d8ad670f1944b10324f1118b2a323..898a3a439807cd1c3f5a640cbdd5ce8e1a16759b 100644
+--- a/packages/experience/src/hooks/use-submit-interaction-error-handler.ts
++++ b/packages/experience/src/hooks/use-submit-interaction-error-handler.ts
+@@ -1,6 +1,7 @@
+ import { cond } from '@silverhand/essentials';
+ import { useMemo } from 'react';
+ 
++import { stepUpRoutes } from '@/constants/step-up';
+ import { type ContinueFlowInteractionEvent } from '@/types';
+ 
+ import useEmailBlockedErrorHandler from './use-email-blocked-error-handler';
+@@ -9,6 +10,7 @@ import useMfaErrorHandler, {
+   type Options as UseMfaVerificationErrorHandlerOptions,
+ } from './use-mfa-error-handler';
+ import useMissingPasskeyErrorHandler from './use-missing-passkey-error-handler';
++import useNavigateWithPreservedSearchParams from './use-navigate-with-preserved-search-params';
+ import useRequiredProfileErrorHandler, {
+   type Options as UseRequiredProfileErrorHandlerOptions,
+ } from './use-required-profile-error-handler';
+@@ -36,6 +38,7 @@ const useSubmitInteractionErrorHandler = (
+   interactionEvent: ContinueFlowInteractionEvent,
+   { replace, onEmailBlocked, ...rest }: Options = {}
+ ): ErrorHandlers => {
++  const navigate = useNavigateWithPreservedSearchParams();
+   const requiredProfileErrorHandler = useRequiredProfileErrorHandler({
+     replace,
+     interactionEvent,
+@@ -53,10 +56,20 @@ const useSubmitInteractionErrorHandler = (
+       ...mfaErrorHandler,
+       ...cond(passkeySignInErrorHandler),
+       ...trustedDeviceOptInErrorHandler,
++      /**
++       * A sign-in with requested ACR needs a first factor the user can verify. The error is only a
++       * navigation signal: the step-up landing reads `availableMethods` and the masked identifiers
++       * from `GET /experience/interaction` and forwards to the pinned-user first-factor page, so
++       * the continuation is refresh-safe and carries nothing in `location.state`.
++       */
++      'session.step_up.require_verification': () => {
++        navigate(stepUpRoutes.landing, { replace: true });
++      },
+     }),
+     [
+       emailBlockedErrorHandler,
+       mfaErrorHandler,
++      navigate,
+       passkeySignInErrorHandler,
+       requiredProfileErrorHandler,
+       trustedDeviceOptInErrorHandler,
+diff --git a/packages/experience/src/pages/StepUp/index.test.tsx b/packages/experience/src/pages/StepUp/index.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..53eb0a86b9dad245be081bb2bf4885a4543333ac
+--- /dev/null
++++ b/packages/experience/src/pages/StepUp/index.test.tsx
+@@ -0,0 +1,422 @@
++import {
++  AuthenticationContextMode,
++  type InteractionAuthenticationContext,
++  InteractionEvent,
++  LogtoAcr,
++  MissingProfile,
++  VerificationType,
++} from '@logto/schemas';
++import { noop } from '@silverhand/essentials';
++import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
++import { useMemo, useState } from 'react';
++
++import StepUpContext, {
++  type StepUpContextType,
++} from '@/Providers/StepUpContextProvider/StepUpContext';
++import renderWithPageContext from '@/__mocks__/RenderWithPageContext';
++import type useSelectStepUpMethod from '@/containers/StepUpMethodList/use-select-step-up-method';
++import { type ResolvedSubjectProofConnector } from '@/hooks/use-connectors';
++import { type StepUpMethod } from '@/utils/step-up';
++
++import StepUp from '.';
++
++type SelectStepUpMethodOptions = Parameters<typeof useSelectStepUpMethod>[0];
++
++const mockedNavigate = jest.fn();
++const mockRedirectTo = jest.fn();
++const mockedHandleError = jest.fn();
++const mockedSubmitInteraction = jest.fn();
++const mockedSelectMethod = jest.fn<Promise<void>, [StepUpMethod]>();
++const mockedUseSelectStepUpMethod = jest.fn<typeof mockedSelectMethod, [SelectStepUpMethodOptions]>(
++  () => mockedSelectMethod
++);
++
++const mockSocial = { id: 'c1', target: 'c1' };
++const mockSso = { id: 'sso-1', connectorName: 'sso-1' };
++
++const mockFindConnectorById = jest.fn((id?: string): ResolvedSubjectProofConnector | undefined =>
++  id === 'c1'
++    ? { type: 'social', connector: mockSocial as never }
++    : id === 'sso-1'
++      ? { type: 'sso', connector: mockSso as never }
++      : undefined
++);
++
++jest.mock('@/hooks/use-connectors', () => ({
++  __esModule: true,
++  default: () => ({ findConnectorById: mockFindConnectorById }),
++}));
++jest.mock('@/hooks/use-error-handler', () => ({
++  __esModule: true,
++  default: () => mockedHandleError,
++}));
++jest.mock('@/apis/experience', () => ({ submitInteraction: () => mockedSubmitInteraction() }));
++jest.mock('@/hooks/use-global-redirect-to', () => ({
++  __esModule: true,
++  default: () => mockRedirectTo,
++}));
++jest.mock('@/hooks/use-navigate-with-preserved-search-params', () => ({
++  __esModule: true,
++  default: () => mockedNavigate,
++}));
++jest.mock('@/containers/StepUpMethodList/use-select-step-up-method', () => ({
++  __esModule: true,
++  default: (options: SelectStepUpMethodOptions) => mockedUseSelectStepUpMethod(options),
++}));
++jest.mock('@/containers/StepUpMethodList', () => ({
++  __esModule: true,
++  default: ({ methods }: { readonly methods: readonly StepUpMethod[] }) => (
++    <ul data-testid="step-up-method-list">
++      {methods.map((method) => (
++        <li key={method}>{method}</li>
++      ))}
++    </ul>
++  ),
++}));
++jest.mock('@/containers/StepUpSubjectProofList', () => ({
++  __esModule: true,
++  default: ({ connectors }: { readonly connectors: readonly ResolvedSubjectProofConnector[] }) => (
++    <ul data-testid="step-up-subject-proof-list">
++      {connectors.map(({ type, connector }) => (
++        <li key={connector.id}>{`${type}:${connector.id}`}</li>
++      ))}
++    </ul>
++  ),
++}));
++
++const mockLoad = jest.fn(async () => true);
++const refetch = jest.fn(async () => {
++  /* No-op */
++});
++
++const defaultContext: InteractionAuthenticationContext = {
++  requestedAcrValues: [LogtoAcr.FirstFactor],
++  selectedAcr: LogtoAcr.FirstFactor,
++  mode: AuthenticationContextMode.StepUp,
++  availableMethods: [],
++  establishableMethods: [],
++  enrollableFactors: [],
++  subjectProofConnectors: [],
++  maskedIdentifiers: {},
++};
++
++const createAuthenticationContext = (
++  overrides?: Partial<InteractionAuthenticationContext>
++): InteractionAuthenticationContext => ({ ...defaultContext, ...overrides });
++
++const renderStepUp = async (value: Partial<StepUpContextType>) => {
++  const result = renderWithPageContext(
++    <StepUpContext.Provider
++      value={{ isLoading: false, isLoaded: true, load: mockLoad, refetch, ...value }}
++    >
++      <StepUp />
++    </StepUpContext.Provider>
++  );
++  await act(async () => {
++    /* Flush arrival load microtask */
++  });
++  return result;
++};
++
++const TestRig = ({
++  isInitiallyLoading = false,
++  authenticationContext,
++}: {
++  readonly isInitiallyLoading?: boolean;
++  readonly authenticationContext: InteractionAuthenticationContext;
++}) => {
++  const [isLoading, setIsLoading] = useState(isInitiallyLoading);
++  const [context, setContext] = useState(authenticationContext);
++  const value = useMemo(
++    () => ({
++      authenticationContext: context,
++      isLoading,
++      isLoaded: !isLoading,
++      load: mockLoad,
++      refetch,
++    }),
++    [context, isLoading]
++  );
++  return (
++    <>
++      <button
++        type="button"
++        onClick={() => {
++          setIsLoading(false);
++        }}
++      >
++        settle
++      </button>
++      <button
++        type="button"
++        onClick={() => {
++          setContext({ ...context });
++        }}
++      >
++        refetch
++      </button>
++      <StepUpContext.Provider value={value}>
++        <StepUp />
++      </StepUpContext.Provider>
++    </>
++  );
++};
++
++const setNativeSdk = (platform: 'android' | 'ios') => {
++  // eslint-disable-next-line @silverhand/fp/no-mutation -- tests stage the native SDK global
++  window.logtoNativeSdk = {
++    platform,
++    callbackLink: 'logto://callback',
++    getPostMessage: () => jest.fn(),
++    supportedConnector: { universal: false, nativeTargets: [] },
++  };
++};
++
++const getListedItems = (testId: string) =>
++  within(screen.getByTestId(testId))
++    .getAllByRole('listitem')
++    .map(({ textContent }) => textContent);
++
++const neverSettles = async () =>
++  new Promise<void>(() => {
++    /* Pending */
++  });
++const settlesWithoutNavigating = async () => {
++  /* No-op */
++};
++
++describe('StepUp', () => {
++  beforeEach(() => {
++    mockedSelectMethod.mockImplementation(settlesWithoutNavigating);
++    mockedSubmitInteraction.mockRejectedValue(new Error('acr not satisfied'));
++  });
++
++  afterEach(() => {
++    jest.clearAllMocks();
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- tests reset the native SDK global
++    window.logtoNativeSdk = undefined;
++  });
++
++  it('renders nothing and does not dispatch while the context is loading', async () => {
++    const { container } = await renderStepUp({
++      authenticationContext: createAuthenticationContext({
++        availableMethods: [VerificationType.Password],
++      }),
++      isLoading: true,
++    });
++    expect(container.innerHTML).toBe('');
++    expect(mockedSelectMethod).not.toHaveBeenCalled();
++    expect(mockedNavigate).not.toHaveBeenCalled();
++  });
++
++  it('dispatches only once the load settles, so a stale context never decides', async () => {
++    mockedSelectMethod.mockImplementation(neverSettles);
++    renderWithPageContext(
++      <TestRig
++        isInitiallyLoading
++        authenticationContext={createAuthenticationContext({
++          availableMethods: [VerificationType.Password],
++        })}
++      />
++    );
++    expect(mockedSelectMethod).not.toHaveBeenCalled();
++    await act(async () => {
++      fireEvent.click(screen.getByText('settle'));
++    });
++    await waitFor(() => {
++      expect(mockedSelectMethod).toHaveBeenCalledTimes(1);
++    });
++    expect(mockedSelectMethod).toHaveBeenCalledWith(VerificationType.Password);
++  });
++  it.each([
++    {
++      name: 'auto-forwards to the only method with a replacing navigation and renders nothing',
++      availableMethods: [VerificationType.Password],
++    },
++    {
++      name: 'ignores verification types the step-up screens cannot render',
++      availableMethods: [VerificationType.Social, VerificationType.Password],
++    },
++  ])('$name', async ({ availableMethods }) => {
++    mockedSelectMethod.mockImplementation(neverSettles);
++    const authenticationContext = createAuthenticationContext({ availableMethods });
++    const { container } = await renderStepUp({ authenticationContext });
++
++    expect(mockedSelectMethod).toHaveBeenCalledWith(VerificationType.Password);
++    expect(mockedUseSelectStepUpMethod).toHaveBeenLastCalledWith({
++      methods: [VerificationType.Password],
++      authenticationContext,
++      replace: true,
++    });
++    expect(mockedNavigate).not.toHaveBeenCalled();
++    expect(container.innerHTML).toBe('');
++    expect(screen.queryByText('step_up.verify_your_identity')).toBeNull();
++  });
++
++  it('falls back to the chooser with the single method when the forward settles without navigating', async () => {
++    mockedSelectMethod.mockImplementation(settlesWithoutNavigating);
++    renderWithPageContext(
++      <TestRig
++        authenticationContext={createAuthenticationContext({
++          availableMethods: [VerificationType.EmailVerificationCode],
++        })}
++      />
++    );
++
++    await waitFor(() => {
++      expect(screen.getByText('step_up.verify_your_identity')).not.toBeNull();
++    });
++
++    expect(screen.getByText('step_up.choose_method_description')).not.toBeNull();
++    expect(getListedItems('step-up-method-list')).toEqual([VerificationType.EmailVerificationCode]);
++    expect(mockedSelectMethod).toHaveBeenCalledWith(VerificationType.EmailVerificationCode);
++
++    fireEvent.click(screen.getByText('refetch'));
++    expect(getListedItems('step-up-method-list')).toEqual([VerificationType.EmailVerificationCode]);
++    expect(mockedSelectMethod).toHaveBeenCalledTimes(1);
++  });
++
++  it('renders the chooser without auto-forwarding when several methods are available', async () => {
++    await renderStepUp({
++      authenticationContext: createAuthenticationContext({
++        availableMethods: [VerificationType.Password, VerificationType.TOTP],
++      }),
++    });
++    expect(screen.getByText('step_up.verify_your_identity')).not.toBeNull();
++    expect(screen.getByText('step_up.choose_method_description')).not.toBeNull();
++    expect(getListedItems('step-up-method-list')).toEqual([
++      VerificationType.Password,
++      VerificationType.TOTP,
++    ]);
++    expect(mockedSelectMethod).not.toHaveBeenCalled();
++  });
++
++  it.each([
++    {
++      name: 'renders subject-proof connectors when no method is available',
++      context: { subjectProofConnectors: [{ type: 'social' as const, connectorId: 'c1' }] },
++      expected: ['social:c1'],
++    },
++    {
++      name: 'prefers subject-proof connectors over an establishable method',
++      context: {
++        establishableMethods: [MissingProfile.password],
++        subjectProofConnectors: [
++          { type: 'social' as const, connectorId: 'c1' },
++          { type: 'sso' as const, connectorId: 'sso-1' },
++        ],
++      },
++      expected: ['social:c1', 'sso:sso-1'],
++    },
++  ])('$name', async ({ context, expected }) => {
++    await renderStepUp({ authenticationContext: createAuthenticationContext(context) });
++    expect(screen.getByText('step_up.verify_your_identity')).not.toBeNull();
++    expect(screen.getByText('step_up.subject_proof_description')).not.toBeNull();
++    expect(getListedItems('step-up-subject-proof-list')).toEqual(expected);
++    expect(mockedSelectMethod).not.toHaveBeenCalled();
++    expect(mockedNavigate).not.toHaveBeenCalled();
++  });
++
++  it.each([
++    {
++      name: 'forwards to the continue page of the first establishable method when nothing can be verified',
++      context: { establishableMethods: [MissingProfile.password, MissingProfile.email] },
++    },
++    {
++      name: 'skips disabled subject-proof connectors and falls back to an establishable method',
++      context: {
++        establishableMethods: [MissingProfile.password],
++        subjectProofConnectors: [{ type: 'social' as const, connectorId: 'disabled-connector' }],
++      },
++    },
++  ])('$name', async ({ context }) => {
++    const { container } = await renderStepUp({
++      authenticationContext: createAuthenticationContext(context),
++    });
++    expect(mockedNavigate).toHaveBeenCalledWith('/continue/password', {
++      replace: true,
++      state: { interactionEvent: InteractionEvent.SignIn },
++    });
++    expect(container.innerHTML).toBe('');
++    expect(mockedSelectMethod).not.toHaveBeenCalled();
++    expect(screen.queryByTestId('step-up-subject-proof-list')).toBeNull();
++  });
++
++  it('attempts submission when nothing is available, falling back to no-method page on failure', async () => {
++    mockedSubmitInteraction.mockResolvedValueOnce({ redirectTo: 'https://callback.example.com' });
++    await renderStepUp({ authenticationContext: createAuthenticationContext() });
++    await waitFor(() => {
++      expect(mockRedirectTo).toHaveBeenCalledWith('https://callback.example.com');
++    });
++
++    mockedSubmitInteraction.mockRejectedValueOnce(new Error('acr not satisfied'));
++    await renderStepUp({ authenticationContext: createAuthenticationContext() });
++    expect(await screen.findByText('step_up.no_method_available')).not.toBeNull();
++  });
++
++  it.each([
++    {
++      name: 'drops WebAuthn on a native webview and auto-forwards to the remaining method',
++      platform: 'android' as const,
++      availableMethods: [VerificationType.WebAuthn, VerificationType.TOTP],
++      expectedMethod: VerificationType.TOTP,
++    },
++    {
++      name: 'keeps WebAuthn on a native webview when it is the only method',
++      platform: 'ios' as const,
++      availableMethods: [VerificationType.WebAuthn],
++      expectedMethod: VerificationType.WebAuthn,
++    },
++  ])('$name', async ({ platform, availableMethods, expectedMethod }) => {
++    setNativeSdk(platform);
++    mockedSelectMethod.mockImplementation(neverSettles);
++    const authenticationContext = createAuthenticationContext({ availableMethods });
++    await renderStepUp({ authenticationContext });
++    expect(mockedUseSelectStepUpMethod).toHaveBeenLastCalledWith({
++      methods: [expectedMethod],
++      authenticationContext,
++      replace: true,
++    });
++    expect(mockedSelectMethod).toHaveBeenCalledWith(expectedMethod);
++  });
++
++  it('does not dispatch with stale context while arrival load is in flight', async () => {
++    const deferred = { resolve: noop };
++    mockLoad.mockImplementationOnce(
++      async () =>
++        new Promise<boolean>((resolve) => {
++          // eslint-disable-next-line @silverhand/fp/no-mutation -- tests control the deferred arrival-load settlement
++          deferred.resolve = () => {
++            resolve(true);
++          };
++        })
++    );
++    const authenticationContext = createAuthenticationContext({
++      availableMethods: [VerificationType.Password],
++    });
++    renderWithPageContext(
++      <StepUpContext.Provider
++        value={{ authenticationContext, isLoading: false, isLoaded: true, load: mockLoad, refetch }}
++      >
++        <StepUp />
++      </StepUpContext.Provider>
++    );
++    expect(mockedSelectMethod).not.toHaveBeenCalled();
++    await act(async () => {
++      deferred.resolve();
++    });
++    await waitFor(() => {
++      expect(mockedSelectMethod).toHaveBeenCalledTimes(1);
++    });
++    expect(mockedSelectMethod).toHaveBeenCalledWith(VerificationType.Password);
++  });
++
++  it('hands non-ACR submission errors to the error handler', async () => {
++    const error = new Error('session gone');
++    mockedSubmitInteraction.mockRejectedValue(error);
++    await renderStepUp({ authenticationContext: createAuthenticationContext() });
++    await waitFor(() => {
++      expect(mockedHandleError).toHaveBeenCalledWith(error, expect.anything());
++    });
++  });
++});
+diff --git a/packages/experience/src/pages/StepUp/index.tsx b/packages/experience/src/pages/StepUp/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ad75414aab483c793a75e93caf4675a35ead719
+--- /dev/null
++++ b/packages/experience/src/pages/StepUp/index.tsx
+@@ -0,0 +1,207 @@
++import { InteractionEvent } from '@logto/schemas';
++import { useEffect, useMemo, useRef, useState } from 'react';
++
++import SecondaryPageLayout from '@/Layout/SecondaryPageLayout';
++import { submitInteraction } from '@/apis/experience';
++import StepUpMethodList from '@/containers/StepUpMethodList';
++import useSelectStepUpMethod from '@/containers/StepUpMethodList/use-select-step-up-method';
++import StepUpSubjectProofList from '@/containers/StepUpSubjectProofList';
++import useApi from '@/hooks/use-api';
++import useConnectors from '@/hooks/use-connectors';
++import useErrorHandler from '@/hooks/use-error-handler';
++import useGlobalRedirectTo from '@/hooks/use-global-redirect-to';
++import useNavigateWithPreservedSearchParams from '@/hooks/use-navigate-with-preserved-search-params';
++import useStepUpContext from '@/hooks/use-step-up-context';
++import useStepUpErrorHandler from '@/hooks/use-step-up-error-handler';
++import ErrorPage from '@/pages/ErrorPage';
++import { UserFlow } from '@/types';
++import { getDisplayedStepUpMethods } from '@/utils/step-up';
++
++const emptyMethods: never[] = [];
++/** A stable placeholder while the context loads, so the selection hook keeps its identity. */
++const emptyAuthenticationContext = Object.freeze({ maskedIdentifiers: {} });
++
++/**
++ * The `/step-up` landing: dispatches on the authentication context the guard loaded from Core.
++ *
++ * - Exactly one method: forward to it, replacing this entry so "back" does not return here.
++ * - Several methods: render the chooser.
++ * - No method: render the subject-proof connectors when Core lists any and they are enabled in SIE,
++ *   forward to the `/continue/:type` page when a first factor can be established, or attempt
++ *   submission if the interaction was already satisfied before falling back to the terminal page.
++ *
++ * Every decision reads the server-provided lists; nothing here computes eligibility.
++ */
++const StepUp = () => {
++  const { authenticationContext, isLoading, load } = useStepUpContext();
++  const [isLandingLoading, setIsLandingLoading] = useState(true);
++  const navigate = useNavigateWithPreservedSearchParams();
++  const redirectTo = useGlobalRedirectTo();
++  const handleError = useErrorHandler();
++  const stepUpErrorHandlers = useStepUpErrorHandler();
++  const asyncSubmitInteraction = useApi(submitInteraction);
++  const { findConnectorById } = useConnectors();
++  const hasForwardedRef = useRef(false);
++  const isMountedRef = useRef(true);
++  const [isForwarding, setIsForwarding] = useState(true);
++
++  useEffect(() => {
++    const init = async () => {
++      setIsLandingLoading(true);
++      await load(true);
++      if (isMountedRef.current) {
++        setIsLandingLoading(false);
++      }
++    };
++    void init();
++  }, [load]);
++
++  useEffect(
++    () => () => {
++      // Invalidate on unmount so an in-flight load cannot update state after the page left.
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- mark unmounted so the in-flight arrival load cannot settle state
++      isMountedRef.current = false;
++    },
++    []
++  );
++
++  const methods = useMemo(
++    () =>
++      authenticationContext
++        ? getDisplayedStepUpMethods(authenticationContext.availableMethods)
++        : emptyMethods,
++    [authenticationContext]
++  );
++  const selectMethod = useSelectStepUpMethod({
++    methods,
++    authenticationContext: authenticationContext ?? emptyAuthenticationContext,
++    replace: true,
++  });
++
++  const resolvedConnectors = useMemo(
++    () =>
++      (authenticationContext?.subjectProofConnectors ?? [])
++        .map(({ connectorId }) => findConnectorById(connectorId))
++        .filter((resolved): resolved is NonNullable<typeof resolved> => resolved !== undefined),
++    [authenticationContext?.subjectProofConnectors, findConnectorById]
++  );
++
++  useEffect(() => {
++    if (isLoading || isLandingLoading || !authenticationContext || hasForwardedRef.current) {
++      return;
++    }
++
++    const [onlyMethod] = methods;
++    const { establishableMethods } = authenticationContext;
++    const [establishableMethod] = establishableMethods;
++
++    if (methods.length === 1 && onlyMethod) {
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- guard against repeated automatic dispatch
++      hasForwardedRef.current = true;
++      // A method that starts with a request (sending a code, WebAuthn options) can fail; the
++      // chooser then renders the single method so the user can retry.
++      const forward = async () => {
++        try {
++          await selectMethod(onlyMethod);
++        } finally {
++          setIsForwarding(false);
++        }
++      };
++
++      void forward();
++      return;
++    }
++
++    if (methods.length === 0 && resolvedConnectors.length === 0) {
++      if (establishableMethod) {
++        // eslint-disable-next-line @silverhand/fp/no-mutation -- guard against repeated navigation to the continue page
++        hasForwardedRef.current = true;
++        navigate(`/${UserFlow.Continue}/${establishableMethod}`, {
++          replace: true,
++          state: { interactionEvent: InteractionEvent.SignIn },
++        });
++        return;
++      }
++
++      // A satisfied interaction returns empty availableMethods. If submit failed transiently or the
++      // user re-entered /step-up, attempt submitting before rendering the terminal no-method error.
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- guard against repeated submit attempts
++      hasForwardedRef.current = true;
++      const attemptSubmit = async () => {
++        const [error, result] = await asyncSubmitInteraction();
++        if (!error && result?.redirectTo) {
++          await redirectTo(result.redirectTo);
++          return;
++        }
++
++        if (error) {
++          await handleError(error, {
++            ...stepUpErrorHandlers,
++            'session.step_up.acr_not_satisfied': () => {
++              // The submission was rejected because the interaction is not yet satisfied.
++              // Fall through to display the no-method error page.
++            },
++          });
++        }
++
++        setIsForwarding(false);
++      };
++
++      void attemptSubmit();
++      return;
++    }
++
++    setIsForwarding(false);
++  }, [
++    asyncSubmitInteraction,
++    authenticationContext,
++    handleError,
++    isLandingLoading,
++    isLoading,
++    methods,
++    navigate,
++    redirectTo,
++    resolvedConnectors.length,
++    selectMethod,
++    stepUpErrorHandlers,
++  ]);
++
++  // The guard renders the invalid-session page when there is no context.
++  if (isLoading || isLandingLoading || !authenticationContext || isForwarding) {
++    return null;
++  }
++
++  if (methods.length > 0) {
++    return (
++      <SecondaryPageLayout
++        isNavBarHidden
++        title="step_up.verify_your_identity"
++        description="step_up.choose_method_description"
++      >
++        <StepUpMethodList methods={methods} authenticationContext={authenticationContext} />
++      </SecondaryPageLayout>
++    );
++  }
++
++  if (resolvedConnectors.length > 0) {
++    return (
++      <SecondaryPageLayout
++        isNavBarHidden
++        title="step_up.verify_your_identity"
++        description="step_up.subject_proof_description"
++      >
++        <StepUpSubjectProofList connectors={resolvedConnectors} />
++      </SecondaryPageLayout>
++    );
++  }
++
++  return (
++    <ErrorPage
++      isNavbarHidden
++      title="step_up.no_method_available"
++      message="step_up.no_method_available_description"
++    />
++  );
++};
++
++export default StepUp;
+diff --git a/packages/experience/src/utils/step-up.test.ts b/packages/experience/src/utils/step-up.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c4b2775504481a32056e920f6352568dcbf3196
+--- /dev/null
++++ b/packages/experience/src/utils/step-up.test.ts
+@@ -0,0 +1,294 @@
++import { MfaFactor, VerificationType } from '@logto/schemas';
++import { noop } from '@silverhand/essentials';
++
++import {
++  getDisplayedStepUpMethods,
++  getMaskedIdentifier,
++  isStepUpMethod,
++  stepUpMethodToMfaFactor,
++  stepUpMethods,
++  toMfaFlowState,
++} from './step-up';
++
++const email = 'f***@logto.io';
++const phone = '+1******1234';
++
++const nativeSdk: NonNullable<Window['logtoNativeSdk']> = {
++  platform: 'ios',
++  callbackLink: 'io.logto://callback',
++  getPostMessage: () => noop,
++  supportedConnector: { universal: false, nativeTargets: [] },
++};
++
++const setNativeSdk = (value: Window['logtoNativeSdk']) => {
++  // eslint-disable-next-line @silverhand/fp/no-mutation -- tests stage the native SDK global
++  window.logtoNativeSdk = value;
++};
++
++describe('stepUpMethods', () => {
++  it('recognizes exactly the pinned-user first factors and the enrolled MFA factors', () => {
++    expect([...stepUpMethods]).toEqual([
++      VerificationType.Password,
++      VerificationType.EmailVerificationCode,
++      VerificationType.PhoneVerificationCode,
++      VerificationType.TOTP,
++      VerificationType.WebAuthn,
++      VerificationType.BackupCode,
++      VerificationType.MfaEmailVerificationCode,
++      VerificationType.MfaPhoneVerificationCode,
++    ]);
++
++    for (const method of stepUpMethods) {
++      expect(isStepUpMethod(method)).toBe(true);
++    }
++
++    for (const type of [
++      VerificationType.Social,
++      VerificationType.EnterpriseSso,
++      VerificationType.SignInPasskey,
++      VerificationType.NewPasswordIdentity,
++      VerificationType.OneTimeToken,
++    ]) {
++      expect(isStepUpMethod(type)).toBe(false);
++    }
++  });
++
++  it('maps only the MFA methods to the factor of their `/mfa-verification` page', () => {
++    expect(stepUpMethodToMfaFactor).toEqual({
++      [VerificationType.TOTP]: MfaFactor.TOTP,
++      [VerificationType.WebAuthn]: MfaFactor.WebAuthn,
++      [VerificationType.BackupCode]: MfaFactor.BackupCode,
++      [VerificationType.MfaEmailVerificationCode]: MfaFactor.EmailVerificationCode,
++      [VerificationType.MfaPhoneVerificationCode]: MfaFactor.PhoneVerificationCode,
++    });
++    expect(stepUpMethodToMfaFactor[VerificationType.Password]).toBeUndefined();
++    expect(stepUpMethodToMfaFactor[VerificationType.EmailVerificationCode]).toBeUndefined();
++    expect(stepUpMethodToMfaFactor[VerificationType.PhoneVerificationCode]).toBeUndefined();
++  });
++});
++
++describe('getDisplayedStepUpMethods', () => {
++  afterEach(() => {
++    setNativeSdk(undefined);
++  });
++
++  it('keeps every step-up method in the order the server sent', () => {
++    const serverOrder = [
++      VerificationType.BackupCode,
++      VerificationType.MfaPhoneVerificationCode,
++      VerificationType.Password,
++      VerificationType.WebAuthn,
++      VerificationType.EmailVerificationCode,
++      VerificationType.TOTP,
++      VerificationType.MfaEmailVerificationCode,
++      VerificationType.PhoneVerificationCode,
++    ];
++
++    expect(getDisplayedStepUpMethods(serverOrder)).toEqual(serverOrder);
++  });
++
++  it('drops the verification types the step-up screens cannot render', () => {
++    expect(
++      getDisplayedStepUpMethods([
++        VerificationType.Social,
++        VerificationType.Password,
++        VerificationType.OneTimeToken,
++        VerificationType.EnterpriseSso,
++        VerificationType.EmailVerificationCode,
++        VerificationType.SignInPasskey,
++        VerificationType.NewPasswordIdentity,
++      ])
++    ).toEqual([VerificationType.Password, VerificationType.EmailVerificationCode]);
++  });
++
++  it('returns an empty list when the server offers nothing the screens know', () => {
++    expect(getDisplayedStepUpMethods([])).toEqual([]);
++    expect(
++      getDisplayedStepUpMethods([VerificationType.Social, VerificationType.OneTimeToken])
++    ).toEqual([]);
++  });
++
++  it('keeps WebAuthn alongside other methods outside a native webview', () => {
++    expect(
++      getDisplayedStepUpMethods([
++        VerificationType.WebAuthn,
++        VerificationType.Password,
++        VerificationType.TOTP,
++      ])
++    ).toEqual([VerificationType.WebAuthn, VerificationType.Password, VerificationType.TOTP]);
++  });
++
++  it.each(['ios', 'android'] as const)(
++    'drops WebAuthn on a native %s webview when another method remains',
++    (platform) => {
++      setNativeSdk({ ...nativeSdk, platform });
++
++      expect(
++        getDisplayedStepUpMethods([
++          VerificationType.WebAuthn,
++          VerificationType.Password,
++          VerificationType.TOTP,
++        ])
++      ).toEqual([VerificationType.Password, VerificationType.TOTP]);
++    }
++  );
++
++  it('keeps WebAuthn on a native webview when it is the only method', () => {
++    setNativeSdk(nativeSdk);
++
++    expect(getDisplayedStepUpMethods([VerificationType.WebAuthn])).toEqual([
++      VerificationType.WebAuthn,
++    ]);
++  });
++
++  it('keeps WebAuthn on a native webview when the other server methods are not renderable', () => {
++    setNativeSdk(nativeSdk);
++
++    expect(getDisplayedStepUpMethods([VerificationType.Social, VerificationType.WebAuthn])).toEqual(
++      [VerificationType.WebAuthn]
++    );
++  });
++
++  it('does not treat an unknown platform as a native webview', () => {
++    // @ts-expect-error -- an SDK global whose platform the SPA does not know
++    setNativeSdk({ ...nativeSdk, platform: 'web' });
++
++    expect(
++      getDisplayedStepUpMethods([VerificationType.WebAuthn, VerificationType.Password])
++    ).toEqual([VerificationType.WebAuthn, VerificationType.Password]);
++  });
++});
++
++describe('getMaskedIdentifier', () => {
++  const maskedIdentifiers = { email, phone };
++
++  it.each([
++    VerificationType.EmailVerificationCode,
++    VerificationType.MfaEmailVerificationCode,
++  ] as const)('returns the masked email for %s', (method) => {
++    expect(getMaskedIdentifier(method, maskedIdentifiers)).toBe(email);
++  });
++
++  it.each([
++    VerificationType.PhoneVerificationCode,
++    VerificationType.MfaPhoneVerificationCode,
++  ] as const)('returns the masked phone for %s', (method) => {
++    expect(getMaskedIdentifier(method, maskedIdentifiers)).toBe(phone);
++  });
++
++  it.each([
++    VerificationType.Password,
++    VerificationType.TOTP,
++    VerificationType.WebAuthn,
++    VerificationType.BackupCode,
++  ] as const)('returns nothing for %s even when identifiers are available', (method) => {
++    expect(getMaskedIdentifier(method, maskedIdentifiers)).toBeUndefined();
++  });
++
++  it('returns nothing when the server did not provide the identifier of a code method', () => {
++    expect(getMaskedIdentifier(VerificationType.EmailVerificationCode, { phone })).toBeUndefined();
++    expect(
++      getMaskedIdentifier(VerificationType.MfaPhoneVerificationCode, { email })
++    ).toBeUndefined();
++    expect(getMaskedIdentifier(VerificationType.PhoneVerificationCode, {})).toBeUndefined();
++  });
++});
++
++describe('toMfaFlowState', () => {
++  it('maps the MFA methods to factors in order and ignores the first factors', () => {
++    expect(
++      toMfaFlowState(
++        [
++          VerificationType.Password,
++          VerificationType.BackupCode,
++          VerificationType.EmailVerificationCode,
++          VerificationType.MfaPhoneVerificationCode,
++          VerificationType.TOTP,
++          VerificationType.PhoneVerificationCode,
++          VerificationType.WebAuthn,
++          VerificationType.MfaEmailVerificationCode,
++        ],
++        { maskedIdentifiers: {} }
++      )
++    ).toEqual({
++      availableFactors: [
++        MfaFactor.BackupCode,
++        MfaFactor.PhoneVerificationCode,
++        MfaFactor.TOTP,
++        MfaFactor.WebAuthn,
++        MfaFactor.EmailVerificationCode,
++      ],
++      maskedIdentifiers: {},
++    });
++  });
++
++  it('yields no factors when only first factors are offered', () => {
++    expect(
++      toMfaFlowState(
++        [
++          VerificationType.Password,
++          VerificationType.EmailVerificationCode,
++          VerificationType.PhoneVerificationCode,
++        ],
++        { maskedIdentifiers: { email, phone } }
++      )
++    ).toEqual({ availableFactors: [], maskedIdentifiers: {} });
++
++    expect(toMfaFlowState([], { maskedIdentifiers: { email, phone } })).toEqual({
++      availableFactors: [],
++      maskedIdentifiers: {},
++    });
++  });
++
++  it('keys the masked identifiers by the enrolled code factors', () => {
++    expect(
++      toMfaFlowState(
++        [VerificationType.MfaEmailVerificationCode, VerificationType.MfaPhoneVerificationCode],
++        { maskedIdentifiers: { email, phone } }
++      )
++    ).toEqual({
++      availableFactors: [MfaFactor.EmailVerificationCode, MfaFactor.PhoneVerificationCode],
++      maskedIdentifiers: {
++        [MfaFactor.EmailVerificationCode]: email,
++        [MfaFactor.PhoneVerificationCode]: phone,
++      },
++    });
++  });
++
++  it('omits the identifier of a code factor that is not offered', () => {
++    expect(
++      toMfaFlowState([VerificationType.TOTP, VerificationType.MfaEmailVerificationCode], {
++        maskedIdentifiers: { email, phone },
++      })
++    ).toEqual({
++      availableFactors: [MfaFactor.TOTP, MfaFactor.EmailVerificationCode],
++      maskedIdentifiers: { [MfaFactor.EmailVerificationCode]: email },
++    });
++  });
++
++  it('does not attribute a primary code identifier to an MFA factor', () => {
++    expect(
++      toMfaFlowState([VerificationType.EmailVerificationCode, VerificationType.TOTP], {
++        maskedIdentifiers: { email },
++      })
++    ).toEqual({ availableFactors: [MfaFactor.TOTP], maskedIdentifiers: {} });
++  });
++
++  it('omits the identifier of an offered code factor when the server did not provide one', () => {
++    expect(
++      toMfaFlowState(
++        [VerificationType.MfaEmailVerificationCode, VerificationType.MfaPhoneVerificationCode],
++        { maskedIdentifiers: { phone } }
++      )
++    ).toEqual({
++      availableFactors: [MfaFactor.EmailVerificationCode, MfaFactor.PhoneVerificationCode],
++      maskedIdentifiers: { [MfaFactor.PhoneVerificationCode]: phone },
++    });
++
++    expect(
++      toMfaFlowState([VerificationType.MfaEmailVerificationCode], {
++        maskedIdentifiers: { email: '' },
++      })
++    ).toEqual({ availableFactors: [MfaFactor.EmailVerificationCode], maskedIdentifiers: {} });
++  });
++});
+diff --git a/packages/experience/src/utils/step-up.ts b/packages/experience/src/utils/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d3b253a8b1ad415f399788a0a57578699f5a0f4
+--- /dev/null
++++ b/packages/experience/src/utils/step-up.ts
+@@ -0,0 +1,115 @@
++import {
++  type InteractionAuthenticationContext,
++  type MaskedIdentifiers,
++  MfaFactor,
++  VerificationType,
++} from '@logto/schemas';
++import { conditional } from '@silverhand/essentials';
++
++import { type MfaFlowState } from '@/types/guard';
++
++import { isNativeWebview } from './native-sdk';
++
++/**
++ * The verification types the step-up screens can render: the pinned-user first factors and the
++ * enrolled MFA factors. Core decides which of them are offered; the SPA never computes
++ * eligibility, it only renders what `availableMethods` carries.
++ */
++export const stepUpMethods = Object.freeze([
++  VerificationType.Password,
++  VerificationType.EmailVerificationCode,
++  VerificationType.PhoneVerificationCode,
++  VerificationType.TOTP,
++  VerificationType.WebAuthn,
++  VerificationType.BackupCode,
++  VerificationType.MfaEmailVerificationCode,
++  VerificationType.MfaPhoneVerificationCode,
++] as const);
++
++export type StepUpMethod = (typeof stepUpMethods)[number];
++
++const stepUpMethodSet: ReadonlySet<VerificationType> = new Set(stepUpMethods);
++
++export const isStepUpMethod = (type: VerificationType): type is StepUpMethod =>
++  stepUpMethodSet.has(type);
++
++/** The MFA factor a step-up method verifies through the existing `/mfa-verification` pages. */
++export const stepUpMethodToMfaFactor: Readonly<Partial<Record<StepUpMethod, MfaFactor>>> =
++  Object.freeze({
++    [VerificationType.TOTP]: MfaFactor.TOTP,
++    [VerificationType.WebAuthn]: MfaFactor.WebAuthn,
++    [VerificationType.BackupCode]: MfaFactor.BackupCode,
++    [VerificationType.MfaEmailVerificationCode]: MfaFactor.EmailVerificationCode,
++    [VerificationType.MfaPhoneVerificationCode]: MfaFactor.PhoneVerificationCode,
++  });
++
++/**
++ * The methods the screens render, in the server's order. Only the types the screens know are
++ * kept; WebAuthn is dropped on a native webview when the user has another option, since the
++ * webview cannot run the ceremony. This is a client capability, not an eligibility rule.
++ */
++export const getDisplayedStepUpMethods = (
++  availableMethods: readonly VerificationType[]
++): StepUpMethod[] => {
++  const methods = availableMethods.filter((method): method is StepUpMethod =>
++    isStepUpMethod(method)
++  );
++
++  return isNativeWebview() && methods.length > 1
++    ? methods.filter((method) => method !== VerificationType.WebAuthn)
++    : methods;
++};
++
++/** The masked identifier a code method sends to, from the server-provided masked identifiers. */
++export const getMaskedIdentifier = (
++  method: StepUpMethod,
++  { email, phone }: MaskedIdentifiers
++): string | undefined => {
++  switch (method) {
++    case VerificationType.EmailVerificationCode:
++    case VerificationType.MfaEmailVerificationCode: {
++      return email;
++    }
++    case VerificationType.PhoneVerificationCode:
++    case VerificationType.MfaPhoneVerificationCode: {
++      return phone;
++    }
++    default: {
++      return undefined;
++    }
++  }
++};
++
++/**
++ * The flow state the existing MFA verification pages expect, built from the displayed methods:
++ * the enrolled factors Core offers, with the masked identifiers keyed the way those pages read
++ * them. Until the MFA pages read the server context themselves, this is what they receive
++ * through `location.state`.
++ */
++export const toMfaFlowState = (
++  methods: readonly StepUpMethod[],
++  { maskedIdentifiers }: Pick<InteractionAuthenticationContext, 'maskedIdentifiers'>
++): MfaFlowState => {
++  const availableFactors = methods
++    .map((method) => stepUpMethodToMfaFactor[method])
++    .filter((factor): factor is MfaFactor => factor !== undefined);
++  const { email, phone } = maskedIdentifiers;
++  const maskedFactorIdentifiers = {
++    ...conditional(
++      availableFactors.includes(MfaFactor.EmailVerificationCode) &&
++        email && { [MfaFactor.EmailVerificationCode]: email }
++    ),
++    ...conditional(
++      availableFactors.includes(MfaFactor.PhoneVerificationCode) &&
++        phone && { [MfaFactor.PhoneVerificationCode]: phone }
++    ),
++  };
++
++  return {
++    availableFactors,
++    // The MFA flow state guard infers a full record, while only the enrolled code factors carry
++    // an identifier; the MFA pages read it per factor, so a partial record is what they expect.
++    // eslint-disable-next-line no-restricted-syntax -- the MFA pages expect a partial identifier record per factor
++    maskedIdentifiers: maskedFactorIdentifiers as MfaFlowState['maskedIdentifiers'],
++  };
++};
+diff --git a/packages/phrases-experience/src/locales/ar/index.ts b/packages/phrases-experience/src/locales/ar/index.ts
+index 4434fc4070ad4201ccbf64238682ece750aa8e1a..b28f5fc9eca95ca2bda02c2d0f89c6c2e48e7eaa 100644
+--- a/packages/phrases-experience/src/locales/ar/index.ts
++++ b/packages/phrases-experience/src/locales/ar/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const ar = {
+@@ -29,6 +30,7 @@ const ar = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/ar/step-up.ts b/packages/phrases-experience/src/locales/ar/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc7dd8d71d4d83bd7539e2453e7bdaf37711ba45
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/ar/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'تحقق من هويتك',
++  choose_method_description: 'للمتابعة، أكّد أنك أنت باستخدام إحدى الطرق التالية.',
++  password: 'كلمة المرور',
++  password_description: 'أدخل كلمة مرور حسابك',
++  subject_proof_description:
++    'للمتابعة، أكّد أنك أنت من خلال حساب مرتبط بحسابك. يمكنك بعد ذلك إعداد طريقة تحقق.',
++  no_method_available: 'لا توجد طريقة تحقق متاحة',
++  no_method_available_description:
++    'لا يحتوي حسابك على أي طريقة يمكنها إكمال هذا التحقق. يرجى التواصل مع المسؤول للحصول على المساعدة.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/cs/index.ts b/packages/phrases-experience/src/locales/cs/index.ts
+index f40aa92bdd2f8d6be0d3a7c0a202a84302383ee6..7df00cfc7f99c1e5d94b0f1dfbf307e043831466 100644
+--- a/packages/phrases-experience/src/locales/cs/index.ts
++++ b/packages/phrases-experience/src/locales/cs/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const cs = {
+@@ -29,6 +30,7 @@ const cs = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/cs/step-up.ts b/packages/phrases-experience/src/locales/cs/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c9bc3364b85569818b6bc8f439090628a377270
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/cs/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'Ověř svou identitu',
++  choose_method_description: 'Pro pokračování potvrď, že jsi to ty, jednou z následujících metod.',
++  password: 'Heslo',
++  password_description: 'Zadej heslo ke svému účtu',
++  subject_proof_description:
++    'Pro pokračování potvrď, že jsi to ty, pomocí účtu propojeného s tím tvým. Poté si můžeš nastavit metodu ověření.',
++  no_method_available: 'Není k dispozici žádná metoda ověření',
++  no_method_available_description:
++    'Tvůj účet nemá žádnou metodu, kterou by šlo toto ověření dokončit. Požádej prosím o pomoc svého administrátora.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/de/index.ts b/packages/phrases-experience/src/locales/de/index.ts
+index 0ae479bca634eabcc77aa00e2a995d1d06f4f05b..bbd0e2fae7ae7ee746f20754c4e03662174d97b5 100644
+--- a/packages/phrases-experience/src/locales/de/index.ts
++++ b/packages/phrases-experience/src/locales/de/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const de = {
+@@ -29,6 +30,7 @@ const de = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/de/step-up.ts b/packages/phrases-experience/src/locales/de/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..19c6f36eeb3fd180f89c931dd9ea7cd76ef8db48
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/de/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Bestätige deine Identität',
++  choose_method_description:
++    'Um fortzufahren, bestätige mit einer der folgenden Methoden, dass du es bist.',
++  password: 'Passwort',
++  password_description: 'Gib das Passwort deines Kontos ein',
++  subject_proof_description:
++    'Um fortzufahren, bestätige über ein mit deinem Konto verknüpftes Konto, dass du es bist. Anschließend kannst du eine Verifizierungsmethode einrichten.',
++  no_method_available: 'Keine Verifizierungsmethode verfügbar',
++  no_method_available_description:
++    'Dein Konto hat keine Methode, mit der diese Verifizierung abgeschlossen werden kann. Bitte wende dich an deinen Administrator, um Hilfe zu erhalten.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/en/index.ts b/packages/phrases-experience/src/locales/en/index.ts
+index ba0fedeeeaed35273bb947066a162ba8d221c489..16da866859095a5bee3c5a4458c641d5ae5631b8 100644
+--- a/packages/phrases-experience/src/locales/en/index.ts
++++ b/packages/phrases-experience/src/locales/en/index.ts
+@@ -9,6 +9,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const en = {
+@@ -25,6 +26,7 @@ const en = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ };
+ 
+diff --git a/packages/phrases-experience/src/locales/en/step-up.ts b/packages/phrases-experience/src/locales/en/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..385cee9716a15bd15a97b4df2e6694203dff3eee
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/en/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'Verify your identity',
++  choose_method_description: 'To continue, confirm it’s you with one of the following methods.',
++  password: 'Password',
++  password_description: 'Enter your account password',
++  subject_proof_description:
++    'To continue, confirm it’s you through an account linked to yours. You can then set up a verification method.',
++  no_method_available: 'No verification method available',
++  no_method_available_description:
++    'Your account has no method that can complete this verification. Please contact your administrator for assistance.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/es-mx/index.ts b/packages/phrases-experience/src/locales/es-mx/index.ts
+index 1bec63c4983a53a92c06b8581b83bf4c2feb941c..7bed8972f38611b48045d236953d28e3a899c14c 100644
+--- a/packages/phrases-experience/src/locales/es-mx/index.ts
++++ b/packages/phrases-experience/src/locales/es-mx/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const esMX = {
+@@ -29,6 +30,7 @@ const esMX = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/es-mx/step-up.ts b/packages/phrases-experience/src/locales/es-mx/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7263b05c7cca48b9bd0efa6f961970767bbbc95c
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/es-mx/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Verifique su identidad',
++  choose_method_description:
++    'Para continuar, confirme que es usted con uno de los siguientes métodos.',
++  password: 'Contraseña',
++  password_description: 'Ingrese la contraseña de su cuenta',
++  subject_proof_description:
++    'Para continuar, confirme que es usted a través de una cuenta vinculada a la suya. Después podrá configurar un método de verificación.',
++  no_method_available: 'No hay ningún método de verificación disponible',
++  no_method_available_description:
++    'Su cuenta no tiene ningún método que pueda completar esta verificación. Por favor, contacte a su administrador para obtener ayuda.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/es/index.ts b/packages/phrases-experience/src/locales/es/index.ts
+index 4b4f8555f364540bead9d3e77ee6b0abdd51d31f..a250d8d411dd04e8dff802eb75b4083b72b01ba3 100644
+--- a/packages/phrases-experience/src/locales/es/index.ts
++++ b/packages/phrases-experience/src/locales/es/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const es = {
+@@ -29,6 +30,7 @@ const es = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/es/step-up.ts b/packages/phrases-experience/src/locales/es/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3574657b9bad3ac6f1dd448033d65f5194807729
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/es/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Verifica tu identidad',
++  choose_method_description:
++    'Para continuar, confirma que eres tú con uno de los siguientes métodos.',
++  password: 'Contraseña',
++  password_description: 'Introduce la contraseña de tu cuenta',
++  subject_proof_description:
++    'Para continuar, confirma que eres tú a través de una cuenta vinculada a la tuya. Después podrás configurar un método de verificación.',
++  no_method_available: 'No hay ningún método de verificación disponible',
++  no_method_available_description:
++    'Tu cuenta no tiene ningún método que pueda completar esta verificación. Ponte en contacto con tu administrador para obtener ayuda.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/fa-ir/index.ts b/packages/phrases-experience/src/locales/fa-ir/index.ts
+index dba3d1ae08f63ad3d9c188c14c0673cd15807dc3..aa31be4594fe01a7d67d64ee47e56200aaa26dfa 100644
+--- a/packages/phrases-experience/src/locales/fa-ir/index.ts
++++ b/packages/phrases-experience/src/locales/fa-ir/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const fa = {
+@@ -29,6 +30,7 @@ const fa = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/fa-ir/step-up.ts b/packages/phrases-experience/src/locales/fa-ir/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff3bfe7769f8711018c12846f6bc318a808da343
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/fa-ir/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'هویت خود را تأیید کنید',
++  choose_method_description: 'برای ادامه، هویت خود را با یکی از روش‌های زیر تأیید کنید.',
++  password: 'رمز عبور',
++  password_description: 'رمز عبور حساب خود را وارد کنید',
++  subject_proof_description:
++    'برای ادامه، هویت خود را از طریق حسابی که به حساب شما متصل است تأیید کنید. سپس می‌توانید یک روش تأیید تنظیم کنید.',
++  no_method_available: 'هیچ روش تأییدی در دسترس نیست',
++  no_method_available_description:
++    'حساب شما هیچ روشی ندارد که بتواند این تأیید را انجام دهد. لطفاً برای دریافت کمک با مدیر خود تماس بگیرید.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/fr/index.ts b/packages/phrases-experience/src/locales/fr/index.ts
+index a97bdd3c0aa7a12eec3f0a474312fa9213b69025..90ee5e799afbee3e5fc98c70445d9a896cee3ef4 100644
+--- a/packages/phrases-experience/src/locales/fr/index.ts
++++ b/packages/phrases-experience/src/locales/fr/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const fr = {
+@@ -29,6 +30,7 @@ const fr = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/fr/step-up.ts b/packages/phrases-experience/src/locales/fr/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..26cf662b646313263174750e2868a2c3f3939109
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/fr/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Vérifiez votre identité',
++  choose_method_description:
++    "Pour continuer, confirmez qu'il s'agit bien de vous avec l'une des méthodes suivantes.",
++  password: 'Mot de passe',
++  password_description: 'Saisissez le mot de passe de votre compte',
++  subject_proof_description:
++    "Pour continuer, confirmez qu'il s'agit bien de vous via un compte lié au vôtre. Vous pourrez ensuite configurer une méthode de vérification.",
++  no_method_available: 'Aucune méthode de vérification disponible',
++  no_method_available_description:
++    'Votre compte ne dispose d’aucune méthode permettant de compléter cette vérification. Veuillez contacter votre administrateur pour obtenir de l’aide.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/it/index.ts b/packages/phrases-experience/src/locales/it/index.ts
+index 5cc2f67dcf87bad744dd73bc864edefa7051b2e9..d958fab7ad484ff5ace086b96a21bc4467c426b4 100644
+--- a/packages/phrases-experience/src/locales/it/index.ts
++++ b/packages/phrases-experience/src/locales/it/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const it = {
+@@ -29,6 +30,7 @@ const it = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/it/step-up.ts b/packages/phrases-experience/src/locales/it/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b81d84b5d65b3f19bb216e2bc22d0f37ef2be1e8
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/it/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Verifica la tua identità',
++  choose_method_description:
++    'Per continuare, conferma la tua identità con uno dei seguenti metodi.',
++  password: 'Password',
++  password_description: 'Inserisci la password del tuo account',
++  subject_proof_description:
++    'Per continuare, conferma la tua identità tramite un account collegato al tuo. Potrai poi configurare un metodo di verifica.',
++  no_method_available: 'Nessun metodo di verifica disponibile',
++  no_method_available_description:
++    'Il tuo account non dispone di alcun metodo in grado di completare questa verifica. Contatta il tuo amministratore per ricevere assistenza.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/ja/index.ts b/packages/phrases-experience/src/locales/ja/index.ts
+index aae0f79607419ebd5b69283feec342f869a6cb76..1991d6533b20d9c7956a86e32e6f50012ebbf9ea 100644
+--- a/packages/phrases-experience/src/locales/ja/index.ts
++++ b/packages/phrases-experience/src/locales/ja/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const ja = {
+@@ -29,6 +30,7 @@ const ja = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/ja/step-up.ts b/packages/phrases-experience/src/locales/ja/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e523cafa657e2e0bf3d5ef9d94d0cc020b9ac133
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/ja/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: '本人確認',
++  choose_method_description: '続行するには、次のいずれかの方法で本人確認を行ってください。',
++  password: 'パスワード',
++  password_description: 'アカウントのパスワードを入力',
++  subject_proof_description:
++    '続行するには、あなたのアカウントにリンクされたアカウントで本人確認を行ってください。その後、認証方法を設定できます。',
++  no_method_available: '利用可能な認証方法がありません',
++  no_method_available_description:
++    'お使いのアカウントには、この認証を完了できる方法がありません。管理者にお問い合わせください。',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/ko/index.ts b/packages/phrases-experience/src/locales/ko/index.ts
+index 79b5dab33da1d05021867281d6a12c4a2834e915..6064552e92499d3472121a8d02085c9b150cb62e 100644
+--- a/packages/phrases-experience/src/locales/ko/index.ts
++++ b/packages/phrases-experience/src/locales/ko/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const ko = {
+@@ -29,6 +30,7 @@ const ko = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/ko/step-up.ts b/packages/phrases-experience/src/locales/ko/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d858af7e87e1ec4a96f9f894de102cbc17c9e556
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/ko/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: '신원 확인',
++  choose_method_description: '계속하려면 다음 방법 중 하나로 본인임을 확인하세요.',
++  password: '비밀번호',
++  password_description: '계정 비밀번호 입력',
++  subject_proof_description:
++    '계속하려면 내 계정에 연결된 계정을 통해 본인임을 확인하세요. 그런 다음 인증 방법을 설정할 수 있습니다.',
++  no_method_available: '사용 가능한 인증 방법 없음',
++  no_method_available_description:
++    '이 계정에는 이 확인을 완료할 수 있는 방법이 없습니다. 도움이 필요하면 관리자에게 문의하세요.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/pl-pl/index.ts b/packages/phrases-experience/src/locales/pl-pl/index.ts
+index 68d3df90e0a6b46b91eb03b8c5dfff946ac703af..176d91dcc99d4eb0d8558cd246741f2e0e0ab28d 100644
+--- a/packages/phrases-experience/src/locales/pl-pl/index.ts
++++ b/packages/phrases-experience/src/locales/pl-pl/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const pl_pl = {
+@@ -29,6 +30,7 @@ const pl_pl = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/pl-pl/step-up.ts b/packages/phrases-experience/src/locales/pl-pl/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9de0b2625b0f404c6ea4314de7e900815f4d51c4
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/pl-pl/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Zweryfikuj swoją tożsamość',
++  choose_method_description:
++    'Aby kontynuować, potwierdź swoją tożsamość za pomocą jednej z poniższych metod.',
++  password: 'Hasło',
++  password_description: 'Wprowadź hasło do swojego konta',
++  subject_proof_description:
++    'Aby kontynuować, potwierdź swoją tożsamość za pomocą konta powiązanego z Twoim. Następnie możesz skonfigurować metodę weryfikacji.',
++  no_method_available: 'Brak dostępnej metody weryfikacji',
++  no_method_available_description:
++    'Twoje konto nie ma metody, która mogłaby ukończyć tę weryfikację. Skontaktuj się z administratorem, aby uzyskać pomoc.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/pt-br/index.ts b/packages/phrases-experience/src/locales/pt-br/index.ts
+index 22cee9f92dc485c869e65afad89016fd4cd43db4..2dea0822154155a5ace2dbcee005a3d030bfb5a8 100644
+--- a/packages/phrases-experience/src/locales/pt-br/index.ts
++++ b/packages/phrases-experience/src/locales/pt-br/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const pt_br = {
+@@ -29,6 +30,7 @@ const pt_br = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/pt-br/step-up.ts b/packages/phrases-experience/src/locales/pt-br/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..40f2791673eb11a52f109b7ab530069184969de2
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/pt-br/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'Verifique sua identidade',
++  choose_method_description: 'Para continuar, confirme que é você com um dos métodos a seguir.',
++  password: 'Senha',
++  password_description: 'Digite a senha da sua conta',
++  subject_proof_description:
++    'Para continuar, confirme que é você por meio de uma conta vinculada à sua. Depois, você poderá configurar um método de verificação.',
++  no_method_available: 'Nenhum método de verificação disponível',
++  no_method_available_description:
++    'Sua conta não possui nenhum método capaz de concluir esta verificação. Entre em contato com o administrador para obter ajuda.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/pt-pt/index.ts b/packages/phrases-experience/src/locales/pt-pt/index.ts
+index 5aaadd843215596df5448099419000eb82c5f0ae..7ca0c19634e8dbcfd454bf5fb9caa1c8cffd4dc4 100644
+--- a/packages/phrases-experience/src/locales/pt-pt/index.ts
++++ b/packages/phrases-experience/src/locales/pt-pt/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const pt_pt = {
+@@ -29,6 +30,7 @@ const pt_pt = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/pt-pt/step-up.ts b/packages/phrases-experience/src/locales/pt-pt/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5be15815fd424e202ad7bb91d92ef6aae71b1aa
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/pt-pt/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'Verifique a sua identidade',
++  choose_method_description: 'Para continuar, confirme que é você com um dos seguintes métodos.',
++  password: 'Palavra-passe',
++  password_description: 'Introduza a palavra-passe da sua conta',
++  subject_proof_description:
++    'Para continuar, confirme que é você através de uma conta associada à sua. Depois, poderá configurar um método de verificação.',
++  no_method_available: 'Nenhum método de verificação disponível',
++  no_method_available_description:
++    'A sua conta não tem nenhum método que possa concluir esta verificação. Contacte o seu administrador para obter assistência.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/ru/index.ts b/packages/phrases-experience/src/locales/ru/index.ts
+index 054ea02228002f5a2e130db678386ef7531d4219..f4488f2a9c6288a32c9e5bc1203f73c0eeee97c7 100644
+--- a/packages/phrases-experience/src/locales/ru/index.ts
++++ b/packages/phrases-experience/src/locales/ru/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const ru = {
+@@ -29,6 +30,7 @@ const ru = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/ru/step-up.ts b/packages/phrases-experience/src/locales/ru/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..91a957ffe0c2d7e522b7276dcb988166857e7b13
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/ru/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Подтвердите свою личность',
++  choose_method_description:
++    'Чтобы продолжить, подтвердите, что это вы, одним из следующих способов.',
++  password: 'Пароль',
++  password_description: 'Введите пароль от вашей учетной записи',
++  subject_proof_description:
++    'Чтобы продолжить, подтвердите, что это вы, через связанную с вашей учетную запись. После этого вы сможете настроить способ проверки.',
++  no_method_available: 'Нет доступного способа проверки',
++  no_method_available_description:
++    'В вашей учетной записи нет способа, с помощью которого можно пройти эту проверку. Пожалуйста, обратитесь к администратору за помощью.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/th/index.ts b/packages/phrases-experience/src/locales/th/index.ts
+index 4769780c8e4c9e6e221294866b810899a38a3f96..b8d83c036c5381494dec636f84e9ee1257f224e3 100644
+--- a/packages/phrases-experience/src/locales/th/index.ts
++++ b/packages/phrases-experience/src/locales/th/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const th = {
+@@ -29,6 +30,7 @@ const th = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/th/step-up.ts b/packages/phrases-experience/src/locales/th/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2de5f50faed1d51ce7c902f5143fb881af405f1
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/th/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'ยืนยันตัวตนของคุณ',
++  choose_method_description: 'เพื่อดำเนินการต่อ กรุณายืนยันว่าเป็นคุณด้วยวิธีใดวิธีหนึ่งต่อไปนี้',
++  password: 'รหัสผ่าน',
++  password_description: 'กรอกรหัสผ่านบัญชีของคุณ',
++  subject_proof_description:
++    'เพื่อดำเนินการต่อ กรุณายืนยันว่าเป็นคุณผ่านบัญชีที่เชื่อมโยงกับบัญชีของคุณ จากนั้นคุณจะสามารถตั้งค่าวิธีการยืนยันได้',
++  no_method_available: 'ไม่มีวิธีการยืนยันที่ใช้ได้',
++  no_method_available_description:
++    'บัญชีของคุณไม่มีวิธีการที่สามารถทำการยืนยันนี้ให้เสร็จสิ้นได้ กรุณาติดต่อผู้ดูแลระบบเพื่อขอความช่วยเหลือ',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/tr-tr/index.ts b/packages/phrases-experience/src/locales/tr-tr/index.ts
+index d93668b5ec3233bd6b781ccf16fd16abc1ccda65..0e300eb70a647514372250affe6e4758c03cbafd 100644
+--- a/packages/phrases-experience/src/locales/tr-tr/index.ts
++++ b/packages/phrases-experience/src/locales/tr-tr/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const tr_tr = {
+@@ -29,6 +30,7 @@ const tr_tr = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/tr-tr/step-up.ts b/packages/phrases-experience/src/locales/tr-tr/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d398d858ece29f11ed1039bc1d0897c02ad9663d
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/tr-tr/step-up.ts
+@@ -0,0 +1,14 @@
++const step_up = {
++  verify_your_identity: 'Kimliğinizi doğrulayın',
++  choose_method_description:
++    'Devam etmek için aşağıdaki yöntemlerden biriyle siz olduğunuzu doğrulayın.',
++  password: 'Şifre',
++  password_description: 'Hesap şifrenizi girin',
++  subject_proof_description:
++    'Devam etmek için hesabınıza bağlı bir hesap üzerinden siz olduğunuzu doğrulayın. Ardından bir doğrulama yöntemi ayarlayabilirsiniz.',
++  no_method_available: 'Kullanılabilir doğrulama yöntemi yok',
++  no_method_available_description:
++    'Hesabınızda bu doğrulamayı tamamlayabilecek bir yöntem yok. Yardım için lütfen yöneticinizle iletişime geçin.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/uk-ua/index.ts b/packages/phrases-experience/src/locales/uk-ua/index.ts
+index 1a6ae2d3555f357e4131509b30e5476dd2089280..db2212b64a764257e6b7e7cb815228b291f2bd11 100644
+--- a/packages/phrases-experience/src/locales/uk-ua/index.ts
++++ b/packages/phrases-experience/src/locales/uk-ua/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const uk_ua = {
+@@ -29,6 +30,7 @@ const uk_ua = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/uk-ua/step-up.ts b/packages/phrases-experience/src/locales/uk-ua/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ebde1cf9062771a77b7775e07c9fbca5c83c94d
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/uk-ua/step-up.ts
+@@ -0,0 +1,13 @@
++const step_up = {
++  verify_your_identity: 'Підтвердьте свою особу',
++  choose_method_description: 'Щоб продовжити, підтвердьте, що це ви, одним із наведених способів.',
++  password: 'Пароль',
++  password_description: 'Введіть пароль свого облікового запису',
++  subject_proof_description:
++    'Щоб продовжити, підтвердьте, що це ви, через обліковий запис, пов’язаний із вашим. Після цього ви зможете налаштувати спосіб перевірки.',
++  no_method_available: 'Немає доступного способу перевірки',
++  no_method_available_description:
++    'У вашому обліковому записі немає способу, яким можна пройти цю перевірку. Будь ласка, зверніться до адміністратора по допомогу.',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/zh-cn/index.ts b/packages/phrases-experience/src/locales/zh-cn/index.ts
+index 4d47b96cd05638f8fbfec3bff12f77dce0dc848d..af85939e4a22bde5ee9bd8579eaab891f868fed1 100644
+--- a/packages/phrases-experience/src/locales/zh-cn/index.ts
++++ b/packages/phrases-experience/src/locales/zh-cn/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const zh_cn = {
+@@ -29,6 +30,7 @@ const zh_cn = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/zh-cn/step-up.ts b/packages/phrases-experience/src/locales/zh-cn/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0503f62925814caed835a8620297eb26a42acf3
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/zh-cn/step-up.ts
+@@ -0,0 +1,12 @@
++const step_up = {
++  verify_your_identity: '验证你的身份',
++  choose_method_description: '请通过以下任一方式确认是你本人，以继续操作。',
++  password: '密码',
++  password_description: '输入你的账户密码',
++  subject_proof_description:
++    '请通过与你账户关联的账户确认是你本人，以继续操作。之后你可以设置一种验证方式。',
++  no_method_available: '没有可用的验证方式',
++  no_method_available_description: '你的账户没有可完成此验证的方式。请联系管理员获取帮助。',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/zh-hk/index.ts b/packages/phrases-experience/src/locales/zh-hk/index.ts
+index b78b468ca37b7a6d8435233cbf38e52511eea3b6..3226f97cfd665908d883c0355b2e10f3a2abdddf 100644
+--- a/packages/phrases-experience/src/locales/zh-hk/index.ts
++++ b/packages/phrases-experience/src/locales/zh-hk/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const zh_hk = {
+@@ -29,6 +30,7 @@ const zh_hk = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/zh-hk/step-up.ts b/packages/phrases-experience/src/locales/zh-hk/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..72b1d1a4a12b775fdf97ac1d3429b78fc99f020d
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/zh-hk/step-up.ts
+@@ -0,0 +1,12 @@
++const step_up = {
++  verify_your_identity: '驗證你的身份',
++  choose_method_description: '請使用以下其中一種方式確認是你本人，以繼續操作。',
++  password: '密碼',
++  password_description: '輸入你的帳戶密碼',
++  subject_proof_description:
++    '請透過與你帳戶關聯的另一個帳戶確認是你本人，以繼續操作。之後你可以設定驗證方式。',
++  no_method_available: '沒有可用的驗證方式',
++  no_method_available_description: '你的帳戶沒有可完成此驗證的方式。請聯絡你的管理員以尋求協助。',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases-experience/src/locales/zh-tw/index.ts b/packages/phrases-experience/src/locales/zh-tw/index.ts
+index 872748eb6ddae16f25b61f0cd185d6e2d2b78c58..e52284a1499fac36cc486a9e3d57b93664d4c225 100644
+--- a/packages/phrases-experience/src/locales/zh-tw/index.ts
++++ b/packages/phrases-experience/src/locales/zh-tw/index.ts
+@@ -13,6 +13,7 @@ import mfa from './mfa.js';
+ import passkey_sign_in from './passkey-sign-in.js';
+ import profile from './profile.js';
+ import secondary from './secondary.js';
++import step_up from './step-up.js';
+ import user_scopes from './user-scopes.js';
+ 
+ const zh_tw = {
+@@ -29,6 +30,7 @@ const zh_tw = {
+     profile,
+     account_center,
+     passkey_sign_in,
++    step_up,
+   },
+ } satisfies DeepPartial<LocalePhrase>;
+ 
+diff --git a/packages/phrases-experience/src/locales/zh-tw/step-up.ts b/packages/phrases-experience/src/locales/zh-tw/step-up.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bbd353ef2ef9d1e04bfe375d9a75c9954404afc
+--- /dev/null
++++ b/packages/phrases-experience/src/locales/zh-tw/step-up.ts
+@@ -0,0 +1,12 @@
++const step_up = {
++  verify_your_identity: '驗證您的身分',
++  choose_method_description: '若要繼續，請使用以下任一方式確認是您本人。',
++  password: '密碼',
++  password_description: '輸入您的帳戶密碼',
++  subject_proof_description:
++    '若要繼續，請透過與您帳戶連結的另一個帳戶確認是您本人。之後即可設定驗證方式。',
++  no_method_available: '沒有可用的驗證方式',
++  no_method_available_description: '您的帳戶沒有可完成此驗證的方式。請聯絡您的管理員以取得協助。',
++};
++
++export default Object.freeze(step_up);
+diff --git a/packages/phrases/src/locales/ar/errors/session.ts b/packages/phrases/src/locales/ar/errors/session.ts
+index f9f349f5768d1160d03c778381554f093740b7ef..0c93792fcbc2d237a05ca238bd82af0185a49670 100644
+--- a/packages/phrases/src/locales/ar/errors/session.ts
++++ b/packages/phrases/src/locales/ar/errors/session.ts
+@@ -48,6 +48,7 @@ const session = {
+     forbidden_identifier:
+       'لا يُسمح بتضمين المعرّف أثناء المصادقة المعززة. أعد المحاولة بدون حقل المعرّف.',
+     acr_not_satisfied: 'التحقق المكتمل لا يفي بسياق المصادقة المطلوب. يرجى التحقق بطريقة أخرى.',
++    require_verification: 'يلزم التحقق بإحدى طرقك الحالية للوصول إلى سياق المصادقة المطلوب.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/de/errors/session.ts b/packages/phrases/src/locales/de/errors/session.ts
+index 218320a3afa66d1564791a1ff2fd2a2635fc68b2..4bf01c6a3dbe637ba650b85604bd0d318e02e831 100644
+--- a/packages/phrases/src/locales/de/errors/session.ts
++++ b/packages/phrases/src/locales/de/errors/session.ts
+@@ -60,6 +60,8 @@ const session = {
+       'Ein Identifier ist während der Step-up-Authentifizierung nicht zulässig. Sende die Anfrage ohne das Identifier-Feld erneut.',
+     acr_not_satisfied:
+       'Die abgeschlossene Verifizierung erfüllt nicht den angeforderten Authentifizierungskontext. Bitte verifiziere eine andere Methode.',
++    require_verification:
++      'Um den angeforderten Authentifizierungskontext zu erreichen, ist eine Verifizierung mit einer deiner vorhandenen Methoden erforderlich.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/en/errors/session.ts b/packages/phrases/src/locales/en/errors/session.ts
+index 98b57a6fe055f89d89e1f53cce1dac1d5bb81e84..c28383e77d96f61c39b71029c727f2e0256a8e2a 100644
+--- a/packages/phrases/src/locales/en/errors/session.ts
++++ b/packages/phrases/src/locales/en/errors/session.ts
+@@ -55,6 +55,8 @@ const session = {
+       'An identifier is not allowed during step-up authentication. Retry without the identifier field.',
+     acr_not_satisfied:
+       'The completed verification does not satisfy the requested authentication context. Please verify another method.',
++    require_verification:
++      'Verification with one of your existing methods is required to reach the requested authentication context.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/es/errors/session.ts b/packages/phrases/src/locales/es/errors/session.ts
+index 776d5379d0a9551d2197c4affd41b58178457eec..c78ad82d3c9a3a6304e339dcbfaee0ae9c2a0b84 100644
+--- a/packages/phrases/src/locales/es/errors/session.ts
++++ b/packages/phrases/src/locales/es/errors/session.ts
+@@ -61,6 +61,8 @@ const session = {
+       'No se permite un identificador durante la autenticación reforzada. Vuelve a intentarlo sin el campo de identificador.',
+     acr_not_satisfied:
+       'La verificación completada no cumple con el contexto de autenticación solicitado. Verifica otro método.',
++    require_verification:
++      'Se requiere la verificación con uno de tus métodos existentes para alcanzar el contexto de autenticación solicitado.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/fa-ir/errors/session.ts b/packages/phrases/src/locales/fa-ir/errors/session.ts
+index 6134a98654b4d4a6a51fbc87453b79eef696c934..05c0d7ce2e132c2337967ffebe4f63defbb2d94e 100644
+--- a/packages/phrases/src/locales/fa-ir/errors/session.ts
++++ b/packages/phrases/src/locales/fa-ir/errors/session.ts
+@@ -52,6 +52,8 @@ const session = {
+       'شناسه در حین احراز هویت تقویتی مجاز نیست. بدون فیلد شناسه دوباره تلاش کنید.',
+     acr_not_satisfied:
+       'تأیید انجام‌شده زمینه احراز هویت درخواستی را برآورده نمی‌کند. لطفاً روش دیگری را تأیید کنید.',
++    require_verification:
++      'برای رسیدن به زمینه احراز هویت درخواستی، تأیید با یکی از روش‌های موجود شما لازم است.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/fr/errors/session.ts b/packages/phrases/src/locales/fr/errors/session.ts
+index 617088d779fd81ae3caf97effff975faeeea7461..7f1bc6abfd5e6f01deca5fb6e4ab2aaf42ba63f6 100644
+--- a/packages/phrases/src/locales/fr/errors/session.ts
++++ b/packages/phrases/src/locales/fr/errors/session.ts
+@@ -62,6 +62,8 @@ const session = {
+       "Un identifiant n'est pas autorisé pendant l'authentification renforcée. Réessayez sans le champ identifiant.",
+     acr_not_satisfied:
+       "La vérification effectuée ne satisfait pas le contexte d'authentification demandé. Veuillez vérifier une autre méthode.",
++    require_verification:
++      "Une vérification avec l'une de vos méthodes existantes est requise pour atteindre le contexte d'authentification demandé.",
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/it/errors/session.ts b/packages/phrases/src/locales/it/errors/session.ts
+index 85f28371dccf8e28c9f24a6b3ef6d4f136981b52..caddd9a5b34e500692fb3786926a515ef785762f 100644
+--- a/packages/phrases/src/locales/it/errors/session.ts
++++ b/packages/phrases/src/locales/it/errors/session.ts
+@@ -59,6 +59,8 @@ const session = {
+       "Un identificatore non è consentito durante l'autenticazione step-up. Riprova senza il campo identificatore.",
+     acr_not_satisfied:
+       'La verifica completata non soddisfa il contesto di autenticazione richiesto. Verifica un altro metodo.',
++    require_verification:
++      'Per raggiungere il contesto di autenticazione richiesto è necessaria la verifica con uno dei tuoi metodi esistenti.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/ja/errors/session.ts b/packages/phrases/src/locales/ja/errors/session.ts
+index 55f1856d2645030d7251669cbc1839cf6328ac35..b58437de35b077c323faf49b4184069e708f4b11 100644
+--- a/packages/phrases/src/locales/ja/errors/session.ts
++++ b/packages/phrases/src/locales/ja/errors/session.ts
+@@ -57,6 +57,8 @@ const session = {
+       'ステップアップ認証中は識別子を指定できません。識別子フィールドを省略して再試行してください。',
+     acr_not_satisfied:
+       '完了した認証は要求された認証コンテキストを満たしていません。別の方法で認証してください。',
++    require_verification:
++      '要求された認証コンテキストに到達するには、既存のいずれかの方法による認証が必要です。',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/ko/errors/session.ts b/packages/phrases/src/locales/ko/errors/session.ts
+index 35871339e742a7cca45a816b235601d27bfe1773..64d0d2050f32f4f5c683e08a4594d349584a918d 100644
+--- a/packages/phrases/src/locales/ko/errors/session.ts
++++ b/packages/phrases/src/locales/ko/errors/session.ts
+@@ -52,6 +52,8 @@ const session = {
+       '스텝업 인증 중에는 식별자를 사용할 수 없습니다. 식별자 필드를 제거하고 다시 시도해 주세요.',
+     acr_not_satisfied:
+       '완료된 인증이 요청된 인증 컨텍스트를 충족하지 않습니다. 다른 방법으로 인증해 주세요.',
++    require_verification:
++      '요청된 인증 컨텍스트에 도달하려면 기존 인증 방법 중 하나로 인증해야 합니다.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/pl-pl/errors/session.ts b/packages/phrases/src/locales/pl-pl/errors/session.ts
+index bf0c72b8ca70c916e209777c866e01cd5830482e..fd1aad546d25b20ec9a65cdea62d764716c97a39 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/session.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/session.ts
+@@ -58,6 +58,8 @@ const session = {
+       'Identyfikator nie jest dozwolony podczas uwierzytelniania step-up. Spróbuj ponownie bez pola identyfikatora.',
+     acr_not_satisfied:
+       'Ukończona weryfikacja nie spełnia wymaganego kontekstu uwierzytelniania. Zweryfikuj inną metodę.',
++    require_verification:
++      'Aby osiągnąć wymagany kontekst uwierzytelniania, wymagana jest weryfikacja za pomocą jednej z Twoich istniejących metod.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/pt-br/errors/session.ts b/packages/phrases/src/locales/pt-br/errors/session.ts
+index 2809f48bbc5a3044984a57f40fad88a29ade08a1..b03c3a439750aa4c0bfabad06c316dc8b3f5d865 100644
+--- a/packages/phrases/src/locales/pt-br/errors/session.ts
++++ b/packages/phrases/src/locales/pt-br/errors/session.ts
+@@ -59,6 +59,8 @@ const session = {
+       'Um identificador não é permitido durante a autenticação step-up. Tente novamente sem o campo identificador.',
+     acr_not_satisfied:
+       'A verificação concluída não atende ao contexto de autenticação solicitado. Verifique outro método.',
++    require_verification:
++      'É necessário verificar um dos seus métodos existentes para atingir o contexto de autenticação solicitado.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/pt-pt/errors/session.ts b/packages/phrases/src/locales/pt-pt/errors/session.ts
+index 0e53af74036b8b7d94fd01e00dfb7a6c343b26ad..cbdf46a540c16c00ebd7034d8c87825ef4e0d7b1 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/session.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/session.ts
+@@ -61,6 +61,8 @@ const session = {
+       'Não é permitido um identificador durante a autenticação step-up. Tente novamente sem o campo identificador.',
+     acr_not_satisfied:
+       'A verificação concluída não satisfaz o contexto de autenticação solicitado. Verifique outro método.',
++    require_verification:
++      'É necessária a verificação com um dos seus métodos existentes para atingir o contexto de autenticação solicitado.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/ru/errors/session.ts b/packages/phrases/src/locales/ru/errors/session.ts
+index d4a7936e7673fb735313f9048b16469e3272b50d..e1e16e17b6b7a23401b1c0d4159a134196851603 100644
+--- a/packages/phrases/src/locales/ru/errors/session.ts
++++ b/packages/phrases/src/locales/ru/errors/session.ts
+@@ -58,6 +58,8 @@ const session = {
+       'Указывать идентификатор при повышении уровня аутентификации нельзя. Повторите попытку без поля идентификатора.',
+     acr_not_satisfied:
+       'Завершенная проверка не соответствует запрошенному контексту аутентификации. Проверьте другой способ.',
++    require_verification:
++      'Чтобы достичь запрошенного контекста аутентификации, необходимо пройти проверку одним из ваших существующих способов.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/th/errors/session.ts b/packages/phrases/src/locales/th/errors/session.ts
+index 72596c51a610a55de32111d860ce98080598b29e..af841e9766ad73ddfe4cb4b6ad411fc84579418f 100644
+--- a/packages/phrases/src/locales/th/errors/session.ts
++++ b/packages/phrases/src/locales/th/errors/session.ts
+@@ -51,6 +51,8 @@ const session = {
+       'ไม่อนุญาตให้ระบุ identifier ในระหว่างการยืนยันตัวตนแบบยกระดับ โปรดลองอีกครั้งโดยไม่ส่งฟิลด์นี้',
+     acr_not_satisfied:
+       'การยืนยันที่เสร็จสิ้นไม่เป็นไปตามบริบทการยืนยันตัวตนที่ร้องขอ กรุณายืนยันด้วยวิธีอื่น',
++    require_verification:
++      'จำเป็นต้องยืนยันด้วยวิธีที่มีอยู่ของคุณวิธีใดวิธีหนึ่งเพื่อให้ถึงบริบทการยืนยันตัวตนที่ร้องขอ',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/tr-tr/errors/session.ts b/packages/phrases/src/locales/tr-tr/errors/session.ts
+index 05d6b807c5e38a8ffe198ce66a7e4c39a240e517..a3b49f9577d33c3c8947c71e4159b25d6b0f10a1 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/session.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/session.ts
+@@ -57,6 +57,8 @@ const session = {
+       'Yükseltilmiş kimlik doğrulama sırasında tanımlayıcı kullanılamaz. Tanımlayıcı alanı olmadan tekrar deneyin.',
+     acr_not_satisfied:
+       'Tamamlanan doğrulama, istenen kimlik doğrulama bağlamını karşılamıyor. Lütfen başka bir yöntemi doğrulayın.',
++    require_verification:
++      'İstenen kimlik doğrulama bağlamına ulaşmak için mevcut yöntemlerinizden biriyle doğrulama yapmanız gerekir.',
+   },
+   passkey_sign_in: {
+     pending_info_not_found:
+diff --git a/packages/phrases/src/locales/zh-cn/errors/session.ts b/packages/phrases/src/locales/zh-cn/errors/session.ts
+index a595c38a1bed956b794842b08d4b5f6935b713aa..4d9b80e53917ba801afc79da2fc59012da2b9722 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/session.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/session.ts
+@@ -44,6 +44,7 @@ const session = {
+     forbidden_route: '升级认证期间不允许访问此路由。',
+     forbidden_identifier: '升级认证期间不允许提供标识符。请移除 identifier 字段后重试。',
+     acr_not_satisfied: '已完成的验证不满足请求的认证上下文，请验证其他方式。',
++    require_verification: '需要使用你现有的任一验证方式完成验证，才能达到请求的认证上下文。',
+   },
+   passkey_sign_in: {
+     pending_info_not_found: '未找到待处理的 Passkey 登录信息。请重新发起登录流程。',
+diff --git a/packages/phrases/src/locales/zh-hk/errors/session.ts b/packages/phrases/src/locales/zh-hk/errors/session.ts
+index eae056cf53821f23828eefd49e0c6e11c282fe6c..3bd743cba8870e2fb648d06d2aaccc1da6cf0377 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/session.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/session.ts
+@@ -44,6 +44,7 @@ const session = {
+     forbidden_route: '升級認證期間不允許存取此路由。',
+     forbidden_identifier: '升級認證期間不允許提供標識符。請移除 identifier 欄位後重試。',
+     acr_not_satisfied: '已完成的驗證不符合要求的認證情境，請驗證其他方式。',
++    require_verification: '你需要使用其中一種現有的驗證方式進行驗證，才能達到要求的認證情境。',
+   },
+   passkey_sign_in: {
+     pending_info_not_found: '未找到待處理的 Passkey 登入資訊。請重新啟動登入流程。',
+diff --git a/packages/phrases/src/locales/zh-tw/errors/session.ts b/packages/phrases/src/locales/zh-tw/errors/session.ts
+index 6037bb4b67e17bace7c560c551f55291b3541856..bd51cc67b70eea01e5794dc7f1bf7f8ccac26bd4 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/session.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/session.ts
+@@ -44,6 +44,7 @@ const session = {
+     forbidden_route: '升級驗證期間不允許存取此路由。',
+     forbidden_identifier: '升級驗證期間不允許提供識別碼。請移除 identifier 欄位後重試。',
+     acr_not_satisfied: '已完成的驗證不符合要求的驗證情境，請驗證其他方式。',
++    require_verification: '必須使用您現有的任一驗證方式進行驗證，才能達到要求的驗證情境。',
+   },
+   passkey_sign_in: {
+     pending_info_not_found: '未找到待處理的 Passkey 登入資訊。請重新啟動登入流程。',

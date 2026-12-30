@@ -1,0 +1,1200 @@
+diff --git a/.changeset/api-explicit-management-scopes.md b/.changeset/api-explicit-management-scopes.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe2ea1589700bade91daf94754c85cd558274c73
+--- /dev/null
++++ b/.changeset/api-explicit-management-scopes.md
+@@ -0,0 +1,9 @@
++---
++"@logto/api": minor
++---
++
++support explicit Management API scopes and a read-only scope preset in `createManagementApi`
++
++- Add an optional `scopes` array to `createManagementApi` to request specific Management API scopes instead of `all` (requires a Logto version with fine-grained Management API scopes)
++- Export `readonlyManagementApiScopes` and `ClientCredentialsError` from `@logto/api/management` for read-only client setup and token error handling
++- Validate returned token scopes as a non-empty subset of requested scopes before caching, logging a one-time warning when some requested scopes are not granted and throwing `ClientCredentialsError` when none are granted or unexpected scopes are returned
+diff --git a/packages/api/package.json b/packages/api/package.json
+index 1647e113988d12aa4d6af106ff4492b9e9ce5e72..c09b79e8c7ce273d45da95a96dceaedde7df9a7b 100644
+--- a/packages/api/package.json
++++ b/packages/api/package.json
+@@ -45,6 +45,7 @@
+     "openapi-fetch": "^0.14.0"
+   },
+   "devDependencies": {
++    "@logto/schemas": "workspace:^",
+     "@silverhand/eslint-config": "^6.1.0",
+     "@silverhand/ts-config": "^6.1.0",
+     "@vitest/coverage-v8": "^4.1.12",
+diff --git a/packages/api/src/client-credentials.resilience.test.ts b/packages/api/src/client-credentials.resilience.test.ts
+index be2a7f543bafa669824f1d8b9cfec471e6d9761d..d63e4f69cecd4ba22b3c6402847a843a79ef33a8 100644
+--- a/packages/api/src/client-credentials.resilience.test.ts
++++ b/packages/api/src/client-credentials.resilience.test.ts
+@@ -280,5 +280,109 @@ describe('ClientCredentials token lifecycle', () => {
+       await expect(credentials.getAccessToken()).resolves.toHaveProperty('value', 'third-token');
+       expect(mockFetch).toHaveBeenCalledTimes(3);
+     });
++
++    it('should coalesce scoped fetches and avoid caching invalid refreshes', async () => {
++      // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence expected warnings in this test.
++      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++
++      // 1. Concurrent callers share one fetch that fails scope validation without caching.
++      mockFetch.mockResolvedValueOnce({
++        ok: true,
++        json: async () => ({ access_token: 'bad-token', expires_in: 3600, scope: 'all' }),
++      });
++      const credentials = new ClientCredentials({
++        ...defaultOptions,
++        expectedScopes: ['read:users', 'read:roles'],
++      });
++
++      const failedResults = await Promise.allSettled([
++        credentials.getAccessToken(),
++        credentials.getAccessToken(),
++      ]);
++      expect(mockFetch).toHaveBeenCalledTimes(1);
++      expect(failedResults).toMatchObject([
++        { status: 'rejected', reason: { name: 'ClientCredentialsError' } },
++        { status: 'rejected', reason: { name: 'ClientCredentialsError' } },
++      ]);
++      expect(warnSpy).not.toHaveBeenCalled();
++
++      // 2. Next concurrent callers share one fetch that returns a valid subset and warns once.
++      mockFetch.mockResolvedValueOnce({
++        ok: true,
++        json: async () => ({ access_token: 'subset-token', expires_in: 3600, scope: 'read:users' }),
++      });
++      const subsetTokens = await Promise.all([
++        credentials.getAccessToken(),
++        credentials.getAccessToken(),
++      ]);
++      expect(mockFetch).toHaveBeenCalledTimes(2);
++      expect(subsetTokens.map(({ value }) => value)).toEqual(['subset-token', 'subset-token']);
++      expect(warnSpy).toHaveBeenCalledTimes(1);
++
++      // 3. Invalidation triggers a refresh; a failed validation during refresh does not cache.
++      credentials.invalidateAccessToken('subset-token');
++      mockFetch
++        .mockResolvedValueOnce({
++          ok: true,
++          json: async () => ({ access_token: 'empty-token', expires_in: 3600 }),
++        })
++        .mockResolvedValueOnce({
++          ok: true,
++          json: async () => ({
++            access_token: 'recovered-token',
++            expires_in: 3600,
++            scope: 'read:roles read:users',
++          }),
++        });
++
++      await expect(credentials.getAccessToken()).rejects.toMatchObject({
++        name: 'ClientCredentialsError',
++      });
++      await expect(credentials.getAccessToken()).resolves.toHaveProperty(
++        'value',
++        'recovered-token'
++      );
++      expect(mockFetch).toHaveBeenCalledTimes(4);
++      expect(warnSpy).toHaveBeenCalledTimes(1);
++    });
++
++    it('should not warn or cache when a timed-out scoped response resolves late', async () => {
++      // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence unexpected warnings if any.
++      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++      const resolveBody = vi.fn<(value: unknown) => void>();
++      const body = new Promise<unknown>((resolve) => {
++        resolveBody.mockImplementationOnce(resolve);
++      });
++      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => body });
++
++      const credentials = new ClientCredentials({
++        ...defaultOptions,
++        expectedScopes: ['read:users', 'read:roles'],
++      });
++      const pending = expect(credentials.getAccessToken()).rejects.toMatchObject({
++        name: 'ClientCredentialsError',
++        cause: { name: 'TimeoutError' },
++      });
++
++      await vi.advanceTimersByTimeAsync(10_000);
++      await pending;
++
++      // Late resolution with a subset scope must not emit warnings or populate the cache.
++      resolveBody({ access_token: 'late-token', expires_in: 3600, scope: 'read:users' });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(warnSpy).not.toHaveBeenCalled();
++
++      mockFetch.mockResolvedValueOnce({
++        ok: true,
++        json: async () => ({
++          access_token: 'fresh-token',
++          expires_in: 3600,
++          scope: 'read:users read:roles',
++        }),
++      });
++      await expect(credentials.getAccessToken()).resolves.toHaveProperty('value', 'fresh-token');
++      expect(mockFetch).toHaveBeenCalledTimes(2);
++      expect(warnSpy).not.toHaveBeenCalled();
++    });
+   });
+ });
+diff --git a/packages/api/src/client-credentials.scopes.test.ts b/packages/api/src/client-credentials.scopes.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3016e7b0ce18126889c8e4178b02fb2b6768b080
+--- /dev/null
++++ b/packages/api/src/client-credentials.scopes.test.ts
+@@ -0,0 +1,198 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import {
++  ClientCredentials,
++  ClientCredentialsError,
++  type ClientCredentialsOptions,
++} from './client-credentials.js';
++
++const mockFetch = vi.fn();
++
++describe('ClientCredentials expectedScopes subset validation', () => {
++  const defaultOptions: ClientCredentialsOptions = {
++    clientId: 'test-client-id',
++    clientSecret: 'test-client-secret',
++    tokenEndpoint: 'https://example.com/token',
++  };
++
++  beforeEach(() => {
++    vi.resetAllMocks();
++    vi.stubGlobal('fetch', mockFetch);
++    vi.useFakeTimers();
++  });
++
++  afterEach(() => {
++    vi.unstubAllGlobals();
++    vi.restoreAllMocks();
++    vi.useRealTimers();
++  });
++
++  it('should accept an exact match regardless of scope order without warning', async () => {
++    // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence unexpected warnings if any.
++    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++    mockFetch.mockResolvedValueOnce({
++      ok: true,
++      json: vi.fn().mockResolvedValue({
++        access_token: 'scoped-token',
++        expires_in: 3600,
++        scope: 'create:users read:users',
++      }),
++    });
++
++    const credentials = new ClientCredentials({
++      ...defaultOptions,
++      expectedScopes: ['read:users', 'create:users'],
++    });
++
++    const first = await credentials.getAccessToken();
++    const second = await credentials.getAccessToken();
++
++    expect(first.value).toBe('scoped-token');
++    expect(second.value).toBe('scoped-token');
++    expect(mockFetch).toHaveBeenCalledTimes(1);
++    expect(warnSpy).not.toHaveBeenCalled();
++  });
++
++  it('should cache and warn once per missing scope set on subset grant', async () => {
++    // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence expected warnings in this test.
++    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++    mockFetch
++      .mockResolvedValueOnce({
++        ok: true,
++        json: vi.fn().mockResolvedValue({
++          access_token: 'subset-token-1',
++          expires_in: 100,
++          scope: '  read:users   create:users  read:users ',
++        }),
++      })
++      .mockResolvedValueOnce({
++        ok: true,
++        json: vi.fn().mockResolvedValue({
++          access_token: 'subset-token-2',
++          expires_in: 100,
++          scope: 'create:users read:users',
++        }),
++      })
++      .mockResolvedValueOnce({
++        ok: true,
++        json: vi.fn().mockResolvedValue({
++          access_token: 'subset-token-3',
++          expires_in: 3600,
++          scope: 'read:users',
++        }),
++      });
++
++    const credentials = new ClientCredentials({
++      ...defaultOptions,
++      expectedScopes: ['read:users', 'create:users', 'update:users'],
++    });
++
++    // First fetch grants 2 of 3 scopes -> caches token and warns once for `update:users`.
++    const first = await credentials.getAccessToken();
++    const cached = await credentials.getAccessToken();
++    expect(first.value).toBe('subset-token-1');
++    expect(cached.value).toBe('subset-token-1');
++    expect(mockFetch).toHaveBeenCalledTimes(1);
++    expect(warnSpy).toHaveBeenCalledTimes(1);
++    expect(warnSpy).toHaveBeenLastCalledWith(
++      'The access token was granted a subset of requested scopes. Missing scopes: "update:users". Granted scopes: "read:users create:users". Requests requiring missing scopes may fail with 403.'
++    );
++
++    // Refresh returns the same subset in a different order -> should not warn again.
++    vi.advanceTimersByTime(100 * 1000);
++    const refreshedSameMissing = await credentials.getAccessToken();
++    expect(refreshedSameMissing.value).toBe('subset-token-2');
++    expect(mockFetch).toHaveBeenCalledTimes(2);
++    expect(warnSpy).toHaveBeenCalledTimes(1);
++
++    // Refresh returns a smaller subset -> warns once for the new missing scope set.
++    vi.advanceTimersByTime(100 * 1000);
++    const refreshedNewMissing = await credentials.getAccessToken();
++    expect(refreshedNewMissing.value).toBe('subset-token-3');
++    expect(mockFetch).toHaveBeenCalledTimes(3);
++    expect(warnSpy).toHaveBeenCalledTimes(2);
++    expect(warnSpy).toHaveBeenLastCalledWith(
++      'The access token was granted a subset of requested scopes. Missing scopes: "create:users update:users". Granted scopes: "read:users". Requests requiring missing scopes may fail with 403.'
++    );
++  });
++
++  it.each([undefined, '', '   ', 123])(
++    'should throw without caching when returned scope is empty or invalid (%s)',
++    async (returnedScope) => {
++      // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence unexpected warnings if any.
++      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++      mockFetch
++        .mockResolvedValueOnce({
++          ok: true,
++          json: vi.fn().mockResolvedValue({
++            access_token: 'empty-scope-token',
++            expires_in: 3600,
++            ...(returnedScope === undefined ? {} : { scope: returnedScope }),
++          }),
++        })
++        .mockResolvedValueOnce({
++          ok: true,
++          json: vi.fn().mockResolvedValue({
++            access_token: 'valid-token',
++            expires_in: 3600,
++            scope: 'read:users',
++          }),
++        });
++
++      const credentials = new ClientCredentials({
++        ...defaultOptions,
++        expectedScopes: ['read:users'],
++      });
++
++      await expect(credentials.getAccessToken()).rejects.toThrow(
++        new ClientCredentialsError(
++          'None of the requested scopes were granted to this application: read:users. Check its machine-to-machine roles, see https://a.logto.io/m2m-mapi.'
++        )
++      );
++      expect(warnSpy).not.toHaveBeenCalled();
++
++      // Since the rejected token was not cached, a subsequent call fetches again and succeeds.
++      const recovered = await credentials.getAccessToken();
++      expect(recovered.value).toBe('valid-token');
++      expect(mockFetch).toHaveBeenCalledTimes(2);
++    }
++  );
++
++  it.each(['read:users delete:users', 'all', 'delete:users'])(
++    'should throw without caching when returned scope includes unexpected scopes (%s)',
++    async (returnedScope) => {
++      // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence unexpected warnings if any.
++      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++      mockFetch
++        .mockResolvedValueOnce({
++          ok: true,
++          json: vi.fn().mockResolvedValue({
++            access_token: 'unexpected-scope-token',
++            expires_in: 3600,
++            scope: returnedScope,
++          }),
++        })
++        .mockResolvedValueOnce({
++          ok: true,
++          json: vi.fn().mockResolvedValue({
++            access_token: 'valid-token',
++            expires_in: 3600,
++            scope: 'read:users',
++          }),
++        });
++
++      const credentials = new ClientCredentials({
++        ...defaultOptions,
++        expectedScopes: ['read:users'],
++      });
++
++      await expect(credentials.getAccessToken()).rejects.toThrow(ClientCredentialsError);
++      expect(warnSpy).not.toHaveBeenCalled();
++
++      // Since the rejected token was not cached, a subsequent call fetches again and succeeds.
++      const recovered = await credentials.getAccessToken();
++      expect(recovered.value).toBe('valid-token');
++      expect(mockFetch).toHaveBeenCalledTimes(2);
++    }
++  );
++});
+diff --git a/packages/api/src/client-credentials.ts b/packages/api/src/client-credentials.ts
+index b307217375ae0f4da6c8335d3a6de47243daebe8..c81d4b4b869f45f22bf72042d291608737450edf 100644
+--- a/packages/api/src/client-credentials.ts
++++ b/packages/api/src/client-credentials.ts
+@@ -1,3 +1,4 @@
++import { parseScopeString } from './scopes.js';
+ import { createTimeoutSignal, getAbortReason, normalizeTimeout } from './timeout.js';
+ 
+ /** Indicates the number of seconds. */
+@@ -21,6 +22,15 @@ export type ClientCredentialsOptions = {
+   clientSecret: string;
+   tokenEndpoint: string;
+   tokenParams?: Record<string, string>;
++  /**
++   * When specified, validates that the OIDC token response `scope` is an order-insensitive
++   * non-empty subset of these requested scopes before caching the token.
++   *
++   * Throws `ClientCredentialsError` without caching if the returned scope set is empty or contains
++   * unexpected scopes, and logs a warning once per distinct missing-scope set when some requested
++   * scopes were not granted.
++   */
++  expectedScopes?: readonly string[];
+   /**
+    * The time in seconds before the access token expires to consider it valid.
+    * A value greater than or equal to the token lifetime causes every call to fetch a new token,
+@@ -74,6 +84,12 @@ export class ClientCredentials {
+ 
+   private awaitingValidationAfterRefresh = false;
+ 
++  private readonly expectedScopes?: readonly string[];
++
++  private readonly expectedScopeSet?: ReadonlySet<string>;
++
++  private readonly warnedMissingScopes = new Set<string>();
++
+   get accessTokenExpiryLeeway(): Seconds {
+     return this.options.accessTokenExpiryLeeway ?? 60;
+   }
+@@ -82,7 +98,12 @@ export class ClientCredentials {
+     return normalizeTimeout(this.options.tokenRequestTimeout);
+   }
+ 
+-  constructor(protected options: ClientCredentialsOptions) {}
++  constructor(protected options: ClientCredentialsOptions) {
++    if (options.expectedScopes !== undefined) {
++      this.expectedScopes = [...options.expectedScopes];
++      this.expectedScopeSet = new Set(options.expectedScopes);
++    }
++  }
+ 
+   /**
+    * Retrieves the access token, refreshing it if necessary.
+@@ -148,7 +169,9 @@ export class ClientCredentials {
+ 
+       try {
+         // Guard against Response implementations that do not propagate request aborts to json().
+-        return await Promise.race([this.requestAccessToken(signal), abort.promise]);
++        const token = await Promise.race([this.requestAccessToken(signal), abort.promise]);
++        this.validateAccessTokenScope(token);
++        return token;
+       } finally {
+         abort.clear();
+       }
+@@ -205,4 +228,41 @@ export class ClientCredentials {
+       scope: 'scope' in data && typeof data.scope === 'string' ? data.scope : undefined,
+     };
+   }
++
++  private validateAccessTokenScope(token: AccessToken): void {
++    if (!this.expectedScopes || !this.expectedScopeSet) {
++      return;
++    }
++
++    const grantedScopeSet = parseScopeString(token.scope);
++
++    if (grantedScopeSet.size === 0) {
++      throw new ClientCredentialsError(
++        `None of the requested scopes were granted to this application: ${this.expectedScopes.join(' ')}. Check its machine-to-machine roles, see https://a.logto.io/m2m-mapi.`
++      );
++    }
++
++    const unexpectedScopes = [...grantedScopeSet].filter(
++      (scope) => !this.expectedScopeSet?.has(scope)
++    );
++
++    if (unexpectedScopes.length > 0) {
++      throw new ClientCredentialsError(
++        `Token response included unexpected scopes: ${unexpectedScopes.join(' ')}. Expected a non-empty subset of: ${this.expectedScopes.join(' ')}.`
++      );
++    }
++
++    const missingScopes = this.expectedScopes.filter((scope) => !grantedScopeSet.has(scope));
++
++    if (missingScopes.length > 0) {
++      const warningKey = missingScopes.join(' ');
++
++      if (!this.warnedMissingScopes.has(warningKey)) {
++        this.warnedMissingScopes.add(warningKey);
++        console.warn(
++          `The access token was granted a subset of requested scopes. Missing scopes: "${missingScopes.join(' ')}". Granted scopes: "${[...grantedScopeSet].join(' ')}". Requests requiring missing scopes may fail with 403.`
++        );
++      }
++    }
++  }
+ }
+diff --git a/packages/api/src/management.integration.test.ts b/packages/api/src/management.integration.test.ts
+index 1fe0d2220b0b51a40f7009d3b58a00a97e9f438b..04a641deec76414ac48d767b2f5dcb2622d2db39 100644
+--- a/packages/api/src/management.integration.test.ts
++++ b/packages/api/src/management.integration.test.ts
+@@ -1,6 +1,10 @@
+ import { afterEach, describe, expect, it, vi } from 'vitest';
+ 
+-import { createManagementApi } from './management.js';
++import {
++  ClientCredentialsError,
++  createManagementApi,
++  readonlyManagementApiScopes,
++} from './management.js';
+ import { getAbortReason } from './timeout.js';
+ 
+ const jsonResponse = (body: unknown, status = 200, headers?: Record<string, string>) =>
+@@ -234,3 +238,122 @@ describe('Management API token recovery', () => {
+     });
+   });
+ });
++
++describe('Management API explicit scopes', () => {
++  afterEach(() => {
++    vi.restoreAllMocks();
++    vi.unstubAllGlobals();
++  });
++
++  it('should deduplicate scopes, accept reordered matches, and recover on 401', async () => {
++    // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence unexpected warnings if any.
++    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++    const mockFetch = vi
++      .fn<typeof fetch>()
++      .mockResolvedValueOnce(
++        jsonResponse({
++          access_token: 'scoped-token-1',
++          expires_in: 3600,
++          scope: 'create:users read:users',
++        })
++      )
++      .mockResolvedValueOnce(jsonResponse({ error: 'Unauthorized' }, 401))
++      .mockResolvedValueOnce(
++        jsonResponse({
++          access_token: 'scoped-token-2',
++          expires_in: 3600,
++          scope: 'read:users create:users',
++        })
++      )
++      .mockResolvedValueOnce(jsonResponse([]));
++    vi.stubGlobal('fetch', mockFetch);
++
++    const { apiClient } = createManagementApi('test-tenant', {
++      clientId: 'test-client-id',
++      clientSecret: 'test-client-secret',
++      scopes: ['read:users', 'create:users', 'read:users'],
++    });
++
++    const first = await apiClient.get('/api/users' as never);
++    const second = await apiClient.get('/api/users' as never);
++
++    expect(first.response.status).toBe(401);
++    expect(second.response.status).toBe(200);
++    expect(warnSpy).not.toHaveBeenCalled();
++    expect(mockFetch).toHaveBeenCalledTimes(4);
++
++    const tokenRequestBody = new URLSearchParams(String(mockFetch.mock.calls[0]?.[1]?.body));
++    expect(tokenRequestBody.get('scope')).toBe('read:users create:users');
++    expect(tokenRequestBody.get('resource')).toBe('https://test-tenant.logto.app/api');
++  });
++
++  it('should proceed with a granted subset of readonlyManagementApiScopes and warn once', async () => {
++    // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence expected warnings in this test.
++    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++    const grantedScopes = readonlyManagementApiScopes.slice(0, 12).join(' ');
++    const mockFetch = vi
++      .fn<typeof fetch>()
++      .mockResolvedValueOnce(
++        jsonResponse({
++          access_token: 'readonly-subset-token',
++          expires_in: 3600,
++          scope: grantedScopes,
++        })
++      )
++      .mockResolvedValueOnce(jsonResponse([]))
++      .mockResolvedValueOnce(jsonResponse([]));
++    vi.stubGlobal('fetch', mockFetch);
++
++    const { apiClient } = createManagementApi({
++      tenantId: 'test-tenant',
++      clientId: 'test-client-id',
++      clientSecret: 'test-client-secret',
++      scopes: readonlyManagementApiScopes,
++    });
++
++    const first = await apiClient.get('/api/users' as never);
++    const second = await apiClient.get('/api/roles' as never);
++
++    expect(first.response.status).toBe(200);
++    expect(second.response.status).toBe(200);
++    expect(mockFetch).toHaveBeenCalledTimes(3);
++    expect(warnSpy).toHaveBeenCalledTimes(1);
++    expect(warnSpy.mock.calls[0]?.[0]).toContain(readonlyManagementApiScopes[12]);
++    expect(warnSpy.mock.calls[0]?.[0]).toContain(readonlyManagementApiScopes[13]);
++  });
++
++  it('should throw without caching on empty or unexpected scopes and recover', async () => {
++    const mockFetch = vi
++      .fn<typeof fetch>()
++      .mockResolvedValueOnce(jsonResponse({ access_token: 'empty-token', expires_in: 3600 }))
++      .mockResolvedValueOnce(
++        jsonResponse({ access_token: 'unexpected-token', expires_in: 3600, scope: 'all' })
++      )
++      .mockResolvedValueOnce(
++        jsonResponse({
++          access_token: 'subject-token-m2m',
++          expires_in: 3600,
++          scope: 'create:subject_tokens',
++        })
++      )
++      .mockResolvedValueOnce(jsonResponse({ subjectToken: 'sub_123', expiresIn: 600 }, 201));
++    vi.stubGlobal('fetch', mockFetch);
++
++    const { apiClient } = createManagementApi('test-tenant', {
++      clientId: 'test-client-id',
++      clientSecret: 'test-client-secret',
++      scopes: ['create:subject_tokens'],
++    });
++
++    await expect(apiClient.post('/api/subject-tokens' as never)).rejects.toBeInstanceOf(
++      ClientCredentialsError
++    );
++    await expect(apiClient.post('/api/subject-tokens' as never)).rejects.toBeInstanceOf(
++      ClientCredentialsError
++    );
++
++    const result = await apiClient.post('/api/subject-tokens' as never);
++    expect(result.response.status).toBe(201);
++    expect(mockFetch).toHaveBeenCalledTimes(4);
++  });
++});
+diff --git a/packages/api/src/management.test.ts b/packages/api/src/management.test.ts
+index 5e1137d022bd48da6d9153ac696b64c40e75c07e..d3926d797b42fcb13473e796e11ac63e7621610c 100644
+--- a/packages/api/src/management.test.ts
++++ b/packages/api/src/management.test.ts
+@@ -7,6 +7,7 @@ import {
+   getBaseUrl,
+   getManagementApiIndicator,
+   allScope,
++  readonlyManagementApiScopes,
+   type CreateManagementApiOptions,
+ } from './management.js';
+ 
+@@ -86,11 +87,94 @@ describe('Management API', () => {
+           scope: allScope,
+         },
+       });
++      expect(MockClientCredentials.mock.calls[0]?.[0]).not.toHaveProperty('expectedScopes');
+ 
+       expect(result.apiClient).toBe(mockApiClient);
+       expect(result.clientCredentials).toBe(mockClientCredentials);
+     });
+ 
++    it('should pass deduplicated explicit scopes without falling back to all', () => {
++      createManagementApi('test-tenant', {
++        clientId: 'test-client-id',
++        clientSecret: 'test-client-secret',
++        scopes: ['read:users', 'create:users', 'read:users'],
++      });
++
++      expect(MockClientCredentials.mock.calls[0]?.[0]).toMatchObject({
++        tokenEndpoint: 'https://test-tenant.logto.app/oidc/token',
++        tokenParams: {
++          resource: 'https://test-tenant.logto.app/api',
++          scope: 'read:users create:users',
++        },
++        expectedScopes: ['read:users', 'create:users'],
++      });
++    });
++
++    it('should support readonlyManagementApiScopes in object config', () => {
++      createManagementApi({
++        tenantId: 'test-tenant',
++        clientId: 'test-client-id',
++        clientSecret: 'test-client-secret',
++        scopes: readonlyManagementApiScopes,
++      });
++
++      expect(MockClientCredentials.mock.calls[0]?.[0]).toMatchObject({
++        tokenParams: {
++          resource: 'https://test-tenant.logto.app/api',
++          scope: readonlyManagementApiScopes.join(' '),
++        },
++        expectedScopes: [...readonlyManagementApiScopes],
++      });
++    });
++
++    it.each([
++      [[], 'Scopes must not be empty'],
++      [[''], 'Each scope must be a non-empty string without whitespace'],
++      [['read:users read:roles'], 'Each scope must be a non-empty string without whitespace'],
++      ['read:users', 'Scopes must be a non-empty array of strings'],
++    ])('should reject invalid explicit scopes %j at runtime', (scopes, message) => {
++      expect(() =>
++        createManagementApiFromJavaScript('test-tenant', {
++          clientId: 'test-client-id',
++          clientSecret: 'test-client-secret',
++          scopes,
++        })
++      ).toThrow(new TypeError(message));
++      expect(MockClientCredentials).not.toHaveBeenCalled();
++    });
++
++    it('should not emit the legacy all-scope warning when explicit scopes are configured', async () => {
++      // eslint-disable-next-line @typescript-eslint/no-empty-function -- Silence unexpected warnings if any.
++      const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
++      mockClientCredentials.getAccessToken.mockResolvedValueOnce({
++        value: 'scoped-token',
++        scope: 'create:subject_tokens',
++      });
++
++      createManagementApi('test-tenant', {
++        clientId: 'test-client-id',
++        clientSecret: 'test-client-secret',
++        scopes: ['create:subject_tokens'],
++      });
++
++      const middleware = mockApiClient.use.mock.calls[0]?.[0];
++      const mockRequest = {
++        headers: {
++          set: vi.fn(),
++        },
++      };
++
++      await middleware?.onRequest?.({
++        schemaPath: '/api/subject-tokens',
++        // @ts-expect-error -- Only the request and schema path are used by this middleware.
++        request: mockRequest,
++      });
++
++      expect(mockRequest.headers.set).toHaveBeenCalledWith('Authorization', 'Bearer scoped-token');
++      expect(consoleSpy).not.toHaveBeenCalled();
++      consoleSpy.mockRestore();
++    });
++
+     it('should derive endpoints from a tenant ID in object options', () => {
+       createManagementApi({
+         tenantId: 'test-tenant',
+diff --git a/packages/api/src/management.ts b/packages/api/src/management.ts
+index 18eede76ca13f782bf9eeb2909fab53b0649f701..0aed8d3e37831de786f71dbd54314a39f10a2ce8 100644
+--- a/packages/api/src/management.ts
++++ b/packages/api/src/management.ts
+@@ -3,9 +3,12 @@ import createClient, { type Client } from 'openapi-fetch';
+ import { ClientCredentials } from './client-credentials.js';
+ import { type paths } from './generated-types/management.js';
+ import { createPaginate, type PaginateMethod } from './pagination.js';
++import { normalizeScopes } from './scopes.js';
+ import { normalizeTimeout, toTimeoutMilliseconds } from './timeout.js';
+ 
++export { ClientCredentialsError } from './client-credentials.js';
+ export { ManagementApiPaginationError } from './pagination.js';
++export { readonlyManagementApiScopes } from './scopes.js';
+ 
+ /**
+  * Options for creating a Management API client.
+@@ -31,6 +34,19 @@ export type CreateManagementApiOptions = {
+    * The resource indicator for the Management API. Required when the tenant ID is omitted.
+    */
+   apiIndicator?: string;
++  /**
++   * Management API scopes to request instead of `all`. Exact duplicate values are removed and
++   * empty or whitespace-containing entries are rejected. The application must be granted at least
++   * one of the requested scopes, otherwise the token request fails with `ClientCredentialsError`.
++   * Requested scopes that aren't granted are logged once. Requires a Logto version with
++   * fine-grained Management API scopes.
++   *
++   * When omitted, requests the legacy `all` scope and preserves the warn-once behavior for
++   * non-`all` responses.
++   *
++   * Use `readonlyManagementApiScopes` for read-only access to the whole tenant.
++   */
++  scopes?: readonly string[];
+   /**
+    * The maximum time in seconds allowed for fetching an access token.
+    * Non-positive and infinite values disable the timeout. `NaN` uses the default value.
+@@ -236,6 +252,30 @@ const resolveManagementApiArguments = (
+   return { tenantId: tenantIdOrConfig.tenantId, options: tenantIdOrConfig };
+ };
+ 
++const resolveManagementApiEndpoints = (
++  tenantId: string | undefined,
++  options: CreateManagementApiOptions
++) => {
++  if (tenantId !== undefined && tenantId.trim().length === 0) {
++    throw new TypeError('Tenant ID must not be empty');
++  }
++
++  const configuredBaseUrl =
++    options.baseUrl ?? (tenantId === undefined ? undefined : getBaseUrl(tenantId));
++  const apiIndicator =
++    options.apiIndicator ??
++    (tenantId === undefined ? undefined : getManagementApiIndicator(tenantId));
++
++  if (configuredBaseUrl === undefined || apiIndicator === undefined) {
++    throw new TypeError('Provide a tenant ID or both baseUrl and apiIndicator');
++  }
++
++  return {
++    baseUrl: normalizeBaseUrl(configuredBaseUrl),
++    apiIndicator,
++  };
++};
++
+ /**
+  * Creates a Management API client from a tenant ID or an explicit base URL and API indicator.
+  *
+@@ -291,32 +331,25 @@ export function createManagementApi(
+     tenantIdOrConfig,
+     options
+   );
+-
+-  if (tenantId !== undefined && tenantId.trim().length === 0) {
+-    throw new TypeError('Tenant ID must not be empty');
+-  }
+-
+-  const { clientId, clientSecret, tokenRequestTimeout, getTokenRequestSignal, requestTimeout } =
+-    resolvedOptions;
+-  const configuredBaseUrl =
+-    resolvedOptions.baseUrl ?? (tenantId === undefined ? undefined : getBaseUrl(tenantId));
+-  const apiIndicator =
+-    resolvedOptions.apiIndicator ??
+-    (tenantId === undefined ? undefined : getManagementApiIndicator(tenantId));
+-
+-  if (configuredBaseUrl === undefined || apiIndicator === undefined) {
+-    throw new TypeError('Provide a tenant ID or both baseUrl and apiIndicator');
+-  }
+-
+-  const baseUrl = normalizeBaseUrl(configuredBaseUrl);
++  const { baseUrl, apiIndicator } = resolveManagementApiEndpoints(tenantId, resolvedOptions);
++  const {
++    clientId,
++    clientSecret,
++    scopes,
++    tokenRequestTimeout,
++    getTokenRequestSignal,
++    requestTimeout,
++  } = resolvedOptions;
++  const explicitScopes = scopes === undefined ? undefined : normalizeScopes(scopes);
+   const clientCredentials = new ClientCredentials({
+     clientId,
+     clientSecret,
+     tokenEndpoint: `${baseUrl}/oidc/token`,
+     tokenParams: {
+       resource: apiIndicator,
+-      scope: allScope,
++      scope: explicitScopes ? explicitScopes.join(' ') : allScope,
+     },
++    ...(explicitScopes && { expectedScopes: explicitScopes }),
+     tokenRequestTimeout,
+     getTokenRequestSignal,
+   });
+@@ -328,7 +361,7 @@ export function createManagementApi(
+     getToken: async () => {
+       const { value, scope } = await clientCredentials.getAccessToken();
+ 
+-      if (scope !== allScope && !warnedScopes.has(scope)) {
++      if (!explicitScopes && scope !== allScope && !warnedScopes.has(scope)) {
+         warnedScopes.add(scope);
+         console.warn(
+           `The scope "${scope}" is not equal to the expected value "${allScope}". This may cause issues with API access. See https://a.logto.io/m2m-mapi to learn more about configuring machine-to-machine access to the Management API.`
+diff --git a/packages/api/src/scopes.test.ts b/packages/api/src/scopes.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..571e0405cba8797893fb2580824411c3d8aebba9
+--- /dev/null
++++ b/packages/api/src/scopes.test.ts
+@@ -0,0 +1,73 @@
++import { readonlyManagementApiScopes as schemasReadonlyManagementApiScopes } from '@logto/schemas/lib/seeds/management-api-scopes.js';
++import { describe, expect, it } from 'vitest';
++
++import { normalizeScopes, parseScopeString, readonlyManagementApiScopes } from './scopes.js';
++
++const normalizeScopesFromJavaScript = normalizeScopes as unknown as (scopes: unknown) => unknown;
++
++describe('readonlyManagementApiScopes', () => {
++  it('should stay frozen and match @logto/schemas readonlyManagementApiScopes', () => {
++    expect(Object.isFrozen(readonlyManagementApiScopes)).toBe(true);
++    expect(readonlyManagementApiScopes.length).toBeGreaterThan(0);
++    expect(readonlyManagementApiScopes).toEqual(schemasReadonlyManagementApiScopes);
++    expect(readonlyManagementApiScopes.every((scope) => scope.startsWith('read:'))).toBe(true);
++  });
++});
++
++describe('normalizeScopes', () => {
++  it('should deduplicate exact scope values while preserving order', () => {
++    expect(normalizeScopes(['read:users', 'create:users', 'read:users', 'update:users'])).toEqual([
++      'read:users',
++      'create:users',
++      'update:users',
++    ]);
++  });
++
++  it('should accept readonlyManagementApiScopes and explicit all', () => {
++    expect(normalizeScopes(readonlyManagementApiScopes)).toEqual([...readonlyManagementApiScopes]);
++    expect(normalizeScopes(['all'])).toEqual(['all']);
++  });
++
++  it('should reject an empty scope list', () => {
++    expect(() => normalizeScopes([])).toThrow(new TypeError('Scopes must not be empty'));
++  });
++
++  it.each([null, undefined, 'read:users', 123, {}])(
++    'should reject non-array input %s at runtime',
++    (input) => {
++      expect(() => normalizeScopesFromJavaScript(input)).toThrow(
++        new TypeError('Scopes must be a non-empty array of strings')
++      );
++    }
++  );
++
++  it.each([
++    [['']],
++    [['   ']],
++    [[' read:users']],
++    [['read:users ']],
++    [['read:users read:roles']],
++    [['read:users\tread:roles']],
++    [['read:users', '']],
++    [[123]],
++  ])('should reject invalid scope entry %j', (input) => {
++    expect(() => normalizeScopesFromJavaScript(input)).toThrow(
++      new TypeError('Each scope must be a non-empty string without whitespace')
++    );
++  });
++});
++
++describe('parseScopeString', () => {
++  it('should return an empty set for empty or missing scope strings', () => {
++    expect([...parseScopeString()]).toEqual([]);
++    expect([...parseScopeString('')]).toEqual([]);
++    expect([...parseScopeString('   \t\n  ')]).toEqual([]);
++  });
++
++  it('should parse and deduplicate space-delimited scopes', () => {
++    expect([...parseScopeString('  read:roles   read:users\tread:roles  ')]).toEqual([
++      'read:roles',
++      'read:users',
++    ]);
++  });
++});
+diff --git a/packages/api/src/scopes.ts b/packages/api/src/scopes.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d45a5cb857e074c3836e862d5050ad365fc169f4
+--- /dev/null
++++ b/packages/api/src/scopes.ts
+@@ -0,0 +1,57 @@
++/**
++ * All built-in read-only (`read:*`) Management API scopes covering read endpoints with credential
++ * masking enabled. Requires a Logto version with fine-grained Management API scopes.
++ */
++export const readonlyManagementApiScopes = Object.freeze([
++  'read:users',
++  'read:organizations',
++  'read:organization_roles',
++  'read:organization_scopes',
++  'read:sign_in_experience',
++  'read:hooks',
++  'read:one_time_tokens',
++  'read:applications',
++  'read:roles',
++  'read:api_resources',
++  'read:connectors',
++  'read:tenant_settings',
++  'read:logs',
++  'read:dashboard',
++] as const);
++
++/**
++ * Validates and deduplicates an explicit list of OAuth scopes while preserving order.
++ * Rejects non-arrays, empty lists, and scopes that are empty or contain whitespace.
++ */
++export const normalizeScopes = (scopes: readonly string[]): readonly string[] => {
++  if (!Array.isArray(scopes)) {
++    throw new TypeError('Scopes must be a non-empty array of strings');
++  }
++
++  const uniqueScopes = new Set<string>();
++
++  for (const scope of scopes) {
++    if (typeof scope !== 'string' || scope.length === 0 || /\s/u.test(scope)) {
++      throw new TypeError('Each scope must be a non-empty string without whitespace');
++    }
++
++    uniqueScopes.add(scope);
++  }
++
++  if (uniqueScopes.size === 0) {
++    throw new TypeError('Scopes must not be empty');
++  }
++
++  return [...uniqueScopes];
++};
++
++/**
++ * Parses a space-delimited OAuth scope string into an order-insensitive set of scopes.
++ */
++export const parseScopeString = (scope?: string): ReadonlySet<string> => {
++  if (!scope) {
++    return new Set();
++  }
++
++  return new Set(scope.trim().split(/\s+/u).filter(Boolean));
++};
+diff --git a/packages/integration-tests/src/tests/api/management-api-scopes.sdk.test.ts b/packages/integration-tests/src/tests/api/management-api-scopes.sdk.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c19dcd3b577c22cdad2836e695593ca1df297306
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/management-api-scopes.sdk.test.ts
+@@ -0,0 +1,220 @@
++import assert from 'node:assert';
++
++import {
++  ClientCredentialsError,
++  createManagementApi,
++  readonlyManagementApiScopes,
++} from '@logto/api/management';
++import {
++  ApplicationType,
++  defaultTenantId,
++  isManagementApi,
++  ManagementApiScope,
++  RoleType,
++  type Scope,
++} from '@logto/schemas';
++
++import {
++  assignRolesToApplication,
++  createApplicationWithSecret,
++  deleteApplication,
++} from '#src/api/application.js';
++import { getResources } from '#src/api/resource.js';
++import { assignScopesToRole, createRole, deleteRole } from '#src/api/role.js';
++import { getScopes } from '#src/api/scope.js';
++import { logtoUrl } from '#src/constants.js';
++import { UserApiTest } from '#src/helpers/user.js';
++import { devFeatureTest, generateTestName, generateUsername } from '#src/utils.js';
++
++const { jest } = import.meta;
++
++const requiredTestScopes = [
++  ManagementApiScope.ReadUsers,
++  ManagementApiScope.ReadRoles,
++  ManagementApiScope.CreateSubjectTokens,
++] as const;
++
++type UntypedManagementClient = {
++  get: (path: string) => Promise<{ data?: unknown; error?: unknown; response: Response }>;
++  post: (
++    path: string,
++    init: { body: unknown }
++  ) => Promise<{ data?: unknown; error?: unknown; response: Response }>;
++};
++
++devFeatureTest.describe('@logto/api explicit Management API scopes', () => {
++  const userApi = new UserApiTest();
++
++  /* eslint-disable @silverhand/fp/no-let -- initialized in beforeAll */
++  let scopesByName: Map<ManagementApiScope, Scope>;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    const resources = await getResources();
++    const managementApiResource = resources.find(({ indicator }) => isManagementApi(indicator));
++    assert(managementApiResource, 'Expected tenant Management API resource');
++
++    const managementApiScopes = await getScopes(managementApiResource.id, {
++      searchParams: { page_size: '100' },
++    });
++
++    /* eslint-disable @silverhand/fp/no-mutation -- initialized in beforeAll */
++    scopesByName = new Map(
++      requiredTestScopes.map((name) => {
++        const found = managementApiScopes.find((scope) => scope.name === name);
++        assert(found, `Expected Management API scope ${name}`);
++        return [name, found];
++      })
++    );
++    /* eslint-enable @silverhand/fp/no-mutation */
++  });
++
++  afterAll(async () => {
++    await userApi.cleanUp();
++  });
++
++  it('supports explicit scopes and readonlyManagementApiScopes subset validation', async () => {
++    const readUsersScope = scopesByName.get(ManagementApiScope.ReadUsers);
++    assert(readUsersScope);
++
++    const m2mApp = await createApplicationWithSecret(
++      generateTestName(),
++      ApplicationType.MachineToMachine
++    );
++    const role = await createRole({
++      name: generateTestName(),
++      type: RoleType.MachineToMachine,
++      scopeIds: [readUsersScope.id],
++    });
++    // eslint-disable-next-line @typescript-eslint/no-empty-function -- silence expected subset warning
++    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
++
++    try {
++      await assignRolesToApplication(m2mApp.id, [role.id]);
++
++      const { apiClient } = createManagementApi(defaultTenantId, {
++        clientId: m2mApp.id,
++        clientSecret: m2mApp.secret,
++        baseUrl: logtoUrl,
++        scopes: [ManagementApiScope.ReadUsers, ManagementApiScope.ReadUsers],
++      });
++      const client = apiClient as unknown as UntypedManagementClient;
++
++      const usersResponse = await client.get('/api/users');
++      expect(usersResponse.response.status).toBe(200);
++      expect(Array.isArray(usersResponse.data)).toBe(true);
++
++      const forbiddenWrite = await client.post('/api/users', {
++        body: { username: generateUsername() },
++      });
++      expect(forbiddenWrite.response.status).toBe(403);
++
++      const forbiddenRoles = await client.get('/api/roles');
++      expect(forbiddenRoles.response.status).toBe(403);
++      expect(warnSpy).not.toHaveBeenCalled();
++
++      // Requesting the full readonly preset with a `read:users`-only app succeeds via subset
++      // validation, warns once about missing scopes, and still enforces 403 on ungranted routes.
++      const { apiClient: readonlyApiClient } = createManagementApi(defaultTenantId, {
++        clientId: m2mApp.id,
++        clientSecret: m2mApp.secret,
++        baseUrl: logtoUrl,
++        scopes: readonlyManagementApiScopes,
++      });
++      const readonlyClient = readonlyApiClient as unknown as UntypedManagementClient;
++
++      const firstReadonlyUsers = await readonlyClient.get('/api/users');
++      const secondReadonlyUsers = await readonlyClient.get('/api/users');
++      const readonlyForbiddenRoles = await readonlyClient.get('/api/roles');
++
++      expect(firstReadonlyUsers.response.status).toBe(200);
++      expect(secondReadonlyUsers.response.status).toBe(200);
++      expect(readonlyForbiddenRoles.response.status).toBe(403);
++      expect(warnSpy).toHaveBeenCalledTimes(1);
++      expect(String(warnSpy.mock.calls[0]?.[0])).toContain(ManagementApiScope.ReadRoles);
++    } finally {
++      warnSpy.mockRestore();
++      await Promise.all([deleteApplication(m2mApp.id), deleteRole(role.id)]);
++    }
++  });
++
++  it('supports standalone create:subject_tokens without falling back to all', async () => {
++    const createSubjectTokensScope = scopesByName.get(ManagementApiScope.CreateSubjectTokens);
++    assert(createSubjectTokensScope);
++
++    const user = await userApi.create({ username: generateUsername() });
++    const m2mApp = await createApplicationWithSecret(
++      generateTestName(),
++      ApplicationType.MachineToMachine
++    );
++    const role = await createRole({
++      name: generateTestName(),
++      type: RoleType.MachineToMachine,
++      scopeIds: [createSubjectTokensScope.id],
++    });
++
++    try {
++      await assignRolesToApplication(m2mApp.id, [role.id]);
++
++      const { apiClient } = createManagementApi(defaultTenantId, {
++        clientId: m2mApp.id,
++        clientSecret: m2mApp.secret,
++        baseUrl: logtoUrl,
++        scopes: [ManagementApiScope.CreateSubjectTokens],
++      });
++      const client = apiClient as unknown as UntypedManagementClient;
++
++      const subjectTokenResponse = await client.post('/api/subject-tokens', {
++        body: { userId: user.id },
++      });
++      expect(subjectTokenResponse.response.status).toBe(201);
++      expect(subjectTokenResponse.data).toEqual(
++        expect.objectContaining({
++          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest's asymmetric matcher is typed as any.
++          subjectToken: expect.any(String),
++        })
++      );
++
++      const forbiddenUsers = await client.get('/api/users');
++      expect(forbiddenUsers.response.status).toBe(403);
++    } finally {
++      await Promise.all([deleteApplication(m2mApp.id), deleteRole(role.id)]);
++    }
++  });
++
++  it('rejects empty granted scopes without caching and recovers once granted', async () => {
++    const readRolesScope = scopesByName.get(ManagementApiScope.ReadRoles);
++    assert(readRolesScope);
++
++    const m2mApp = await createApplicationWithSecret(
++      generateTestName(),
++      ApplicationType.MachineToMachine
++    );
++    const role = await createRole({
++      name: generateTestName(),
++      type: RoleType.MachineToMachine,
++    });
++
++    try {
++      await assignRolesToApplication(m2mApp.id, [role.id]);
++
++      const { apiClient } = createManagementApi(defaultTenantId, {
++        clientId: m2mApp.id,
++        clientSecret: m2mApp.secret,
++        baseUrl: logtoUrl,
++        scopes: [ManagementApiScope.ReadRoles],
++      });
++      const client = apiClient as unknown as UntypedManagementClient;
++
++      await expect(client.get('/api/roles')).rejects.toBeInstanceOf(ClientCredentialsError);
++
++      await assignScopesToRole([readRolesScope.id], role.id);
++
++      const rolesResponse = await client.get('/api/roles');
++      expect(rolesResponse.response.status).toBe(200);
++      expect(Array.isArray(rolesResponse.data)).toBe(true);
++    } finally {
++      await Promise.all([deleteApplication(m2mApp.id), deleteRole(role.id)]);
++    }
++  });
++});
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 3cc72db01658e2b08f6a863d8cef5d0754e554ae..694e0ac5efaa953ae21224d3b37772b14e45fbd5 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -324,6 +324,9 @@ importers:
+         specifier: ^0.14.0
+         version: 0.14.0
+     devDependencies:
++      '@logto/schemas':
++        specifier: workspace:^
++        version: link:../schemas
+       '@silverhand/eslint-config':
+         specifier: ^6.1.0
+         version: 6.1.0(eslint-import-resolver-node@0.3.9(supports-color@10.0.0))(eslint@8.57.0(supports-color@10.0.0))(prettier@3.5.3)(supports-color@10.0.0)(typescript@5.9.3)

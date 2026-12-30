@@ -1,0 +1,162 @@
+diff --git a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts
+index c1b3f2a7488bd515302f2048ad30f8022f9ac2ad..5fba43df3cbc54db6af9e3ee5049bf940896b569 100644
+--- a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts
++++ b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.test.ts
+@@ -154,6 +154,8 @@ describe('sendCode parameter passing', () => {
+       undefined,
+       expect.objectContaining({ skipDelivery: true })
+     );
++    // The suppressed send still passes through the rate guard so it counts toward the cap.
++    expect(mockSentinelActivities.countActivities).toHaveBeenCalled();
+   });
+ 
+   it('should not skip delivery for forgot-password with existing user', async () => {
+@@ -273,6 +275,44 @@ describe('sendCode parameter passing', () => {
+       },
+     }) as unknown as Queries;
+ 
++  it('rejects with 429 for a suppressed send over the cap, so suppression cannot be enumerated', async () => {
++    // Forgot-password to an unknown user suppresses delivery, but the send must still be rate-limited:
++    // hitting the cap here proves an unregistered recipient is throttled exactly like a registered one.
++    mockSentinelActivities.countActivities.mockResolvedValueOnce(
++      defaultMessageRateLimitPolicy.maxSendsPerRecipient
++    );
++
++    const ctx = {
++      request: { ip: '127.0.0.1' },
++      createLog: jest.fn(() => ({ append: jest.fn().mockImplementation(resolveVoid) })),
++      appendExceptionHookContext: jest.fn(),
++      experienceInteraction: {
++        ...mockExperienceInteraction,
++        interactionEvent: InteractionEvent.ForgotPassword,
++      },
++      emailI18n: {},
++    };
++    const libraries = { passcodes: mockPasscodeLibrary } as unknown as Partial<Libraries>;
++
++    await expect(
++      sendCode({
++        identifier: { type: SignInIdentifier.Email, value: 'unknown@example.com' },
++        interactionEvent: InteractionEvent.ForgotPassword,
++        createVerificationRecord: () => mockCodeVerification,
++        libraries: libraries as unknown as Libraries,
++        queries: buildUnknownUserQueries(),
++        ctx: ctx as unknown as ExperienceInteractionRouterContext,
++      })
++    ).rejects.toMatchObject({ code: 'request.message_rate_limited', status: 429 });
++
++    // The guard rejects before the (suppressed) send runs, and the throttle still emits the hook.
++    expect(mockSendVerificationCode).not.toHaveBeenCalled();
++    expect(ctx.appendExceptionHookContext).toHaveBeenCalledWith('Message.RateLimited', {
++      action: SentinelActivityAction.VerificationCodeSend,
++      recipient: 'unknown@example.com',
++    });
++  });
++
+   const buildSignInCtx = (
+     experienceInteraction: MockExperienceInteraction = mockExperienceInteraction
+   ) => ({
+@@ -299,12 +339,13 @@ describe('sendCode parameter passing', () => {
+       ctx: ctx as unknown as ExperienceInteractionRouterContext,
+     });
+ 
+-    // The passcode record is still created, but nothing is delivered and the rate guard is bypassed.
++    // The passcode record is still created and nothing is delivered, but the rate guard still runs:
++    // a suppressed send must consume the recipient's quota so registration status cannot be probed.
+     expect(mockSendVerificationCode).toHaveBeenCalledWith(
+       undefined,
+       expect.objectContaining({ skipDelivery: true })
+     );
+-    expect(mockSentinelActivities.countActivities).not.toHaveBeenCalled();
++    expect(mockSentinelActivities.countActivities).toHaveBeenCalled();
+   });
+ 
+   it('delivers for sign-in to an unknown recipient when registration is enabled', async () => {
+diff --git a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts
+index febf448047ca69ebca67e45266280773f4a8fc73..80cad416053f189aa0e0be5cb8fad54ec7237bc1 100644
+--- a/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts
++++ b/packages/core/src/routes/experience/verification-routes/verification-code-helpers.ts
+@@ -171,8 +171,8 @@ export const sendCode = async ({
+         ...(ctx.request.ip && { ip: ctx.request.ip }),
+       };
+ 
+-  // Send verification code. When delivery is skipped (see `shouldSkipDelivery`) nothing is sent, so
+-  // the rate guard is bypassed.
++  // Send verification code. When delivery is skipped (see `shouldSkipDelivery`) the passcode record is
++  // still created but nothing is sent.
+   const send = async () => codeVerification.sendVerificationCode(payload, { skipDelivery });
+ 
+   const messageRateLimit = {
+@@ -180,9 +180,11 @@ export const sendCode = async ({
+     recipient: identifier.value,
+   };
+ 
+-  await (skipDelivery || !EnvSet.values.isDevFeaturesEnabled
+-    ? send()
+-    : withMessageRateGuard(
++  // The rate guard runs even for suppressed sends: a suppressed send must still count toward the
++  // per-recipient cap, otherwise an unknown recipient never hits 429 while a registered one does —
++  // leaking registration status (account enumeration) and defeating the point of suppression.
++  await (EnvSet.values.isDevFeaturesEnabled
++    ? withMessageRateGuard(
+         await buildMessageRateGuard(queries),
+         {
+           ...messageRateLimit,
+@@ -191,7 +193,8 @@ export const sendCode = async ({
+           },
+         },
+         send
+-      ));
++      )
++    : send());
+ 
+   // Save state
+   experienceInteraction.setVerificationRecord(codeVerification);
+diff --git a/packages/integration-tests/src/tests/api/experience-api/verifications/verification-code.suppress-delivery.test.ts b/packages/integration-tests/src/tests/api/experience-api/verifications/verification-code.suppress-delivery.test.ts
+index 83ab365940420ecd8cd7f28686f8c62bd1586863..b6efb0712e7f2c7477825548036932948c7ce369 100644
+--- a/packages/integration-tests/src/tests/api/experience-api/verifications/verification-code.suppress-delivery.test.ts
++++ b/packages/integration-tests/src/tests/api/experience-api/verifications/verification-code.suppress-delivery.test.ts
+@@ -1,5 +1,10 @@
+ import { ConnectorType } from '@logto/connector-kit';
+-import { InteractionEvent, SignInIdentifier, SignInMode } from '@logto/schemas';
++import {
++  defaultMessageRateLimitPolicy,
++  InteractionEvent,
++  SignInIdentifier,
++  SignInMode,
++} from '@logto/schemas';
+ 
+ import { deleteUser } from '#src/api/admin-user.js';
+ import { updateSignInExperience } from '#src/api/sign-in-experience.js';
+@@ -98,4 +103,31 @@ devFeatureTest.describe('suppress sign-in verification-code delivery to unknown
+ 
+     await deleteUser(userId);
+   });
++
++  it('still counts suppressed sends toward the per-recipient rate-limit cap', async () => {
++    // A suppressed send must consume the recipient's quota; otherwise an unregistered recipient never
++    // hits 429 while a registered one does, leaking registration status. Use a fresh recipient so the
++    // count is isolated from other tests sharing the activity store.
++    const email = generateEmail();
++    const client = await initExperienceClient({ interactionEvent: InteractionEvent.SignIn });
++
++    // Sends up to the cap all return 200 even though delivery is suppressed (no message is sent).
++    for (const _ of Array.from({ length: defaultMessageRateLimitPolicy.maxSendsPerRecipient })) {
++      // eslint-disable-next-line no-await-in-loop -- sequential sends to accumulate the per-recipient count
++      await client.sendVerificationCode({
++        interactionEvent: InteractionEvent.SignIn,
++        identifier: { type: SignInIdentifier.Email, value: email },
++      });
++    }
++
++    // The next suppressed send to the same recipient exceeds the cap and is rejected, exactly as it
++    // would be for a registered recipient — so the rate-limit response cannot be used to enumerate.
++    await expectRejects(
++      client.sendVerificationCode({
++        interactionEvent: InteractionEvent.SignIn,
++        identifier: { type: SignInIdentifier.Email, value: email },
++      }),
++      { code: 'request.message_rate_limited', status: 429 }
++    );
++  });
+ });

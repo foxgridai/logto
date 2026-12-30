@@ -1,0 +1,164 @@
+diff --git a/packages/integration-tests/src/helpers/query-plan.ts b/packages/integration-tests/src/helpers/query-plan.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2379dda74a176ec2c5f22c9c5bd79a41e9048fe9
+--- /dev/null
++++ b/packages/integration-tests/src/helpers/query-plan.ts
+@@ -0,0 +1,77 @@
++import { assert, type Nullable } from '@silverhand/essentials';
++import { sql, type DatabasePool, type SqlSqlToken } from '@silverhand/slonik';
++
++/**
++ * Explains `statement` as the tenant's database role, so row-level security applies and only
++ * leakproof predicates can become index conditions. The pool's user must be allowed to `set role`
++ * to that role. Sequential and bitmap scans are turned off so the tiny integration tables still
++ * yield a plain index scan whose `Index Cond` and `Filter` lines show which clauses the planner
++ * may use.
++ *
++ * The assertions below match lines anywhere in the plan, so a statement under test should scan
++ * the table once, or assert on a column that only the scan in question can carry.
++ */
++export const explainAsTenant = async (
++  pool: DatabasePool,
++  tenantId: string,
++  statement: SqlSqlToken
++): Promise<readonly string[]> =>
++  pool.transaction(async (transaction) => {
++    const { dbUser } = await transaction.one<{ dbUser: Nullable<string> }>(sql`
++      select db_user as "dbUser" from tenants where id = ${tenantId}
++    `);
++
++    assert(dbUser, new Error(`Tenant ${tenantId} has no database role to explain as`));
++
++    await transaction.query(sql`set local role ${sql.identifier([dbUser])}`);
++    assert(
++      await transaction.oneFirst<boolean>(sql`select row_security_active('tenants')`),
++      new Error(`Role ${dbUser} bypasses row-level security, so its plans prove nothing`)
++    );
++    await transaction.query(sql`set local enable_seqscan = off`);
++    await transaction.query(sql`set local enable_bitmapscan = off`);
++
++    return transaction.anyFirst<string>(sql`explain (costs off) ${statement}`);
++  });
++
++// In non-verbose output a column reference prints unqualified as `(id = …)` or, with a cast,
++// `((id)::text = …)`; anchoring on the opening parenthesis keeps `id` from matching `tenant_id`.
++const matchesColumn = (line: string, column: string | RegExp) =>
++  typeof column === 'string'
++    ? new RegExp(String.raw`\(${column}[\s)]`).test(line)
++    : column.test(line);
++
++const hasPlanNode = (plan: readonly string[], nodePrefix: string, column: string | RegExp) =>
++  plan.some((line) => line.trimStart().startsWith(nodePrefix) && matchesColumn(line, column));
++
++const describePlan = (plan: readonly string[]) => `\n\nPlan:\n${plan.join('\n')}`;
++
++/**
++ * Asserts the planner seeks by `column` (a column name, or a pattern for an expression): it
++ * appears on an `Index Cond` line of the plan.
++ */
++export const expectIndexCondition = (plan: readonly string[], column: string | RegExp) => {
++  assert(
++    hasPlanNode(plan, 'Index Cond:', column),
++    new Error(`Expected ${String(column)} in an Index Cond.${describePlan(plan)}`)
++  );
++};
++
++/** Asserts `column` is not used to seek: it appears on no `Index Cond` line of the plan. */
++export const expectNoIndexCondition = (plan: readonly string[], column: string | RegExp) => {
++  assert(
++    !hasPlanNode(plan, 'Index Cond:', column),
++    new Error(`Expected ${String(column)} in no Index Cond.${describePlan(plan)}`)
++  );
++};
++
++/**
++ * Asserts `column` is only checked after the scan: it appears on a `Filter` line, which means
++ * every fetched row is tested against it instead of being found through an index.
++ */
++export const expectFilter = (plan: readonly string[], column: string | RegExp) => {
++  assert(
++    hasPlanNode(plan, 'Filter:', column),
++    new Error(`Expected ${String(column)} in a Filter.${describePlan(plan)}`)
++  );
++};
+diff --git a/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts b/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd03bdd931f8cf96f707af79adf6441c1e673a92
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
+@@ -0,0 +1,75 @@
++import { defaultTenantId } from '@logto/schemas';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++
++import {
++  expectFilter,
++  expectIndexCondition,
++  expectNoIndexCondition,
++  explainAsTenant,
++} from '#src/helpers/query-plan.js';
++
++// `explain` prints operators space-padded, unlike the query text.
++const grantIdExpression = /payload ->> 'grantId'/;
++
++describe('oidc_model_instances query plans under the tenant role', () => {
++  /* eslint-disable @silverhand/fp/no-let -- pool handle assigned in beforeAll */
++  let pool: DatabasePool;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation -- pool handle assigned in beforeAll */
++    pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    /* eslint-enable @silverhand/fp/no-mutation */
++  });
++
++  afterAll(async () => {
++    await pool.end();
++  });
++
++  it('seeks by the tenant policy', async () => {
++    const plan = await explainAsTenant(
++      pool,
++      defaultTenantId,
++      sql`select id from oidc_model_instances where model_name = ${'RefreshToken'}`
++    );
++
++    expectIndexCondition(plan, 'tenant_id');
++  });
++
++  it('seeks by id', async () => {
++    const plan = await explainAsTenant(
++      pool,
++      defaultTenantId,
++      sql`
++        select payload, consumed_at from oidc_model_instances
++        where model_name = ${'RefreshToken'} and id = ${'query-plan-test-id'}
++      `
++    );
++
++    expectIndexCondition(plan, 'id');
++  });
++
++  describe('revoke by grant id', () => {
++    // The lookup inside core's batched delete; the delete itself only probes the primary key.
++    const statement = sql`
++      select id from oidc_model_instances
++      where model_name = ${'RefreshToken'}
++        and payload ? 'grantId'
++        and payload->>'grantId' = ${'query-plan-test-grant'}
++      limit ${500}
++    `;
++
++    it('filters the grant id instead of seeking by it', async () => {
++      const plan = await explainAsTenant(pool, defaultTenantId, statement);
++
++      expectIndexCondition(plan, 'tenant_id');
++      expectNoIndexCondition(plan, grantIdExpression);
++      expectFilter(plan, grantIdExpression);
++    });
++
++    it.todo('seeks by the grant id once it is stored in a column');
++  });
++});

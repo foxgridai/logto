@@ -1,0 +1,280 @@
+diff --git a/.changeset/twenty-singers-sell.md b/.changeset/twenty-singers-sell.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b919a138b1949266d96790e32d9c056cd7d64071
+--- /dev/null
++++ b/.changeset/twenty-singers-sell.md
+@@ -0,0 +1,6 @@
++---
++"@logto/core": minor
++"@logto/integration-tests": patch
++---
++
++Add explicit addedUserIds and removedUserIds to Organization.Membership.Updated webhook, including optimized delta calculation and improved integration tests.
+diff --git a/packages/core/src/libraries/hook/context-manager.ts b/packages/core/src/libraries/hook/context-manager.ts
+index 8f3d9bcb395837c2d5facdfbac9b1a7c7959d857..1545e1fad92bd09b9d6cef26d16f510ce2d5be96 100644
+--- a/packages/core/src/libraries/hook/context-manager.ts
++++ b/packages/core/src/libraries/hook/context-manager.ts
+@@ -49,7 +49,11 @@ type UserContext = {
+  * A map of data hook event to its context type for better type hinting.
+  */
+ type DataHookContextMap = {
+-  'Organization.Membership.Updated': { organizationId: string };
++  'Organization.Membership.Updated': {
++    organizationId: string;
++    addedUserIds?: string[];
++    removedUserIds?: string[];
++  };
+   'User.Created': UserContext;
+   'User.Data.Updated': UserContext;
+   'User.Deleted': UserContext;
+diff --git a/packages/core/src/queries/organization/user-relations.ts b/packages/core/src/queries/organization/user-relations.ts
+index 75bfe7d4aef55753f1a6eb9c02dcb92dd570a6c3..77fb7d2369e3d505d2692e95ba26e35d71b3573a 100644
+--- a/packages/core/src/queries/organization/user-relations.ts
++++ b/packages/core/src/queries/organization/user-relations.ts
+@@ -25,6 +25,45 @@ export class UserRelationQueries extends TwoRelationsQueries<typeof Organization
+     super(pool, OrganizationUserRelations.table, Organizations, Users);
+   }
+ 
++  /**
++   * Returns all user IDs that are members of the given organization, reading only the
++   * relation table (no join to the users table).
++   */
++  async getUserIdsByOrganizationId(
++    organizationId: string
++  ): Promise<[totalCount: number, userIds: string[]]> {
++    const { fields } = convertToIdentifiers(OrganizationUserRelations, true);
++
++    const rows = await this.pool.any<{ userId: string }>(sql`
++      select ${fields.userId}
++      from ${this.table}
++      where ${fields.organizationId} = ${organizationId}
++    `);
++
++    const userIds = rows.map((row) => row.userId);
++    return [userIds.length, userIds];
++  }
++
++  /**
++   * Returns the subset of `userIds` that are already members of the given organization.
++   */
++  async getExistingUserIds(organizationId: string, userIds: string[]): Promise<string[]> {
++    if (userIds.length === 0) {
++      return [];
++    }
++
++    const { fields } = convertToIdentifiers(OrganizationUserRelations, true);
++
++    const rows = await this.pool.any<{ userId: string }>(sql`
++      select ${fields.userId}
++      from ${this.table}
++      where ${fields.organizationId} = ${organizationId}
++        and ${fields.userId} = any(${sql.array(userIds, 'varchar')})
++    `);
++
++    return rows.map((row) => row.userId);
++  }
++
+   async isMember(organizationId: string, email: string): Promise<boolean> {
+     const users = convertToIdentifiers(Users, true);
+     const relations = convertToIdentifiers(OrganizationUserRelations, true);
+diff --git a/packages/core/src/routes/organization/user/index.ts b/packages/core/src/routes/organization/user/index.ts
+index 058ec5af2985bc49d9dcc543fd7a7f190b7d9aa0..df10012152209208e9d4d62100f79237185f527f 100644
+--- a/packages/core/src/routes/organization/user/index.ts
++++ b/packages/core/src/routes/organization/user/index.ts
+@@ -3,7 +3,6 @@ import {
+   type CreateOrganization,
+   type Organization,
+   userWithOrganizationRolesGuard,
+-  Users,
+ } from '@logto/schemas';
+ import { z } from 'zod';
+ 
+@@ -60,14 +59,27 @@ export default function userRoutes(
+     async (ctx, next) => {
+       const {
+         params: { id },
+-        body: { userIds },
++        body: { userIds: rawUserIds },
+       } = ctx.guard;
+ 
+-      // Check quota limit before adding users
+-      await quota.guardTenantUsageByKey('usersPerOrganizationLimit', {
+-        entityId: id,
+-        consumeUsageCount: userIds.length,
+-      });
++      // Deduplicate up-front to avoid over-consuming quota and emitting duplicate
++      // IDs in the webhook context.
++      const userIds = [...new Set<string>(rawUserIds)];
++
++      // Determine which of the requested users are not yet members so quota and
++      // the webhook delta only reflect truly-new additions.
++      const existingUserIds = new Set(
++        await organizations.relations.users.getExistingUserIds(id, userIds)
++      );
++      const newUserIds = userIds.filter((userId) => !existingUserIds.has(userId));
++
++      // Check quota limit only for the users that will actually be added
++      if (newUserIds.length > 0) {
++        await quota.guardTenantUsageByKey('usersPerOrganizationLimit', {
++          entityId: id,
++          consumeUsageCount: newUserIds.length,
++        });
++      }
+ 
+       await organizations.relations.users.insert(
+         ...userIds.map((userId) => ({ organizationId: id, userId }))
+@@ -80,6 +92,8 @@ export default function userRoutes(
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
+         ...buildManagementApiContext(ctx),
+         organizationId: id,
++        addedUserIds: newUserIds,
++        removedUserIds: [],
+       });
+ 
+       return next();
+@@ -96,14 +110,17 @@ export default function userRoutes(
+     async (ctx, next) => {
+       const {
+         params: { id },
+-        body: { userIds },
++        body: { userIds: rawUserIds },
+       } = ctx.guard;
+ 
+-      // For replace operation, calculate the delta (new count - current count)
+-      // Only check quota if we're adding more users than currently exist
+-      const [currentCount] = await organizations.relations.users.getEntities(Users, {
+-        organizationId: id,
+-      });
++      // Deduplicate up-front to avoid incorrect quota delta and primary-key conflicts in replace()
++      const userIds = [...new Set<string>(rawUserIds)];
++
++      // Fetch only the relation-table user IDs (no join to users) for diffing and quota
++      const [currentCount, currentIdList] =
++        await organizations.relations.users.getUserIdsByOrganizationId(id);
++      const currentUserIds = new Set(currentIdList);
++      const nextUserIds = new Set(userIds);
+       const delta = userIds.length - currentCount;
+ 
+       if (delta > 0) {
+@@ -117,10 +134,19 @@ export default function userRoutes(
+ 
+       ctx.status = 204;
+ 
++      // For a PUT (replace) operation the caller is explicitly declaring the full desired
++      // membership set, so all users in the new set are reported as added regardless of
++      // whether they were already members. Only users removed from the previous set are
++      // reported as removed.
++      const addedUserIds = userIds;
++      const removedUserIds = [...currentUserIds].filter((userId) => !nextUserIds.has(userId));
++
+       // Trigger hook event
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
+         ...buildManagementApiContext(ctx),
+         organizationId: id,
++        addedUserIds,
++        removedUserIds,
+       });
+ 
+       return next();
+@@ -146,6 +172,8 @@ export default function userRoutes(
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
+         ...buildManagementApiContext(ctx),
+         organizationId: id,
++        addedUserIds: [],
++        removedUserIds: [userId],
+       });
+ 
+       return next();
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+index 8303c1c75f550dac2422111b85328692745258fb..b64961dfcbc96629d46ebcb8201b6351f6c34282 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+@@ -32,6 +32,7 @@ import {
+   roleDataHookTestCases,
+   scopesDataHookTestCases,
+   userDataHookTestCases,
++  type PlaceholderIds,
+ } from './test-cases.js';
+ 
+ const mockHookResponseGuard = z.object({
+@@ -272,7 +273,9 @@ describe('organization data hook events', () => {
+       const hook = await getWebhookResult(route);
+       expect(hook?.payload.event).toBe(event);
+       if (hookPayload) {
+-        expect(hook?.payload).toMatchObject(hookPayload);
++        const ids: PlaceholderIds = { userId, organizationId, applicationId };
++        const resolvedPayload = typeof hookPayload === 'function' ? hookPayload(ids) : hookPayload;
++        expect(hook?.payload).toMatchObject(resolvedPayload);
+       }
+     }
+   );
+diff --git a/packages/integration-tests/src/tests/api/hook/test-cases.ts b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+index 742a887a390a2432adf67225c3487d05a7c34f4b..6b8deefe09b2ddc3263342f5bf8ba86f858c0f1d 100644
+--- a/packages/integration-tests/src/tests/api/hook/test-cases.ts
++++ b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+@@ -1,5 +1,11 @@
+ import { generateName } from '#src/utils.js';
+ 
++type PlaceholderIds = {
++  userId?: string;
++  applicationId?: string;
++  organizationId?: string;
++};
++
+ type TestCase = {
+   route: string;
+   event: string;
+@@ -7,10 +13,12 @@ type TestCase = {
+   endpoint: string;
+   /** The payload that should be sent to the route. */
+   payload: Record<string, unknown>;
+-  /** The payload that should be sent to the webhook. */
+-  hookPayload?: Record<string, unknown>;
++  /** The payload that should be sent to the webhook. Can be a function to access resolved IDs. */
++  hookPayload?: Record<string, unknown> | ((ids: PlaceholderIds) => Record<string, unknown>);
+ };
+ 
++export type { PlaceholderIds, TestCase };
++
+ export const userDataHookTestCases: TestCase[] = [
+   {
+     route: 'PATCH /users/:userId',
+@@ -111,7 +119,11 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'post',
+     endpoint: `organizations/{organizationId}/users`,
+     payload: { userIds: ['{userId}'] },
+-    hookPayload: { organizationId: expect.any(String) },
++    hookPayload: ({ userId }) => ({
++      organizationId: expect.any(String),
++      addedUserIds: [userId],
++      removedUserIds: [],
++    }),
+   },
+   {
+     route: 'PUT /organizations/:id/users',
+@@ -119,7 +131,11 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'put',
+     endpoint: `organizations/{organizationId}/users`,
+     payload: { userIds: ['{userId}'] },
+-    hookPayload: { organizationId: expect.any(String) },
++    hookPayload: ({ userId }) => ({
++      organizationId: expect.any(String),
++      addedUserIds: [userId],
++      removedUserIds: [],
++    }),
+   },
+   {
+     route: 'DELETE /organizations/:id/users/:userId',
+@@ -127,7 +143,11 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'delete',
+     endpoint: `organizations/{organizationId}/users/{userId}`,
+     payload: {},
+-    hookPayload: { organizationId: expect.any(String) },
++    hookPayload: ({ userId }) => ({
++      organizationId: expect.any(String),
++      addedUserIds: [],
++      removedUserIds: [userId],
++    }),
+   },
+   {
+     route: 'POST /organizations/:id/applications',

@@ -1,0 +1,342 @@
+diff --git a/packages/core/src/libraries/hook/context-manager.ts b/packages/core/src/libraries/hook/context-manager.ts
+index 8f3d9bcb395837c2d5facdfbac9b1a7c7959d857..c3cf55c37086504238f9e086fcc63eda6fc22089 100644
+--- a/packages/core/src/libraries/hook/context-manager.ts
++++ b/packages/core/src/libraries/hook/context-manager.ts
+@@ -49,7 +49,14 @@ type UserContext = {
+  * A map of data hook event to its context type for better type hinting.
+  */
+ type DataHookContextMap = {
+-  'Organization.Membership.Updated': { organizationId: string };
++  /** Delta fields are omitted when empty (consumers must treat absence as "no change") and each capped at 5000 entries — see truncateMembershipDelta. */
++  'Organization.Membership.Updated': {
++    organizationId: string;
++    addedUserIds?: readonly string[];
++    removedUserIds?: readonly string[];
++    addedApplicationIds?: readonly string[];
++    removedApplicationIds?: readonly string[];
++  };
+   'User.Created': UserContext;
+   'User.Data.Updated': UserContext;
+   'User.Deleted': UserContext;
+diff --git a/packages/core/src/libraries/hook/utils.test.ts b/packages/core/src/libraries/hook/utils.test.ts
+index 8112592b34df66d445b11826662d6a80e281286f..051ee730114793122939c67143f1dde31ec13287 100644
+--- a/packages/core/src/libraries/hook/utils.test.ts
++++ b/packages/core/src/libraries/hook/utils.test.ts
+@@ -16,7 +16,12 @@ mockEsm('#src/utils/sign.js', () => ({
+   sign: () => mockSignature,
+ }));
+ 
+-const { generateHookTestPayload, sendWebhookRequest } = await import('./utils.js');
++const {
++  generateHookTestPayload,
++  sendWebhookRequest,
++  truncateMembershipDelta,
++  MEMBERSHIP_DELTA_CAP,
++} = await import('./utils.js');
+ 
+ describe('sendWebhookRequest', () => {
+   it('should call got.post with correct values', async () => {
+@@ -48,3 +53,32 @@ describe('sendWebhookRequest', () => {
+     });
+   });
+ });
++
++describe('truncateMembershipDelta', () => {
++  it('passes non-empty arrays at or below cap through unchanged', () => {
++    const out = truncateMembershipDelta({ addedUserIds: ['u1', 'u2'] });
++    expect(out).toEqual({ addedUserIds: ['u1', 'u2'] });
++  });
++
++  it('omits empty and absent fields so empty-delta operations carry no marker', () => {
++    expect(truncateMembershipDelta({ addedUserIds: ['u1'], removedUserIds: [] })).toEqual({
++      addedUserIds: ['u1'],
++    });
++    expect(truncateMembershipDelta({ addedUserIds: [], removedUserIds: [] })).toEqual({});
++    expect(truncateMembershipDelta({})).toEqual({});
++  });
++
++  it('caps each oversized array independently across all four fields', () => {
++    const oversized = Array.from({ length: MEMBERSHIP_DELTA_CAP + 100 }, (_, index) => `u${index}`);
++    const out = truncateMembershipDelta({
++      addedUserIds: oversized,
++      removedUserIds: ['u1'],
++      addedApplicationIds: oversized,
++      removedApplicationIds: oversized,
++    });
++    expect(out.addedUserIds).toHaveLength(MEMBERSHIP_DELTA_CAP);
++    expect(out.addedApplicationIds).toHaveLength(MEMBERSHIP_DELTA_CAP);
++    expect(out.removedApplicationIds).toHaveLength(MEMBERSHIP_DELTA_CAP);
++    expect(out.removedUserIds).toEqual(['u1']);
++  });
++});
+diff --git a/packages/core/src/libraries/hook/utils.ts b/packages/core/src/libraries/hook/utils.ts
+index f080978e9fdd7347cf72e651132a85760b95a7e7..b17bc2c759416b70f7f5e950639b1fd6174497f0 100644
+--- a/packages/core/src/libraries/hook/utils.ts
++++ b/packages/core/src/libraries/hook/utils.ts
+@@ -139,3 +139,32 @@ export const buildManagementApiContext = (
+     matchedRoute: matchedRoute && String(matchedRoute),
+   };
+ };
++
++/** Per-array cap. 5000 × ~21-char IDs + JSON overhead ≈ 117KB per array; up to four such arrays per payload. LOG-13492. */
++export const MEMBERSHIP_DELTA_CAP = 5000;
++
++const membershipDeltaFields = [
++  'addedUserIds',
++  'removedUserIds',
++  'addedApplicationIds',
++  'removedApplicationIds',
++] as const;
++
++type MembershipDeltaInput = Partial<
++  Record<(typeof membershipDeltaFields)[number], readonly string[]>
++>;
++
++/** Caps non-empty arrays at {@link MEMBERSHIP_DELTA_CAP}; empty/absent fields are omitted. */
++export const truncateMembershipDelta = (input: MembershipDeltaInput): MembershipDeltaInput => {
++  const result: MembershipDeltaInput = {};
++  for (const key of membershipDeltaFields) {
++    const value = input[key];
++    if (!value || value.length === 0) {
++      continue;
++    }
++    // eslint-disable-next-line @silverhand/fp/no-mutation
++    result[key] =
++      value.length > MEMBERSHIP_DELTA_CAP ? value.slice(0, MEMBERSHIP_DELTA_CAP) : value;
++  }
++  return result;
++};
+diff --git a/packages/core/src/routes/organization/user/index.ts b/packages/core/src/routes/organization/user/index.ts
+index c147960063aa65649a6bcd66afb87d516a27e959..6eab29567ad79a9f83c9d32ef77260166fef0eab 100644
+--- a/packages/core/src/routes/organization/user/index.ts
++++ b/packages/core/src/routes/organization/user/index.ts
+@@ -7,7 +7,8 @@ import {
+ } from '@logto/schemas';
+ import { z } from 'zod';
+ 
+-import { buildManagementApiContext } from '#src/libraries/hook/utils.js';
++import { EnvSet } from '#src/env-set/index.js';
++import { buildManagementApiContext, truncateMembershipDelta } from '#src/libraries/hook/utils.js';
+ import { type QuotaLibrary } from '#src/libraries/quota.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+@@ -89,10 +90,11 @@ export default function userRoutes(
+       ctx.body = { userIds: rawUserIds };
+       ctx.status = 201;
+ 
+-      // Trigger hook event
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
+         ...buildManagementApiContext(ctx),
+         organizationId: id,
++        ...(EnvSet.values.isDevFeaturesEnabled &&
++          truncateMembershipDelta({ addedUserIds: newUserIds })),
+       });
+ 
+       return next();
+@@ -131,15 +133,20 @@ export default function userRoutes(
+         });
+       }
+ 
+-      // Membership can grow large; use the delta variant to avoid rewriting all rows.
+-      await organizations.relations.users.replaceWithDelta(id, userIds);
++      // Delta is used only for the webhook payload; the pre-write quota guard
++      // above (computed from the requested set size) remains authoritative.
++      const { added, removed } = await organizations.relations.users.replaceWithDelta(id, userIds);
+ 
+       ctx.status = 204;
+ 
+-      // Trigger hook event
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
+         ...buildManagementApiContext(ctx),
+         organizationId: id,
++        ...(EnvSet.values.isDevFeaturesEnabled &&
++          truncateMembershipDelta({
++            addedUserIds: added,
++            removedUserIds: removed,
++          })),
+       });
+ 
+       return next();
+@@ -161,10 +168,11 @@ export default function userRoutes(
+ 
+       ctx.status = 204;
+ 
+-      // Trigger hook event
+       ctx.appendDataHookContext('Organization.Membership.Updated', {
+         ...buildManagementApiContext(ctx),
+         organizationId: id,
++        ...(EnvSet.values.isDevFeaturesEnabled &&
++          truncateMembershipDelta({ removedUserIds: [userId] })),
+       });
+ 
+       return next();
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+index 8303c1c75f550dac2422111b85328692745258fb..16ae580492db6becd24e33933060d9d27031fe74 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.trigger.data.test.ts
+@@ -32,6 +32,8 @@ import {
+   roleDataHookTestCases,
+   scopesDataHookTestCases,
+   userDataHookTestCases,
++  type HookPayloadArgs,
++  type SetupContext,
+ } from './test-cases.js';
+ 
+ const mockHookResponseGuard = z.object({
+@@ -250,12 +252,22 @@ describe('organization data hook events', () => {
+ 
+   it.each(organizationDataHookTestCases)(
+     'test case %#: %p',
+-    async ({ route, event, method, endpoint, payload, hookPayload }) => {
++    async ({ route, event, method, endpoint, payload, hookPayload, setup }) => {
+       // TODO: Remove this check
+       if (route.includes('applications') && !isDevFeaturesEnabled) {
+         return;
+       }
+ 
++      if (setup) {
++        const setupContext: SetupContext = {
++          organizationApi,
++          organizationId,
++          userId,
++          applicationId,
++        };
++        await setup(setupContext);
++      }
++
+       await authedAdminApi[method](
+         endpoint
+           .replace('{organizationId}', organizationId)
+@@ -272,7 +284,29 @@ describe('organization data hook events', () => {
+       const hook = await getWebhookResult(route);
+       expect(hook?.payload.event).toBe(event);
+       if (hookPayload) {
+-        expect(hook?.payload).toMatchObject(hookPayload);
++        const resolved =
++          typeof hookPayload === 'function'
++            ? hookPayload({
++                userId,
++                organizationId,
++                applicationId,
++                isDevFeaturesEnabled,
++              } satisfies HookPayloadArgs)
++            : hookPayload;
++        expect(hook?.payload).toMatchObject(resolved);
++        // `toMatchObject` is partial-match; assert absence of every delta field
++        // a case did not declare so the dev-features gate and the omit-empty
++        // contract are regression-protected end-to-end.
++        for (const field of [
++          'addedUserIds',
++          'removedUserIds',
++          'addedApplicationIds',
++          'removedApplicationIds',
++        ]) {
++          if (!(field in resolved)) {
++            expect(hook?.payload).not.toHaveProperty(field);
++          }
++        }
+       }
+     }
+   );
+diff --git a/packages/integration-tests/src/tests/api/hook/test-cases.ts b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+index 742a887a390a2432adf67225c3487d05a7c34f4b..8e8d5dbc5da1d4e36a99ec7bf70151c38e53062e 100644
+--- a/packages/integration-tests/src/tests/api/hook/test-cases.ts
++++ b/packages/integration-tests/src/tests/api/hook/test-cases.ts
+@@ -1,16 +1,40 @@
++import { trySafe } from '@silverhand/essentials';
++
++import { type OrganizationApiTest } from '#src/helpers/organization.js';
+ import { generateName } from '#src/utils.js';
+ 
++type PlaceholderIds = {
++  userId?: string;
++  applicationId?: string;
++  organizationId?: string;
++  organizationRoleId?: string;
++};
++
++type HookPayloadArgs = PlaceholderIds & {
++  isDevFeaturesEnabled: boolean;
++};
++
++type SetupContext = {
++  organizationApi?: OrganizationApiTest;
++  organizationId?: string;
++  userId?: string;
++  applicationId?: string;
++  organizationRoleId?: string;
++};
++
+ type TestCase = {
+   route: string;
+   event: string;
+   method: 'patch' | 'post' | 'delete' | 'put';
+   endpoint: string;
+-  /** The payload that should be sent to the route. */
+   payload: Record<string, unknown>;
+-  /** The payload that should be sent to the webhook. */
+-  hookPayload?: Record<string, unknown>;
++  hookPayload?: Record<string, unknown> | ((args: HookPayloadArgs) => Record<string, unknown>);
++  /** Idempotent precondition; runs before the route is hit. */
++  setup?: (ctx: SetupContext) => Promise<void>;
+ };
+ 
++export type { PlaceholderIds, HookPayloadArgs, SetupContext, TestCase };
++
+ export const userDataHookTestCases: TestCase[] = [
+   {
+     route: 'PATCH /users/:userId',
+@@ -111,7 +135,18 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'post',
+     endpoint: `organizations/{organizationId}/users`,
+     payload: { userIds: ['{userId}'] },
+-    hookPayload: { organizationId: expect.any(String) },
++    setup: async ({ organizationApi, organizationId, userId }) => {
++      if (!organizationApi || !organizationId || !userId) {
++        return;
++      }
++      await trySafe(organizationApi.deleteUser(organizationId, userId));
++    },
++    hookPayload: ({ userId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        addedUserIds: [userId],
++      }),
++    }),
+   },
+   {
+     route: 'PUT /organizations/:id/users',
+@@ -119,6 +154,13 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'put',
+     endpoint: `organizations/{organizationId}/users`,
+     payload: { userIds: ['{userId}'] },
++    setup: async ({ organizationApi, organizationId, userId }) => {
++      if (!organizationApi || !organizationId || !userId) {
++        return;
++      }
++      await trySafe(organizationApi.addUsers(organizationId, [userId]));
++    },
++    // No-op delta: helper omits both empty arrays, payload matches legacy shape.
+     hookPayload: { organizationId: expect.any(String) },
+   },
+   {
+@@ -127,7 +169,18 @@ export const organizationDataHookTestCases: TestCase[] = [
+     method: 'delete',
+     endpoint: `organizations/{organizationId}/users/{userId}`,
+     payload: {},
+-    hookPayload: { organizationId: expect.any(String) },
++    setup: async ({ organizationApi, organizationId, userId }) => {
++      if (!organizationApi || !organizationId || !userId) {
++        return;
++      }
++      await trySafe(organizationApi.addUsers(organizationId, [userId]));
++    },
++    hookPayload: ({ userId, isDevFeaturesEnabled }) => ({
++      organizationId: expect.any(String),
++      ...(isDevFeaturesEnabled && {
++        removedUserIds: [userId],
++      }),
++    }),
+   },
+   {
+     route: 'POST /organizations/:id/applications',

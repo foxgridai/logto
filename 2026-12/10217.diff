@@ -1,0 +1,261 @@
+diff --git a/.changeset/keep-core-alive-on-idle-connection-loss.md b/.changeset/keep-core-alive-on-idle-connection-loss.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d77729bb32aa4a15eadceaf774acbe79c55a15e1
+--- /dev/null
++++ b/.changeset/keep-core-alive-on-idle-connection-loss.md
+@@ -0,0 +1,8 @@
++---
++"@logto/core": patch
++"@logto/cli": patch
++---
++
++keep Logto running when PostgreSQL closes a connection
++
++Previously, the whole process exited when an idle database connection was lost, for example during a database restart, a failover, or a network reset. Logto now logs the error and opens a new connection for the next query. A database restart while Logto is connecting is now retried as well.
+diff --git a/packages/cli/package.json b/packages/cli/package.json
+index a9378ce94463d0e81ea1ebc530879bc4048bb9f7..b96439c4a235976e344c06d756aa1a1349bcb3c0 100644
+--- a/packages/cli/package.json
++++ b/packages/cli/package.json
+@@ -48,7 +48,7 @@
+     "@logto/schemas": "workspace:*",
+     "@logto/shared": "workspace:^",
+     "@silverhand/essentials": "^2.9.3",
+-    "@silverhand/slonik": "31.0.0-beta.4",
++    "@silverhand/slonik": "31.0.0-beta.5",
+     "chalk": "^5.3.0",
+     "decamelize": "^6.0.0",
+     "dotenv": "^16.4.5",
+diff --git a/packages/cli/src/pool-retry.test.ts b/packages/cli/src/pool-retry.test.ts
+index 3c8b1c508b809c54b583b56e517052712bca39ec..778fbff84801a28465dbf285f916aa355b458b34 100644
+--- a/packages/cli/src/pool-retry.test.ts
++++ b/packages/cli/src/pool-retry.test.ts
+@@ -89,8 +89,13 @@ describe('isTransientConnectionError()', () => {
+     expect(isTransientConnectionError({ code: 'ENOTFOUND' })).toBe(true);
+     expect(isTransientConnectionError({ code: 'EAI_AGAIN' })).toBe(true);
+     expect(isTransientConnectionError(new Error('timeout expired'))).toBe(true);
++    expect(isTransientConnectionError(new Error('Connection terminated unexpectedly'))).toBe(true);
+     expect(isTransientConnectionError({ code: '3D000' })).toBe(false);
+     expect(isTransientConnectionError(new Error('password authentication failed'))).toBe(false);
+     expect(isTransientConnectionError()).toBe(false);
+   });
++
++  it.each(['57P01', '57P02', '57P03'])('should identify a database restart (%s)', (code) => {
++    expect(isTransientConnectionError({ code })).toBe(true);
++  });
+ });
+diff --git a/packages/cli/src/pool-retry.ts b/packages/cli/src/pool-retry.ts
+index b1aad3b7b3522b30a3b7a3a87fc06212ec97f3e0..60717c3ce802032b4cd746c96684494893c812bd 100644
+--- a/packages/cli/src/pool-retry.ts
++++ b/packages/cli/src/pool-retry.ts
+@@ -17,6 +17,10 @@ const transientConnectionErrorCodes = new Set([
+   'EPIPE',
+   'ENOTFOUND',
+   'EAI_AGAIN',
++  // PostgreSQL is shutting down, has crashed, or is starting up
++  '57P01',
++  '57P02',
++  '57P03',
+ ]);
+ 
+ type PoolLike = Pick<DatabasePool, 'query' | 'end'>;
+@@ -39,7 +43,7 @@ export const isTransientConnectionError = (error?: unknown) => {
+     return true;
+   }
+ 
+-  return typeof message === 'string' && message.toLowerCase().includes('timeout');
++  return typeof message === 'string' && /timeout|connection terminated unexpectedly/i.test(message);
+ };
+ 
+ type RetryOptions = { minTimeout?: number; maxTimeout?: number; factor?: number };
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 72d22a8f5535f35dc0e2fe3ae0aab43737935714..bc65e34724ff71f69ba8b94a4af14fb9675573da 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -49,7 +49,7 @@
+     "@logto/schemas": "workspace:^",
+     "@logto/shared": "workspace:^",
+     "@silverhand/essentials": "^2.9.3",
+-    "@silverhand/slonik": "31.0.0-beta.4",
++    "@silverhand/slonik": "31.0.0-beta.5",
+     "@simplewebauthn/server": "^13.3.2",
+     "@withtyped/client": "^0.8.8",
+     "adm-zip": "^0.6.1",
+diff --git a/packages/core/src/env-set/create-pool.test.ts b/packages/core/src/env-set/create-pool.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a212537d9d7755aa47f0e52a9106772fa2b1e6c8
+--- /dev/null
++++ b/packages/core/src/env-set/create-pool.test.ts
+@@ -0,0 +1,40 @@
++import { createMockUtils } from '@logto/shared/esm';
++import {
++  type ClientConfigurationInput,
++  createMockPool,
++  createMockQueryResult,
++} from '@silverhand/slonik';
++
++const { jest } = import.meta;
++const { mockEsm, mockEsmWithActual } = createMockUtils(jest);
++
++const trackException = jest.fn<void, [unknown]>();
++mockEsm('@logto/app-insights/node', () => ({ appInsights: { trackException } }));
++
++const createPool = jest.fn(async (_databaseDsn: string, _options: ClientConfigurationInput) =>
++  createMockPool({ query: async () => createMockQueryResult([]) })
++);
++await mockEsmWithActual('@silverhand/slonik', () => ({ createPool }));
++
++const { default: createPoolByEnv } = await import('./create-pool.js');
++
++/** `pg-pool` attaches the client to the error it emits. */
++class IdleClientError extends Error {
++  client = { user: 'foo' };
++}
++
++describe('createPoolByEnv()', () => {
++  it('reports an idle connection error without the client attached to it', async () => {
++    const consoleError = jest.spyOn(console, 'error').mockImplementation();
++    const message = 'Idle database connection failed: Connection terminated unexpectedly';
++
++    await createPoolByEnv('postgres://localhost:5432/logto', false);
++    createPool.mock.calls[0]?.[1].onPoolError?.(
++      new IdleClientError('Connection terminated unexpectedly')
++    );
++
++    expect(consoleError.mock.calls[0]).toContain(message);
++    expect(trackException).toHaveBeenCalledWith(new Error(message));
++    expect(trackException.mock.calls[0]?.[0]).not.toHaveProperty('client');
++  });
++});
+diff --git a/packages/core/src/env-set/create-pool.ts b/packages/core/src/env-set/create-pool.ts
+index 3b9a44d650d0bc1a2d4bf604cc950c40370e3512..c16ec5768a32fdbc5b9977012d95be7685729179 100644
+--- a/packages/core/src/env-set/create-pool.ts
++++ b/packages/core/src/env-set/create-pool.ts
+@@ -1,12 +1,26 @@
++import { appInsights } from '@logto/app-insights/node';
+ import { createPoolWithRetry } from '@logto/cli/lib/pool-retry.js';
++import { ConsoleLog } from '@logto/shared';
+ import { assert, conditional } from '@silverhand/essentials';
+ import {
++  type ClientConfigurationInput,
+   createMockPool,
+   createMockQueryResult,
+   createPool,
+   parseDsn,
+   createInterceptorsPreset,
+ } from '@silverhand/slonik';
++import chalk from 'chalk';
++
++const consoleLog = new ConsoleLog(chalk.magenta('db-pool'));
++
++const onPoolError: ClientConfigurationInput['onPoolError'] = ({ message }) => {
++  // The original error references the database client, which holds connection details.
++  const error = new Error(`Idle database connection failed: ${message}`);
++
++  consoleLog.error(error.message);
++  void appInsights.trackException(error);
++};
+ 
+ const createPoolByEnv = async (
+   databaseDsn: string,
+@@ -26,6 +40,7 @@ const createPoolByEnv = async (
+     interceptors: createInterceptorsPreset(),
+     maximumPoolSize: poolSize,
+     connectionTimeout,
++    onPoolError,
+     ...conditional(statementTimeout !== undefined && { statementTimeout }),
+   };
+ 
+diff --git a/packages/integration-tests/package.json b/packages/integration-tests/package.json
+index 71db6bef2facc9b015a3fc5bf024e14f5c024bf7..4489c6a1b245e77b958bcba011e2018afc24ecdc 100644
+--- a/packages/integration-tests/package.json
++++ b/packages/integration-tests/package.json
+@@ -36,7 +36,7 @@
+     "@logto/shared": "workspace:^",
+     "@silverhand/eslint-config": "^6.1.0",
+     "@silverhand/essentials": "^2.9.3",
+-    "@silverhand/slonik": "31.0.0-beta.4",
++    "@silverhand/slonik": "31.0.0-beta.5",
+     "@silverhand/ts-config": "^6.1.0",
+     "@types/adm-zip": "^0.5.5",
+     "@types/jest": "^29.4.0",
+diff --git a/packages/schemas/package.json b/packages/schemas/package.json
+index f7e80150fae8ccee5ab527cd334a420d064765b9..ec04b889ec478128224a3e5441356383285aaaea 100644
+--- a/packages/schemas/package.json
++++ b/packages/schemas/package.json
+@@ -42,7 +42,7 @@
+   "devDependencies": {
+     "@silverhand/eslint-config": "^6.1.0",
+     "@silverhand/essentials": "^2.9.3",
+-    "@silverhand/slonik": "31.0.0-beta.4",
++    "@silverhand/slonik": "31.0.0-beta.5",
+     "@silverhand/ts-config": "^6.1.0",
+     "@types/inquirer": "^9.0.0",
+     "@types/node": "^26.0.0",
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 36a718649363a4043abd75002201f0ebc8f22530..c17d7ac47d23cf100adef41d84a214ed80e96931 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -410,8 +410,8 @@ importers:
+         specifier: ^2.9.3
+         version: 2.9.3
+       '@silverhand/slonik':
+-        specifier: 31.0.0-beta.4
+-        version: 31.0.0-beta.4
++        specifier: 31.0.0-beta.5
++        version: 31.0.0-beta.5
+       chalk:
+         specifier: ^5.3.0
+         version: 5.3.0
+@@ -4266,8 +4266,8 @@ importers:
+         specifier: ^2.9.3
+         version: 2.9.3
+       '@silverhand/slonik':
+-        specifier: 31.0.0-beta.4
+-        version: 31.0.0-beta.4
++        specifier: 31.0.0-beta.5
++        version: 31.0.0-beta.5
+       '@simplewebauthn/server':
+         specifier: ^13.3.2
+         version: 13.3.3
+@@ -5073,8 +5073,8 @@ importers:
+         specifier: ^2.9.3
+         version: 2.9.3
+       '@silverhand/slonik':
+-        specifier: 31.0.0-beta.4
+-        version: 31.0.0-beta.4
++        specifier: 31.0.0-beta.5
++        version: 31.0.0-beta.5
+       '@silverhand/ts-config':
+         specifier: ^6.1.0
+         version: 6.1.0(typescript@5.9.3)
+@@ -5281,8 +5281,8 @@ importers:
+         specifier: ^2.9.3
+         version: 2.9.3
+       '@silverhand/slonik':
+-        specifier: 31.0.0-beta.4
+-        version: 31.0.0-beta.4
++        specifier: 31.0.0-beta.5
++        version: 31.0.0-beta.5
+       '@silverhand/ts-config':
+         specifier: ^6.1.0
+         version: 6.1.0(typescript@5.9.3)
+@@ -7954,8 +7954,8 @@ packages:
+     resolution: {integrity: sha512-OM9pyGc/yYJMVQw+fFOZZaTHXDWc45sprj+ky+QjC9inhf5w51L1WBmzAwFuYkHAwO1M19fxVf2sTH9KKP48yg==}
+     engines: {node: '>=18.12.0', pnpm: ^10.0.0}
+ 
+-  '@silverhand/slonik@31.0.0-beta.4':
+-    resolution: {integrity: sha512-r6+cr91srL94BAOzpbQKS6b6yjNXVm7r1oFaTPB7Jh/bfWNZRP38opHTty7YareyYsf7F3rU+JFfYqwA+rZNzw==}
++  '@silverhand/slonik@31.0.0-beta.5':
++    resolution: {integrity: sha512-WMBmPKUX6dj6JWN08QmuBwTRqxRemsWq4odEUshetWbl901IQGnO8kDWDNdbqU+3DuhLOILf5jvnQLWNlYaOSQ==}
+     engines: {node: ^20.9.0 || ^22.0.0 || ^24.0.0 || ^26.0.0}
+ 
+   '@silverhand/ts-config-react@6.1.0':
+@@ -19187,7 +19187,7 @@ snapshots:
+ 
+   '@silverhand/essentials@2.9.3': {}
+ 
+-  '@silverhand/slonik@31.0.0-beta.4':
++  '@silverhand/slonik@31.0.0-beta.5':
+     dependencies:
+       '@types/pg': 8.11.2
+       camelcase: 8.0.0

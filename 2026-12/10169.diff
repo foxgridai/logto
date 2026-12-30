@@ -1,0 +1,819 @@
+diff --git a/.changeset/verify-user-mfa-totp.md b/.changeset/verify-user-mfa-totp.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..0901fb95930f2c77b392eb5238401a02be4b5849
+--- /dev/null
++++ b/.changeset/verify-user-mfa-totp.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": minor
++---
++
++add Management API endpoint to verify a user's TOTP code
++
++Added `POST /api/users/{userId}/mfa-verifications/totp/verify` (requires the `all` scope) so backends can verify a user's TOTP code outside of a sign-in interaction. Returns `204` on success, `400` on invalid/replayed/missing TOTP or Sentinel lockout, and `404` if the user does not exist. Replay protection and Sentinel lockout state are shared with sign-in TOTP verification, and successful checks update the factor's `lastUsedAt` timestamp.
+diff --git a/packages/core/src/libraries/verification-helpers/totp-verification.test.ts b/packages/core/src/libraries/verification-helpers/totp-verification.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a589f47d12784b4ad182cfe0bfce6551286d005
+--- /dev/null
++++ b/packages/core/src/libraries/verification-helpers/totp-verification.test.ts
+@@ -0,0 +1,105 @@
++import { MfaFactor, type User } from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++import { type Nullable } from '@silverhand/essentials';
++
++import { mockUser, mockUserTotpMfaVerification } from '#src/__mocks__/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const { getTotpTokenTimeStep } = await mockEsmWithActual('./totp-validation.js', () => ({
++  getTotpTokenTimeStep: jest.fn((): number | undefined => 100),
++}));
++
++const { verifyUserTotpCode } = await import('./totp-verification.js');
++
++describe('verifyUserTotpCode', () => {
++  const updateUserTotpMfaVerificationLastUsed = jest.fn(
++    async (): Promise<Nullable<User>> => mockUser
++  );
++  const { queries } = new MockTenant(undefined, {
++    users: { updateUserTotpMfaVerificationLastUsed },
++  });
++
++  beforeEach(() => {
++    jest.clearAllMocks();
++    getTotpTokenTimeStep.mockReturnValue(100);
++    updateUserTotpMfaVerificationLastUsed.mockResolvedValue(mockUser);
++  });
++
++  it('should verify a valid TOTP code and persist the used time step', async () => {
++    await verifyUserTotpCode({
++      queries,
++      userId: mockUser.id,
++      mfaVerifications: [mockUserTotpMfaVerification],
++      code: '123456',
++    });
++
++    expect(getTotpTokenTimeStep).toHaveBeenCalledWith(mockUserTotpMfaVerification.key, '123456');
++    expect(updateUserTotpMfaVerificationLastUsed).toHaveBeenCalledWith(
++      mockUser.id,
++      mockUserTotpMfaVerification.id,
++      100
++    );
++  });
++
++  it('should reject when the user has no TOTP factor', async () => {
++    await expect(
++      verifyUserTotpCode({
++        queries,
++        userId: mockUser.id,
++        mfaVerifications: [],
++        code: '123456',
++      })
++    ).rejects.toEqual(new RequestError('session.mfa.invalid_totp_code'));
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++  });
++
++  it('should reject when the code is invalid', async () => {
++    // eslint-disable-next-line unicorn/no-useless-undefined -- mock an invalid TOTP check returning undefined
++    getTotpTokenTimeStep.mockReturnValueOnce(undefined);
++
++    await expect(
++      verifyUserTotpCode({
++        queries,
++        userId: mockUser.id,
++        mfaVerifications: [mockUserTotpMfaVerification],
++        code: '000000',
++      })
++    ).rejects.toEqual(new RequestError('session.mfa.invalid_totp_code'));
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++  });
++
++  it('should reject when the matched time step was already used', async () => {
++    await expect(
++      verifyUserTotpCode({
++        queries,
++        userId: mockUser.id,
++        mfaVerifications: [
++          {
++            ...mockUserTotpMfaVerification,
++            type: MfaFactor.TOTP,
++            lastUsedTimeStep: 100,
++          },
++        ],
++        code: '123456',
++      })
++    ).rejects.toEqual(new RequestError('session.mfa.invalid_totp_code'));
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++  });
++
++  it('should reject when the atomic last-used update returns null', async () => {
++    updateUserTotpMfaVerificationLastUsed.mockResolvedValueOnce(null);
++
++    await expect(
++      verifyUserTotpCode({
++        queries,
++        userId: mockUser.id,
++        mfaVerifications: [mockUserTotpMfaVerification],
++        code: '123456',
++      })
++    ).rejects.toEqual(new RequestError('session.mfa.invalid_totp_code'));
++  });
++});
+diff --git a/packages/core/src/libraries/verification-helpers/totp-verification.ts b/packages/core/src/libraries/verification-helpers/totp-verification.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5917d2b4cffa7aa6461a4000ae35d4db9f3e96d6
+--- /dev/null
++++ b/packages/core/src/libraries/verification-helpers/totp-verification.ts
+@@ -0,0 +1,52 @@
++import { MfaFactor, type MfaVerificationTotp, type User } from '@logto/schemas';
++
++import type Queries from '#src/tenants/Queries.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import { getTotpTokenTimeStep } from './totp-validation.js';
++
++const findUserTotp = (
++  mfaVerifications: User['mfaVerifications']
++): MfaVerificationTotp | undefined =>
++  mfaVerifications.find((mfa): mfa is MfaVerificationTotp => mfa.type === MfaFactor.TOTP);
++
++/**
++ * Verify a TOTP code against a user's existing TOTP MFA factor and atomically persist the used
++ * time step to prevent replay.
++ *
++ * @throws RequestError with 400 (`session.mfa.invalid_totp_code`) if the user has no TOTP factor,
++ * the code is invalid, or the matched time step was already used.
++ */
++export const verifyUserTotpCode = async ({
++  queries,
++  userId,
++  mfaVerifications,
++  code,
++}: {
++  queries: Pick<Queries, 'users'>;
++  userId: string;
++  mfaVerifications: User['mfaVerifications'];
++  code: string;
++}) => {
++  // User can only have one TOTP MFA record in the profile
++  const totpVerification = findUserTotp(mfaVerifications);
++
++  // Cannot find TOTP verification; throw invalid code error anyway for security reason
++  assertThat(totpVerification, 'session.mfa.invalid_totp_code');
++
++  const usedTimeStep = getTotpTokenTimeStep(totpVerification.key, code);
++
++  assertThat(usedTimeStep !== undefined, 'session.mfa.invalid_totp_code');
++  assertThat(
++    totpVerification.lastUsedTimeStep === undefined ||
++      usedTimeStep > totpVerification.lastUsedTimeStep,
++    'session.mfa.invalid_totp_code'
++  );
++
++  const updatedUser = await queries.users.updateUserTotpMfaVerificationLastUsed(
++    userId,
++    totpVerification.id,
++    usedTimeStep
++  );
++  assertThat(updatedUser, 'session.mfa.invalid_totp_code');
++};
+diff --git a/packages/core/src/routes/admin-user/management-api-scopes.test.ts b/packages/core/src/routes/admin-user/management-api-scopes.test.ts
+index d453bcff4baf203f15e60240ba64361e2a42e876..c9c7b6d3617fbe34ae29ad928d0f1be0a66a2270 100644
+--- a/packages/core/src/routes/admin-user/management-api-scopes.test.ts
++++ b/packages/core/src/routes/admin-user/management-api-scopes.test.ts
+@@ -51,6 +51,7 @@ const expectedRouteScopes: Readonly<
+   'PATCH /users/:userId/logto-configs': All,
+   'GET /users/:userId/mfa-verifications': ReadUsers,
+   'POST /users/:userId/mfa-verifications': All,
++  'POST /users/:userId/mfa-verifications/totp/verify': All,
+   'DELETE /users/:userId/mfa-verifications/:verificationId': All,
+   'GET /users/:userId/organizations': ReadUsers,
+   'PATCH /users/:userId/password': UpdateUsers,
+diff --git a/packages/core/src/routes/admin-user/mfa-verification.openapi.json b/packages/core/src/routes/admin-user/mfa-verification.openapi.json
+index db30f32895165d445b4a852f8e3f3691c543a507..00d268cc883a1045249f519706330cb110d85894 100644
+--- a/packages/core/src/routes/admin-user/mfa-verification.openapi.json
++++ b/packages/core/src/routes/admin-user/mfa-verification.openapi.json
+@@ -93,6 +93,33 @@
+         "description": "Create a new MFA verification for a given user ID. `EmailVerificationCode` and `PhoneVerificationCode` enroll the user's primary email or phone number in verification code MFA; the user must have the matching primary identifier, and can enroll each only once."
+       }
+     },
++    "/api/users/{userId}/mfa-verifications/totp/verify": {
++      "post": {
++        "requestBody": {
++          "content": {
++            "application/json": {
++              "schema": {
++                "properties": {
++                  "code": {
++                    "description": "The 6-digit TOTP verification code to verify."
++                  }
++                }
++              }
++            }
++          }
++        },
++        "responses": {
++          "204": {
++            "description": "The TOTP verification code is valid."
++          },
++          "400": {
++            "description": "Bad request. Possible error codes: `guard.invalid_input` (missing or empty `code`), `session.mfa.invalid_totp_code` (invalid code, already used within its time step, or the user has no TOTP factor configured), or `session.verification_blocked_too_many_attempts` (temporarily blocked by Sentinel)."
++          }
++        },
++        "summary": "Verify a user's TOTP code",
++        "description": "Verify a TOTP code against the user's configured TOTP MFA factor. Requires the `all` scope. Callers must pass the authenticated user's own `userId` and should apply per-user rate limiting. Replay protection (`lastUsedAt` and time step) and Sentinel lockout state are shared with sign-in TOTP verification, so a code used here cannot be reused at sign-in (and vice versa), and repeated failures can lock out the user's TOTP verification during sign-in."
++      }
++    },
+     "/api/users/{userId}/mfa-verifications/{verificationId}": {
+       "delete": {
+         "responses": {
+diff --git a/packages/core/src/routes/admin-user/mfa-verifications.totp-verify.test.ts b/packages/core/src/routes/admin-user/mfa-verifications.totp-verify.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f7346b417e7a3003b3cad2164e2154f1eb0e8be
+--- /dev/null
++++ b/packages/core/src/routes/admin-user/mfa-verifications.totp-verify.test.ts
+@@ -0,0 +1,247 @@
++import {
++  AdditionalIdentifier,
++  SentinelActionResult,
++  SentinelActivityAction,
++  SentinelActivityTargetType,
++  SentinelDecision,
++  type User,
++} from '@logto/schemas';
++import { createMockUtils, pickDefault } from '@logto/shared/esm';
++import { type Nullable } from '@silverhand/essentials';
++import { sha256 } from 'hash-wasm';
++
++import { mockUser, mockUserTotpMfaVerification } from '#src/__mocks__/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import koaErrorHandler from '#src/middleware/koa-error-handler.js';
++import koaI18next, { type WithI18nContext } from '#src/middleware/koa-i18next.js';
++import {
++  koaManagementApiHooks,
++  type WithHookContext,
++} from '#src/middleware/koa-management-api-hooks.js';
++import type Queries from '#src/tenants/Queries.js';
++import { MockTenant, type Partial2 } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const mockedQueries = {
++  users: {
++    findUserById: jest.fn(async () => mockUser),
++    updateUserTotpMfaVerificationLastUsed: jest.fn(async (): Promise<Nullable<User>> => mockUser),
++  },
++} satisfies Partial2<Queries>;
++
++const { findUserById, updateUserTotpMfaVerificationLastUsed } = mockedQueries.users;
++
++const { getTotpTokenTimeStep } = await mockEsmWithActual(
++  '#src/libraries/verification-helpers/totp-validation.js',
++  () => ({
++    getTotpTokenTimeStep: jest.fn((): number | undefined => 100),
++  })
++);
++
++const adminUserRoutes = await pickDefault(import('./mfa-verifications.js'));
++
++describe('POST /users/:userId/mfa-verifications/totp/verify', () => {
++  const tenantContext = new MockTenant(undefined, mockedQueries);
++  const reportActivitySpy = jest.spyOn(tenantContext.sentinel, 'reportActivity');
++  const triggerExceptionHooksSpy = jest
++    .spyOn(tenantContext.libraries.hooks, 'triggerExceptionHooks')
++    .mockResolvedValue();
++  const userRequest = createRequester<unknown, WithI18nContext & WithHookContext, unknown>({
++    middlewares: [
++      koaI18next(),
++      koaErrorHandler(),
++      koaManagementApiHooks(tenantContext.libraries.hooks),
++    ],
++    authedRoutes: adminUserRoutes,
++    tenantContext,
++  });
++
++  beforeEach(() => {
++    getTotpTokenTimeStep.mockReturnValue(100);
++    updateUserTotpMfaVerificationLastUsed.mockResolvedValue(mockUser);
++  });
++
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('should return 204 when the TOTP code is valid', async () => {
++    findUserById.mockResolvedValueOnce({
++      ...mockUser,
++      mfaVerifications: [mockUserTotpMfaVerification],
++    });
++
++    const response = await userRequest
++      .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++      .send({ code: '123456' });
++
++    expect(response.status).toEqual(204);
++    expect(findUserById).toHaveBeenCalledTimes(1);
++    expect(getTotpTokenTimeStep).toHaveBeenCalledWith(mockUserTotpMfaVerification.key, '123456');
++    expect(updateUserTotpMfaVerificationLastUsed).toHaveBeenCalledWith(
++      mockUser.id,
++      mockUserTotpMfaVerification.id,
++      100
++    );
++    expect(reportActivitySpy).toHaveBeenCalledWith({
++      targetType: SentinelActivityTargetType.User,
++      targetHash: await sha256(mockUser.id),
++      action: SentinelActivityAction.MfaTotp,
++      actionResult: SentinelActionResult.Success,
++      payload: { callerType: 'user', callerId: 'foo' },
++    });
++  });
++
++  it('should return 400 when the TOTP code is invalid', async () => {
++    findUserById.mockResolvedValueOnce({
++      ...mockUser,
++      mfaVerifications: [mockUserTotpMfaVerification],
++    });
++    // eslint-disable-next-line unicorn/no-useless-undefined -- mock an invalid TOTP check returning undefined
++    getTotpTokenTimeStep.mockReturnValueOnce(undefined);
++
++    const response = await userRequest
++      .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++      .send({ code: '000000' });
++
++    expect(response.status).toEqual(400);
++    expect(response.body).toMatchObject({ code: 'session.mfa.invalid_totp_code' });
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++    expect(reportActivitySpy).toHaveBeenCalledWith({
++      targetType: SentinelActivityTargetType.User,
++      targetHash: await sha256(mockUser.id),
++      action: SentinelActivityAction.MfaTotp,
++      actionResult: SentinelActionResult.Failed,
++      payload: { callerType: 'user', callerId: 'foo' },
++    });
++  });
++
++  it('should return 400 when the TOTP code time step was already used', async () => {
++    findUserById.mockResolvedValueOnce({
++      ...mockUser,
++      mfaVerifications: [
++        {
++          ...mockUserTotpMfaVerification,
++          lastUsedTimeStep: 100,
++        },
++      ],
++    });
++
++    const response = await userRequest
++      .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++      .send({ code: '123456' });
++
++    expect(response.status).toEqual(400);
++    expect(response.body).toMatchObject({ code: 'session.mfa.invalid_totp_code' });
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++  });
++
++  it('should return 400 when atomic last-used update fails', async () => {
++    findUserById.mockResolvedValueOnce({
++      ...mockUser,
++      mfaVerifications: [mockUserTotpMfaVerification],
++    });
++    updateUserTotpMfaVerificationLastUsed.mockResolvedValueOnce(null);
++
++    const response = await userRequest
++      .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++      .send({ code: '123456' });
++
++    expect(response.status).toEqual(400);
++    expect(response.body).toMatchObject({ code: 'session.mfa.invalid_totp_code' });
++  });
++
++  it('should return 400 with invalid_totp_code when the user has no TOTP factor', async () => {
++    findUserById.mockResolvedValueOnce({
++      ...mockUser,
++      mfaVerifications: [],
++    });
++
++    const response = await userRequest
++      .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++      .send({ code: '123456' });
++
++    expect(response.status).toEqual(400);
++    expect(response.body).toMatchObject({ code: 'session.mfa.invalid_totp_code' });
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++  });
++
++  it('should return 400 and trigger lockout hook when blocked by Sentinel on a valid code', async () => {
++    findUserById.mockResolvedValueOnce({
++      ...mockUser,
++      mfaVerifications: [mockUserTotpMfaVerification],
++    });
++    reportActivitySpy.mockResolvedValueOnce([SentinelDecision.Blocked, Date.now() + 60_000]);
++
++    const response = await userRequest
++      .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++      .send({ code: '123456' });
++
++    expect(response.status).toEqual(400);
++    expect(response.body).toMatchObject({
++      code: 'session.verification_blocked_too_many_attempts',
++    });
++    // `withSentinel` evaluates the verification before checking the decision, matching sign-in.
++    expect(updateUserTotpMfaVerificationLastUsed).toHaveBeenCalledWith(
++      mockUser.id,
++      mockUserTotpMfaVerification.id,
++      100
++    );
++    expect(triggerExceptionHooksSpy).toHaveBeenCalledTimes(1);
++    const hookManager = triggerExceptionHooksSpy.mock.calls[0]?.[1];
++    expect(hookManager?.exceptionHookContextArray).toEqual([
++      {
++        event: 'Identifier.Lockout',
++        type: AdditionalIdentifier.UserId,
++        value: mockUser.id,
++      },
++    ]);
++  });
++
++  it('should return blocked error over invalid_totp_code when blocked by Sentinel on an invalid code', async () => {
++    findUserById.mockResolvedValueOnce({
++      ...mockUser,
++      mfaVerifications: [mockUserTotpMfaVerification],
++    });
++    // eslint-disable-next-line unicorn/no-useless-undefined -- mock an invalid TOTP check returning undefined
++    getTotpTokenTimeStep.mockReturnValueOnce(undefined);
++    reportActivitySpy.mockResolvedValueOnce([SentinelDecision.Blocked, Date.now() + 60_000]);
++
++    const response = await userRequest
++      .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++      .send({ code: '000000' });
++
++    expect(response.status).toEqual(400);
++    expect(response.body).toMatchObject({
++      code: 'session.verification_blocked_too_many_attempts',
++    });
++    expect(updateUserTotpMfaVerificationLastUsed).not.toHaveBeenCalled();
++  });
++
++  it.each([{ code: '' }, {}, { code: 123_456 }])(
++    'should return 400 for invalid request body %j',
++    async (body) => {
++      const response = await userRequest
++        .post(`/users/${mockUser.id}/mfa-verifications/totp/verify`)
++        .send(body);
++
++      expect(response.status).toEqual(400);
++      expect(findUserById).not.toHaveBeenCalled();
++      expect(reportActivitySpy).not.toHaveBeenCalled();
++    }
++  );
++
++  it('should return 404 when the user does not exist', async () => {
++    findUserById.mockRejectedValueOnce(new RequestError({ code: 'entity.not_found', status: 404 }));
++
++    const response = await userRequest
++      .post('/users/non-existent/mfa-verifications/totp/verify')
++      .send({ code: '123456' });
++
++    expect(response.status).toEqual(404);
++    expect(reportActivitySpy).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/core/src/routes/admin-user/mfa-verifications.ts b/packages/core/src/routes/admin-user/mfa-verifications.ts
+index 1876c13a16a1f7153714076e5a56872f5fc6e961..fda9542629c30100593cd995a057d5f799d80389 100644
+--- a/packages/core/src/routes/admin-user/mfa-verifications.ts
++++ b/packages/core/src/routes/admin-user/mfa-verifications.ts
+@@ -1,8 +1,10 @@
+ import {
++  AdditionalIdentifier,
+   isVerificationCodeMfaFactor,
+   ManagementApiScope,
+   MfaFactor,
+   PredefinedScope,
++  SentinelActivityAction,
+ } from '@logto/schemas';
+ import { getUserDisplayName } from '@logto/shared';
+ import { yes } from '@silverhand/essentials';
+@@ -19,6 +21,7 @@ import {
+   generateTotpSecret,
+   validateTotpSecret,
+ } from '#src/libraries/verification-helpers/totp-validation.js';
++import { verifyUserTotpCode } from '#src/libraries/verification-helpers/totp-verification.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaManagementApiPermission from '#src/middleware/koa-management-api-permission.js';
+ import assertThat from '#src/utils/assert-that.js';
+@@ -28,6 +31,7 @@ import {
+   transpileUserMfaVerifications,
+ } from '#src/utils/user.js';
+ 
++import { withSentinel } from '../experience/classes/libraries/sentinel-guard.js';
+ import type { ManagementApiRouter, RouterInitArgs } from '../types.js';
+ 
+ export default function adminUserMfaVerificationsRoutes<T extends ManagementApiRouter>(
+@@ -40,6 +44,7 @@ export default function adminUserMfaVerificationsRoutes<T extends ManagementApiR
+       libraries: {
+         users: { addUserMfaVerification },
+       },
++      sentinel,
+     },
+   ] = args;
+   const {
+@@ -191,6 +196,50 @@ export default function adminUserMfaVerificationsRoutes<T extends ManagementApiR
+     }
+   );
+ 
++  router.post(
++    '/users/:userId/mfa-verifications/totp/verify',
++    koaGuard({
++      params: object({ userId: string() }),
++      body: object({ code: string().min(1) }),
++      status: [204, 400, 404],
++    }),
++    async (ctx, next) => {
++      const {
++        params: { userId },
++        body: { code },
++      } = ctx.guard;
++
++      const { id, mfaVerifications } = await findUserById(userId);
++
++      await withSentinel(
++        {
++          ctx,
++          sentinel,
++          queries,
++          action: SentinelActivityAction.MfaTotp,
++          identifier: {
++            type: AdditionalIdentifier.UserId,
++            value: id,
++          },
++          payload: {
++            callerType: ctx.auth.type,
++            callerId: ctx.auth.id,
++          },
++        },
++        verifyUserTotpCode({
++          queries,
++          userId: id,
++          mfaVerifications,
++          code,
++        })
++      );
++
++      ctx.status = 204;
++
++      return next();
++    }
++  );
++
+   router.delete(
+     '/users/:userId/mfa-verifications/:verificationId',
+     koaGuard({
+diff --git a/packages/core/src/routes/experience/classes/verifications/totp-verification.ts b/packages/core/src/routes/experience/classes/verifications/totp-verification.ts
+index e14d3ae99419551b18bd591964993c9a2f64079b..6c2f2d144c8882fd56e3ef6b09b69de046d88115 100644
+--- a/packages/core/src/routes/experience/classes/verifications/totp-verification.ts
++++ b/packages/core/src/routes/experience/classes/verifications/totp-verification.ts
+@@ -2,8 +2,6 @@ import {
+   MfaFactor,
+   VerificationType,
+   type BindTotp,
+-  type MfaVerificationTotp,
+-  type User,
+   type TotpVerificationRecordData,
+   totpVerificationRecordDataGuard,
+   type SanitizedTotpVerificationRecordData,
+@@ -14,9 +12,9 @@ import qrcode from 'qrcode';
+ 
+ import {
+   generateTotpSecret,
+-  getTotpTokenTimeStep,
+   validateTotpToken,
+ } from '#src/libraries/verification-helpers/totp-validation.js';
++import { verifyUserTotpCode } from '#src/libraries/verification-helpers/totp-verification.js';
+ import { type WithLogContext } from '#src/middleware/koa-audit-log.js';
+ import type Libraries from '#src/tenants/Libraries.js';
+ import type Queries from '#src/tenants/Queries.js';
+@@ -33,12 +31,6 @@ export {
+ 
+ const defaultDisplayName = 'Unnamed User';
+ 
+-// Type assertion for the user's TOTP mfa verification settings
+-const findUserTotp = (
+-  mfaVerifications: User['mfaVerifications']
+-): MfaVerificationTotp | undefined =>
+-  mfaVerifications.find((mfa): mfa is MfaVerificationTotp => mfa.type === MfaFactor.TOTP);
+-
+ export class TotpVerification implements MfaVerificationRecord<VerificationType.TOTP> {
+   /**
+    * Factory method to create a new TotpVerification instance
+@@ -124,33 +116,14 @@ export class TotpVerification implements MfaVerificationRecord<VerificationType.
+    * @throws RequestError with 400, if the TOTP secret is not found or the code is invalid.
+    */
+   async verifyUserExistingTotp(code: string) {
+-    const {
+-      users: { findUserById, updateUserTotpMfaVerificationLastUsed },
+-    } = this.queries;
+-
+-    const { mfaVerifications } = await findUserById(this.userId);
+-
+-    // User can only have one TOTP MFA record in the profile
+-    const totpVerification = findUserTotp(mfaVerifications);
+-
+-    // Can not found totp verification, this is an invalid request, throw invalid code error anyway for security reason
+-    assertThat(totpVerification, 'session.mfa.invalid_totp_code');
+-
+-    const usedTimeStep = getTotpTokenTimeStep(totpVerification.key, code);
++    const { mfaVerifications } = await this.queries.users.findUserById(this.userId);
+ 
+-    assertThat(usedTimeStep !== undefined, 'session.mfa.invalid_totp_code');
+-    assertThat(
+-      totpVerification.lastUsedTimeStep === undefined ||
+-        usedTimeStep > totpVerification.lastUsedTimeStep,
+-      'session.mfa.invalid_totp_code'
+-    );
+-
+-    const updatedUser = await updateUserTotpMfaVerificationLastUsed(
+-      this.userId,
+-      totpVerification.id,
+-      usedTimeStep
+-    );
+-    assertThat(updatedUser, 'session.mfa.invalid_totp_code');
++    await verifyUserTotpCode({
++      queries: this.queries,
++      userId: this.userId,
++      mfaVerifications,
++      code,
++    });
+ 
+     this.verified = true;
+   }
+diff --git a/packages/core/src/routes/swagger/utils/operation-id.ts b/packages/core/src/routes/swagger/utils/operation-id.ts
+index 0a89574cab3bf388a7bc0ef18c061e1fe4cb7e1a..bc2e05424625ed7ddbfa406b348ed8b4f031ae00 100644
+--- a/packages/core/src/routes/swagger/utils/operation-id.ts
++++ b/packages/core/src/routes/swagger/utils/operation-id.ts
+@@ -71,6 +71,7 @@ export const customRoutes: Readonly<RouteDictionary> = Object.freeze({
+   // Users
+   'post /users/:userId/roles': 'AssignUserRoles',
+   'post /users/:userId/password/verify': 'VerifyUserPassword',
++  'post /users/:userId/mfa-verifications/totp/verify': 'VerifyUserMfaTotp',
+   'patch /users/:userId/password/expiration': 'UpdateUserPasswordExpiration',
+   'post /users/:userId/personal-access-tokens/delete': 'DeletePersonalAccessTokenByName',
+   'patch /users/:userId/personal-access-tokens': 'UpdatePersonalAccessTokenByName',
+diff --git a/packages/integration-tests/src/api/admin-user.ts b/packages/integration-tests/src/api/admin-user.ts
+index e4a7ba1e2b2ee9def55be0b25972c586d617604b..a75339e5f22fc5a356cdb1b17a0aaf2aa663ed95 100644
+--- a/packages/integration-tests/src/api/admin-user.ts
++++ b/packages/integration-tests/src/api/admin-user.ts
+@@ -157,6 +157,9 @@ export const getUserMfaVerifications = async (userId: string) =>
+ export const deleteUserMfaVerification = async (userId: string, mfaVerificationId: string) =>
+   authedAdminApi.delete(`users/${userId}/mfa-verifications/${mfaVerificationId}`);
+ 
++export const verifyUserMfaTotp = async (userId: string, code: string) =>
++  authedAdminApi.post(`users/${userId}/mfa-verifications/totp/verify`, { json: { code } });
++
+ export const createUserMfaVerification = async (userId: string, type: MfaFactor) =>
+   authedAdminApi.post(`users/${userId}/mfa-verifications`, { json: { type } }).json<
+     | { type: MfaFactor.TOTP; secret: string; secretQrCode: string }
+diff --git a/packages/integration-tests/src/tests/api/admin-user.mfa-verifications.test.ts b/packages/integration-tests/src/tests/api/admin-user.mfa-verifications.test.ts
+index 9038320816c2bb62bedde5e0e5702dacaa46db70..156d405f0da3602105fd9f015c2382c845c02594 100644
+--- a/packages/integration-tests/src/tests/api/admin-user.mfa-verifications.test.ts
++++ b/packages/integration-tests/src/tests/api/admin-user.mfa-verifications.test.ts
+@@ -1,14 +1,34 @@
+ import { MfaFactor } from '@logto/schemas';
++import { authenticator } from 'otplib';
+ 
+ import {
+   createUserMfaVerification,
+   deleteUser,
+   deleteUserMfaVerification,
++  getSignInExperience,
+   getUserLogtoConfig,
+   getUserMfaVerifications,
++  updateSignInExperience,
+   updateUserLogtoConfig,
++  verifyUserMfaTotp,
+ } from '#src/api/index.js';
+-import { createUserByAdmin } from '#src/helpers/index.js';
++import { createUserByAdmin, expectRejects } from '#src/helpers/index.js';
++
++const getWrongTotpCode = (secret: string) => {
++  const now = Date.now();
++  const validCodes = new Set(
++    [-1, 0, 1].map((delta) => authenticator.clone({ epoch: now + delta * 30_000 }).generate(secret))
++  );
++  const wrongCode = ['000000', '111111', '222222', '333333'].find(
++    (candidate) => !validCodes.has(candidate)
++  );
++
++  if (!wrongCode) {
++    throw new Error('Failed to pick a non-matching 6-digit TOTP code');
++  }
++
++  return wrongCode;
++};
+ 
+ describe('admin console user management (mfa verifications)', () => {
+   it('should get empty list successfully', async () => {
+@@ -57,6 +77,99 @@ describe('admin console user management (mfa verifications)', () => {
+     await deleteUser(user.id);
+   });
+ 
++  describe('verify user TOTP code', () => {
++    it('should verify a valid TOTP code and reject replay of the same code', async () => {
++      const user = await createUserByAdmin();
++
++      const response = await createUserMfaVerification(user.id, MfaFactor.TOTP);
++      if (response.type !== MfaFactor.TOTP) {
++        throw new Error('Expected TOTP MFA verification response');
++      }
++
++      const code = authenticator.generate(response.secret);
++      const verifyResponse = await verifyUserMfaTotp(user.id, code);
++      expect(verifyResponse.status).toBe(204);
++
++      await expectRejects(verifyUserMfaTotp(user.id, code), {
++        code: 'session.mfa.invalid_totp_code',
++        status: 400,
++      });
++
++      await deleteUser(user.id);
++    });
++
++    it('should reject an invalid TOTP code', async () => {
++      const user = await createUserByAdmin();
++      const response = await createUserMfaVerification(user.id, MfaFactor.TOTP);
++      if (response.type !== MfaFactor.TOTP) {
++        throw new Error('Expected TOTP MFA verification response');
++      }
++
++      await expectRejects(verifyUserMfaTotp(user.id, getWrongTotpCode(response.secret)), {
++        code: 'session.mfa.invalid_totp_code',
++        status: 400,
++      });
++
++      await deleteUser(user.id);
++    });
++
++    it('should block repeated failed TOTP attempts through Sentinel', async () => {
++      const originalSignInExperience = await getSignInExperience();
++      const user = await createUserByAdmin();
++
++      try {
++        await updateSignInExperience({ sentinelPolicy: { maxAttempts: 3, lockoutDuration: 60 } });
++        const response = await createUserMfaVerification(user.id, MfaFactor.TOTP);
++        if (response.type !== MfaFactor.TOTP) {
++          throw new Error('Expected TOTP MFA verification response');
++        }
++
++        const wrongCode = getWrongTotpCode(response.secret);
++
++        await expectRejects(verifyUserMfaTotp(user.id, wrongCode), {
++          code: 'session.mfa.invalid_totp_code',
++          status: 400,
++        });
++        await expectRejects(verifyUserMfaTotp(user.id, wrongCode), {
++          code: 'session.mfa.invalid_totp_code',
++          status: 400,
++        });
++        await expectRejects(verifyUserMfaTotp(user.id, wrongCode), {
++          code: 'session.verification_blocked_too_many_attempts',
++          status: 400,
++        });
++
++        // Even a valid code must be rejected while the user is locked out.
++        const validCode = authenticator.generate(response.secret);
++        await expectRejects(verifyUserMfaTotp(user.id, validCode), {
++          code: 'session.verification_blocked_too_many_attempts',
++          status: 400,
++        });
++      } finally {
++        await updateSignInExperience({ sentinelPolicy: originalSignInExperience.sentinelPolicy });
++        await deleteUser(user.id);
++      }
++    });
++
++    it('should reject when the user has no TOTP factor configured', async () => {
++      const user = await createUserByAdmin();
++
++      await expectRejects(verifyUserMfaTotp(user.id, '123456'), {
++        code: 'session.mfa.invalid_totp_code',
++        status: 400,
++      });
++
++      await deleteUser(user.id);
++    });
++
++    it('should return 404 when the user does not exist', async () => {
++      await expectRejects(verifyUserMfaTotp('non-existent-user-id', '123456'), {
++        code: 'entity.not_found',
++        status: 404,
++      });
++    });
++  });
++
+   it('should update logto_config MFA skip state successfully', async () => {
+     const user = await createUserByAdmin();
+ 

@@ -1,0 +1,1287 @@
+diff --git a/.changeset/post-first-factor-only-if-no-password.md b/.changeset/post-first-factor-only-if-no-password.md
+new file mode 100644
+index 000000000000..49e64154bf17
+--- /dev/null
++++ b/.changeset/post-first-factor-only-if-no-password.md
+@@ -0,0 +1,9 @@
++---
++"@logto/core": minor
++"@logto/console": minor
++"@logto/schemas": minor
++---
++
++add `onlyIfNoPassword` to the post first-factor verification action result
++
++Set `onlyIfNoPassword: true` on an `updateUser` result to save the migrated password, profile, custom data, and MFA factors only when the user has no local password yet. The Action event's `user` now includes `hasPassword`. A result that would overwrite an existing password fails with the usual invalid-credentials error; the Action audit log records `password_already_set` as the rejection reason.
+diff --git a/packages/console/src/pages/Actions/ActionDetails/utils/config.tsx b/packages/console/src/pages/Actions/ActionDetails/utils/config.tsx
+index 16b248d67cf6..7e723730ed74 100644
+--- a/packages/console/src/pages/Actions/ActionDetails/utils/config.tsx
++++ b/packages/console/src/pages/Actions/ActionDetails/utils/config.tsx
+@@ -38,6 +38,7 @@ const defaultActionUser: ActionUser = {
+     familyName: 'Doe',
+     givenName: 'Jane',
+   },
++  hasPassword: false,
+ };
+ 
+ const defaultPostSignInUser: JwtCustomizerUserContext = {
+diff --git a/packages/console/src/pages/Actions/ActionDetails/utils/type-definitions.ts b/packages/console/src/pages/Actions/ActionDetails/utils/type-definitions.ts
+index 2c5619e2a9c2..035c346a7ada 100644
+--- a/packages/console/src/pages/Actions/ActionDetails/utils/type-definitions.ts
++++ b/packages/console/src/pages/Actions/ActionDetails/utils/type-definitions.ts
+@@ -32,6 +32,8 @@ export const actionUserTypeDefinition = `type ${ActionTypeDefinitionKey.ActionUs
+   avatar: string | null;
+   customData: Record<string, unknown>;
+   profile: Record<string, unknown>;
++  /** Whether the user already has a local password when the Action starts. */
++  hasPassword: boolean;
+ };`;
+ 
+ export const actionUserPatchTypeDefinition = `type ${ActionTypeDefinitionKey.ActionUserPatch} = {
+@@ -79,6 +81,8 @@ export const postFirstFactorVerificationResultTypeDefinition = `type ${ActionTyp
+       action: 'updateUser';
+       user: ${ActionTypeDefinitionKey.ActionUserPatch};
+       passwordVerified: true;
++      /** Only write the result when the user has no local password yet. */
++      onlyIfNoPassword?: boolean;
+     };`;
+ 
+ export const postSignInResultTypeDefinition = `type ${ActionTypeDefinitionKey.PostSignInResult} = {
+diff --git a/packages/core/src/database/update-where.test.ts b/packages/core/src/database/update-where.test.ts
+index c830981a1348..418036c91bd9 100644
+--- a/packages/core/src/database/update-where.test.ts
++++ b/packages/core/src/database/update-where.test.ts
+@@ -69,6 +69,21 @@ describe('buildUpdateWhere()', () => {
+     ).resolves.toStrictEqual({ id: 'foo', customClientMetadata: '{"idTokenTtl":3600}' });
+   });
+ 
++  it('renders a `null` where value as `is null`', async () => {
++    const pool = createTestPool(
++      'update "users"\nset "username"=$1\nwhere "id"=$2 and "password_encrypted" is null'
++    );
++
++    const updateWhere = buildUpdateWhereWithPool(pool)(Users);
++    await expect(
++      updateWhere({
++        set: { username: '123' },
++        where: { id: 'foo', passwordEncrypted: null },
++        jsonbMode: 'merge',
++      })
++    ).resolves.toBe(undefined);
++  });
++
+   it('should skip the keys whose value is `undefined`', async () => {
+     const user: CreateUser = {
+       id: 'foo',
+diff --git a/packages/core/src/database/update-where.ts b/packages/core/src/database/update-where.ts
+index d602ab0f4f0a..165d9c9571ae 100644
+--- a/packages/core/src/database/update-where.ts
++++ b/packages/core/src/database/update-where.ts
+@@ -47,7 +47,8 @@ export const buildUpdateWhereWithPool =
+     const isKeyOfSchema = isKeyOf(schema);
+     const connectKeyValueWithEqualSign = <ConnectKey extends Key>(
+       data: Partial<SchemaLike<ConnectKey>>,
+-      jsonbMode: 'replace' | 'merge'
++      jsonbMode: 'replace' | 'merge',
++      isWhere = false
+     ) =>
+       Object.entries<SchemaValue>(data)
+         .map(([key, value]) => {
+@@ -55,6 +56,10 @@ export const buildUpdateWhereWithPool =
+             return;
+           }
+ 
++          if (isWhere && value === null) {
++            return sql`${fields[key]} is null`;
++          }
++
+           if (
+             jsonbMode === 'merge' &&
+             value &&
+@@ -86,7 +91,7 @@ export const buildUpdateWhereWithPool =
+       } = await pool.query<Schema>(sql`
+         update ${table}
+         set ${sql.join(connectKeyValueWithEqualSign(set, jsonbMode), sql`, `)}
+-        where ${sql.join(connectKeyValueWithEqualSign(where, jsonbMode), sql` and `)}
++        where ${sql.join(connectKeyValueWithEqualSign(where, jsonbMode, true), sql` and `)}
+         ${conditionalSql(returning, () => sql`returning *`)}
+       `);
+ 
+diff --git a/packages/core/src/libraries/action-sanitization.ts b/packages/core/src/libraries/action-sanitization.ts
+index dbeb7e3d801b..780f84b14346 100644
+--- a/packages/core/src/libraries/action-sanitization.ts
++++ b/packages/core/src/libraries/action-sanitization.ts
+@@ -101,6 +101,7 @@ const loggableResultPathSegments: ReadonlySet<string> = new Set([
+   'action',
+   'user',
+   'passwordVerified',
++  'onlyIfNoPassword',
+   'mfaVerifications',
+   ...actionUserPatchFields,
+   ...userProfileKeys,
+diff --git a/packages/core/src/queries/user.test.ts b/packages/core/src/queries/user.test.ts
+index 27cbe88468a4..c9e2c9a223f6 100644
+--- a/packages/core/src/queries/user.test.ts
++++ b/packages/core/src/queries/user.test.ts
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- Covers every user query helper and its SQL in one place. */
+ import { MfaFactor, Users } from '@logto/schemas';
+ import { createMockPool, createMockQueryResult, sql } from '@silverhand/slonik';
+ 
+@@ -30,6 +31,7 @@ const {
+   hasUserWithIdentity,
+   hasUserWithPhone,
+   updateUserById,
++  updateUserByIdIfNoPassword,
+   updateUserTotpMfaVerificationLastUsed,
+   deleteUserById,
+   deleteUserIdentity,
+@@ -343,6 +345,32 @@ describe('user query', () => {
+     await expect(updateUserById(id, { username })).resolves.toEqual(databaseValue);
+   });
+ 
++  it('updateUserByIdIfNoPassword', async () => {
++    const username = 'Joe';
++    const id = 'foo';
++    const expectSql = sql`
++      update ${table}
++      set ${fields.username}=$1
++      where ${fields.id}=$2 and ${fields.passwordEncrypted} is null
++      returning *
++    `;
++
++    mockQuery.mockImplementationOnce(async (sql, values) => {
++      expectSqlAssert(sql, expectSql.sql);
++      expect(values).toEqual([username, id]);
++
++      return createMockQueryResult([databaseValue]);
++    });
++
++    await expect(updateUserByIdIfNoPassword(id, { username })).resolves.toEqual(databaseValue);
++  });
++
++  it('updateUserByIdIfNoPassword returns null when no row matches', async () => {
++    mockQuery.mockImplementationOnce(async () => createMockQueryResult([]));
++
++    await expect(updateUserByIdIfNoPassword('foo', { username: 'Joe' })).resolves.toBeNull();
++  });
++
+   it('updateUserTotpMfaVerificationLastUsed', async () => {
+     const id = 'foo';
+     const mfaVerificationId = 'totp-id';
+@@ -486,3 +514,5 @@ describe('user query', () => {
+     await expect(countUsers({ customData })).resolves.toEqual({ count: 1 });
+   });
+ });
++
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/queries/user.ts b/packages/core/src/queries/user.ts
+index a62026ad94c5..e996c99d702a 100644
+--- a/packages/core/src/queries/user.ts
++++ b/packages/core/src/queries/user.ts
+@@ -7,7 +7,7 @@ import type { CommonQueryMethods } from '@silverhand/slonik';
+ import { sql } from '@silverhand/slonik';
+ 
+ import { buildUpdateWhereWithPool } from '#src/database/update-where.js';
+-import { DeletionError } from '#src/errors/SlonikError/index.js';
++import { DeletionError, UpdateError } from '#src/errors/SlonikError/index.js';
+ import type { Search } from '#src/utils/search.js';
+ import { buildConditionsFromSearch } from '#src/utils/search.js';
+ import type { OmitAutoSetFields } from '#src/utils/sql.js';
+@@ -30,6 +30,21 @@ const isSameEmailIgnoringCase = (left: string, right: string) =>
+   left.toLowerCase() === right.toLowerCase() &&
+   lowerCaseEachCodePoint(left) === lowerCaseEachCodePoint(right);
+ 
++const normalizeUpdateUserSet = (set: Partial<OmitAutoSetFields<CreateUser>>) => {
++  if (set.primaryPhone) {
++    validatePhoneNumber(set.primaryPhone);
++  }
++
++  return {
++    ...set,
++    ...cond(
++      set.primaryPhone && {
++        primaryPhone: new PhoneNumberParser(set.primaryPhone).internationalNumber,
++      }
++    ),
++  };
++};
++
+ /**
+  * The conditions that connected with `and` operator for finding users. It supports the
+  * following:
+@@ -452,23 +467,35 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     id: string,
+     set: Partial<OmitAutoSetFields<CreateUser>>,
+     jsonbMode: 'replace' | 'merge' = 'merge'
+-  ) => {
+-    if (set.primaryPhone) {
+-      validatePhoneNumber(set.primaryPhone);
+-    }
+-
+-    return updateUser({
+-      set: {
+-        ...set,
+-        ...cond(
+-          set.primaryPhone && {
+-            primaryPhone: new PhoneNumberParser(set.primaryPhone).internationalNumber,
+-          }
+-        ),
+-      },
++  ) =>
++    updateUser({
++      set: normalizeUpdateUserSet(set),
+       where: { id },
+       jsonbMode,
+     });
++
++  /**
++   * Update a user only while the user still has no local password. Returns `null` when the
++   * condition does not match, including when a concurrent reset set one while the Action ran.
++   */
++  const updateUserByIdIfNoPassword = async (
++    id: string,
++    set: Partial<OmitAutoSetFields<CreateUser>>,
++    jsonbMode: 'replace' | 'merge' = 'merge'
++  ): Promise<Nullable<User>> => {
++    try {
++      return await updateUser({
++        set: normalizeUpdateUserSet(set),
++        where: { id, passwordEncrypted: null },
++        jsonbMode,
++      });
++    } catch (error: unknown) {
++      if (error instanceof UpdateError) {
++        return null;
++      }
++
++      throw error;
++    }
+   };
+ 
+   const updateUserTotpMfaVerificationLastUsed = async (
+@@ -589,6 +616,7 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     findUsers,
+     findUsersByIds,
+     updateUserById,
++    updateUserByIdIfNoPassword,
+     updateUserTotpMfaVerificationLastUsed,
+     insertUser,
+     deleteUserById,
+diff --git a/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts b/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
+index b0be4c0ef6ff..9077b58009e2 100644
+--- a/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
++++ b/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
+@@ -63,6 +63,10 @@ const actionUser: JwtCustomizerUserContext = {
+   organizations: [],
+   organizationRoles: [],
+ };
++const actionUserWithoutPassword: ActionUser = {
++  ...actionUser,
++  hasPassword: false,
++};
+ const invalidCredentialsResult: ValidatedPostFirstFactorVerificationActionResult = {
+   action: 'rejectInvalidCredentials',
+ };
+@@ -168,6 +172,113 @@ describe('validatePostFirstFactorVerificationActionResult', () => {
+     });
+   });
+ 
++  it('accepts onlyIfNoPassword when the event user has no password', () => {
++    expect(
++      validatePostFirstFactorVerificationActionResult({
++        event: p1Event(actionUserWithoutPassword),
++        result: {
++          action: 'updateUser',
++          passwordVerified: true,
++          onlyIfNoPassword: true,
++          user: {
++            name: 'Jane Doe',
++          },
++        },
++      })
++    ).toEqual({
++      action: 'updateUser',
++      userId: actionUser.id,
++      user: {
++        name: 'Jane Doe',
++      },
++      onlyIfNoPassword: true,
++    });
++  });
++
++  it('accepts false onlyIfNoPassword when the event user has a password', () => {
++    expect(
++      validatePostFirstFactorVerificationActionResult({
++        event: p1Event(actionUser),
++        result: {
++          action: 'updateUser',
++          passwordVerified: true,
++          onlyIfNoPassword: false,
++          user: {
++            name: 'Jane Doe',
++          },
++        },
++      })
++    ).toEqual({
++      action: 'updateUser',
++      userId: actionUser.id,
++      user: {
++        name: 'Jane Doe',
++      },
++    });
++  });
++
++  it('ignores onlyIfNoPassword on createUser', () => {
++    expect(
++      validatePostFirstFactorVerificationActionResult({
++        event: p1Event(null),
++        result: {
++          action: 'createUser',
++          passwordVerified: true,
++          onlyIfNoPassword: true,
++          user: {
++            name: 'Jane Doe',
++          },
++        },
++      })
++    ).toEqual({
++      action: 'createUser',
++      user: {
++        name: 'Jane Doe',
++      },
++    });
++  });
++
++  it('rejects onlyIfNoPassword when the event user already has a password', () => {
++    expect(
++      validateFirstFactorResult({
++        event: p1Event(actionUser),
++        result: {
++          action: 'updateUser',
++          passwordVerified: true,
++          onlyIfNoPassword: true,
++          user: {
++            name: 'Jane Doe',
++          },
++        },
++      })
++    ).toEqual({
++      result: invalidCredentialsResult,
++      rejection: { reason: 'password_already_set' },
++    });
++  });
++
++  it('rejects a non-boolean onlyIfNoPassword as an invalid result with its field path', () => {
++    expect(
++      validateFirstFactorResult({
++        event: p1Event(actionUserWithoutPassword),
++        result: {
++          action: 'updateUser',
++          passwordVerified: true,
++          onlyIfNoPassword: 'yes',
++          user: {
++            name: 'Jane Doe',
++          },
++        },
++      })
++    ).toEqual({
++      result: invalidCredentialsResult,
++      rejection: {
++        reason: 'invalid_result',
++        issues: [{ path: ['onlyIfNoPassword'], code: 'invalid_type' }],
++      },
++    });
++  });
++
+   it('accepts migrated MFA factors alongside a createUser result', () => {
+     expect(
+       validatePostFirstFactorVerificationActionResult({
+diff --git a/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts b/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
+index ca969e7ba528..ce3a6bbcf654 100644
+--- a/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
++++ b/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- Action result validation keeps every result schema check and rejection mapping in one module. */
+ import {
+   type ActionMfaVerification,
+   type ActionResultRejection,
+@@ -5,6 +6,7 @@ import {
+   type MfaVerification,
+   MfaFactor,
+   type PostFirstFactorVerificationEvent,
++  type PostFirstFactorVerificationResult,
+   postFirstFactorVerificationResultGuard,
+   postSignInResultGuard,
+   preRegisterResultGuard,
+@@ -42,6 +44,7 @@ export type ValidatedPostFirstFactorVerificationActionResult =
+       action: 'updateUser';
+       userId: string;
+       user: ActionProvisioningProfile;
++      onlyIfNoPassword?: boolean;
+       mfaVerifications?: MfaVerification[];
+     };
+ 
+@@ -236,6 +239,71 @@ const toMfaVerifications = (inputs: ActionMfaVerification[] = []) =>
+     { mfaVerifications: [] }
+   );
+ 
++const parsePostFirstFactorPayload = (
++  result: PostFirstFactorVerificationResult
++):
++  | { profile: ActionProvisioningProfile; mfaVerifications: MfaVerification[] }
++  | { rejection: ActionResultRejection } => {
++  const parsedProfile = parseActionProvisioningProfile(result.user);
++
++  if ('rejection' in parsedProfile) {
++    return parsedProfile;
++  }
++
++  const convertedMfaVerifications = toMfaVerifications(result.mfaVerifications);
++
++  if ('rejection' in convertedMfaVerifications) {
++    return convertedMfaVerifications;
++  }
++
++  return {
++    profile: parsedProfile.profile,
++    mfaVerifications: convertedMfaVerifications.mfaVerifications,
++  };
++};
++
++const rejectsExistingPassword = (
++  result: PostFirstFactorVerificationResult,
++  user: PostFirstFactorVerificationEvent['user']
++) =>
++  result.action === 'updateUser' && result.onlyIfNoPassword === true && Boolean(user?.hasPassword);
++
++const buildPostFirstFactorResult = ({
++  result,
++  user,
++  profile,
++  migratedMfaVerifications,
++}: {
++  result: PostFirstFactorVerificationResult;
++  user: PostFirstFactorVerificationEvent['user'];
++  profile: ActionProvisioningProfile;
++  migratedMfaVerifications?: { mfaVerifications: MfaVerification[] };
++}): PostFirstFactorVerificationActionResultValidation => {
++  if (result.action === 'createUser') {
++    return user === null
++      ? {
++          result: {
++            action: 'createUser',
++            user: profile,
++            ...migratedMfaVerifications,
++          },
++        }
++      : identityConflict();
++  }
++
++  return user
++    ? {
++        result: {
++          action: 'updateUser',
++          userId: user.id,
++          user: profile,
++          ...conditional(result.onlyIfNoPassword && { onlyIfNoPassword: true }),
++          ...migratedMfaVerifications,
++        },
++      }
++    : identityConflict();
++};
++
+ export const validatePostFirstFactorVerificationActionResult = ({
+   event,
+   result,
+@@ -258,20 +326,17 @@ export const validatePostFirstFactorVerificationActionResult = ({
+     });
+   }
+ 
+-  const parsedProfile = parseActionProvisioningProfile(parsed.data.user);
+-
+-  if ('rejection' in parsedProfile) {
+-    return rejectInvalidCredentials(parsedProfile.rejection);
++  if (rejectsExistingPassword(parsed.data, event.user)) {
++    return rejectInvalidCredentials({ reason: 'password_already_set' });
+   }
+ 
+-  const convertedMfaVerifications = toMfaVerifications(parsed.data.mfaVerifications);
++  const parsedPayload = parsePostFirstFactorPayload(parsed.data);
+ 
+-  if ('rejection' in convertedMfaVerifications) {
+-    return rejectInvalidCredentials(convertedMfaVerifications.rejection);
++  if ('rejection' in parsedPayload) {
++    return rejectInvalidCredentials(parsedPayload.rejection);
+   }
+ 
+-  const { profile } = parsedProfile;
+-  const { mfaVerifications } = convertedMfaVerifications;
++  const { profile, mfaVerifications } = parsedPayload;
+ 
+   if (!doesActionPreserveSignInIdentifier(event.identifier, profile)) {
+     return signInIdentifierChanged(event.identifier);
+@@ -279,31 +344,12 @@ export const validatePostFirstFactorVerificationActionResult = ({
+ 
+   const migratedMfaVerifications = conditional(mfaVerifications.length > 0 && { mfaVerifications });
+ 
+-  switch (parsed.data.action) {
+-    case 'createUser': {
+-      if (event.user !== null) {
+-        return identityConflict();
+-      }
+-
+-      return {
+-        result: { action: 'createUser', user: profile, ...migratedMfaVerifications },
+-      };
+-    }
+-    case 'updateUser': {
+-      if (!event.user) {
+-        return identityConflict();
+-      }
+-
+-      return {
+-        result: {
+-          action: 'updateUser',
+-          userId: event.user.id,
+-          user: profile,
+-          ...migratedMfaVerifications,
+-        },
+-      };
+-    }
+-  }
++  return buildPostFirstFactorResult({
++    result: parsed.data,
++    user: event.user,
++    profile,
++    migratedMfaVerifications,
++  });
+ };
+ 
+ export const validatePostSignInActionResult = ({
+@@ -378,3 +424,5 @@ export const validatePreRegisterActionResult = (
+ 
+   return { result: { action: 'deny', ...conditional(message && { message }) } };
+ };
++
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts b/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts
+index 57c8b96ddf45..5c20eea69204 100644
+--- a/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts
++++ b/packages/core/src/routes/experience/classes/libraries/provision-library.test.ts
+@@ -12,6 +12,7 @@ import {
+   userOnboardingDataKey,
+ } from '@logto/schemas';
+ import { createMockUtils } from '@logto/shared/esm';
++import { type Nullable } from '@silverhand/essentials';
+ 
+ import { mockUser } from '#src/__mocks__/user.js';
+ import { EnvSet } from '#src/env-set/index.js';
+@@ -92,6 +93,13 @@ const createProvisionLibrary = ({
+       id: userId,
+     })
+   );
++  const updateUserByIdIfNoPassword = jest.fn(
++    async (userId: string, payload: Partial<CreateUser>): Promise<Nullable<User>> => ({
++      ...user,
++      ...payload,
++      id: userId,
++    })
++  );
+   const checkIdentifierCollision = jest.fn();
+   const generateUserId = jest.fn().mockResolvedValue('uid');
+   const insertUser = jest.fn(async (user: CreateUser): Promise<InsertUserResult> => [user as User]);
+@@ -114,6 +122,7 @@ const createProvisionLibrary = ({
+         findUserByWebAuthnCredential,
+         hasActiveUsers,
+         updateUserById,
++        updateUserByIdIfNoPassword,
+       },
+       signInExperiences: {
+         updateDefaultSignInExperience,
+@@ -162,6 +171,7 @@ const createProvisionLibrary = ({
+     findUserByWebAuthnCredential,
+     hasActiveUsers,
+     updateUserById,
++    updateUserByIdIfNoPassword,
+     checkIdentifierCollision,
+     insertUser,
+     provisionOrganizations,
+@@ -736,6 +746,62 @@ describe('ProvisionLibrary', () => {
+       expect(updateUserById).toHaveBeenCalledWith('user-id', { name: 'Jane Doe' }, 'merge');
+     });
+ 
++    it('writes only while the user has no password', async () => {
++      const { provisionLibrary, ctx, updateUserById, updateUserByIdIfNoPassword } =
++        createProvisionLibrary({
++          user: { ...mockUser, id: 'user-id' },
++        });
++      const passwordPayload = {
++        passwordEncrypted: 'hashed-password',
++        passwordEncryptionMethod: UsersPasswordEncryptionMethod.Argon2i,
++      };
++
++      const updatedUser = await provisionLibrary.updateUser(
++        'user-id',
++        { name: 'Jane Doe', ...passwordPayload },
++        { onlyIfNoPassword: true }
++      );
++
++      expect(updateUserById).not.toHaveBeenCalled();
++      expect(updateUserByIdIfNoPassword).toHaveBeenCalledWith(
++        'user-id',
++        expect.objectContaining({ name: 'Jane Doe', ...passwordPayload }),
++        'merge'
++      );
++      expect(updatedUser).toEqual(expect.objectContaining({ id: 'user-id', name: 'Jane Doe' }));
++      expect(ctx.appendDataHookContext).toHaveBeenCalledWith('User.Data.Updated', {
++        user: updatedUser,
++      });
++    });
++
++    it('skips the update and hook when the no-password condition misses', async () => {
++      const { provisionLibrary, ctx, updateUserById, updateUserByIdIfNoPassword } =
++        createProvisionLibrary({
++          user: { ...mockUser, id: 'user-id' },
++        });
++      updateUserByIdIfNoPassword.mockResolvedValueOnce(null);
++
++      await expect(
++        provisionLibrary.updateUser(
++          'user-id',
++          {
++            name: 'Jane Doe',
++            passwordEncrypted: 'hashed-password',
++            passwordEncryptionMethod: UsersPasswordEncryptionMethod.Argon2i,
++          },
++          { onlyIfNoPassword: true }
++        )
++      ).resolves.toBeNull();
++
++      expect(updateUserById).not.toHaveBeenCalled();
++      expect(updateUserByIdIfNoPassword).toHaveBeenCalledWith(
++        'user-id',
++        expect.objectContaining({ name: 'Jane Doe' }),
++        'merge'
++      );
++      expect(ctx.appendDataHookContext).not.toHaveBeenCalled();
++    });
++
+     it('replaces customData without reading the existing user when mergeCustomData is false', async () => {
+       const customData = {
+         plan: 'pro',
+diff --git a/packages/core/src/routes/experience/classes/libraries/provision-library.ts b/packages/core/src/routes/experience/classes/libraries/provision-library.ts
+index 82dc3d2c381b..26417ef368c2 100644
+--- a/packages/core/src/routes/experience/classes/libraries/provision-library.ts
++++ b/packages/core/src/routes/experience/classes/libraries/provision-library.ts
+@@ -24,7 +24,13 @@ import {
+   type UserOnboardingData,
+ } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+-import { condArray, conditional, conditionalArray, trySafe } from '@silverhand/essentials';
++import {
++  condArray,
++  conditional,
++  conditionalArray,
++  type Nullable,
++  trySafe,
++} from '@silverhand/essentials';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+@@ -77,7 +83,11 @@ type CreateUserOptions = {
+ } & ProvisioningCustomDataOptions &
+   ProvisionMfaVerificationsOptions;
+ 
+-type UpdateUserOptions = ProvisioningCustomDataOptions & ProvisionMfaVerificationsOptions;
++type UpdateUserOptions = ProvisioningCustomDataOptions &
++  ProvisionMfaVerificationsOptions & {
++    /** Write only when the user has no local password; returns `null` when the condition misses. */
++    onlyIfNoPassword?: boolean;
++  };
+ 
+ type MfaUpdate = {
+   mfaVerifications: MfaVerification[];
+@@ -347,8 +357,12 @@ export class ProvisionLibrary {
+   async updateUser(
+     userId: string,
+     provisioningProfile: InteractionUserProvisioningProfile,
+-    { mergeCustomData: shouldMergeCustomData = false, mfaVerifications }: UpdateUserOptions = {}
+-  ) {
++    {
++      mergeCustomData: shouldMergeCustomData = false,
++      mfaVerifications,
++      onlyIfNoPassword = false,
++    }: UpdateUserOptions = {}
++  ): Promise<Nullable<User>> {
+     const { queries, libraries } = this.tenantContext;
+ 
+     await libraries.users.checkIdentifierCollision(
+@@ -384,11 +398,14 @@ export class ProvisionLibrary {
+       return queries.users.findUserById(userId);
+     }
+ 
+-    const user = await queries.users.updateUserById(
+-      userId,
+-      updatePayload,
+-      customDataForUpdate === undefined ? 'merge' : 'replace'
+-    );
++    const jsonbMode = customDataForUpdate === undefined ? 'merge' : 'replace';
++    const user = onlyIfNoPassword
++      ? await queries.users.updateUserByIdIfNoPassword(userId, updatePayload, jsonbMode)
++      : await queries.users.updateUserById(userId, updatePayload, jsonbMode);
++
++    if (!user) {
++      return null;
++    }
+ 
+     this.ctx.appendDataHookContext('User.Data.Updated', { user });
+ 
+diff --git a/packages/core/src/routes/experience/verification-routes/password-verification.test.ts b/packages/core/src/routes/experience/verification-routes/password-verification.test.ts
+index 4e613dc92f46..e9b0e234c481 100644
+--- a/packages/core/src/routes/experience/verification-routes/password-verification.test.ts
++++ b/packages/core/src/routes/experience/verification-routes/password-verification.test.ts
+@@ -94,6 +94,11 @@ const updatedUser = {
+   ...mockUser,
+   name: 'Jane Doe',
+ };
++const passwordlessUser = {
++  ...mockUser,
++  passwordEncrypted: null,
++  passwordEncryptionMethod: null,
++};
+ const passwordHashPayload = {
+   passwordEncrypted: 'hashed-password',
+   passwordEncryptionMethod: UsersPasswordEncryptionMethod.Argon2i,
+@@ -458,6 +463,7 @@ describe('password verification route PostFirstFactorVerification fallback', ()
+           avatar: mockUser.avatar,
+           customData: mockUser.customData,
+           profile: mockUser.profile,
++          hasPassword: true,
+         },
+         password,
+       },
+@@ -480,6 +486,127 @@ describe('password verification route PostFirstFactorVerification fallback', ()
+     expect(passwordVerificationRecord.markAsVerified).toHaveBeenCalled();
+   });
+ 
++  it('passes onlyIfNoPassword to provisioning for a user without a password', async () => {
++    const handler = registerRoute();
++    const ctx = createContext();
++
++    passwordVerificationRecord.verify.mockRejectedValueOnce(invalidCredentialsError);
++    findUserByEmail.mockResolvedValueOnce(passwordlessUser);
++    runAction.mockResolvedValueOnce({
++      action: 'updateUser',
++      passwordVerified: true,
++      onlyIfNoPassword: true,
++      user: {
++        name: 'Jane Doe',
++      },
++    });
++
++    await handler(ctx, jest.fn().mockImplementation(resolveVoid));
++
++    expect(runAction).toHaveBeenCalledWith(
++      expect.objectContaining({
++        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matchers are typed as `any`.
++        event: expect.objectContaining({
++          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matchers are typed as `any`.
++          user: expect.objectContaining({ hasPassword: false }),
++        }),
++      })
++    );
++    expect(updateUser).toHaveBeenCalledWith(
++      mockUser.id,
++      {
++        name: 'Jane Doe',
++        ...passwordHashPayload,
++      },
++      {
++        mergeCustomData: true,
++        onlyIfNoPassword: true,
++      }
++    );
++    expect(createUser).not.toHaveBeenCalled();
++    expect(passwordVerificationRecord.verify).toHaveBeenCalledTimes(1);
++    expect(passwordVerificationRecord.markAsVerified).toHaveBeenCalled();
++  });
++
++  it('re-verifies the password and continues when the conditional update misses but matches now', async () => {
++    const handler = registerRoute();
++    const ctx = createContext();
++
++    passwordVerificationRecord.verify.mockRejectedValueOnce(invalidCredentialsError);
++    findUserByEmail.mockResolvedValueOnce(passwordlessUser);
++    runAction.mockResolvedValueOnce({
++      action: 'updateUser',
++      passwordVerified: true,
++      onlyIfNoPassword: true,
++      user: {
++        name: 'Jane Doe',
++      },
++    });
++    updateUser.mockResolvedValueOnce(null);
++
++    await handler(ctx, jest.fn().mockImplementation(resolveVoid));
++
++    expect(passwordVerificationRecord.verify).toHaveBeenCalledTimes(2);
++    expect(passwordVerificationRecord.verify).toHaveBeenNthCalledWith(2, password);
++    expect(passwordVerificationRecord.markAsVerified).toHaveBeenCalled();
++    expect(ctx.experienceInteraction.setVerificationRecord).toHaveBeenCalledWith(
++      passwordVerificationRecord
++    );
++    expect(passwordVerificationRecord.verifyPasswordExpiration).toHaveBeenCalledWith(mockUser);
++    expect(ctx.body).toEqual({ verificationId: passwordVerificationRecord.id });
++    expect(ctx.status).toBe(200);
++  });
++
++  it('fails with invalid credentials when the conditional update misses and the password does not match', async () => {
++    const handler = registerRoute();
++    const ctx = createContext();
++
++    passwordVerificationRecord.verify.mockRejectedValue(invalidCredentialsError);
++    findUserByEmail.mockResolvedValueOnce(passwordlessUser);
++    runAction.mockResolvedValueOnce({
++      action: 'updateUser',
++      passwordVerified: true,
++      onlyIfNoPassword: true,
++      user: {
++        name: 'Jane Doe',
++      },
++    });
++    updateUser.mockResolvedValueOnce(null);
++
++    await expect(handler(ctx, jest.fn().mockImplementation(resolveVoid))).rejects.toBe(
++      invalidCredentialsError
++    );
++
++    expect(passwordVerificationRecord.verify).toHaveBeenCalledTimes(2);
++    expect(passwordVerificationRecord.markAsVerified).not.toHaveBeenCalled();
++    expect(ctx.experienceInteraction.setVerificationRecord).not.toHaveBeenCalled();
++    expect(passwordVerificationRecord.verifyPasswordExpiration).not.toHaveBeenCalled();
++  });
++
++  it('rejects the action result without provisioning when onlyIfNoPassword targets an existing password', async () => {
++    const handler = registerRoute();
++    const ctx = createContext();
++
++    passwordVerificationRecord.verify.mockRejectedValueOnce(invalidCredentialsError);
++    findUserByEmail.mockResolvedValueOnce(mockUser);
++    runAction.mockResolvedValueOnce({
++      action: 'updateUser',
++      passwordVerified: true,
++      onlyIfNoPassword: true,
++      user: {
++        name: 'Jane Doe',
++      },
++    });
++
++    await expect(handler(ctx, jest.fn().mockImplementation(resolveVoid))).rejects.toBe(
++      invalidCredentialsError
++    );
++
++    expect(updateUser).not.toHaveBeenCalled();
++    expect(createUser).not.toHaveBeenCalled();
++    expect(passwordVerificationRecord.markAsVerified).not.toHaveBeenCalled();
++  });
++
+   it('passes migrated MFA factors to user provisioning', async () => {
+     const handler = registerRoute();
+     const ctx = createContext();
+diff --git a/packages/core/src/routes/experience/verification-routes/password-verification.ts b/packages/core/src/routes/experience/verification-routes/password-verification.ts
+index 9920e229669a..2c5992519a44 100644
+--- a/packages/core/src/routes/experience/verification-routes/password-verification.ts
++++ b/packages/core/src/routes/experience/verification-routes/password-verification.ts
+@@ -55,6 +55,7 @@ const toActionUser = ({
+   avatar,
+   customData,
+   profile,
++  passwordEncrypted,
+ }: User): ActionUser => ({
+   id,
+   username,
+@@ -64,6 +65,7 @@ const toActionUser = ({
+   avatar,
+   customData,
+   profile,
++  hasPassword: Boolean(passwordEncrypted),
+ });
+ 
+ /**
+@@ -242,17 +244,33 @@ const verifyIdentifierPassword = async (
+   const mfaVerifications = conditional(
+     actionResult.mfaVerifications && { mfaVerifications: actionResult.mfaVerifications }
+   );
+-  const verifiedUser =
+-    actionResult.action === 'createUser'
+-      ? await experienceInteraction.provisionLibrary.createUser(userProfile, {
+-          checkIdentifierCollision: true,
+-          mergeCustomData: true,
+-          ...mfaVerifications,
+-        })
+-      : await experienceInteraction.provisionLibrary.updateUser(actionResult.userId, userProfile, {
+-          mergeCustomData: true,
+-          ...mfaVerifications,
+-        });
++
++  if (actionResult.action === 'createUser') {
++    const verifiedUser = await experienceInteraction.provisionLibrary.createUser(userProfile, {
++      checkIdentifierCollision: true,
++      mergeCustomData: true,
++      ...mfaVerifications,
++    });
++
++    passwordVerification.markAsVerified();
++
++    return { passwordVerification, verifiedUser };
++  }
++
++  const updatedUser = await experienceInteraction.provisionLibrary.updateUser(
++    actionResult.userId,
++    userProfile,
++    {
++      mergeCustomData: true,
++      ...conditional(actionResult.onlyIfNoPassword && { onlyIfNoPassword: true }),
++      ...mfaVerifications,
++    }
++  );
++
++  // The conditional update skips the result when the user gained a password while the Action
++  // ran. Verify the submitted password against the stored one so concurrent first sign-ins
++  // still complete, and reject a stale legacy password.
++  const verifiedUser = updatedUser ?? (await passwordVerification.verify(password));
+ 
+   passwordVerification.markAsVerified();
+ 
+diff --git a/packages/integration-tests/src/tests/api/experience-api/actions/post-first-factor-verification.test.ts b/packages/integration-tests/src/tests/api/experience-api/actions/post-first-factor-verification.test.ts
+index e38063bb96b6..a7c219401794 100644
+--- a/packages/integration-tests/src/tests/api/experience-api/actions/post-first-factor-verification.test.ts
++++ b/packages/integration-tests/src/tests/api/experience-api/actions/post-first-factor-verification.test.ts
+@@ -1,10 +1,13 @@
++/* eslint-disable max-lines -- Action scenarios share the gated Action helper and fixtures. */
++import { createServer } from 'node:http';
++
+ import {
+   LogtoActionKey,
+   MfaFactor,
+   SignInIdentifier,
+   UsersPasswordEncryptionMethod,
+ } from '@logto/schemas';
+-import { trySafe } from '@silverhand/essentials';
++import { assert, trySafe } from '@silverhand/essentials';
+ import { authenticator } from 'otplib';
+ 
+ import {
+@@ -12,15 +15,19 @@ import {
+   deleteUser,
+   getUser,
+   getUserMfaVerifications,
++  updateUserPassword,
+ } from '#src/api/admin-user.js';
+ import { deleteAction, updateAction, upsertAction } from '#src/api/logto-config.js';
+ import { initExperienceClient, logoutClient, processSession } from '#src/helpers/client.js';
+-import { identifyUserWithUsernamePassword } from '#src/helpers/experience/index.js';
++import {
++  identifyUserWithUsernamePassword,
++  signInWithPassword,
++} from '#src/helpers/experience/index.js';
+ import {
+   successfullyCreateAndVerifyTotp,
+   successfullyVerifyTotp,
+ } from '#src/helpers/experience/totp-verification.js';
+-import { expectRejects } from '#src/helpers/index.js';
++import { createUserByAdmin, expectRejects } from '#src/helpers/index.js';
+ import {
+   enableAllPasswordSignInMethods,
+   enableMandatoryMfaWithTotp,
+@@ -30,6 +37,80 @@ import { UserApiTest } from '#src/helpers/user.js';
+ import { generatePassword, generateUsername } from '#src/utils.js';
+ 
+ const actionKey = LogtoActionKey.PostFirstFactorVerification;
++const webhookHost = process.env.WEBHOOK_HOST_FOR_APP ?? '127.0.0.1';
++
++const createActionGate = async () => {
++  // eslint-disable-next-line no-use-extend-native/no-use-extend-native -- `Promise.withResolvers` is standard since ES2024.
++  const release = Promise.withResolvers<void>();
++  const server = createServer((_request, response) => {
++    void (async () => {
++      await release.promise;
++      response.writeHead(200);
++      response.end('ok');
++    })();
++  });
++
++  await new Promise<void>((resolve) => {
++    server.listen(0, resolve);
++  });
++
++  const address = server.address();
++  assert(address && typeof address !== 'string', new Error('Missing action gate address'));
++
++  const waitForRequests = async (count: number) => {
++    await new Promise<void>((resolve) => {
++      const watchNext = (remaining: number) => {
++        if (remaining === 0) {
++          resolve();
++          return;
++        }
++
++        server.once('request', () => {
++          watchNext(remaining - 1);
++        });
++      };
++
++      watchNext(count);
++    });
++  };
++
++  return {
++    endpoint: `http://${webhookHost}:${address.port}`,
++    waitForRequests,
++    release: () => {
++      release.resolve();
++    },
++    close: async () => {
++      release.resolve();
++      await new Promise<void>((resolve) => {
++        server.close(() => {
++          resolve();
++        });
++      });
++    },
++  };
++};
++
++const gatedUpdateUserScript = (endpoint: string, onlyIfNoPassword: boolean) => `
++  const runAction = async ({ event }) => {
++    if (!event.user) {
++      return;
++    }
++
++    await fetch(${JSON.stringify(endpoint)});
++
++    return {
++      action: 'updateUser',
++      user: {
++        name: 'Migrated From Legacy',
++        customData: { legacySynced: true },
++        profile: { nickname: 'legacy-synced' },
++      },
++      passwordVerified: true,
++      ${onlyIfNoPassword ? 'onlyIfNoPassword: true,' : ''}
++    };
++  };
++`;
+ 
+ /**
+  * Accepts unknown identifiers (user not found locally) and provisions a new user with profile,
+@@ -251,4 +332,171 @@ describe('action: post first factor verification', () => {
+     expect(updated.name).toBe('Synced From Legacy');
+     expect(updated.customData).toMatchObject({ legacySynced: true });
+   });
++
++  it('should keep a password set while the action runs when onlyIfNoPassword is set', async () => {
++    const gate = await createActionGate();
++    await upsertAction(actionKey, {
++      script: gatedUpdateUserScript(gate.endpoint, true),
++      enabled: true,
++    });
++
++    const username = generateUsername();
++    const legacyPassword = generatePassword();
++    const newPassword = generatePassword();
++    const user = await createUserByAdmin({
++      username,
++      name: 'Local Profile',
++      customData: { local: true },
++      profile: { nickname: 'local' },
++    });
++
++    try {
++      const client = await initExperienceClient();
++      const requestsArrived = gate.waitForRequests(1);
++      const signIn = client.verifyPassword({
++        identifier: { type: SignInIdentifier.Username, value: username },
++        password: legacyPassword,
++      });
++
++      await requestsArrived;
++      await updateUserPassword(user.id, newPassword);
++      gate.release();
++
++      await expectRejects(signIn, {
++        code: 'session.invalid_credentials',
++        status: 422,
++      });
++
++      const stored = await getUser(user.id);
++      expect(stored.name).toBe('Local Profile');
++      expect(stored.customData).toEqual({ local: true });
++      expect(stored.profile).toMatchObject({ nickname: 'local' });
++
++      await signInWithPassword({
++        identifier: { type: SignInIdentifier.Username, value: username },
++        password: newPassword,
++      });
++
++      const failedClient = await initExperienceClient();
++      await expectRejects(
++        failedClient.verifyPassword({
++          identifier: { type: SignInIdentifier.Username, value: username },
++          password: legacyPassword,
++        }),
++        { code: 'session.invalid_credentials', status: 422 }
++      );
++    } finally {
++      await gate.close();
++      await trySafe(deleteUser(user.id));
++    }
++  });
++
++  it('should overwrite a password set while the action runs when onlyIfNoPassword is omitted', async () => {
++    const gate = await createActionGate();
++    await upsertAction(actionKey, {
++      script: gatedUpdateUserScript(gate.endpoint, false),
++      enabled: true,
++    });
++
++    const username = generateUsername();
++    const legacyPassword = generatePassword();
++    const newPassword = generatePassword();
++    const user = await createUserByAdmin({
++      username,
++      name: 'Local Profile',
++      customData: { local: true },
++      profile: { nickname: 'local' },
++    });
++
++    try {
++      const client = await initExperienceClient();
++      const requestsArrived = gate.waitForRequests(1);
++      const signIn = client.verifyPassword({
++        identifier: { type: SignInIdentifier.Username, value: username },
++        password: legacyPassword,
++      });
++
++      await requestsArrived;
++      await updateUserPassword(user.id, newPassword);
++      gate.release();
++
++      const { verificationId } = await signIn;
++      expect(verificationId).toBeTruthy();
++
++      const stored = await getUser(user.id);
++      expect(stored.name).toBe('Migrated From Legacy');
++      expect(stored.customData).toMatchObject({ legacySynced: true });
++      expect(stored.profile).toMatchObject({ nickname: 'legacy-synced' });
++
++      await signInWithPassword({
++        identifier: { type: SignInIdentifier.Username, value: username },
++        password: legacyPassword,
++      });
++    } finally {
++      await gate.close();
++      await trySafe(deleteUser(user.id));
++    }
++  });
++
++  it('should complete two concurrent first sign-ins when onlyIfNoPassword is set', async () => {
++    const gate = await createActionGate();
++    await upsertAction(actionKey, {
++      script: gatedUpdateUserScript(gate.endpoint, true),
++      enabled: true,
++    });
++
++    const username = generateUsername();
++    const legacyPassword = generatePassword();
++    const user = await createUserByAdmin({
++      username,
++      name: 'Local Profile',
++      customData: { local: true },
++      profile: { nickname: 'local' },
++    });
++
++    try {
++      const firstClient = await initExperienceClient();
++      const secondClient = await initExperienceClient();
++      const requestsArrived = gate.waitForRequests(2);
++      const firstSignIn = firstClient.verifyPassword({
++        identifier: { type: SignInIdentifier.Username, value: username },
++        password: legacyPassword,
++      });
++      const secondSignIn = secondClient.verifyPassword({
++        identifier: { type: SignInIdentifier.Username, value: username },
++        password: legacyPassword,
++      });
++
++      await requestsArrived;
++      gate.release();
++
++      const [first, second] = await Promise.all([firstSignIn, secondSignIn]);
++      expect(first.verificationId).toBeTruthy();
++      expect(second.verificationId).toBeTruthy();
++
++      const completedSignIns = [
++        [firstClient, first.verificationId],
++        [secondClient, second.verificationId],
++      ] as const;
++
++      await Promise.all(
++        completedSignIns.map(async ([client, verificationId]) => {
++          await client.identifyUser({ verificationId });
++          const { redirectTo } = await client.submitInteraction();
++          await expect(processSession(client, redirectTo)).resolves.toBe(user.id);
++          await logoutClient(client);
++        })
++      );
++
++      const stored = await getUser(user.id);
++      expect(stored.name).toBe('Migrated From Legacy');
++      expect(stored.customData).toMatchObject({ legacySynced: true });
++      expect(stored.profile).toMatchObject({ nickname: 'legacy-synced' });
++    } finally {
++      await gate.close();
++      await trySafe(deleteUser(user.id));
++    }
++  });
+ });
++
++/* eslint-enable max-lines */
+diff --git a/packages/schemas/src/types/logto-config/action.ts b/packages/schemas/src/types/logto-config/action.ts
+index 4107c17e1a1a..b3c665a144d0 100644
+--- a/packages/schemas/src/types/logto-config/action.ts
++++ b/packages/schemas/src/types/logto-config/action.ts
+@@ -67,7 +67,13 @@ export type ActionExecutionRequestBody = z.infer<typeof actionExecutionRequestBo
+ export type ActionUser = Pick<
+   UserInfo,
+   'id' | 'username' | 'primaryEmail' | 'primaryPhone' | 'name' | 'avatar' | 'customData' | 'profile'
+->;
++> & {
++  /**
++   * Whether the user already has a local password when the Action starts. This is a snapshot;
++   * the conditional write protects passwords set while the Action is still running.
++   */
++  hasPassword: boolean;
++};
+ 
+ export const actionUserPatchGuard = userInfoGuard
+   .pick({
+@@ -168,6 +174,8 @@ export const postFirstFactorVerificationResultGuard = z.discriminatedUnion('acti
+     action: z.literal('updateUser'),
+     user: actionUserPatchGuard.passthrough(),
+     passwordVerified: z.literal(true),
++    /** Only write the result when the user has no local password yet. */
++    onlyIfNoPassword: z.boolean().optional(),
+     mfaVerifications: actionMfaVerificationGuard.array().optional(),
+   }),
+ ]);
+@@ -293,6 +301,8 @@ export const actionResultRejectionReasons = Object.freeze([
+   'sign_in_identifier_changed',
+   /** The requested action does not match whether the end user exists. */
+   'identity_conflict',
++  /** The result only applies when the user has no local password, but the user has one. */
++  'password_already_set',
+ ] as const);
+ 
+ export const actionMfaVerificationRejectionReasons = Object.freeze([

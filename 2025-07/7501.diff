@@ -1,0 +1,209 @@
+diff --git a/packages/core/src/libraries/social.ts b/packages/core/src/libraries/social.ts
+index 8bd983b75d09f4278bb18f603dd373807f484ba9..536e0b91cfc67f222eeb6f9b8cb25e202cfb5476 100644
+--- a/packages/core/src/libraries/social.ts
++++ b/packages/core/src/libraries/social.ts
+@@ -1,3 +1,4 @@
++import { appInsights } from '@logto/app-insights/node';
+ import type { GetSession, SocialUserInfo, TokenResponse } from '@logto/connector-kit';
+ import { socialUserInfoGuard } from '@logto/connector-kit';
+ import type { EncryptedTokenSet, SecretSocialConnectorRelationPayload, User } from '@logto/schemas';
+@@ -47,33 +48,39 @@ const encryptTokenResponse = (tokenResponse?: TokenResponse): EncryptedTokenSet
+     return;
+   }
+ 
+-  const {
+-    access_token,
+-    id_token,
+-    refresh_token,
+-    scope,
+-    token_type: tokenType,
+-    expires_in,
+-  } = tokenResponse;
++  try {
++    const {
++      access_token,
++      id_token,
++      refresh_token,
++      scope,
++      token_type: tokenType,
++      expires_in,
++    } = tokenResponse;
+ 
+-  const requestedAt = Math.floor(Date.now() / 1000);
++    const requestedAt = Math.floor(Date.now() / 1000);
+ 
+-  const expiresAt = expires_in && requestedAt + expires_in;
++    const expiresAt = expires_in && requestedAt + expires_in;
+ 
+-  const encryptedTokenSet = encryptTokens({
+-    access_token,
+-    ...conditional(id_token && { id_token }),
+-    ...conditional(refresh_token && { refresh_token }),
+-  });
++    const encryptedTokenSet = encryptTokens({
++      access_token,
++      ...conditional(id_token && { id_token }),
++      ...conditional(refresh_token && { refresh_token }),
++    });
+ 
+-  return {
+-    encryptedTokenSetBase64: serializeEncryptedSecret(encryptedTokenSet),
+-    metadata: {
+-      scope,
+-      tokenType,
+-      expiresAt,
+-    },
+-  };
++    return {
++      encryptedTokenSetBase64: serializeEncryptedSecret(encryptedTokenSet),
++      metadata: {
++        scope,
++        tokenType,
++        expiresAt,
++      },
++    };
++  } catch (error: unknown) {
++    // Token encryption should not break the normal social authentication flow
++    // Return undefined to indicate no token response is available
++    void appInsights.trackException(error);
++  }
+ };
+ 
+ export const createSocialLibrary = (queries: Queries, connectorLibrary: ConnectorLibrary) => {
+@@ -209,15 +216,20 @@ export const createSocialLibrary = (queries: Queries, connectorLibrary: Connecto
+   ) => {
+     const { encryptedTokenSetBase64, metadata } = encryptedTokenSet;
+ 
+-    return queries.secrets.upsertSocialTokenSetSecret(
+-      {
+-        id: generateStandardId(),
+-        userId,
+-        ...deserializeEncryptedSecret(encryptedTokenSetBase64),
+-        metadata,
+-      },
+-      socialConnectorRelationPayload
+-    );
++    try {
++      await queries.secrets.upsertSocialTokenSetSecret(
++        {
++          id: generateStandardId(),
++          userId,
++          ...deserializeEncryptedSecret(encryptedTokenSetBase64),
++          metadata,
++        },
++        socialConnectorRelationPayload
++      );
++    } catch (error: unknown) {
++      // Upsert token set secret should not break the normal social authentication and link flow
++      void appInsights.trackException(error);
++    }
+   };
+ 
+   return {
+diff --git a/packages/core/src/routes/account/identities.ts b/packages/core/src/routes/account/identities.ts
+index 46ea1e3086cfead51dde12a406b80a874b335470..827a6b07813b7a2330a5e69a865da22facb8b7c1 100644
+--- a/packages/core/src/routes/account/identities.ts
++++ b/packages/core/src/routes/account/identities.ts
+@@ -20,6 +20,7 @@ export default function identitiesRoutes<T extends UserRouter>(
+ 
+   const {
+     users: { checkIdentifierCollision },
++    socials: { upsertSocialTokenSetSecret },
+   } = libraries;
+ 
+   router.post(
+@@ -76,6 +77,12 @@ export default function identitiesRoutes<T extends UserRouter>(
+ 
+       ctx.appendDataHookContext('User.Data.Updated', { user: updatedUser });
+ 
++      const tokenSetSecret = await newVerificationRecord.getTokenSetSecret();
++
++      if (tokenSetSecret) {
++        await upsertSocialTokenSetSecret(user.id, tokenSetSecret);
++      }
++
+       ctx.status = 204;
+ 
+       return next();
+diff --git a/packages/integration-tests/src/tests/api/account/social.test.ts b/packages/integration-tests/src/tests/api/account/social.test.ts
+index b972596f14afa0e07d7d3946ee7c592194c7c51e..324353bbf708e0b88ded375847db489c72ccbdef 100644
+--- a/packages/integration-tests/src/tests/api/account/social.test.ts
++++ b/packages/integration-tests/src/tests/api/account/social.test.ts
+@@ -7,12 +7,15 @@ import {
+   mockSocialConnectorTarget,
+ } from '#src/__mocks__/connectors-mock.js';
+ import { enableAllAccountCenterFields } from '#src/api/account-center.js';
++import { getUserIdentityTokenSetRecord } from '#src/api/admin-user.js';
++import { updateConnectorConfig } from '#src/api/connector.js';
+ import { deleteIdentity, getUserInfo, updateIdentities } from '#src/api/my-account.js';
+ import {
+   createSocialVerificationRecord,
+   createVerificationRecordByPassword,
+   verifySocialAuthorization,
+ } from '#src/api/verification-record.js';
++import { isDevFeaturesEnabled } from '#src/constants.js';
+ import {
+   clearConnectorsByTypes,
+   setEmailConnector,
+@@ -37,10 +40,21 @@ describe('my-account (social)', () => {
+     await enableAllAccountCenterFields();
+ 
+     await clearConnectorsByTypes([ConnectorType.Social]);
+-    const { id: socialConnectorId } = await setSocialConnector();
+-    const { id: emailConnectorId } = await setEmailConnector();
++
++    const [{ id: socialConnectorId }, { id: emailConnectorId }] = await Promise.all([
++      setSocialConnector(),
++      setEmailConnector(),
++    ]);
++
+     connectorIdMap.set(mockSocialConnectorId, socialConnectorId);
+     connectorIdMap.set(mockEmailConnectorId, emailConnectorId);
++
++    // TODO: Remove this once we have token storage enabled
++    if (isDevFeaturesEnabled) {
++      await updateConnectorConfig(socialConnectorId, {
++        enableTokenStorage: true,
++      });
++    }
+   });
+ 
+   afterAll(async () => {
+@@ -144,6 +158,12 @@ describe('my-account (social)', () => {
+           scopes: [UserScope.Profile, UserScope.Identities],
+         });
+ 
++        const mockTokenResponse = {
++          access_token: 'access_token',
++          expires_in: 3600,
++          scope: 'profile',
++        };
++
+         const { verificationRecordId: newVerificationRecordId } =
+           await createSocialVerificationRecord(
+             api,
+@@ -154,6 +174,7 @@ describe('my-account (social)', () => {
+ 
+         await verifySocialAuthorization(api, newVerificationRecordId, {
+           code: authorizationCode,
++          tokenResponse: mockTokenResponse,
+         });
+ 
+         const verificationRecordId = await createVerificationRecordByPassword(api, password);
+@@ -161,6 +182,16 @@ describe('my-account (social)', () => {
+         const userInfo = await getUserInfo(api);
+         expect(userInfo.identities).toHaveProperty(mockSocialConnectorTarget);
+ 
++        // TODO: Remove this once we have token storage enabled
++        if (isDevFeaturesEnabled) {
++          const tokenSetRecord = await getUserIdentityTokenSetRecord(
++            user.id,
++            mockSocialConnectorTarget
++          );
++          expect(tokenSetRecord).not.toBeNull();
++          expect(tokenSetRecord.metadata.scope).toBe(mockTokenResponse.scope);
++        }
++
+         await deleteDefaultTenantUser(user.id);
+       });
+     });

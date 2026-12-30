@@ -1,0 +1,1284 @@
+diff --git a/.changeset/quiet-mfa-binding-gate.md b/.changeset/quiet-mfa-binding-gate.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..78e930f9e8d916fdc3c9fbb7c46f2678b14ebbae
+--- /dev/null
++++ b/.changeset/quiet-mfa-binding-gate.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": patch
++---
++
++block MFA factor enrollment and related prompts on sign-ins that skipped MFA verification
++
++A sign-in that skips MFA verification, for example when Adaptive MFA does not trigger or a trusted device satisfies the policy, no longer shows the additional MFA, passkey or backup-code prompts or allows enrolling a new factor. Registration, pure step-up, and accounts with no stored factor and no primary email or phone that the configured email or phone MFA could use keep their existing behavior. A passkey, social, or SSO verification is only accepted for the account it identified.
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 3aedec819dfeddbdeada0aec9141668bbe1696a3..c8b984b490f31946802966050c3540baaeddc8ab 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -2738,6 +2738,11 @@ describe('ExperienceInteraction class', () => {
+         status: 403,
+         data: { availableFactors: [MfaFactor.TOTP] },
+       });
++      await expect(experienceInteraction.guardMfaBinding()).rejects.toMatchObject({
++        code: 'session.mfa.require_mfa_verification',
++        status: 403,
++        data: { availableFactors: [MfaFactor.TOTP] },
++      });
+       expect(provider.interactionResult).not.toHaveBeenCalled();
+     });
+ 
+@@ -2771,6 +2776,9 @@ describe('ExperienceInteraction class', () => {
+         data: { availableFactors: [MfaFactor.TOTP] },
+       });
+       await expect(submission).rejects.not.toHaveProperty('data.skippable');
++      // The email factor cannot pair with the email first factor, so there is nothing to verify:
++      // enrolling the pairable TOTP is the way forward.
++      await expect(experienceInteraction.guardMfaBinding()).resolves.toBeUndefined();
+     });
+ 
+     it('pursues the first reachable requested class', async () => {
+@@ -3266,6 +3274,83 @@ describe('ExperienceInteraction class', () => {
+       });
+     });
+ 
++    it('requires an existing factor before enrolling with a requested mfa and no first factor', async () => {
++      setDevFeaturesEnabled(true);
++      const { experienceInteraction } = createSignInInteraction({
++        user: mockUserWithMfaVerifications,
++        signInExperienceOverrides: {
++          mfa: { policy: MfaPolicy.UserControlled, factors: [MfaFactor.TOTP] },
++        },
++        interactionResult: {
++          authenticationContext: { requestedAcrValues: [LogtoAcr.Mfa] },
++          // A social sign-in proves no first factor, so no factor can pair with `mfa` yet; the
++          // existing TOTP must still be verified before another factor may be enrolled.
++          authenticationProofs: [federatedProof(AuthenticationProofRole.Identify)],
++        },
++      });
++
++      await expect(experienceInteraction.guardMfaBinding()).rejects.toMatchObject({
++        code: 'session.mfa.require_mfa_verification',
++        status: 403,
++        data: { availableFactors: [MfaFactor.TOTP] },
++      });
++    });
++
++    it('keeps enrollment open for backup codes after the requested mfa enrollment', async () => {
++      setDevFeaturesEnabled(true);
++      const user = {
++        ...mockUser,
++        logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++        mfaVerifications: [],
++      };
++      const { experienceInteraction } = createSignInInteraction({
++        user,
++        signInExperienceOverrides: {
++          mfa: {
++            policy: MfaPolicy.PromptAtSignInAndSignUp,
++            factors: [MfaFactor.EmailVerificationCode, MfaFactor.TOTP, MfaFactor.BackupCode],
++          },
++        },
++        interactionResult: {
++          authenticationContext: { requestedAcrValues: [LogtoAcr.Mfa] },
++          // An email first factor and the TOTP enrolled as the way forward for the requested `mfa`.
++          authenticationProofs: [
++            {
++              id: 'one-time-token',
++              factor: AuthenticationFactor.Email,
++              class: AuthenticationFactorClass.FirstFactor,
++              amr: [AuthenticationMethodReference.Otp],
++              role: AuthenticationProofRole.Identify,
++            },
++            {
++              id: 'new-totp',
++              factor: AuthenticationFactor.Totp,
++              class: AuthenticationFactorClass.Mfa,
++              amr: [AuthenticationMethodReference.Otp],
++              role: AuthenticationProofRole.Bind,
++            },
++          ],
++          verificationRecords: [
++            {
++              id: 'new-totp',
++              type: VerificationType.TOTP,
++              userId: user.id,
++              secret: 'new-totp-secret',
++              verified: true,
++            },
++          ],
++        },
++      });
++
++      // The enrollment keeps the rest of the onboarding open, and the configured backup-code
++      // requirement is not silently skipped.
++      await expect(experienceInteraction.guardMfaBinding()).resolves.toBeUndefined();
++      await expect(experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'session.mfa.backup_code_required',
++        status: 422,
++      });
++    });
++
+     it('offers to establish the missing first factor of an mfa pair', async () => {
+       setDevFeaturesEnabled(true);
+       const { experienceInteraction, provider } = createSignInInteraction({
+@@ -3327,6 +3412,107 @@ describe('ExperienceInteraction class', () => {
+     });
+   });
+ 
++  describe('completion guards with unconsumed verification records', () => {
++    const ssoRecord = {
++      id: 'sso-verification-id',
++      type: VerificationType.EnterpriseSso,
++      connectorId: 'sso-connector-id',
++      enterpriseSsoUserInfo: { id: 'sso-user-id' },
++      issuer: 'issuer',
++    };
++
++    it('does not let an unconsumed verified social record skip the mandatory profile', async () => {
++      const { experienceInteraction, signInTenant, provider } = createSignInInteraction({
++        user: { ...mockUser, username: null },
++        signInExperienceOverrides: {
++          signUp: { identifiers: [SignInIdentifier.Username], password: false, verify: false },
++          socialSignIn: { skipRequiredIdentifiers: true },
++        },
++        interactionResult: { userId: undefined },
++      });
++      const victimPassword = new PasswordVerification(
++        signInTenant.libraries,
++        signInTenant.queries,
++        {
++          id: 'victim-password',
++          type: VerificationType.Password,
++          identifier: {
++            type: AdditionalIdentifier.UserId,
++            value: mockUser.id,
++          },
++          verified: true,
++        }
++      );
++
++      // The attacker's own social record is verified and left unconsumed, then the victim is
++      // identified by password.
++      experienceInteraction.setVerificationRecord(
++        new SocialVerification(libraries, queries, {
++          id: 'social-verification-id',
++          type: VerificationType.Social,
++          connectorId: 'github-connector',
++          socialUserInfo: { id: 'social-user-id' },
++        })
++      );
++      experienceInteraction.setVerificationRecord(victimPassword);
++      await experienceInteraction.identifyUser(victimPassword.id);
++
++      await expect(experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.missing_profile',
++        status: 422,
++      });
++      expect(provider.interactionResult).not.toHaveBeenCalled();
++    });
++
++    it('does not let an unconsumed verified SSO record skip the passkey suggestion', async () => {
++      const { experienceInteraction, provider } = createSignInInteraction({
++        signInExperienceOverrides: {
++          passkeySignIn: { enabled: true, showPasskeyButton: true, allowAutofill: true },
++          mfa: { policy: MfaPolicy.NoPrompt, factors: [] },
++        },
++        interactionResult: {
++          authenticationProofs: [passwordProof(AuthenticationProofRole.Identify)],
++          verificationRecords: [ssoRecord],
++        },
++      });
++
++      await expect(experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.passkey_preferred',
++        status: 422,
++      });
++      expect(provider.interactionResult).not.toHaveBeenCalled();
++    });
++
++    it('does not let an unconsumed verified SSO record skip the mandatory MFA enrollment', async () => {
++      jest.mocked(userLibraries.insertUser).mockResolvedValueOnce([
++        {
++          ...mockUser,
++          id: 'uid',
++          primaryEmail: mockEmail,
++          mfaVerifications: [],
++          logtoConfig: { mfa: { enabled: false } },
++        },
++      ]);
++      const { experienceInteraction, signInUserQueries } = createSignInInteraction({
++        interactionEvent: InteractionEvent.Register,
++        signInExperienceOverrides: {
++          signUp: { identifiers: [SignInIdentifier.Email], password: false, verify: true },
++          mfa: { policy: MfaPolicy.Mandatory, factors: [MfaFactor.TOTP] },
++        },
++        interactionResult: { userId: undefined, verificationRecords: [ssoRecord] },
++      });
++      experienceInteraction.setVerificationRecord(emailVerificationRecord);
++      await experienceInteraction.createUser(emailVerificationRecord.id);
++
++      await expect(experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.missing_mfa',
++        status: 422,
++        data: { availableFactors: [MfaFactor.TOTP] },
++      });
++      expect(signInUserQueries.updateUserById).not.toHaveBeenCalled();
++    });
++  });
++
+   describe('guardMfaVerificationStatus', () => {
+     it('skips MFA verification check when sign-in passkey is already verified', async () => {
+       const { libraries, queries } = tenant;
+@@ -3334,6 +3520,12 @@ describe('ExperienceInteraction class', () => {
+         result: {
+           interactionEvent: InteractionEvent.SignIn,
+           userId: mockUserWithMfaVerifications.id,
++          authenticationProofs: [
++            {
++              ...passkeyProof(AuthenticationProofRole.Identify),
++              id: 'mock-sign-in-passkey-verification-id',
++            },
++          ],
+         },
+       } as unknown as Interaction;
+       const experienceInteraction = new ExperienceInteraction(ctx, tenant, interactionDetails);
+@@ -3349,6 +3541,63 @@ describe('ExperienceInteraction class', () => {
+ 
+       await expect(experienceInteraction.guardMfaVerificationStatus()).resolves.not.toThrow();
+     });
++
++    it('skips MFA verification when an SSO identity identified the user', async () => {
++      const { experienceInteraction } = createSignInInteraction({
++        user: mockUserWithMfaVerifications,
++        signInExperienceOverrides: {
++          mfa: { policy: MfaPolicy.Mandatory, factors: [MfaFactor.TOTP] },
++        },
++        interactionResult: {
++          authenticationProofs: [
++            { ...federatedProof(AuthenticationProofRole.Identify), id: 'sso-verification-id' },
++          ],
++          verificationRecords: [
++            {
++              id: 'sso-verification-id',
++              type: VerificationType.EnterpriseSso,
++              connectorId: 'sso-connector-id',
++              enterpriseSsoUserInfo: { id: 'sso-user-id' },
++              issuer: 'issuer',
++            },
++          ],
++        },
++      });
++
++      await expect(experienceInteraction.guardMfaVerificationStatus()).resolves.toBeUndefined();
++    });
++
++    it('rejects an interaction that identified nobody even when a passkey is verified', async () => {
++      const interactionDetails = {
++        result: {
++          interactionEvent: InteractionEvent.SignIn,
++          authenticationProofs: [
++            {
++              ...passkeyProof(AuthenticationProofRole.Identify),
++              id: 'ownerless-passkey-verification-id',
++            },
++          ],
++        },
++      } as unknown as Interaction;
++      const experienceInteraction = new ExperienceInteraction(ctx, tenant, interactionDetails);
++      experienceInteraction.setVerificationRecord(
++        new SignInPasskeyVerification(libraries, queries, {
++          id: 'ownerless-passkey-verification-id',
++          type: VerificationType.SignInPasskey,
++          verified: true,
++        })
++      );
++
++      // A gate that is fulfilled without an identified user must still fail the identified check.
++      await expect(experienceInteraction.guardMfaVerificationStatus()).rejects.toMatchObject({
++        code: 'session.identifier_not_found',
++        status: 404,
++      });
++      await expect(experienceInteraction.guardMfaBinding()).rejects.toMatchObject({
++        code: 'session.identifier_not_found',
++        status: 404,
++      });
++    });
+   });
+ });
+ 
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 81a3cccbe6dafa93beac1e86525a179449446afb..5b31f51cb69db5108aad0cc948e1b185ebd7f642 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -182,6 +182,12 @@ const buildMfaMaskedIdentifiers = (
+     : {}),
+ });
+ 
++/** The factors a sign-in must verify before it may enroll another MFA factor. */
++type MfaBindingBlock = {
++  availableFactors: MfaFactor[];
++  maskedIdentifiers: Record<string, string>;
++};
++
+ /**
+  * Whether a proof records an MFA factor enrolled and bound in this interaction, as opposed to a
+  * first factor established here (a `1fa`-class `bind`, e.g. a password set through the profile).
+@@ -279,6 +285,7 @@ export default class ExperienceInteraction {
+         this.authenticationProofs.stageEstablishedPassword();
+       },
+       getCurrentProfile: () => this.profile.data,
++      canBindMfa: async () => this.canBindMfa(),
+     };
+ 
+     this.adaptiveMfaValidator = new AdaptiveMfaValidator({
+@@ -463,7 +470,7 @@ export default class ExperienceInteraction {
+       new RequestError({ code: 'session.invalid_interaction_type', status: 400 })
+     );
+ 
+-    const verificationRecord = this.consumeForIdentify(verificationId);
++    const verificationRecord = this.getVerificationRecordById(verificationId);
+ 
+     log?.append({
+       verification: verificationRecord.toJson(),
+@@ -501,6 +508,10 @@ export default class ExperienceInteraction {
+       new RequestError({ code: 'session.identity_conflict', status: this.isStepUp ? 403 : 409 })
+     );
+ 
++    // Stage only after the record resolved to this interaction's user: a verified record for
++    // another account must not leave an identifying proof behind.
++    this.authenticationProofs.stage(verificationRecord, AuthenticationProofRole.Identify);
++
+     if (this.userId) {
+       return;
+     }
+@@ -685,11 +696,15 @@ export default class ExperienceInteraction {
+     const pursued = await this.getPursuedRequestedAcr();
+     const isRequestedMfaUnmet = pursued?.acr === LogtoAcr.Mfa;
+ 
++    // Read the user before the exemptions: `verifiedInteractionGuard` relies on this guard to
++    // reject an interaction that identified nobody, and an exemption must never answer for an
++    // account that was never identified.
++    const user = await this.getIdentifiedUser();
++
+     if (!isRequestedMfaUnmet && this.isMfaGateFulfilled()) {
+       return;
+     }
+ 
+-    const user = await this.getIdentifiedUser();
+     const mfaSettings = await this.signInExperienceValidator.getMfaSettings();
+     const adaptiveMfaResult = await this.adaptiveMfaValidator.getResult(log);
+ 
+@@ -746,6 +761,39 @@ export default class ExperienceInteraction {
+     );
+   }
+ 
++  /**
++   * Whether this interaction may enroll an MFA factor.
++   *
++   * Registration and pure step-up always may. On sign-in, a user with no enabled factor yet may
++   * enroll (onboarding), and a verified MFA challenge, SSO identity or passkey sign-in opens
++   * enrollment. A password-only sign-in that skipped the MFA gate may not.
++   */
++  public async canBindMfa() {
++    return !(await this.getMfaBindingBlock());
++  }
++
++  /**
++   * Guard MFA factor enrollment during sign-in.
++   *
++   * A sign-in can pass {@link guardMfaVerificationStatus} without answering an MFA challenge:
++   * adaptive MFA may not trigger, a trusted device may satisfy the gate, or optional MFA may be
++   * skipped. In those cases a user who already has MFA factors must not bind a new one, or a
++   * password-only visitor could enroll their own authenticator on the account. A user with no
++   * factor yet may still enroll (onboarding), and a verified MFA challenge, SSO identity or
++   * passkey sign-in opens enrollment.
++   *
++   * @throws {RequestError} with 403 if the user has enabled MFA factors but did not verify one
++   */
++  public async guardMfaBinding() {
++    const block = await this.getMfaBindingBlock();
++
++    if (!block) {
++      return;
++    }
++
++    throw new RequestError({ code: 'session.mfa.require_mfa_verification', status: 403 }, block);
++  }
++
+   /**
+    * The authentication classes the authorization request asked for, in the caller's order and
+    * empty when it carried no supported `acr_values`. Both a SignIn with a requested context and a
+@@ -1659,6 +1707,70 @@ export default class ExperienceInteraction {
+     );
+   }
+ 
++  /**
++   * The factors a sign-in must verify before it may enroll another MFA factor, or `undefined`
++   * when enrollment is allowed.
++   *
++   * Mirrors {@link guardMfaVerificationStatus}: a verified SSO identity or sign-in passkey
++   * satisfies the gate, and a requested `mfa` only accepts a factor pairable with the proven first
++   * factor that the eligibility can also deliver. Enrollment is the only way forward only when a
++   * first factor is proven and nothing can pair with it; without one, the enabled factors still
++   * have to be proven first.
++   */
++  private async getMfaBindingBlock(): Promise<MfaBindingBlock | undefined> {
++    if (this.interactionEvent !== InteractionEvent.SignIn || this.isStepUp) {
++      return;
++    }
++
++    const pursued = await this.getPursuedRequestedAcr();
++    const isRequestedMfaUnmet = pursued?.acr === LogtoAcr.Mfa;
++
++    // Mirrors `guardMfaVerificationStatus`: an unidentified interaction fails before any
++    // exemption can answer for it.
++    const user = await this.getIdentifiedUser();
++
++    if (!isRequestedMfaUnmet && this.isMfaGateFulfilled()) {
++      return;
++    }
++
++    const mfaSettings = await this.signInExperienceValidator.getMfaSettings();
++    const mfaValidator = new MfaValidator(mfaSettings, user);
++    const userFactors = mfaValidator.availableUserMfaVerificationTypes;
++
++    // Without a fresh first factor the pairable list is empty because the pair has no first side
++    // yet, not because there is nothing to challenge: keep the full list so an account with
++    // factors must still prove one before it may enroll another. A factor the eligibility cannot
++    // deliver is dropped, exactly as the gate drops it.
++    const availableFactors =
++      isRequestedMfaUnmet && this.hasFreshFirstFactor
++        ? this.getPairableMfaFactors(userFactors).filter((factor) =>
++            (pursued.decision?.availableMethods ?? []).includes(mfaFactorToVerificationType[factor])
++          )
++        : userFactors;
++
++    // While a requested `mfa` is unmet, a verified record of a non-pairable factor does not lift
++    // the request: only a pairable factor counts, and verifying one would have cleared the
++    // request already. This mirrors `guardMfaVerificationStatus`.
++    const isMfaVerified =
++      !isRequestedMfaUnmet && mfaValidator.isMfaVerified(this.verificationRecordsArray);
++
++    // A factor enrolled in this interaction keeps enrollment open for the rest of it: the first
++    // enrollment was licensed by this guard, and backup codes or further factors belong to the
++    // same onboarding.
++    const hasEnrolledFactor = this.authenticationProofs.proofs.some((proof) =>
++      isEnrolledFactorProof(proof)
++    );
++
++    if (availableFactors.length === 0 || isMfaVerified || hasEnrolledFactor) {
++      return;
++    }
++
++    return {
++      availableFactors,
++      maskedIdentifiers: buildMfaMaskedIdentifiers(availableFactors, user),
++    };
++  }
++
+   /**
+    * The factors that can fill the `mfa` side of a pair with the first factors this interaction has
+    * proven: a factor is kept when one of those first factors is of a different kind, so the two
+@@ -2074,28 +2186,47 @@ export default class ExperienceInteraction {
+     return record;
+   }
+ 
+-  /** Fetch a verification record for identifying the user with it, recording the `identify` proof. */
+-  private consumeForIdentify(verificationId: string) {
+-    const record = this.getVerificationRecordById(verificationId);
+-    this.authenticationProofs.stage(record, AuthenticationProofRole.Identify);
+-
+-    return record;
++  /** Whether the record was the one that created or identified the interaction's user. */
++  private hasAuthenticationProof(recordId: string, roles: readonly AuthenticationProofRole[]) {
++    return this.authenticationProofs.proofs.some(
++      ({ id, role }) => id === recordId && roles.includes(role)
++    );
+   }
+ 
+   private get hasVerifiedSsoIdentity() {
+     const ssoVerificationRecord = this.verificationRecords.get(VerificationType.EnterpriseSso);
+ 
+-    return Boolean(ssoVerificationRecord?.isVerified);
++    return Boolean(
++      ssoVerificationRecord?.isVerified &&
++        this.hasAuthenticationProof(ssoVerificationRecord.id, [
++          AuthenticationProofRole.Identify,
++          AuthenticationProofRole.Create,
++        ])
++    );
+   }
+ 
+   private get hasVerifiedSocialIdentity() {
+     const socialVerificationRecord = this.verificationRecords.get(VerificationType.Social);
+-    return Boolean(socialVerificationRecord?.isVerified);
++
++    return Boolean(
++      socialVerificationRecord?.isVerified &&
++        this.hasAuthenticationProof(socialVerificationRecord.id, [
++          AuthenticationProofRole.Identify,
++          AuthenticationProofRole.Create,
++        ])
++    );
+   }
+ 
+   private get hasVerifiedSignInPasskey() {
+     const webAuthnVerificationRecord = this.verificationRecords.get(VerificationType.SignInPasskey);
+-    return Boolean(webAuthnVerificationRecord?.isVerified);
++
++    return Boolean(
++      webAuthnVerificationRecord?.isVerified &&
++        webAuthnVerificationRecord.userId === this.subjectUserId &&
++        this.hasAuthenticationProof(webAuthnVerificationRecord.id, [
++          AuthenticationProofRole.Identify,
++        ])
++    );
+   }
+ 
+   /**
+diff --git a/packages/core/src/routes/experience/classes/mfa.test.ts b/packages/core/src/routes/experience/classes/mfa.test.ts
+index e6e38d12e7aa83f6b3781e4b87003eb31eb77781..456d68f7c44bcf8c9f103cae507acf4b3f4054f8 100644
+--- a/packages/core/src/routes/experience/classes/mfa.test.ts
++++ b/packages/core/src/routes/experience/classes/mfa.test.ts
+@@ -35,12 +35,14 @@ const createMfa = ({
+   },
+   currentProfile = {},
+   organizations = [],
++  canBindMfa = true,
+ }: {
+   mfaSettings?: MfaSettings;
+   interactionEvent?: InteractionEvent;
+   user?: Partial<User>;
+   currentProfile?: Record<string, unknown>;
+   organizations?: Readonly<OrganizationWithRoles[]>;
++  canBindMfa?: boolean;
+ } = {}) => {
+   const getIdentifiedUser = jest.fn(async () => user as User);
+   const interactionContext: InteractionContext = {
+@@ -56,6 +58,7 @@ const createMfa = ({
+       throw new Error('should not be called');
+     },
+     getCurrentProfile: () => currentProfile,
++    canBindMfa: async () => canBindMfa,
+   };
+ 
+   const getOrganizationsByUserId = jest.fn(async () => organizations);
+@@ -402,6 +405,121 @@ describe('Mfa.assertMfaFulfilled', () => {
+ 
+     await expect(mfa.assertMfaFulfilled()).resolves.toBeUndefined();
+   });
++
++  it('does not suggest additional MFA on sign-in when existing factors were not verified', async () => {
++    const { mfa } = createMfa({
++      mfaSettings: {
++        policy: MfaPolicy.Mandatory,
++        factors: [MfaFactor.EmailVerificationCode, MfaFactor.TOTP],
++        organizationRequiredMfaPolicy: OrganizationRequiredMfaPolicy.NoPrompt,
++      },
++      interactionEvent: InteractionEvent.SignIn,
++      user: {
++        id: 'user-id',
++        logtoConfig: {},
++        primaryEmail: 'foo@example.com',
++        mfaVerifications: [],
++      },
++      canBindMfa: false,
++    });
++    const { signInExperienceValidator } = mfa as unknown as {
++      signInExperienceValidator: SignInExperienceValidator;
++    };
++    jest.spyOn(signInExperienceValidator, 'getSignInExperienceData').mockResolvedValue({
++      signUp: { identifiers: [SignInIdentifier.Email] },
++      passkeySignIn: { enabled: false },
++    } as never);
++
++    await expect(mfa.assertMfaFulfilled()).resolves.toBeUndefined();
++  });
++
++  it('suggests additional MFA on sign-in after an existing factor was verified', async () => {
++    const { mfa } = createMfa({
++      mfaSettings: {
++        policy: MfaPolicy.Mandatory,
++        factors: [MfaFactor.EmailVerificationCode, MfaFactor.TOTP],
++        organizationRequiredMfaPolicy: OrganizationRequiredMfaPolicy.NoPrompt,
++      },
++      interactionEvent: InteractionEvent.SignIn,
++      user: {
++        id: 'user-id',
++        logtoConfig: {},
++        primaryEmail: 'foo@example.com',
++        mfaVerifications: [],
++      },
++      canBindMfa: true,
++    });
++    const { signInExperienceValidator } = mfa as unknown as {
++      signInExperienceValidator: SignInExperienceValidator;
++    };
++    jest.spyOn(signInExperienceValidator, 'getSignInExperienceData').mockResolvedValue({
++      signUp: { identifiers: [SignInIdentifier.Email] },
++      passkeySignIn: { enabled: false },
++    } as never);
++
++    await expect(mfa.assertMfaFulfilled()).rejects.toMatchObject({
++      code: 'session.mfa.suggest_additional_mfa',
++      status: 422,
++      data: {
++        availableFactors: [MfaFactor.TOTP, MfaFactor.EmailVerificationCode],
++      },
++    });
++  });
++
++  it('does not require backup codes on a sign-in that may not bind MFA', async () => {
++    const { mfa } = createMfa({
++      mfaSettings: {
++        policy: MfaPolicy.Mandatory,
++        factors: [MfaFactor.TOTP, MfaFactor.BackupCode],
++        organizationRequiredMfaPolicy: OrganizationRequiredMfaPolicy.NoPrompt,
++      },
++      interactionEvent: InteractionEvent.SignIn,
++      user: {
++        id: 'user-id',
++        logtoConfig: {},
++        mfaVerifications: [
++          {
++            id: 'totp-id',
++            type: MfaFactor.TOTP,
++            key: 'totp-secret',
++            createdAt: new Date(0).toISOString(),
++          },
++        ],
++      },
++      canBindMfa: false,
++    });
++
++    await expect(mfa.assertMfaFulfilled()).resolves.toBeUndefined();
++  });
++
++  it('requires backup codes when the sign-in may bind MFA', async () => {
++    const { mfa } = createMfa({
++      mfaSettings: {
++        policy: MfaPolicy.Mandatory,
++        factors: [MfaFactor.TOTP, MfaFactor.BackupCode],
++        organizationRequiredMfaPolicy: OrganizationRequiredMfaPolicy.NoPrompt,
++      },
++      interactionEvent: InteractionEvent.SignIn,
++      user: {
++        id: 'user-id',
++        logtoConfig: {},
++        mfaVerifications: [
++          {
++            id: 'totp-id',
++            type: MfaFactor.TOTP,
++            key: 'totp-secret',
++            createdAt: new Date(0).toISOString(),
++          },
++        ],
++      },
++      canBindMfa: true,
++    });
++
++    await expect(mfa.assertMfaFulfilled()).rejects.toMatchObject({
++      code: 'session.mfa.backup_code_required',
++      status: 422,
++    });
++  });
+ });
+ 
+ describe('Mfa.skip', () => {
+@@ -464,4 +582,37 @@ describe('Mfa.skip', () => {
+     await expect(mfa.skip()).resolves.toBeUndefined();
+   });
+ });
++
++const createPasskeyMfa = (canBindMfa: boolean) => {
++  const { mfa } = createMfa({
++    interactionEvent: InteractionEvent.SignIn,
++    user: {
++      id: 'user-id',
++      logtoConfig: {},
++      mfaVerifications: [],
++    },
++    canBindMfa,
++  });
++  const { signInExperienceValidator } = mfa as unknown as {
++    signInExperienceValidator: SignInExperienceValidator;
++  };
++  jest.spyOn(signInExperienceValidator, 'getSignInExperienceData').mockResolvedValue({
++    passkeySignIn: { enabled: true },
++  } as never);
++
++  return mfa;
++};
++
++describe('Mfa.assertPasskeySignInFulfilled', () => {
++  it('does not prompt when the sign-in may not bind MFA', async () => {
++    await expect(createPasskeyMfa(false).assertPasskeySignInFulfilled()).resolves.toBeUndefined();
++  });
++
++  it('prompts when the sign-in may bind MFA', async () => {
++    await expect(createPasskeyMfa(true).assertPasskeySignInFulfilled()).rejects.toMatchObject({
++      code: 'user.passkey_preferred',
++      status: 422,
++    });
++  });
++});
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/routes/experience/classes/mfa.ts b/packages/core/src/routes/experience/classes/mfa.ts
+index 860814884294c8363be5f5798f46dd7c8891f056..94d2a5e12a6ee9f287673291fd6c190aa787719c 100644
+--- a/packages/core/src/routes/experience/classes/mfa.ts
++++ b/packages/core/src/routes/experience/classes/mfa.ts
+@@ -419,7 +419,12 @@ export class Mfa {
+         Boolean(this.data.webAuthn?.length) ||
+         mfaVerifications.some((verification) => verification.type === MfaFactor.WebAuthn);
+ 
+-      assertThat(hasPasskey, new RequestError({ code: 'user.passkey_preferred', status: 422 }));
++      // Do not prompt for a passkey the binding route would reject: a sign-in that skipped MFA
++      // verification may not enroll a factor until it proves an existing one.
++      assertThat(
++        hasPasskey || !(await this.interactionContext.canBindMfa()),
++        new RequestError({ code: 'user.passkey_preferred', status: 422 })
++      );
+     }
+   }
+ 
+@@ -598,12 +603,24 @@ export class Mfa {
+       );
+     }
+ 
++    // The same predicate gates the optional suggestion and backup-code enrollment: a sign-in that
++    // may not bind a factor must not ask the user to bind one.
++    const canBindMfa = await this.interactionContext.canBindMfa();
++
+     // Optional suggestion: Let Mfa decide whether to suggest additional binding during registration
+-    await this.guardAdditionalBindingSuggestion(factorsInUser, configuredFactors, identifiedUser);
++    await this.guardAdditionalBindingSuggestion(
++      factorsInUser,
++      configuredFactors,
++      identifiedUser,
++      canBindMfa
++    );
+ 
++    // A sign-in that may not bind a factor must not require backup codes it cannot enroll.
+     // Assert backup code
+     assertThat(
+-      !factors.includes(MfaFactor.BackupCode) || linkedFactors.includes(MfaFactor.BackupCode),
++      !factors.includes(MfaFactor.BackupCode) ||
++        linkedFactors.includes(MfaFactor.BackupCode) ||
++        !canBindMfa,
+       new RequestError({
+         code: 'session.mfa.backup_code_required',
+         status: 422,
+@@ -622,7 +639,8 @@ export class Mfa {
+   private async guardAdditionalBindingSuggestion(
+     factorsInUser: MfaFactor[],
+     availableFactors: MfaFactor[],
+-    identifiedUser: User
++    identifiedUser: User,
++    canBindMfa: boolean
+   ) {
+     // Respect user's choice to skip suggestion for this interaction.
+     if (this.additionalBindingSuggestionSkipped) {
+@@ -636,6 +654,13 @@ export class Mfa {
+       return;
+     }
+ 
++    // A sign-in that may not enroll a factor must not offer enrollment: with existing factors it
++    // would let a password-only visitor bind a new factor without proving one. A user with no
++    // factor yet is onboarding, and registration has just proven the first factor.
++    if (!canBindMfa) {
++      return;
++    }
++
+     const sortedFactors = sortMfaFactors(availableFactors);
+     const additionalFactors = sortedFactors.filter((factor) => !factorsInUser.includes(factor));
+ 
+diff --git a/packages/core/src/routes/experience/index.test.ts b/packages/core/src/routes/experience/index.test.ts
+index 8d291b95a665fd0fd7d024681576eb8f03861875..f2e8d15106a6635a83b77b0673fd253c5487e2f1 100644
+--- a/packages/core/src/routes/experience/index.test.ts
++++ b/packages/core/src/routes/experience/index.test.ts
+@@ -17,6 +17,7 @@ import {
+   type Mfa,
+   type TrustedDevice,
+   type User,
++  userMfaDataKey,
+ } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
+ import { conditional } from '@silverhand/essentials';
+@@ -686,6 +687,305 @@ describe('POST /experience/profile', () => {
+   });
+ });
+ 
++const totpBindRecord = (userId: string) => ({
++  id: 'totp-bind-verification-id',
++  type: VerificationType.TOTP,
++  userId,
++  secret: 'totp-secret',
++  verified: true,
++});
++
++describe('POST /experience/profile/mfa', () => {
++  const mfaSettings: Mfa = {
++    policy: MfaPolicy.PromptAtSignInAndSignUp,
++    factors: [MfaFactor.EmailVerificationCode, MfaFactor.TOTP],
++  };
++
++  it('should require an existing MFA factor to be verified before binding on sign-in', async () => {
++    const user = {
++      ...mockUser,
++      logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++      mfaVerifications: [],
++    };
++    const { requester } = createRequesterWithMocks({
++      user,
++      mfa: mfaSettings,
++      interactionResult: { verificationRecords: [totpBindRecord(user.id)] },
++    });
++
++    const response = await requester.post('/experience/profile/mfa').send({
++      type: MfaFactor.TOTP,
++      verificationId: 'totp-bind-verification-id',
++    });
++
++    expect(response.status).toBe(403);
++    expect(response.body).toMatchObject({
++      code: 'session.mfa.require_mfa_verification',
++      data: { availableFactors: [MfaFactor.EmailVerificationCode] },
++    });
++  });
++
++  it('should require MFA verification before binding when adaptive MFA does not trigger', async () => {
++    const user = {
++      ...mockUser,
++      // The adaptive result or the policy fallback both skip the MFA gate, so only the binding
++      // guard can reject the enrollment.
++      logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++      lastSignInAt: Date.now(),
++      mfaVerifications: [],
++    };
++    const { requester } = createRequesterWithMocks({
++      adaptiveMfaEnabled: true,
++      user,
++      mfa: mfaSettings,
++      interactionResult: { verificationRecords: [totpBindRecord(user.id)] },
++    });
++
++    const response = await requester
++      .post('/experience/profile/mfa')
++      .set('x-logto-cf-bot-score', '99')
++      .send({
++        type: MfaFactor.TOTP,
++        verificationId: 'totp-bind-verification-id',
++      });
++
++    expect(response.status).toBe(403);
++    expect(response.body).toMatchObject({ code: 'session.mfa.require_mfa_verification' });
++  });
++
++  it('should require MFA verification before binding when a trusted device satisfied MFA', async () => {
++    const user = {
++      ...mockUser,
++      mfaVerifications: [],
++    };
++    const { requester, validateCredential } = createRequesterWithMocks({
++      user,
++      mfa: {
++        policy: MfaPolicy.Mandatory,
++        factors: [MfaFactor.EmailVerificationCode, MfaFactor.TOTP],
++      },
++      interactionResult: { verificationRecords: [totpBindRecord(user.id)] },
++      trustedDevicePolicy: { enabled: true, durationDays: 30 },
++    });
++    validateCredential.mockResolvedValue(buildTrustedDevice(user.id));
++
++    const response = await requester
++      .post('/experience/profile/mfa')
++      .set('x-logto-cf-bot-score', '10')
++      .send({
++        type: MfaFactor.TOTP,
++        verificationId: 'totp-bind-verification-id',
++      });
++
++    expect(response.status).toBe(403);
++    expect(response.body).toMatchObject({ code: 'session.mfa.require_mfa_verification' });
++  });
++
++  it('should allow binding a new factor after an existing MFA factor is verified', async () => {
++    const user = {
++      ...mockUser,
++      logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++      mfaVerifications: [],
++    };
++    const { requester } = createRequesterWithMocks({
++      user,
++      mfa: mfaSettings,
++      interactionResult: {
++        verificationRecords: [
++          {
++            id: 'email-mfa-verification-id',
++            type: VerificationType.MfaEmailVerificationCode,
++            identifier: { type: SignInIdentifier.Email, value: user.primaryEmail },
++            templateType: TemplateType.MfaVerification,
++            verified: true,
++            userId: user.id,
++          },
++          totpBindRecord(user.id),
++        ],
++      },
++    });
++
++    const response = await requester.post('/experience/profile/mfa').send({
++      type: MfaFactor.TOTP,
++      verificationId: 'totp-bind-verification-id',
++    });
++
++    expect(response.status).toBe(204);
++  });
++
++  it('should allow factor binding on a sign-in when the user has no MFA factor yet', async () => {
++    const user = {
++      ...mockUser,
++      primaryEmail: null,
++      primaryPhone: null,
++      logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++      mfaVerifications: [],
++    };
++    const { requester } = createRequesterWithMocks({
++      user,
++      mfa: {
++        policy: MfaPolicy.PromptAtSignInAndSignUp,
++        factors: [MfaFactor.TOTP],
++      },
++      interactionResult: { verificationRecords: [totpBindRecord(user.id)] },
++    });
++
++    const response = await requester.post('/experience/profile/mfa').send({
++      type: MfaFactor.TOTP,
++      verificationId: 'totp-bind-verification-id',
++    });
++
++    expect(response.status).toBe(204);
++  });
++
++  it('should block email MFA binding on a sign-in that skipped MFA verification', async () => {
++    const user = {
++      ...mockUser,
++      primaryEmail: null,
++      logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++      mfaVerifications: [mockUserTotpMfaVerification],
++    };
++    const { requester } = createRequesterWithMocks({
++      user,
++      mfa: {
++        policy: MfaPolicy.PromptAtSignInAndSignUp,
++        factors: [MfaFactor.TOTP, MfaFactor.EmailVerificationCode],
++      },
++      interactionResult: {
++        verificationRecords: [
++          {
++            id: 'email-bind-verification-id',
++            type: VerificationType.EmailVerificationCode,
++            identifier: { type: SignInIdentifier.Email, value: 'new-email@logto.dev' },
++            templateType: TemplateType.BindMfa,
++            verified: true,
++          },
++        ],
++      },
++    });
++
++    const response = await requester.post('/experience/profile/mfa').send({
++      type: MfaFactor.EmailVerificationCode,
++      verificationId: 'email-bind-verification-id',
++    });
++
++    expect(response.status).toBe(403);
++    expect(response.body).toMatchObject({ code: 'session.mfa.require_mfa_verification' });
++  });
++
++  it('should keep blocking passkey binding on a sign-in that skipped MFA verification', async () => {
++    const user = {
++      ...mockUser,
++      logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++      mfaVerifications: [],
++    };
++    const { requester } = createRequesterWithMocks({ user, mfa: mfaSettings });
++
++    const response = await requester
++      .post('/experience/profile/mfa/passkey')
++      .send({ verificationId: 'sign-in-passkey-verification-id' });
++
++    expect(response.status).toBe(403);
++    expect(response.body).toMatchObject({ code: 'session.mfa.require_mfa_verification' });
++  });
++
++  it('should allow backup-code binding after a passkey sign-in', async () => {
++    const user = {
++      ...mockUser,
++      mfaVerifications: [mockUserTotpMfaVerification],
++    };
++    const { requester } = createRequesterWithMocks({
++      user,
++      mfa: {
++        policy: MfaPolicy.Mandatory,
++        factors: [MfaFactor.TOTP, MfaFactor.BackupCode],
++      },
++      interactionResult: {
++        authenticationProofs: [
++          {
++            id: 'sign-in-passkey-verification-id',
++            factor: AuthenticationFactor.WebAuthn,
++            class: AuthenticationFactorClass.Both,
++            amr: [
++              AuthenticationMethodReference.ProofOfPossession,
++              AuthenticationMethodReference.UserPresence,
++              AuthenticationMethodReference.Mfa,
++            ],
++            role: AuthenticationProofRole.Identify,
++          },
++        ],
++        verificationRecords: [
++          {
++            id: 'sign-in-passkey-verification-id',
++            type: VerificationType.SignInPasskey,
++            userId: user.id,
++            verified: true,
++          },
++          {
++            id: 'backup-code-bind-verification-id',
++            type: VerificationType.BackupCode,
++            userId: user.id,
++            backupCodes: ['code-1'],
++          },
++        ],
++      },
++    });
++
++    const response = await requester.post('/experience/profile/mfa').send({
++      type: MfaFactor.BackupCode,
++      verificationId: 'backup-code-bind-verification-id',
++    });
++
++    expect(response.status).toBe(204);
++  });
++
++  it.each([
++    {
++      name: 'passkey',
++      record: {
++        id: 'other-user-passkey-verification-id',
++        type: VerificationType.SignInPasskey,
++        userId: 'other-user-id',
++        verified: true,
++      },
++    },
++    {
++      name: 'enterprise SSO',
++      record: {
++        id: 'other-user-sso-verification-id',
++        type: VerificationType.EnterpriseSso,
++        connectorId: 'sso-connector-id',
++        enterpriseSsoUserInfo: { id: 'other-user-id' },
++        issuer: 'issuer',
++      },
++    },
++  ])(
++    'should reject binding when a verified $name record belongs to another user',
++    async ({ record }) => {
++      const user = {
++        ...mockUser,
++        logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++        mfaVerifications: [],
++      };
++      const { requester } = createRequesterWithMocks({
++        user,
++        mfa: mfaSettings,
++        interactionResult: {
++          verificationRecords: [record, totpBindRecord(user.id)],
++        },
++      });
++
++      const response = await requester.post('/experience/profile/mfa').send({
++        type: MfaFactor.TOTP,
++        verificationId: 'totp-bind-verification-id',
++      });
++
++      expect(response.status).toBe(403);
++      expect(response.body).toMatchObject({ code: 'session.mfa.require_mfa_verification' });
++    }
++  );
++});
++
+ describe('POST /experience/submit', () => {
+   afterEach(() => {
+     resetDevFeaturesEnabled();
+@@ -1780,6 +2080,68 @@ describe('POST /experience/submit', () => {
+       expect(createCredential).toHaveBeenCalledWith(expect.objectContaining({ userId: user.id }));
+     }
+   );
++
++  it.each([
++    {
++      name: 'passkey',
++      record: {
++        id: 'other-user-passkey-verification-id',
++        type: VerificationType.SignInPasskey,
++        userId: 'other-user-id',
++        verified: true,
++      },
++    },
++    {
++      name: 'enterprise SSO',
++      record: {
++        id: 'other-user-sso-verification-id',
++        type: VerificationType.EnterpriseSso,
++        connectorId: 'sso-connector-id',
++        enterpriseSsoUserInfo: { id: 'other-user-id' },
++        issuer: 'issuer',
++      },
++    },
++  ])(
++    'should require MFA on submit when a verified $name record belongs to another user',
++    async ({ record }) => {
++      const user = {
++        ...mockUser,
++        mfaVerifications: [mockUserTotpMfaVerification],
++      };
++      const { requester } = createRequesterWithMocks({
++        user,
++        mfa: {
++          policy: MfaPolicy.Mandatory,
++          factors: [MfaFactor.TOTP],
++        },
++        interactionResult: { verificationRecords: [record] },
++      });
++
++      const response = await requester.post('/experience/submit');
++
++      expect(response.status).toBe(403);
++      expect(response.body).toMatchObject({ code: 'session.mfa.require_mfa_verification' });
++    }
++  );
++
++  it('should not require backup codes on a sign-in that skipped MFA verification', async () => {
++    const user = {
++      ...mockUser,
++      logtoConfig: { [userMfaDataKey]: { skipMfaOnSignIn: true } },
++      mfaVerifications: [mockUserTotpMfaVerification],
++    };
++    const { requester } = createRequesterWithMocks({
++      user,
++      mfa: {
++        policy: MfaPolicy.PromptAtSignInAndSignUp,
++        factors: [MfaFactor.TOTP, MfaFactor.BackupCode],
++      },
++    });
++
++    const response = await requester.post('/experience/submit');
++
++    expect(response.status).toBe(200);
++  });
+ });
+ 
+ describe('POST /experience/abort', () => {
+diff --git a/packages/core/src/routes/experience/profile-routes.openapi.json b/packages/core/src/routes/experience/profile-routes.openapi.json
+index 0eb6dcb7e933f0e11e19e433458bb2fdc5511177..fa2f4cb03fadd8de970f3610111306d32903de84 100644
+--- a/packages/core/src/routes/experience/profile-routes.openapi.json
++++ b/packages/core/src/routes/experience/profile-routes.openapi.json
+@@ -248,6 +248,9 @@
+           "400": {
+             "description": "Invalid request. <br/>- `session.verification_failed:` The MFA verification record is invalid or not verified. <br/>- `session.mfa.mfa_factor_not_enabled:` The MFA factor is not enabled in the sign-in experience settings. <br/>- `session.mfa.pending_info_not_found:` The MFA verification record does not have the required information to bind the MFA verification."
+           },
++          "403": {
++            "description": "Forbidden. <br/>- `session.mfa.require_mfa_verification:` The sign-in has existing MFA factors and must verify one before binding a new factor."
++          },
+           "404": {
+             "description": "Entity not found. <br/> - `session.identifier_not_found:` The user has not been identified yet. The MFA verification can only be added to a identified user. <br/>- `session.verification_session_not_found:` The MFA verification record is not found."
+           },
+@@ -300,6 +303,9 @@
+           "400": {
+             "description": "Invalid request. <br/>- `session.verification_failed:` The WebAuthn verification record is invalid or not verified. <br/>- `session.mfa.pending_info_not_found:` The verification record does not have the required registration data."
+           },
++          "403": {
++            "description": "Forbidden. <br/>- `session.mfa.require_mfa_verification:` The sign-in has existing MFA factors and must verify one before binding a new factor."
++          },
+           "404": {
+             "description": "Entity not found. <br/>- `session.identifier_not_found:` The user has not been identified yet. <br/>- `session.verification_session_not_found:` The WebAuthn verification record is not found."
+           }
+diff --git a/packages/core/src/routes/experience/profile-routes.ts b/packages/core/src/routes/experience/profile-routes.ts
+index 1c6a12cd5f4ecd2e3c40d5ea8fe1e8d836410ace..31c32aafa3ab6bbdd9e2df73301c85548e8ac7e8 100644
+--- a/packages/core/src/routes/experience/profile-routes.ts
++++ b/packages/core/src/routes/experience/profile-routes.ts
+@@ -38,6 +38,11 @@ const buildPendingAvatarUploadObjectKeyPrefix = (tenantId: string, jti: string)
+ /**
+  * This middleware is guards the current interaction status is MFA verified (if MFA is enabled)
+  *
++ * @param requireMfaForBinding Also require the sign-in to have verified an existing MFA factor
++ * before it may bind a new one. A sign-in can skip the MFA gate through adaptive MFA, a trusted
++ * device or optional MFA; those paths must not open factor enrollment for an account that
++ * already has factors.
++ *
+  * Only a `SignIn` reaches the MFA gate, and only that gate requires an identified user. A
+  * `Register` passes with none, since it identifies by creating the account, so a route behind
+  * this middleware cannot assume the interaction's `subjectUserId` is set.
+@@ -46,11 +51,13 @@ const buildPendingAvatarUploadObjectKeyPrefix = (tenantId: string, jti: string)
+  * @throws {RequestError} with status 404 if a `SignIn` interaction is not identified
+  * @throws {RequestError} with status 403 if MFA verification status is not verified
+  */
+-function verifiedInteractionGuard<
++function verifiedInteractionGuard<StateT, ContextT extends WithLogContext, ResponseT>({
++  requireMfaForBinding = false,
++}: { requireMfaForBinding?: boolean } = {}): MiddlewareType<
+   StateT,
+-  ContextT extends WithLogContext,
+-  ResponseT,
+->(): MiddlewareType<StateT, ExperienceInteractionRouterContext<ContextT>, ResponseT> {
++  ExperienceInteractionRouterContext<ContextT>,
++  ResponseT
++> {
+   return async (ctx, next) => {
+     const { experienceInteraction } = ctx;
+ 
+@@ -70,6 +77,10 @@ function verifiedInteractionGuard<
+       !experienceInteraction.isStepUp
+     ) {
+       await experienceInteraction.guardMfaVerificationStatus();
++
++      if (requireMfaForBinding) {
++        await experienceInteraction.guardMfaBinding();
++      }
+     }
+ 
+     return next();
+@@ -370,9 +381,9 @@ export default function interactionProfileRoutes<T extends ExperienceInteraction
+       body: z.object({
+         verificationId: z.string(),
+       }),
+-      status: [204, 400, 404],
++      status: [204, 400, 403, 404],
+     }),
+-    verifiedInteractionGuard(),
++    verifiedInteractionGuard({ requireMfaForBinding: true }),
+     async (ctx, next) => {
+       const { experienceInteraction, guard } = ctx;
+       const { verificationId } = guard.body;
+@@ -406,7 +417,7 @@ export default function interactionProfileRoutes<T extends ExperienceInteraction
+       }),
+       status: [204, 400, 403, 404, 422],
+     }),
+-    verifiedInteractionGuard(),
++    verifiedInteractionGuard({ requireMfaForBinding: true }),
+     async (ctx, next) => {
+       const { experienceInteraction, guard } = ctx;
+       const { type, verificationId } = guard.body;
+diff --git a/packages/core/src/routes/experience/types.ts b/packages/core/src/routes/experience/types.ts
+index 2c0bf66a0b0c0ba3c89bdfd04fba8e3be355e940..9a6e33c9c5002b69f90212d59f5bbdf98db720d3 100644
+--- a/packages/core/src/routes/experience/types.ts
++++ b/packages/core/src/routes/experience/types.ts
+@@ -191,6 +191,8 @@ export type InteractionContext = {
+   /** Record the proof for a password established through the profile, which has no record. */
+   recordEstablishedPassword: () => void;
+   getCurrentProfile: () => InteractionProfile;
++  /** Whether this interaction may enroll an MFA factor; see `ExperienceInteraction.canBindMfa`. */
++  canBindMfa: () => Promise<boolean>;
+ };
+ 
+ export type ExperienceInteractionRouterContext<ContextT extends WithLogContext = WithLogContext> =

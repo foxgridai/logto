@@ -1,0 +1,733 @@
+diff --git a/packages/cli/src/commands/database/seed/tables.ts b/packages/cli/src/commands/database/seed/tables.ts
+index 26e6a806408046beed4cae6afca6404e3dfca85d..3fab210bdd95e099ae306d43ea1b4a3411cdd557 100644
+--- a/packages/cli/src/commands/database/seed/tables.ts
++++ b/packages/cli/src/commands/database/seed/tables.ts
+@@ -3,6 +3,7 @@ import path from 'node:path';
+ 
+ import {
+   createDefaultAdminConsoleConfig,
++  createDefaultIdTokenConfig,
+   defaultTenantId,
+   adminTenantId,
+   defaultManagementApi,
+@@ -201,6 +202,8 @@ export const seedTables = async (
+     connection.query(
+       insertInto(createDefaultAdminConsoleConfig(adminTenantId), LogtoConfigs.table)
+     ),
++    connection.query(insertInto(createDefaultIdTokenConfig(defaultTenantId), LogtoConfigs.table)),
++    connection.query(insertInto(createDefaultIdTokenConfig(adminTenantId), LogtoConfigs.table)),
+     connection.query(
+       insertInto(createDefaultSignInExperience(defaultTenantId, isCloud), SignInExperiences.table)
+     ),
+diff --git a/packages/core/src/caches/well-known.ts b/packages/core/src/caches/well-known.ts
+index e0c52109b893ceadadcf8baaa4d1e80b3cda8870..d8f1442d4fae73830a43be22ed08f1088e7b6227 100644
+--- a/packages/core/src/caches/well-known.ts
++++ b/packages/core/src/caches/well-known.ts
+@@ -5,6 +5,8 @@ import {
+   SignInExperiences,
+   type AccountCenter,
+   AccountCenters,
++  type IdTokenConfig,
++  idTokenConfigGuard,
+ } from '@logto/schemas';
+ import { type Nullable } from '@silverhand/essentials';
+ import { type ZodType, z } from 'zod';
+@@ -23,6 +25,7 @@ type WellKnownMap = {
+   // Currently, tenant type cannot be updated once created. So it's safe to cache.
+   'is-development-tenant': boolean;
+   'account-center': AccountCenter;
++  'id-token-config': Nullable<IdTokenConfig>;
+ };
+ 
+ type WellKnownCacheType = keyof WellKnownMap;
+@@ -58,6 +61,9 @@ function getValueGuard(type: WellKnownCacheType): ZodType<WellKnownMap[typeof ty
+     case 'account-center': {
+       return AccountCenters.guard;
+     }
++    case 'id-token-config': {
++      return idTokenConfigGuard.nullable();
++    }
+   }
+ }
+ 
+diff --git a/packages/core/src/env-set/index.ts b/packages/core/src/env-set/index.ts
+index d9e5876963a092d69816ff2794a42930bc735ac1..6980bb5cbdf5674eb74422b8e79b2560a4b74da6 100644
+--- a/packages/core/src/env-set/index.ts
++++ b/packages/core/src/env-set/index.ts
+@@ -1,9 +1,10 @@
+-import { ConsoleLog, GlobalValues } from '@logto/shared';
++import { ConsoleLog, GlobalValues, TtlCache } from '@logto/shared';
+ import type { Optional } from '@silverhand/essentials';
+ import { appendPath } from '@silverhand/essentials';
+ import type { DatabasePool } from '@silverhand/slonik';
+ import chalk from 'chalk';
+ 
++import { WellKnownCache } from '#src/caches/well-known.js';
+ import { createLogtoConfigLibrary } from '#src/libraries/logto-config.js';
+ import { createLogtoConfigQueries } from '#src/queries/logto-config.js';
+ 
+@@ -90,7 +91,10 @@ export class EnvSet {
+ 
+     const consoleLog = new ConsoleLog(chalk.magenta('env-set'));
+     const { getOidcConfigs } = createLogtoConfigLibrary({
+-      logtoConfigs: createLogtoConfigQueries(pool),
++      logtoConfigs: createLogtoConfigQueries(
++        pool,
++        new WellKnownCache(this.tenantId, new TtlCache(60_000))
++      ),
+     });
+ 
+     const oidcConfigs = await getOidcConfigs(consoleLog);
+diff --git a/packages/core/src/oidc/init.ts b/packages/core/src/oidc/init.ts
+index dfdb03b739d97a841d63a5dc74f0eebf4546fd90..a6365afcfaad45f3327705685984d1543e876a1b 100644
+--- a/packages/core/src/oidc/init.ts
++++ b/packages/core/src/oidc/init.ts
+@@ -303,12 +303,27 @@ export default function initOidc(
+ 
+       return {
+         accountId: sub,
+-        claims: async (use, scope, claims, rejected) => {
++        /**
++         * The third argument `_claims` is not used since
++         * [Claims Parameter](https://github.com/panva/node-oidc-provider/tree/main/docs#featuresclaimsparameter)
++         * is not enabled.
++         */
++        claims: async (use, scope, _claims, rejected) => {
+           assert(
+             use === 'id_token' || use === 'userinfo',
+             'use should be either `id_token` or `userinfo`'
+           );
+-          const acceptedClaims = getAcceptedUserClaims(use, scope, claims, rejected);
++
++          // Get the ID token config to determine which extended claims are enabled
++          const idTokenConfig =
++            use === 'id_token' ? await queries.logtoConfigs.getIdTokenConfig() : undefined;
++
++          const acceptedClaims = getAcceptedUserClaims({
++            use,
++            scope,
++            rejected,
++            enabledExtendedIdTokenClaims: idTokenConfig?.enabledExtendedClaims,
++          });
+ 
+           return snakecaseKeys(
+             {
+diff --git a/packages/core/src/oidc/scope.test.ts b/packages/core/src/oidc/scope.test.ts
+index 5f9bec6b21760bd8b6bf89260a8d56ff51d7f845..c14b34bd70ea9598d8bec493d96e69789c993ad8 100644
+--- a/packages/core/src/oidc/scope.test.ts
++++ b/packages/core/src/oidc/scope.test.ts
+@@ -25,12 +25,22 @@ const profileExpectation = Object.freeze([
+ ]);
+ 
+ describe('OIDC getUserClaims()', () => {
+-  it('should return proper ID Token claims', () => {
+-    expect(getAcceptedUserClaims(use.idToken, 'openid profile', {}, [])).toEqual(
+-      profileExpectation
+-    );
++  it('should return proper ID Token claims without extended claims by default', () => {
++    expect(
++      getAcceptedUserClaims({
++        use: use.idToken,
++        scope: 'openid profile',
++        rejected: [],
++      })
++    ).toEqual(profileExpectation);
+ 
+-    expect(getAcceptedUserClaims(use.idToken, 'openid profile email phone', {}, [])).toEqual([
++    expect(
++      getAcceptedUserClaims({
++        use: use.idToken,
++        scope: 'openid profile email phone',
++        rejected: [],
++      })
++    ).toEqual([
+       ...profileExpectation,
+       'email',
+       'email_verified',
+@@ -38,25 +48,86 @@ describe('OIDC getUserClaims()', () => {
+       'phone_number_verified',
+     ]);
+ 
++    // Extended claims (custom_data, identities) are not included without enabledExtendedIdTokenClaims
+     expect(
+-      getAcceptedUserClaims(use.idToken, 'openid profile custom_data identities', {}, [])
++      getAcceptedUserClaims({
++        use: use.idToken,
++        scope: 'openid profile custom_data identities',
++        rejected: [],
++      })
+     ).toEqual(profileExpectation);
+ 
+     expect(
+-      getAcceptedUserClaims(use.idToken, 'openid profile email', {}, ['email_verified'])
++      getAcceptedUserClaims({
++        use: use.idToken,
++        scope: 'openid profile email',
++        rejected: ['email_verified'],
++      })
+     ).toEqual([...profileExpectation, 'email']);
+   });
+ 
+-  it('should return proper Userinfo claims', () => {
++  it('should return extended claims when explicitly enabled', () => {
++    // With custom_data enabled
+     expect(
+-      getAcceptedUserClaims(use.userinfo, 'openid profile custom_data identities', {}, [])
++      getAcceptedUserClaims({
++        use: use.idToken,
++        scope: 'openid profile custom_data',
++        rejected: [],
++        enabledExtendedIdTokenClaims: ['custom_data'],
++      })
++    ).toEqual([...profileExpectation, 'custom_data']);
++
++    // With multiple extended claims enabled
++    expect(
++      getAcceptedUserClaims({
++        use: use.idToken,
++        scope: 'openid profile custom_data identities',
++        rejected: [],
++        enabledExtendedIdTokenClaims: ['custom_data', 'identities', 'sso_identities'],
++      })
+     ).toEqual([...profileExpectation, 'custom_data', 'identities', 'sso_identities']);
++
++    // With roles, organizations, and organization_roles enabled
++    expect(
++      getAcceptedUserClaims({
++        use: use.idToken,
++        scope:
++          'openid profile roles urn:logto:scope:organizations urn:logto:scope:organization_roles',
++        rejected: [],
++        enabledExtendedIdTokenClaims: [
++          'roles',
++          'organizations',
++          'organization_data',
++          'organization_roles',
++        ],
++      })
++    ).toEqual([
++      ...profileExpectation,
++      'roles',
++      'organizations',
++      'organization_data',
++      'organization_roles',
++    ]);
+   });
+ 
+-  // Ignore `_claims` since [Claims Parameter](https://github.com/panva/node-oidc-provider/tree/main/docs#featuresclaimsparameter) is not enabled
+-  it('should ignore claims parameter', () => {
++  it('should return proper Userinfo claims (not affected by enabledExtendedIdTokenClaims)', () => {
++    // Userinfo always includes all claims for the requested scopes
+     expect(
+-      getAcceptedUserClaims(use.idToken, 'openid profile custom_data', { email: null }, [])
+-    ).toEqual(profileExpectation);
++      getAcceptedUserClaims({
++        use: use.userinfo,
++        scope: 'openid profile custom_data identities',
++        rejected: [],
++      })
++    ).toEqual([...profileExpectation, 'custom_data', 'identities', 'sso_identities']);
++
++    // EnabledExtendedIdTokenClaims should not affect userinfo
++    expect(
++      getAcceptedUserClaims({
++        use: use.userinfo,
++        scope: 'openid profile custom_data identities',
++        rejected: [],
++        enabledExtendedIdTokenClaims: [],
++      })
++    ).toEqual([...profileExpectation, 'custom_data', 'identities', 'sso_identities']);
+   });
+ });
+diff --git a/packages/core/src/oidc/scope.ts b/packages/core/src/oidc/scope.ts
+index e8295882f2647b986679647b7127edf12e4cb822..90fa778c130f39e64054e38a502ede82db8db1a1 100644
+--- a/packages/core/src/oidc/scope.ts
++++ b/packages/core/src/oidc/scope.ts
+@@ -1,10 +1,14 @@
+ import assert from 'node:assert';
+ 
+ import type { UserClaim } from '@logto/core-kit';
+-import { idTokenClaims, userinfoClaims, UserScope } from '@logto/core-kit';
++import {
++  extendedIdTokenClaimsByScope,
++  idTokenClaims,
++  userClaims,
++  UserScope,
++} from '@logto/core-kit';
+ import { userProfileKeys, type User, type UserProfile } from '@logto/schemas';
+-import { cond, pick, type Nullable } from '@silverhand/essentials';
+-import type { ClaimsParameterMember } from 'oidc-provider';
++import { cond, pick } from '@silverhand/essentials';
+ import { snakeCase } from 'snake-case';
+ import { type SnakeCaseKeys } from 'snakecase-keys';
+ 
+@@ -142,21 +146,32 @@ export const getUserClaimsData = async (
+   );
+ };
+ 
++type GetAcceptedUserClaimsOptions = {
++  /** Where the claims will be used. Either `id_token` or `userinfo`. */
++  use: 'id_token' | 'userinfo';
++  /** The scope of the request. Each scope will be expanded to the corresponding claims. */
++  scope: string;
++  /** Claims rejected by the user. */
++  rejected: string[];
++  /**
++   * An optional array of extended claims enabled in the tenant configuration.
++   * Only applicable for `id_token` use. When provided, only the extended claims in this array
++   * will be included.
++   */
++  enabledExtendedIdTokenClaims?: string[];
++};
++
+ /**
+  * Get accepted user claims according to the context.
+  *
+- * @param use Where the claims will be used. Either `id_token` or `userinfo`.
+- * @param scope The scope of the request. Each scope will be expanded to the corresponding claims.
+- * @param _claims Claims parameter. (Ignored since [Claims Parameter](https://github.com/panva/node-oidc-provider/tree/main/docs#featuresclaimsparameter) is not enabled)
+- * @param rejected Claims rejected by the user.
+  * @returns An array of accepted user claims.
+  */
+-export const getAcceptedUserClaims = (
+-  use: 'id_token' | 'userinfo',
+-  scope: string,
+-  _claims: Record<string, Nullable<ClaimsParameterMember>>,
+-  rejected: string[]
+-): UserClaim[] => {
++export const getAcceptedUserClaims = ({
++  use,
++  scope,
++  rejected,
++  enabledExtendedIdTokenClaims,
++}: GetAcceptedUserClaimsOptions): UserClaim[] => {
+   const scopes = scope.split(' ');
+   const isUserinfo = use === 'userinfo';
+   const allScopes = Object.values(UserScope);
+@@ -171,10 +186,20 @@ export const getAcceptedUserClaims = (
+       }
+ 
+       if (isUserinfo) {
+-        return [...idTokenClaims[scope], ...userinfoClaims[scope]];
++        // Userinfo always includes all claims regardless of config
++        return userClaims[scope];
+       }
+ 
+-      return idTokenClaims[scope];
++      // For id_token: get base claims and conditionally add extended claims
++      const baseClaims = idTokenClaims[scope];
++      const extendedClaims = extendedIdTokenClaimsByScope[scope] ?? [];
++
++      // If enabledExtendedIdTokenClaims is provided, filter extended claims based on the configuration
++      const filteredExtendedClaims = extendedClaims.filter((claim) =>
++        enabledExtendedIdTokenClaims?.includes(claim)
++      );
++
++      return [...baseClaims, ...filteredExtendedClaims];
+     })
+     .filter((claim) => !rejected.includes(claim));
+ };
+diff --git a/packages/core/src/queries/logto-config.test.ts b/packages/core/src/queries/logto-config.test.ts
+index 8b36b9099b8b37dd5cec18b4fab5bc4e9cf5f864..b00924609dcfd8ebd9ad9f98be0e981e1a782308 100644
+--- a/packages/core/src/queries/logto-config.test.ts
++++ b/packages/core/src/queries/logto-config.test.ts
+@@ -6,6 +6,7 @@ import {
+ } from '@logto/schemas';
+ import { createMockPool, createMockQueryResult, sql } from '@silverhand/slonik';
+ 
++import { MockWellKnownCache } from '#src/test-utils/tenant.js';
+ import { convertToIdentifiers } from '#src/utils/sql.js';
+ import { expectSqlAssert, type QueryType } from '#src/utils/test-utils.js';
+ 
+@@ -27,7 +28,7 @@ const {
+   getRowsByKeys,
+   updateAdminConsoleConfig,
+   updateOidcConfigsByKey,
+-} = createLogtoConfigQueries(pool);
++} = createLogtoConfigQueries(pool, new MockWellKnownCache());
+ 
+ describe('connector queries', () => {
+   const { table, fields } = convertToIdentifiers(LogtoConfigs);
+diff --git a/packages/core/src/queries/logto-config.ts b/packages/core/src/queries/logto-config.ts
+index 6f0f3140e3c18332dfb6fc03958487f513243d83..6091a90cbaf7545349f005e5883d1b413741755d 100644
+--- a/packages/core/src/queries/logto-config.ts
++++ b/packages/core/src/queries/logto-config.ts
+@@ -1,24 +1,29 @@
+ import {
+   type jwtCustomizerConfigGuard,
+-  LogtoTenantConfigKey,
+   LogtoConfigs,
++  LogtoTenantConfigKey,
+   type AdminConsoleData,
+   type LogtoConfig,
+   type LogtoConfigKey,
+   type LogtoOidcConfigKey,
+   type OidcConfigKey,
+   type LogtoJwtTokenKey,
++  idTokenConfigGuard,
+ } from '@logto/schemas';
+ import type { CommonQueryMethods } from '@silverhand/slonik';
+ import { sql } from '@silverhand/slonik';
+ import { type z } from 'zod';
+ 
++import { type WellKnownCache } from '#src/caches/well-known.js';
+ import { DeletionError } from '#src/errors/SlonikError/index.js';
+ import { convertToIdentifiers } from '#src/utils/sql.js';
+ 
+ const { table, fields } = convertToIdentifiers(LogtoConfigs);
+ 
+-export const createLogtoConfigQueries = (pool: CommonQueryMethods) => {
++export const createLogtoConfigQueries = (
++  pool: CommonQueryMethods,
++  wellKnownCache: WellKnownCache
++) => {
+   const getAdminConsoleConfig = async () =>
+     pool.one<Record<string, unknown>>(sql`
+       select ${fields.value} from ${table}
+@@ -82,6 +87,16 @@ export const createLogtoConfigQueries = (pool: CommonQueryMethods) => {
+ 
+   const deleteJwtCustomizer = async <T extends LogtoJwtTokenKey>(key: T) => deleteRowByKey(key);
+ 
++  const getIdTokenConfig = wellKnownCache.memoize(async () => {
++    const { rows } = await getRowsByKeys([LogtoTenantConfigKey.IdToken]);
++
++    if (rows.length === 0) {
++      return null;
++    }
++
++    return idTokenConfigGuard.parse(rows[0]?.value);
++  }, ['id-token-config']);
++
+   return {
+     getAdminConsoleConfig,
+     updateAdminConsoleConfig,
+@@ -90,5 +105,6 @@ export const createLogtoConfigQueries = (pool: CommonQueryMethods) => {
+     updateOidcConfigsByKey,
+     upsertJwtCustomizer,
+     deleteJwtCustomizer,
++    getIdTokenConfig,
+   };
+ };
+diff --git a/packages/core/src/tenants/Queries.ts b/packages/core/src/tenants/Queries.ts
+index dd09a91c30546eb7e80104daaabb58a5d99f5cd8..398577f769fc563aae98f6a5d551cdd119468fbb 100644
+--- a/packages/core/src/tenants/Queries.ts
++++ b/packages/core/src/tenants/Queries.ts
+@@ -61,7 +61,7 @@ export default class Queries {
+   rolesScopes = createRolesScopesQueries(this.pool);
+   roles = createRolesQueries(this.pool);
+   scopes = createScopeQueries(this.pool);
+-  logtoConfigs = createLogtoConfigQueries(this.pool);
++  logtoConfigs = createLogtoConfigQueries(this.pool, this.wellKnownCache);
+   signInExperiences = createSignInExperienceQueries(this.pool, this.wellKnownCache);
+   users = createUserQueries(this.pool);
+   usersRoles = createUsersRolesQueries(this.pool);
+diff --git a/packages/schemas/alterations/next-1770295353-add-default-id-token-config.ts b/packages/schemas/alterations/next-1770295353-add-default-id-token-config.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..68186b60aba6e123ad3b908de446f874cc63257d
+--- /dev/null
++++ b/packages/schemas/alterations/next-1770295353-add-default-id-token-config.ts
+@@ -0,0 +1,30 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++const idTokenConfigKey = 'idToken';
++
++const defaultIdTokenConfig = Object.freeze({
++  enabledExtendedClaims: ['roles', 'organizations', 'organization_roles'],
++});
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    const tenants = await pool.any<{ id: string }>(sql`select id from tenants`);
++
++    for (const { id: tenantId } of tenants) {
++      // eslint-disable-next-line no-await-in-loop
++      await pool.query(sql`
++        insert into logto_configs (tenant_id, key, value)
++          values (${tenantId}, ${idTokenConfigKey}, ${sql.jsonb(defaultIdTokenConfig)})
++      `);
++    }
++  },
++  down: async (pool) => {
++    await pool.query(sql`
++      delete from logto_configs where key = ${idTokenConfigKey}
++    `);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/src/seeds/logto-config.ts b/packages/schemas/src/seeds/logto-config.ts
+index c7f7764273bf8e61ebe5b9f534b0c2bf0a2897fc..7348c3181dfed2ea379f2bb91f1f0d2293642607 100644
+--- a/packages/schemas/src/seeds/logto-config.ts
++++ b/packages/schemas/src/seeds/logto-config.ts
+@@ -1,5 +1,10 @@
+ import { type CreateLogtoConfig } from '../db-entries/index.js';
+-import type { AdminConsoleData, CloudConnectionData } from '../types/index.js';
++import type {
++  AdminConsoleData,
++  CloudConnectionData,
++  ExtendedIdTokenClaim,
++  IdTokenConfig,
++} from '../types/index.js';
+ import { LogtoTenantConfigKey } from '../types/index.js';
+ 
+ import { cloudApiIndicator } from './cloud-api.js';
+@@ -38,3 +43,22 @@ export const createCloudConnectionConfig = (
+       resource: cloudApiIndicator,
+     },
+   } satisfies CreateLogtoConfig);
++
++export const createDefaultIdTokenConfig = (
++  forTenantId: string
++): Readonly<{
++  tenantId: string;
++  key: LogtoTenantConfigKey;
++  value: IdTokenConfig;
++}> =>
++  Object.freeze({
++    tenantId: forTenantId,
++    key: LogtoTenantConfigKey.IdToken,
++    value: {
++      enabledExtendedClaims: [
++        'roles',
++        'organizations',
++        'organization_roles',
++      ] satisfies ExtendedIdTokenClaim[],
++    },
++  } satisfies CreateLogtoConfig);
+diff --git a/packages/schemas/src/types/logto-config/index.ts b/packages/schemas/src/types/logto-config/index.ts
+index aa92f0a01aead501b0e13c522a2b6620f5c4c6cb..8fd4cfc637df90ff7095606394ff64fbbb936341 100644
+--- a/packages/schemas/src/types/logto-config/index.ts
++++ b/packages/schemas/src/types/logto-config/index.ts
+@@ -1,3 +1,4 @@
++import { extendedIdTokenClaims } from '@logto/core-kit';
+ import type { ZodType } from 'zod';
+ import { z } from 'zod';
+ 
+@@ -121,16 +122,28 @@ export const cloudConnectionDataGuard = z.object({
+ 
+ export type CloudConnectionData = z.infer<typeof cloudConnectionDataGuard>;
+ 
++/* --- ID Token Config --- */
++export const extendedIdTokenClaimsGuard = z.enum(extendedIdTokenClaims);
++export type ExtendedIdTokenClaim = (typeof extendedIdTokenClaims)[number];
++
++export const idTokenConfigGuard = z.object({
++  enabledExtendedClaims: extendedIdTokenClaimsGuard.array().optional(),
++});
++export type IdTokenConfig = z.infer<typeof idTokenConfigGuard>;
++
+ export enum LogtoTenantConfigKey {
+   AdminConsole = 'adminConsole',
+   CloudConnection = 'cloudConnection',
+   /** The URL to redirect when session not found in Sign-in Experience. */
+   SessionNotFoundRedirectUrl = 'sessionNotFoundRedirectUrl',
++  /** ID token configuration for extended claims. */
++  IdToken = 'idToken',
+ }
+ export type LogtoTenantConfigType = {
+   [LogtoTenantConfigKey.AdminConsole]: AdminConsoleData;
+   [LogtoTenantConfigKey.CloudConnection]: CloudConnectionData;
+   [LogtoTenantConfigKey.SessionNotFoundRedirectUrl]: { url: string };
++  [LogtoTenantConfigKey.IdToken]: IdTokenConfig;
+ };
+ 
+ export const logtoTenantConfigGuard: Readonly<{
+@@ -139,6 +152,7 @@ export const logtoTenantConfigGuard: Readonly<{
+   [LogtoTenantConfigKey.AdminConsole]: adminConsoleDataGuard,
+   [LogtoTenantConfigKey.CloudConnection]: cloudConnectionDataGuard,
+   [LogtoTenantConfigKey.SessionNotFoundRedirectUrl]: z.object({ url: z.string() }),
++  [LogtoTenantConfigKey.IdToken]: idTokenConfigGuard,
+ });
+ 
+ /* --- Summary --- */
+diff --git a/packages/toolkit/core-kit/src/openid.ts b/packages/toolkit/core-kit/src/openid.ts
+index 47e839f01689c1c4be6082cb5180a4d8c6708529..698f5d74528644932ab85e4b32ba84166e7e871d 100644
+--- a/packages/toolkit/core-kit/src/openid.ts
++++ b/packages/toolkit/core-kit/src/openid.ts
+@@ -16,6 +16,22 @@ export enum ReservedResource {
+   Organization = 'urn:logto:resource:organizations',
+ }
+ 
++/**
++ * All extended claims for ID token that are controlled by tenant configuration.
++ * This is the single source of truth for which claims can be toggled on/off in ID tokens.
++ */
++export const extendedIdTokenClaims = [
++  'custom_data',
++  'identities',
++  'sso_identities',
++  'roles',
++  'organizations',
++  'organization_data',
++  'organization_roles',
++] as const;
++
++export type ExtendedIdTokenClaim = (typeof extendedIdTokenClaims)[number];
++
+ /**
+  * A comprehensive list of all available user claims that can be used in SAML applications.
+  * This array serves two purposes:
+@@ -51,15 +67,9 @@ export const userClaimsList = [
+   'address',
+   'updated_at',
+   // Custom claims
+-  'username',
+-  'roles',
+-  'organizations',
+-  'organization_data',
+-  'organization_roles',
+-  'custom_data',
+-  'identities',
+-  'sso_identities',
+-  'created_at',
++  'username', // Planned to be migrated into OIDC standard `preferred_username`, not configurable for now.
++  'created_at', // Follows the profile scope convention (always included). Not configurable for now, may change in the future.
++  ...extendedIdTokenClaims,
+ ] as const;
+ 
+ /**
+@@ -76,55 +86,55 @@ export enum UserScope {
+   /**
+    * Scope for basic user info.
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   Profile = 'profile',
+   /**
+    * Scope for user email address.
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   Email = 'email',
+   /**
+    * Scope for user phone number.
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   Phone = 'phone',
+   /**
+    * Scope for user address.
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   Address = 'address',
+   /**
+    * Scope for user's custom data.
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   CustomData = 'custom_data',
+   /**
+    * Scope for user's social and SSO identity details.
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   Identities = 'identities',
+   /**
+    * Scope for user's roles.
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   Roles = 'roles',
+   /**
+    * Scope for user's organization IDs and perform organization token grant per [RFC 0001](https://github.com/logto-io/rfcs).
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   Organizations = 'urn:logto:scope:organizations',
+   /**
+    * Scope for user's organization roles per [RFC 0001](https://github.com/logto-io/rfcs).
+    *
+-   * See {@link idTokenClaims} for mapped claims in ID Token and {@link userinfoClaims} for additional claims in Userinfo Endpoint.
++   * See {@link userClaims} for mapped claims.
+    */
+   OrganizationRoles = 'urn:logto:scope:organization_roles',
+ }
+@@ -133,6 +143,9 @@ export enum UserScope {
+  * Mapped claims that ID Token includes.
+  *
+  * @see {@link https://openid.net/specs/openid-connect-core-1_0.html#ScopeClaims | OpenID Connect Core 1.0} for standard scope - claim mapping.
++ *
++ * Note: For scopes `Roles`, `Organizations`, `OrganizationRoles`, `CustomData`, and `Identities`,
++ * the claims are configured via `extendedIdTokenClaimsByScope` and are controlled by tenant settings.
+  */
+ export const idTokenClaims: Readonly<Record<UserScope, UserClaim[]>> = Object.freeze({
+   [UserScope.Profile]: [
+@@ -158,35 +171,54 @@ export const idTokenClaims: Readonly<Record<UserScope, UserClaim[]>> = Object.fr
+   [UserScope.Email]: ['email', 'email_verified'],
+   [UserScope.Phone]: ['phone_number', 'phone_number_verified'],
+   [UserScope.Address]: ['address'],
+-  [UserScope.Roles]: ['roles'],
+-  [UserScope.Organizations]: ['organizations'],
+-  [UserScope.OrganizationRoles]: ['organization_roles'],
++  // The following scopes have their claims controlled by tenant configuration
++  // via `extendedIdTokenClaimsByScope`. See below.
++  [UserScope.Roles]: [],
++  [UserScope.Organizations]: [],
++  [UserScope.OrganizationRoles]: [],
+   [UserScope.CustomData]: [],
+   [UserScope.Identities]: [],
+ });
+ 
+ /**
+- * Additional claims that Userinfo Endpoint returns.
++ * Extended claims for ID token grouped by scope, controlled by tenant configuration.
++ * These claims can be enabled or disabled in the ID token via tenant settings.
++ *
++ * @see {@link extendedIdTokenClaims} for the full list of extended claims.
++ * @see {@link idTokenClaims} for base claims always included in ID token.
++ * @see {@link userClaims} for all possible claims (used by userinfo endpoint).
+  */
+-export const userinfoClaims: Readonly<Record<UserScope, UserClaim[]>> = Object.freeze({
+-  [UserScope.Profile]: [],
+-  [UserScope.Email]: [],
+-  [UserScope.Phone]: [],
+-  [UserScope.Address]: [],
+-  [UserScope.Roles]: [],
+-  [UserScope.Organizations]: ['organization_data'],
+-  [UserScope.OrganizationRoles]: [],
++export const extendedIdTokenClaimsByScope: Readonly<
++  Partial<Record<UserScope, ExtendedIdTokenClaim[]>>
++> = Object.freeze({
+   [UserScope.CustomData]: ['custom_data'],
+   [UserScope.Identities]: ['identities', 'sso_identities'],
++  [UserScope.Roles]: ['roles'],
++  [UserScope.Organizations]: ['organizations', 'organization_data'],
++  [UserScope.OrganizationRoles]: ['organization_roles'],
+ });
+ 
++/**
++ * All possible claims for each scope, combining base ID token claims and extended claims.
++ *
++ * This mapping is used for:
++ * - OIDC provider claim configuration (to tell the provider which claims are available for each
++ *   scope)
++ * - Userinfo endpoint (always returns all claims regardless of tenant configuration)
++ * - SAML application attribute mapping (to determine which scope to request based on required
++ *   claims)
++ *
++ * Note: The actual claims returned in ID tokens are controlled by tenant configuration via
++ * {@link extendedIdTokenClaimsByScope}. See `getAcceptedUserClaims` in core for the filtering
++ * logic.
++ */
+ export const userClaims: Readonly<Record<UserScope, UserClaim[]>> = Object.freeze(
+   // Hard to infer type directly, use `as` for a workaround.
+   // eslint-disable-next-line no-restricted-syntax
+   Object.fromEntries(
+     Object.values(UserScope).map((current) => [
+       current,
+-      [...idTokenClaims[current], ...userinfoClaims[current]],
++      [...idTokenClaims[current], ...(extendedIdTokenClaimsByScope[current] ?? [])],
+     ])
+   ) as Record<UserScope, UserClaim[]>
+ );

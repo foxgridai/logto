@@ -1,0 +1,432 @@
+diff --git a/packages/core/src/event-listeners/grant.ts b/packages/core/src/event-listeners/grant.ts
+index d767eea0365556b08dce267772f950393077f35f..c57566944a563766befeb669dd87e4a123b4b839 100644
+--- a/packages/core/src/event-listeners/grant.ts
++++ b/packages/core/src/event-listeners/grant.ts
+@@ -71,6 +71,8 @@ const grantTypeToExchangeByType: Record<GrantType, token.ExchangeByType> = {
+   [GrantType.RefreshToken]: token.ExchangeByType.RefreshToken,
+   [GrantType.ClientCredentials]: token.ExchangeByType.ClientCredentials,
+   [GrantType.TokenExchange]: token.ExchangeByType.TokenExchange,
++  [GrantType.FederatedThirdPartyTokenExchange]:
++    token.ExchangeByType.FederatedThirdPartyTokenExchange,
+ };
+ 
+ const getExchangeByType = (grantType: unknown): token.ExchangeByType => {
+diff --git a/packages/core/src/oidc/grants/federated-third-party-token-exchange.ts b/packages/core/src/oidc/grants/federated-third-party-token-exchange.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..52e17a42ee07dbfdae9fd7c6ba1adb8a13265930
+--- /dev/null
++++ b/packages/core/src/oidc/grants/federated-third-party-token-exchange.ts
+@@ -0,0 +1,255 @@
++/**
++ * @overview
++ * This file implements the `federated_third_party_token_exchange` grant type.
++ * It allows Logto authenticated users to exchange for tokens from third-party identity providers
++ * (e.g., Google, GitHub) using their Logto refresh token.
++ */
++import { conditional, isKeyInObject } from '@silverhand/essentials';
++import type { Provider, UnknownObject } from 'oidc-provider';
++import { errors } from 'oidc-provider';
++import revoke from 'oidc-provider/lib/helpers/revoke.js';
++import validatePresence from 'oidc-provider/lib/helpers/validate_presence.js';
++
++import { EnvSet } from '#src/env-set/index.js';
++import type Queries from '#src/tenants/Queries.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import RequestError from '../../errors/RequestError/index.js';
++import { decryptTokens } from '../../utils/secret-encryption.js';
++
++const { InvalidClient, InvalidGrant, InvalidRequest } = errors;
++
++enum FederatedThirdPartyTokenExchangeTokenType {
++  ThirdPartyAccessToken = 'urn:logto:token-type:federated_third_party_access_token',
++}
++
++enum SubjectTokenType {
++  RefreshToken = 'urn:ietf:params:oauth:token-type:refresh_token',
++}
++
++enum ThirdPartyProviderType {
++  Social = 'social',
++  SSO = 'sso',
++}
++
++type ConnectorTarget = {
++  type: ThirdPartyProviderType;
++  target: string;
++};
++
++export const parameters = Object.freeze([
++  'subject_token',
++  'subject_token_type',
++  'requested_token_type',
++  'connector',
++] as const);
++
++const requiredParameters = Object.freeze([
++  'subject_token',
++  'subject_token_type',
++  'requested_token_type',
++  'connector',
++] as const) satisfies ReadonlyArray<(typeof parameters)[number]>;
++
++const validateTokenTypes = (params: UnknownObject): void => {
++  const subjectTokenType = String(params.subject_token_type);
++  const requestedTokenType = String(params.requested_token_type);
++
++  assertThat(
++    subjectTokenType === SubjectTokenType.RefreshToken,
++    new InvalidRequest('Invalid subject token type')
++  );
++
++  assertThat(
++    requestedTokenType === FederatedThirdPartyTokenExchangeTokenType.ThirdPartyAccessToken,
++    new InvalidRequest('Invalid requested token type')
++  );
++};
++
++/**
++ * Validate the connector parameter.
++ * @remarks
++ * We use `connector` to identify the third-party identity provider,
++ * in the format of `social:<target>` or `sso:<connector-id>`.
++ *
++ * This function checks if the `connector` parameter is provided and is in a valid format.
++ */
++const parseConnectorParameter = (params: UnknownObject): ConnectorTarget => {
++  const connector = String(params.connector);
++  assertThat(connector, new InvalidRequest('connector must be provided'));
++
++  const [targetType, targetValue] = connector.split(':');
++  assertThat(
++    (targetType === ThirdPartyProviderType.Social || targetType === ThirdPartyProviderType.SSO) &&
++      targetValue,
++    new InvalidRequest(
++      'Invalid connector format, expected "social:<target>" or "sso:<connector-id>"'
++    )
++  );
++
++  return {
++    type: targetType,
++    target: targetValue,
++  };
++};
++
++const getThirdPartyTokenSetSecret = async (
++  queries: Queries,
++  userId: string,
++  { type, target }: ConnectorTarget
++) => {
++  const tokenSetSecret =
++    type === ThirdPartyProviderType.Social
++      ? await queries.secrets.findSocialTokenSetSecretByUserIdAndTarget(userId, target)
++      : await queries.secrets.findEnterpriseSsoTokenSetSecretByUserIdAndConnectorId(userId, target);
++
++  if (!tokenSetSecret) {
++    throw new RequestError({
++      code: 'third_party_token_exchange.token_not_found',
++      status: 401,
++    });
++  }
++
++  const {
++    id,
++    metadata: { expiresAt, scope, tokenType },
++    iv,
++    encryptedDek,
++    ciphertext,
++    authTag,
++  } = tokenSetSecret;
++
++  const { access_token, refresh_token } = decryptTokens({
++    iv,
++    encryptedDek,
++    ciphertext,
++    authTag,
++  });
++
++  if (!access_token) {
++    throw new RequestError({
++      code: 'third_party_token_exchange.token_not_found',
++      status: 401,
++    });
++  }
++
++  const now = Math.floor(Date.now() / 1000);
++
++  if (expiresAt && now >= expiresAt && !refresh_token) {
++    await queries.secrets.deleteById(id);
++    throw new RequestError({
++      code: 'third_party_token_exchange.token_expires',
++      status: 401,
++    });
++  }
++
++  // TODO: refresh expired token if refresh_token is available
++  // If the token is expired and a refresh token is available, we should refresh it.
++
++  // Recalculate expires_in based on the current time and expiresAt
++  // If expiresAt is not set, expires_in will be undefined
++  const expires_in = expiresAt ? expiresAt - now : undefined;
++
++  return {
++    access_token,
++    ...conditional(scope && { scope }),
++    ...conditional(tokenType && { token_type: tokenType }),
++    ...conditional(expires_in && { expires_in }),
++  };
++};
++
++/* eslint-disable unicorn/no-array-method-this-argument */
++export const buildHandler: (
++  envSet: EnvSet,
++  queries: Queries
++  // eslint-disable-next-line complexity
++) => Parameters<Provider['registerGrantType']>[1] = (envSet, queries) => async (ctx, next) => {
++  const { client, params, provider } = ctx.oidc;
++  const { RefreshToken, Account, Grant } = provider;
++
++  // TODO: remove this dev feature guard
++  assertThat(EnvSet.values.isDevFeaturesEnabled, new InvalidRequest('Invalid grant type'));
++
++  /* === Start standard OIDC refresh token  validation  === */
++  assertThat(params, new InvalidGrant('parameters must be available'));
++  assertThat(client, new InvalidClient('client must be available'));
++
++  validatePresence(ctx, ...requiredParameters);
++
++  validateTokenTypes(params);
++
++  const refreshTokenValue = String(params.subject_token);
++
++  const refreshToken = await RefreshToken.find(refreshTokenValue, { ignoreExpiration: true });
++
++  if (!refreshToken) {
++    throw new InvalidGrant('refresh token not found');
++  }
++
++  if (refreshToken.clientId !== client.clientId) {
++    throw new InvalidGrant('client mismatch');
++  }
++
++  if (refreshToken.isExpired) {
++    throw new InvalidGrant('refresh token is expired');
++  }
++
++  if (!refreshToken.grantId) {
++    throw new InvalidGrant('grantId not found');
++  }
++
++  const grant = await Grant.find(refreshToken.grantId, {
++    ignoreExpiration: true,
++  });
++
++  if (!grant) {
++    throw new InvalidGrant('grant not found');
++  }
++
++  /**
++   * It's actually available on the `BaseModel` class - but missing from the typings.
++   *
++   * @see {@link https://github.com/panva/node-oidc-provider/blob/cf2069cbb31a6a855876e95157372d25dde2511c/lib/models/base_model.js#L128 | oidc-provider/lib/models/base_model.js#L128}
++   */
++  if (isKeyInObject(grant, 'isExpired') && grant.isExpired) {
++    throw new InvalidGrant('grant is expired');
++  }
++
++  if (grant.clientId !== client.clientId) {
++    throw new InvalidGrant('client mismatch');
++  }
++
++  ctx.oidc.entity('RefreshToken', refreshToken);
++  ctx.oidc.entity('Grant', grant);
++
++  // @ts-expect-error -- code from oidc-provider. the original type definition does not include
++  // `RefreshToken` but it's actually available.
++  const account = await Account.findAccount(ctx, refreshToken.accountId, refreshToken);
++
++  if (!account) {
++    throw new InvalidGrant('refresh token invalid (referenced account not found)');
++  }
++
++  if (refreshToken.accountId !== grant.accountId) {
++    throw new InvalidGrant('accountId mismatch');
++  }
++
++  ctx.oidc.entity('Account', account);
++
++  if (refreshToken.consumed) {
++    await Promise.all([refreshToken.destroy(), revoke(ctx, refreshToken.grantId)]);
++    throw new InvalidGrant('refresh token already used');
++  }
++  /* === End standard OIDC refresh token grant type validation === */
++
++  const connector = String(params.connector);
++  assertThat(connector, new InvalidGrant('connector must be provided'));
++
++  const connectorTarget = parseConnectorParameter(params);
++  const result = await getThirdPartyTokenSetSecret(queries, account.accountId, connectorTarget);
++
++  ctx.body = result;
++
++  await next();
++};
++/* eslint-enable unicorn/no-array-method-this-argument */
+diff --git a/packages/core/src/oidc/grants/index.ts b/packages/core/src/oidc/grants/index.ts
+index 6285c1b426fa6b717593e0d56c11aeca5996905d..1b59ffe342cfd19de6966c6d2e53caac07070025 100644
+--- a/packages/core/src/oidc/grants/index.ts
++++ b/packages/core/src/oidc/grants/index.ts
+@@ -6,6 +6,7 @@ import { type EnvSet } from '#src/env-set/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+ 
+ import * as clientCredentials from './client-credentials.js';
++import * as federatedThirdPartyTokenExchange from './federated-third-party-token-exchange.js';
+ import * as refreshToken from './refresh-token.js';
+ import * as tokenExchange from './token-exchange/index.js';
+ 
+@@ -39,4 +40,10 @@ export const registerGrants = (oidc: Provider, envSet: EnvSet, queries: Queries)
+     tokenExchange.buildHandler(envSet, queries),
+     ...getParameterConfig(tokenExchange.parameters)
+   );
++
++  oidc.registerGrantType(
++    GrantType.FederatedThirdPartyTokenExchange,
++    federatedThirdPartyTokenExchange.buildHandler(envSet, queries),
++    ...getParameterConfig(federatedThirdPartyTokenExchange.parameters)
++  );
+ };
+diff --git a/packages/core/src/oidc/utils.test.ts b/packages/core/src/oidc/utils.test.ts
+index 58ece730ee9116eddc8943e1c312b2122f18ed20..13b3f2b9b989f1ea37c2eca4d0a809e6338e779c 100644
+--- a/packages/core/src/oidc/utils.test.ts
++++ b/packages/core/src/oidc/utils.test.ts
+@@ -17,20 +17,27 @@ import {
+   buildLoginPromptUrl,
+ } from './utils.js';
+ 
++const clientApplicationGrantTypes = Object.freeze([
++  GrantType.AuthorizationCode,
++  GrantType.RefreshToken,
++  GrantType.TokenExchange,
++  GrantType.FederatedThirdPartyTokenExchange,
++] as const);
++
+ describe('getConstantClientMetadata()', () => {
+   expect(getConstantClientMetadata(mockEnvSet, ApplicationType.SPA)).toEqual({
+     application_type: 'web',
+-    grant_types: [GrantType.AuthorizationCode, GrantType.RefreshToken, GrantType.TokenExchange],
++    grant_types: clientApplicationGrantTypes,
+     token_endpoint_auth_method: 'none',
+   });
+   expect(getConstantClientMetadata(mockEnvSet, ApplicationType.Native)).toEqual({
+     application_type: 'native',
+-    grant_types: [GrantType.AuthorizationCode, GrantType.RefreshToken, GrantType.TokenExchange],
++    grant_types: clientApplicationGrantTypes,
+     token_endpoint_auth_method: 'none',
+   });
+   expect(getConstantClientMetadata(mockEnvSet, ApplicationType.Traditional)).toEqual({
+     application_type: 'web',
+-    grant_types: [GrantType.AuthorizationCode, GrantType.RefreshToken, GrantType.TokenExchange],
++    grant_types: clientApplicationGrantTypes,
+     token_endpoint_auth_method: 'client_secret_basic',
+   });
+   expect(getConstantClientMetadata(mockEnvSet, ApplicationType.MachineToMachine)).toEqual({
+diff --git a/packages/core/src/oidc/utils.ts b/packages/core/src/oidc/utils.ts
+index 036e4ab6eea5c3704fd6c9de8898ed8a1d4c666b..5621bfcba80eb758134dedd7f530f2ce26f40fd5 100644
+--- a/packages/core/src/oidc/utils.ts
++++ b/packages/core/src/oidc/utils.ts
+@@ -38,7 +38,12 @@ export const getConstantClientMetadata = (
+     grant_types:
+       type === ApplicationType.MachineToMachine
+         ? [GrantType.ClientCredentials]
+-        : [GrantType.AuthorizationCode, GrantType.RefreshToken, GrantType.TokenExchange],
++        : [
++            GrantType.AuthorizationCode,
++            GrantType.RefreshToken,
++            GrantType.TokenExchange,
++            GrantType.FederatedThirdPartyTokenExchange,
++          ],
+     token_endpoint_auth_method: getTokenEndpointAuthMethod(),
+     response_types: conditional(type === ApplicationType.MachineToMachine && []),
+     // https://www.scottbrady91.com/jose/jwts-which-signing-algorithm-should-i-use
+diff --git a/packages/core/src/utils/sql.ts b/packages/core/src/utils/sql.ts
+index 3b2cd256d9d8a6004ad5f9f0fba04b4074132a63..1573dcd13adca8f1e7b6290d4ebc5a3071a52593 100644
+--- a/packages/core/src/utils/sql.ts
++++ b/packages/core/src/utils/sql.ts
+@@ -43,6 +43,13 @@ export const convertToPrimitiveOrSql = (
+     return null;
+   }
+ 
++  // For Buffer values, we convert them to binary SQL tokens,
++  // Slonik will handle the binary data correctly in to `bytea` typed column.
++  // Secret vault table use only
++  if (Buffer.isBuffer(value)) {
++    return sql.binary(value);
++  }
++
+   if (typeof value === 'object') {
+     return JSON.stringify(value);
+   }
+diff --git a/packages/phrases/src/locales/en/errors/index.ts b/packages/phrases/src/locales/en/errors/index.ts
+index cc097e2e28a68bd2ea08ae85724c401efb1298cb..063d64ad2a88b6037b49ab67dfd00c8ad16a120c 100644
+--- a/packages/phrases/src/locales/en/errors/index.ts
++++ b/packages/phrases/src/locales/en/errors/index.ts
+@@ -24,6 +24,7 @@ import single_sign_on from './single-sign-on.js';
+ import storage from './storage.js';
+ import subscription from './subscription.js';
+ import swagger from './swagger.js';
++import third_party_token_exchange from './third-party-token-exchange.js';
+ import user from './user.js';
+ import verification_code from './verification-code.js';
+ import verification_record from './verification-record.js';
+@@ -58,6 +59,7 @@ const errors = {
+   account_center,
+   one_time_token,
+   custom_profile_fields,
++  third_party_token_exchange,
+ };
+ 
+ export default Object.freeze(errors);
+diff --git a/packages/phrases/src/locales/en/errors/third-party-token-exchange.ts b/packages/phrases/src/locales/en/errors/third-party-token-exchange.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..342ce5da6634a9e09d88b8d3d78b00c076db7ccf
+--- /dev/null
++++ b/packages/phrases/src/locales/en/errors/third-party-token-exchange.ts
+@@ -0,0 +1,6 @@
++const third_party_token_exchange = {
++  token_not_found: 'Token record not found.',
++  token_expires: 'The token has expired. Please reauthenticate with the auth provider.',
++};
++
++export default Object.freeze(third_party_token_exchange);
+diff --git a/packages/schemas/src/types/log/token.ts b/packages/schemas/src/types/log/token.ts
+index d1b640418ab4582faca0d4ae5d0407709e74918c..77bf5088d578787de6e0cda08a978b78f63e0c8e 100644
+--- a/packages/schemas/src/types/log/token.ts
++++ b/packages/schemas/src/types/log/token.ts
+@@ -21,6 +21,7 @@ export enum ExchangeByType {
+   RefreshToken = 'RefreshToken',
+   ClientCredentials = 'ClientCredentials',
+   TokenExchange = 'TokenExchange',
++  FederatedThirdPartyTokenExchange = 'FederatedThirdPartyTokenExchange',
+ }
+ 
+ export type LogKey = `${Type.ExchangeTokenBy}.${ExchangeByType}` | `${Type.RevokeToken}`;
+diff --git a/packages/schemas/src/types/oidc-config.ts b/packages/schemas/src/types/oidc-config.ts
+index 0cc5de13308fe20108a4f3b4aad74fed088c8364..755702689f212ff0ac481c1af5ff98f4fc357f93 100644
+--- a/packages/schemas/src/types/oidc-config.ts
++++ b/packages/schemas/src/types/oidc-config.ts
+@@ -13,4 +13,5 @@ export enum GrantType {
+   RefreshToken = 'refresh_token',
+   ClientCredentials = 'client_credentials',
+   TokenExchange = 'urn:ietf:params:oauth:grant-type:token-exchange',
++  FederatedThirdPartyTokenExchange = 'urn:logto:params:oauth:grant-type:federated-third-party-access-token',
+ }
+diff --git a/packages/shared/src/database/types.ts b/packages/shared/src/database/types.ts
+index d0b6211959ea6eeb156ab6d66b5907dbad8c82c6..5c94bfa74156c3ccf272266b9cdcb48e3026e41a 100644
+--- a/packages/shared/src/database/types.ts
++++ b/packages/shared/src/database/types.ts
+@@ -1,4 +1,4 @@
+-export type SchemaValuePrimitive = string | number | boolean | undefined;
++export type SchemaValuePrimitive = string | number | boolean | undefined | Buffer;
+ export type SchemaValue =
+   | SchemaValuePrimitive
+   | Record<string, unknown>

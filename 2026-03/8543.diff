@@ -1,0 +1,132 @@
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 19200dcc61f7e7cea30fc22159d87a06a0c81996..b57487e389da702b555c05f1c47d24b155e608a9 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -402,6 +402,15 @@ export default class ExperienceInteraction {
+     );
+   }
+ 
++  /**
++   * Guard current interaction is identified and the identified user exists.
++   *
++   * @throws {RequestError} with 404 if the user is not identified or not found
++   */
++  public async guardIdentifiedUser() {
++    await this.getIdentifiedUser();
++  }
++
+   /**
+    * Verify the captcha token using current tenant's captcha provider.
+    *
+diff --git a/packages/core/src/routes/experience/index.test.ts b/packages/core/src/routes/experience/index.test.ts
+index 915e32d3f8b02ac2325f5ade4d64ff301df7cf59..27cd16f5beecdd2335ed038a05e33469c6e29af0 100644
+--- a/packages/core/src/routes/experience/index.test.ts
++++ b/packages/core/src/routes/experience/index.test.ts
+@@ -3,6 +3,7 @@ import { TemplateType } from '@logto/connector-kit';
+ import {
+   InteractionEvent,
+   MfaFactor,
++  MfaPolicy,
+   SignInIdentifier,
+   VerificationType,
+   type Mfa,
+@@ -12,7 +13,7 @@ import type { Middleware } from 'koa';
+ import type { IRouterParamContext } from 'koa-router';
+ 
+ import { mockSignInExperience } from '#src/__mocks__/sign-in-experience.js';
+-import { mockUser } from '#src/__mocks__/user.js';
++import { mockUser, mockUserTotpMfaVerification } from '#src/__mocks__/user.js';
+ import { EnvSet } from '#src/env-set/index.js';
+ import { createMockLogContext } from '#src/test-utils/koa-audit-log.js';
+ import { createMockProvider } from '#src/test-utils/oidc-provider.js';
+@@ -131,6 +132,52 @@ const createRequesterWithMocks = ({
+   return { requester, userGeoLocations, userSignInCountries, mockAppend, users };
+ };
+ 
++const createMfaRequiredRequester = () => {
++  const user = {
++    ...mockUser,
++    mfaVerifications: [mockUserTotpMfaVerification],
++  };
++
++  return createRequesterWithMocks({
++    user,
++    mfa: {
++      policy: MfaPolicy.Mandatory,
++      factors: [MfaFactor.TOTP],
++    },
++  }).requester;
++};
++
++describe('POST /experience/profile', () => {
++  it('should keep MFA guard for non-social profile updates during sign-in', async () => {
++    const requester = createMfaRequiredRequester();
++    const response = await requester.post('/experience/profile').send({
++      type: 'password',
++      value: 'Password123',
++    });
++
++    expect(response.status).toBe(403);
++  });
++
++  it('should keep identified-user guard for social profile updates during sign-in', async () => {
++    const { requester } = createRequesterWithMocks({
++      /* @ts-expect-error -- override user with empty object to simulate missing user scenario */
++      user: {},
++      mfa: {
++        policy: MfaPolicy.Mandatory,
++        factors: [MfaFactor.TOTP],
++      },
++    });
++
++    const response = await requester.post('/experience/profile').send({
++      type: 'social',
++      verificationId: 'any-social-verification-id',
++    });
++
++    expect(response.status).toBe(404);
++    expect(response.text).toContain('User identifier not found');
++  });
++});
++
+ describe('POST /experience/submit', () => {
+   const originalIsDevFeaturesEnabled = EnvSet.values.isDevFeaturesEnabled;
+   const setDevFeaturesEnabled = (enabled: boolean) => {
+diff --git a/packages/core/src/routes/experience/profile-routes.openapi.json b/packages/core/src/routes/experience/profile-routes.openapi.json
+index 5fad36f0f26c0501360902ede50e0f9c81aac7f0..ae020eb2e4edd40f0548886d9e9a8e04ebed9728 100644
+--- a/packages/core/src/routes/experience/profile-routes.openapi.json
++++ b/packages/core/src/routes/experience/profile-routes.openapi.json
+@@ -38,7 +38,7 @@
+             "description": "Entity not found. <br/> - `session.identifier_not_found:` (`SignIn` interaction only) The current interaction is not identified yet. All profile data must be associated with a identified user. <br/>- `session.verification_session_not_found:` The verification record is not found."
+           },
+           "403": {
+-            "description": "`SignIn` interaction only: MFA is enabled for the user but has not been verified. The user must verify the MFA before updating the profile data."
++            "description": "`SignIn` interaction only: MFA is enabled for the user but has not been verified. The user must verify MFA before updating non-social profile data."
+           },
+           "422": {
+             "description": "The user profile can not been processed, check error message for more details. <br/>- The profile data is invalid or conflicts with existing user data. <br/>- The profile data is already in use by another user account. <br/>- The email address is enterprise SSO enabled, can only be linked through the SSO connector."
+diff --git a/packages/core/src/routes/experience/profile-routes.ts b/packages/core/src/routes/experience/profile-routes.ts
+index 1d4f260b2b69e990df98c191a380a55bb18ebd8b..d9f22decb4a7b3d33158aea36a56104c4906c79d 100644
+--- a/packages/core/src/routes/experience/profile-routes.ts
++++ b/packages/core/src/routes/experience/profile-routes.ts
+@@ -76,9 +76,18 @@ export default function interactionProfileRoutes<T extends ExperienceInteraction
+         })
+       );
+ 
+-      //  User profile updates require MFA verification (if MFA is enabled) during the sign-in event.
+       if (interactionEvent === InteractionEvent.SignIn) {
+-        await experienceInteraction.guardMfaVerificationStatus();
++        // Note:
++        // We intentionally allow social profile staging before MFA verification.
++        // This endpoint only writes to the interaction session, while `submit()` is the
++        // DB commit boundary and still enforces MFA for sign-in flows.
++        //
++        // On social linking flows, to simplify the front-end implementation, we allow social profile staging before MFA verification,
++        // and the final submission with `submit()` will enforce MFA verification.
++        // Identified user guard is still applied.
++        await (profilePayload.type === 'social'
++          ? experienceInteraction.guardIdentifiedUser()
++          : experienceInteraction.guardMfaVerificationStatus());
+       }
+ 
+       log.append({

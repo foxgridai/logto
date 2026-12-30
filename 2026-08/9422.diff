@@ -1,0 +1,416 @@
+diff --git a/packages/core/src/libraries/session/index.test.ts b/packages/core/src/libraries/session/index.test.ts
+index bfdff7d72c80d761fbdb2910f0ec848d9a3871c2..2e1af7e5c6d5d2de360c2eca64dedbca2d035176 100644
+--- a/packages/core/src/libraries/session/index.test.ts
++++ b/packages/core/src/libraries/session/index.test.ts
+@@ -1,12 +1,125 @@
+ import { SessionGrantRevokeTarget } from '@logto/schemas';
+ import type { Provider } from 'oidc-provider';
++import Sinon from 'sinon';
+ 
++import { EnvSet } from '#src/env-set/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import { type ActiveApplicationGrantInstance } from '#src/queries/oidc-model-instance.js';
+ import type Queries from '#src/tenants/Queries.js';
+ 
+ import { createSessionLibrary } from './index.js';
+ 
+ const { jest } = import.meta;
+ 
++const stubDevFeaturesFlag = (isDevFeaturesEnabled: boolean) => {
++  Sinon.stub(EnvSet, 'values').value({ ...EnvSet.values, isDevFeaturesEnabled });
++};
++
++describe('findUserActiveApplicationGrants', () => {
++  const findActiveApplicationGrants = jest.fn<
++    Promise<ActiveApplicationGrantInstance[]>,
++    [string, ('firstParty' | 'thirdParty')?]
++  >(async () => []);
++  const findActiveCimdGrants = jest.fn<Promise<ActiveApplicationGrantInstance[]>, [string]>(
++    async () => []
++  );
++
++  const sessionLibrary = createSessionLibrary({
++    oidcModelInstances: {
++      findUserActiveApplicationGrants: findActiveApplicationGrants,
++      findUserActiveCimdGrants: findActiveCimdGrants,
++    },
++    oidcSessionExtensions: {
++      findUserActiveSessionsWithExtensions: jest.fn(async () => []),
++      findUserActiveSessionWithExtension: jest.fn(async () => null),
++    },
++  } as unknown as Queries);
++
++  const basePayload = {
++    exp: 1_700_000_600,
++    iat: 1_700_000_000,
++    jti: 'jti',
++    kind: 'Grant',
++    accountId: 'user-id',
++  } as const;
++
++  const registeredGrantRow = {
++    id: 'grant-1',
++    payload: { ...basePayload, clientId: 'app-1' },
++    expiresAt: 1_700_000_600_000,
++    application: { id: 'app-1', name: 'App One' },
++  };
++
++  afterEach(() => {
++    Sinon.restore();
++    jest.clearAllMocks();
++  });
++
++  it('should pass registered application grants through', async () => {
++    stubDevFeaturesFlag(true);
++    findActiveApplicationGrants.mockResolvedValueOnce([registeredGrantRow]);
++
++    await expect(
++      sessionLibrary.findUserActiveApplicationGrants('user-id', 'thirdParty')
++    ).resolves.toEqual([registeredGrantRow]);
++    expect(findActiveApplicationGrants).toHaveBeenCalledWith('user-id', 'thirdParty');
++    expect(findActiveCimdGrants).toHaveBeenCalledWith('user-id');
++  });
++
++  it('should append cimd grants after the registered ones', async () => {
++    stubDevFeaturesFlag(true);
++    const cimdClientId = 'https://client.example.com/oauth/metadata.json';
++    const cimdGrantRow = {
++      id: 'cimd-grant-id',
++      payload: { ...basePayload, clientId: cimdClientId },
++      expiresAt: 1_700_000_600_000,
++      application: { id: cimdClientId, name: 'Example App' },
++    };
++
++    findActiveApplicationGrants.mockResolvedValueOnce([registeredGrantRow]);
++    findActiveCimdGrants.mockResolvedValueOnce([cimdGrantRow]);
++
++    await expect(sessionLibrary.findUserActiveApplicationGrants('user-id')).resolves.toEqual([
++      registeredGrantRow,
++      cimdGrantRow,
++    ]);
++  });
++
++  it('should not query cimd grants when dev features are disabled', async () => {
++    stubDevFeaturesFlag(false);
++
++    await sessionLibrary.findUserActiveApplicationGrants('user-id');
++
++    expect(findActiveCimdGrants).not.toHaveBeenCalled();
++  });
++
++  it('should not query cimd grants for the first-party filter', async () => {
++    stubDevFeaturesFlag(true);
++
++    await sessionLibrary.findUserActiveApplicationGrants('user-id', 'firstParty');
++
++    expect(findActiveCimdGrants).not.toHaveBeenCalled();
++    expect(findActiveApplicationGrants).toHaveBeenCalledWith('user-id', 'firstParty');
++  });
++
++  it('should throw a server error on an invalid grant payload', async () => {
++    stubDevFeaturesFlag(true);
++    findActiveApplicationGrants.mockResolvedValueOnce([
++      {
++        id: 'grant-1',
++        // Missing the required `clientId` field.
++        payload: { ...basePayload },
++        expiresAt: 1_700_000_600_000,
++        application: { id: 'app-1', name: 'App One' },
++      },
++    ]);
++
++    await expect(sessionLibrary.findUserActiveApplicationGrants('user-id')).rejects.toThrow(
++      RequestError
++    );
++  });
++});
++
+ describe('revokeSessionAssociatedGrants', () => {
+   const revokeAccessTokenByGrantId = jest.fn(async () => 'ok');
+   const revokeRefreshTokenByGrantId = jest.fn(async () => 'ok');
+diff --git a/packages/core/src/libraries/session/index.ts b/packages/core/src/libraries/session/index.ts
+index 77517771af30e51d2015099d20839e24d4eb5454..69f7aa0727afd753edaba461bc536e55e014b51d 100644
+--- a/packages/core/src/libraries/session/index.ts
++++ b/packages/core/src/libraries/session/index.ts
+@@ -7,6 +7,7 @@ import {
+ import { deduplicate } from '@silverhand/essentials';
+ import type { Provider, Session } from 'oidc-provider';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { type SessionInstanceWithExtension } from '#src/queries/oidc-session-extensions.js';
+ import type Queries from '#src/tenants/Queries.js';
+@@ -136,12 +137,17 @@ export const createSessionLibrary = (queries: Queries) => {
+     userId: string,
+     applicationType?: 'thirdParty' | 'firstParty'
+   ) => {
+-    const result = await queries.oidcModelInstances.findUserActiveApplicationGrants(
+-      userId,
+-      applicationType
+-    );
+-
+-    return result.map((grant) => formatApplicationGrant(grant));
++    const [applicationGrants, cimdGrants] = await Promise.all([
++      queries.oidcModelInstances.findUserActiveApplicationGrants(userId, applicationType),
++      // DEV: CIMD (client ID metadata document) support
++      // CIMD clients are third-party by definition, so the `firstParty` filter skips their
++      // query entirely.
++      EnvSet.values.isDevFeaturesEnabled && applicationType !== 'firstParty'
++        ? queries.oidcModelInstances.findUserActiveCimdGrants(userId)
++        : [],
++    ]);
++
++    return [...applicationGrants, ...cimdGrants].map((grant) => formatApplicationGrant(grant));
+   };
+ 
+   const revokeSessionAssociatedGrants = async ({
+diff --git a/packages/core/src/queries/oidc-model-instance.cimd.test.ts b/packages/core/src/queries/oidc-model-instance.cimd.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f314ae56eec30a6da63acd019f6bbda8071ec677
+--- /dev/null
++++ b/packages/core/src/queries/oidc-model-instance.cimd.test.ts
+@@ -0,0 +1,72 @@
++import { CimdGrantClientSnapshots, OidcModelInstances } from '@logto/schemas';
++import { createMockPool, createMockQueryResult, sql } from '@silverhand/slonik';
++
++import { createMockOidcGrantInstance } from '#src/__mocks__/oidc-grant.js';
++import { convertToIdentifiers } from '#src/utils/sql.js';
++import type { QueryType } from '#src/utils/test-utils.js';
++import { expectSqlAssert } from '#src/utils/test-utils.js';
++
++const { jest } = import.meta;
++
++const mockQuery: jest.MockedFunction<QueryType> = jest.fn();
++
++const pool = createMockPool({
++  query: async (sql, values) => {
++    return mockQuery(sql, values);
++  },
++});
++
++const { createOidcModelInstanceQueries } = await import('./oidc-model-instance.js');
++const { findUserActiveCimdGrants } = createOidcModelInstanceQueries(pool);
++
++/** In its own file because `oidc-model-instance.test.ts` is at the max-lines lint cap. */
++describe('findUserActiveCimdGrants', () => {
++  const { table, fields } = convertToIdentifiers(OidcModelInstances);
++  const { table: cimdGrantClientSnapshotTable } = convertToIdentifiers(CimdGrantClientSnapshots);
++
++  afterEach(() => {
++    mockQuery.mockReset();
++  });
++
++  it('joins the consent-time snapshot into the application shape', async () => {
++    const userId = 'user-id';
++    const expectSql = sql`
++      select ${fields.id}, ${fields.payload}, ${fields.expiresAt},
++        json_build_object(
++          'id', "cimd_grant_client_snapshots"."client_id",
++          'name', coalesce(
++            "cimd_grant_client_snapshots"."name",
++            "cimd_grant_client_snapshots"."client_id"
++          )
++        ) as application
++      from ${table}
++      inner join ${cimdGrantClientSnapshotTable}
++        on "cimd_grant_client_snapshots"."tenant_id"="oidc_model_instances"."tenant_id"
++        and "cimd_grant_client_snapshots"."grant_id"=${fields.id}
++      where ${fields.modelName}='Grant'
++        and ${fields.payload}->>'accountId'=${userId}
++        and ${fields.expiresAt} > to_timestamp($2)
++    `;
++
++    const cimdClientId = 'https://client.example.com/oauth/metadata.json';
++    const cimdGrant = {
++      ...createMockOidcGrantInstance({
++        id: 'cimd-grant-id',
++        payload: { kind: 'Grant', clientId: cimdClientId, accountId: userId },
++      }),
++      application: {
++        id: cimdClientId,
++        name: 'Example App',
++      },
++    };
++
++    mockQuery.mockImplementationOnce(async (sql, values) => {
++      expectSqlAssert(sql, expectSql.sql);
++      expect(values).toEqual([userId, expect.any(Number)]);
++
++      return createMockQueryResult([cimdGrant as never]);
++    });
++
++    await expect(findUserActiveCimdGrants(userId)).resolves.toEqual([cimdGrant]);
++  });
++});
+diff --git a/packages/core/src/queries/oidc-model-instance.ts b/packages/core/src/queries/oidc-model-instance.ts
+index 97fd6cf61e99963047cd1782c599a46425bcf03b..4bd6f02b04958c041a67b0b2ccf4fa3c83fec9fc 100644
+--- a/packages/core/src/queries/oidc-model-instance.ts
++++ b/packages/core/src/queries/oidc-model-instance.ts
+@@ -1,5 +1,5 @@
+ import type { Application, OidcModelInstance, OidcModelInstancePayload } from '@logto/schemas';
+-import { Applications, OidcModelInstances } from '@logto/schemas';
++import { Applications, CimdGrantClientSnapshots, OidcModelInstances } from '@logto/schemas';
+ import { ConsoleLog } from '@logto/shared';
+ import type { Nullable } from '@silverhand/essentials';
+ import { conditional } from '@silverhand/essentials';
+@@ -16,6 +16,7 @@ export type QueryResult = Pick<OidcModelInstance, 'payload' | 'consumedAt'>;
+ 
+ const { table, fields } = convertToIdentifiers(OidcModelInstances);
+ const { table: applicationTable } = convertToIdentifiers(Applications);
++const cimdGrantClientSnapshots = convertToIdentifiers(CimdGrantClientSnapshots, true);
+ 
+ export type ActiveGrantInstance = Pick<OidcModelInstance, 'id' | 'payload' | 'expiresAt'>;
+ export type ActiveApplicationGrantInstance = ActiveGrantInstance & {
+@@ -297,6 +298,41 @@ export const createOidcModelInstanceQueries = (pool: CommonQueryMethods) => {
+     `);
+   };
+ 
++  /**
++   * Active grants of CIMD (client ID metadata document) clients, shaped like the registered
++   * application grants. They are URL identities without an `applications` row, so
++   * `findUserActiveApplicationGrants` cannot see them; a grant is a CIMD grant exactly when a
++   * consent-time snapshot row exists for it, and the snapshot carries the approved display data.
++   *
++   * The identifier URL stands in for a missing name: `client_name` is optional in the metadata
++   * document, and the snapshot write normalizes an empty one to null.
++   */
++  const findUserActiveCimdGrants = async (userId: string) => {
++    /** The snapshot table also has a `tenant_id` column, so this side of the join must qualify. */
++    const oidcModelInstanceTenantId = sql.identifier([
++      OidcModelInstances.table,
++      OidcModelInstances.fields.tenantId,
++    ]);
++
++    return pool.any<ActiveApplicationGrantInstance>(sql`
++      select ${fields.id}, ${fields.payload}, ${fields.expiresAt},
++        json_build_object(
++          'id', ${cimdGrantClientSnapshots.fields.clientId},
++          'name', coalesce(
++            ${cimdGrantClientSnapshots.fields.name},
++            ${cimdGrantClientSnapshots.fields.clientId}
++          )
++        ) as application
++      from ${table}
++      inner join ${cimdGrantClientSnapshots.table}
++        on ${cimdGrantClientSnapshots.fields.tenantId}=${oidcModelInstanceTenantId}
++        and ${cimdGrantClientSnapshots.fields.grantId}=${fields.id}
++      where ${fields.modelName}='Grant'
++        and ${fields.payload}->>'accountId'=${userId}
++        and ${fields.expiresAt} > ${convertToTimestamp()}
++    `);
++  };
++
+   const findUserActiveGrantsByClientId = async (userId: string, clientId: string) => {
+     return pool.any<ActiveGrantInstance>(sql`
+       select ${fields.id}, ${fields.payload}, ${fields.expiresAt}
+@@ -337,6 +373,7 @@ export const createOidcModelInstanceQueries = (pool: CommonQueryMethods) => {
+     revokeInstanceByGrantId,
+     revokeInstanceByUserId,
+     findUserActiveApplicationGrants,
++    findUserActiveCimdGrants,
+     findUserActiveGrantsByClientId,
+     findUserActiveSessionUidByGrantId,
+   };
+diff --git a/packages/core/src/routes/account/grants.ts b/packages/core/src/routes/account/grants.ts
+index 4a056c7a77713ad18e46b861583fcec87c2b79f1..23ea0c274acca2b3c1b97940b5cb8f7b40df25a1 100644
+--- a/packages/core/src/routes/account/grants.ts
++++ b/packages/core/src/routes/account/grants.ts
+@@ -1,8 +1,13 @@
+ import { UserScope } from '@logto/core-kit';
+-import { AccountCenterControlValue, getUserApplicationGrantsResponseGuard } from '@logto/schemas';
++import {
++  AccountCenterControlValue,
++  getCimdCapableUserApplicationGrantsResponseGuard,
++  getUserApplicationGrantsResponseGuard,
++} from '@logto/schemas';
+ import { trySafe } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import assertThat from '#src/utils/assert-that.js';
+@@ -11,6 +16,11 @@ import { type UserRouter, type RouterInitArgs } from '../types.js';
+ 
+ import { accountApiPrefix } from './constants.js';
+ 
++// DEV: CIMD (client ID metadata document) support
++const grantsResponseGuard = EnvSet.values.isDevFeaturesEnabled
++  ? getCimdCapableUserApplicationGrantsResponseGuard
++  : getUserApplicationGrantsResponseGuard;
++
+ export default function accountGrantRoutes<T extends UserRouter>(
+   ...[router, { provider, libraries }]: RouterInitArgs<T>
+ ) {
+@@ -23,7 +33,7 @@ export default function accountGrantRoutes<T extends UserRouter>(
+         appType: z.enum(['firstParty', 'thirdParty']).optional(),
+       }),
+       status: [200, 400, 401, 500],
+-      response: getUserApplicationGrantsResponseGuard,
++      response: grantsResponseGuard,
+     }),
+     async (ctx, next) => {
+       const { id: userId, scopes, identityVerified } = ctx.auth;
+diff --git a/packages/core/src/routes/admin-user/grants.ts b/packages/core/src/routes/admin-user/grants.ts
+index a6794bb02ebf558e2874846f5e37d47ab5548838..b50f04042eae6a3989917ed6ef0691574ade4748 100644
+--- a/packages/core/src/routes/admin-user/grants.ts
++++ b/packages/core/src/routes/admin-user/grants.ts
+@@ -1,12 +1,21 @@
+-import { getUserApplicationGrantsResponseGuard } from '@logto/schemas';
++import {
++  getCimdCapableUserApplicationGrantsResponseGuard,
++  getUserApplicationGrantsResponseGuard,
++} from '@logto/schemas';
+ import { trySafe } from '@silverhand/essentials';
+ import { object, string, enum as zodEnum } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ 
+ import { type ManagementApiRouter, type RouterInitArgs } from '../types.js';
+ 
++// DEV: CIMD (client ID metadata document) support
++const grantsResponseGuard = EnvSet.values.isDevFeaturesEnabled
++  ? getCimdCapableUserApplicationGrantsResponseGuard
++  : getUserApplicationGrantsResponseGuard;
++
+ export default function adminUserGrantRoutes<T extends ManagementApiRouter>(
+   ...[router, tenant]: RouterInitArgs<T>
+ ) {
+@@ -22,7 +31,7 @@ export default function adminUserGrantRoutes<T extends ManagementApiRouter>(
+       query: object({
+         appType: zodEnum(['firstParty', 'thirdParty']).optional(),
+       }),
+-      response: getUserApplicationGrantsResponseGuard,
++      response: grantsResponseGuard,
+       status: [200, 500],
+     }),
+     async (ctx, next) => {
+diff --git a/packages/schemas/src/types/user-sessions.ts b/packages/schemas/src/types/user-sessions.ts
+index 12feeb5700cf6dded47c4bcfdd7d1e62041ac4c1..f7e60b1c9a9905ffb9a6aed09631a29a28f04cf2 100644
+--- a/packages/schemas/src/types/user-sessions.ts
++++ b/packages/schemas/src/types/user-sessions.ts
+@@ -111,3 +111,22 @@ export const getUserApplicationGrantsResponseGuard = z.object({
+ export type GetUserApplicationGrantsResponse = z.infer<
+   typeof getUserApplicationGrantsResponseGuard
+ >;
++
++/**
++ * The grants response as it looks once CIMD clients can hold grants. They are URL identities
++ * without an `applications` row: the identifier URL lands in `application.id` and its name comes
++ * from the consent-time snapshot, so neither field can keep the applications table varchar
++ * bounds. Graduation folds this shape back into {@link getUserApplicationGrantsResponseGuard} —
++ * until then the published contract keeps its bounds, and the inferred response type is
++ * identical either way.
++ */
++export const getCimdCapableUserApplicationGrantsResponseGuard = z.object({
++  grants: z.array(
++    userApplicationGrantGuard.extend({
++      application: z.object({
++        id: z.string(),
++        name: z.string(),
++      }),
++    })
++  ),
++});

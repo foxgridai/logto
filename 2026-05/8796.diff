@@ -1,0 +1,483 @@
+diff --git a/.changeset/logs-enable-cap.md b/.changeset/logs-enable-cap.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..46ceedc4a87b492421f9fadae06f8c15f35cd6e1
+--- /dev/null
++++ b/.changeset/logs-enable-cap.md
+@@ -0,0 +1,13 @@
++---
++"@logto/core": minor
++---
++
++add `enableCap=true` query parameter to `GET /logs` and `GET /hooks/:id/recent-logs` to reduce the chance of `statement_timeout` on tenants with very large log volumes.
++
++When the param is passed:
++
++- The count query short-circuits at ~10,000 rows, returning `10001` as a saturation sentinel.
++- The response includes a `Total-Number-Is-Capped: true` header when the cap is hit.
++- In capped responses, both `Link: rel="last"` and `Link: rel="next"` are omitted because the saturated count makes the derived page count unreliable. Clients should construct page URLs themselves and stop on an empty response.
++
++Default request behavior (without `enableCap`) is unchanged.
+diff --git a/packages/core/src/middleware/koa-pagination.test.ts b/packages/core/src/middleware/koa-pagination.test.ts
+index dc55336633683654752b7efc24d1045071e65fa1..d62d959d43be51332415d494ccdb9c07e2a55ad9 100644
+--- a/packages/core/src/middleware/koa-pagination.test.ts
++++ b/packages/core/src/middleware/koa-pagination.test.ts
+@@ -148,3 +148,49 @@ describe('response', () => {
+     });
+   });
+ });
++
++describe('capped totalCount', () => {
++  it('emits `Total-Number-Is-Capped: true` and omits both `last` and `next` when capped', async () => {
++    // Stripe-style: when the count is capped, the saturated `totalPage` is a
++    // lie, so neither `last` nor `next` can be answered honestly. Both are
++    // dropped together; clients walk by URL construction and stop on empty.
++    const ctx = createContext({});
++    await koaPagination({ defaultPageSize: 20 })(ctx, async () => {
++      ctx.pagination.totalCount = 10_001;
++      ctx.pagination.totalCountIsCapped = true;
++    });
++    expect(setHeader).toHaveBeenCalledWith('Total-Number', '10001');
++    expect(setHeader).toHaveBeenCalledWith('Total-Number-Is-Capped', 'true');
++    expect(links.has('<?page=1>; rel="first"')).toBeTruthy();
++    expect([...links].some((link) => link.includes('rel="last"'))).toBeFalsy();
++    expect([...links].some((link) => link.includes('rel="next"'))).toBeFalsy();
++  });
++
++  it('still emits `prev` when capped and not on the first page', async () => {
++    const ctx = createContext({ page: '3' });
++    await koaPagination({ defaultPageSize: 20 })(ctx, async () => {
++      ctx.pagination.totalCount = 10_001;
++      ctx.pagination.totalCountIsCapped = true;
++    });
++    expect(links.has('<?page=2>; rel="prev"')).toBeTruthy();
++  });
++
++  it('keeps full Link set when totalCountIsCapped is false', async () => {
++    const ctx = createContext({});
++    await koaPagination({ defaultPageSize: 20 })(ctx, async () => {
++      ctx.pagination.totalCount = 30;
++      ctx.pagination.totalCountIsCapped = false;
++    });
++    expect(setHeader).not.toHaveBeenCalledWith('Total-Number-Is-Capped', 'true');
++    expect(links.has('<?page=2>; rel="last"')).toBeTruthy();
++  });
++
++  it('keeps full Link set when totalCountIsCapped is undefined', async () => {
++    const ctx = createContext({});
++    await koaPagination({ defaultPageSize: 20 })(ctx, async () => {
++      ctx.pagination.totalCount = 30;
++    });
++    expect(setHeader).not.toHaveBeenCalledWith('Total-Number-Is-Capped', 'true');
++    expect(links.has('<?page=2>; rel="last"')).toBeTruthy();
++  });
++});
+diff --git a/packages/core/src/middleware/koa-pagination.ts b/packages/core/src/middleware/koa-pagination.ts
+index a22e2f4644524d030b77429163925fd4667030d5..cdf35d1c0c6a50c6dc2fa10125697cd7978e82d4 100644
+--- a/packages/core/src/middleware/koa-pagination.ts
++++ b/packages/core/src/middleware/koa-pagination.ts
+@@ -9,6 +9,8 @@ type Pagination = {
+   offset: number;
+   limit: number;
+   totalCount?: number;
++  /** When `true`, `totalCount` is a lower bound; middleware signals the saturation downstream. */
++  totalCountIsCapped?: boolean;
+   disabled?: false;
+ };
+ 
+@@ -95,23 +97,32 @@ function koaPagination<StateT, ContextT, ResponseBodyT, IsOptional extends boole
+       throw new Error('missing totalCount');
+     }
+ 
+-    const { limit, offset, totalCount } = ctx.pagination;
++    const { limit, offset, totalCount, totalCountIsCapped } = ctx.pagination;
+     const totalPage = Math.ceil(totalCount / limit) || 1; // Minimum page number is 1
+ 
+     // Our custom response header: Total-Number
+     ctx.set('Total-Number', String(totalCount));
++    if (totalCountIsCapped) {
++      ctx.set('Total-Number-Is-Capped', 'true');
++    }
+ 
+     // Response header's `Link`: https://datatracker.ietf.org/doc/html/rfc5988
+     const page = Math.floor(offset / limit) + 1; // Start from 1
+     ctx.append('Link', buildLink(ctx.request, 1, 'first'));
+-    ctx.append('Link', buildLink(ctx.request, totalPage, 'last'));
+ 
+     if (page > 1) {
+       ctx.append('Link', buildLink(ctx.request, page - 1, 'prev'));
+     }
+ 
+-    if (page < totalPage) {
+-      ctx.append('Link', buildLink(ctx.request, page + 1, 'next'));
++    // When capped, `totalPage` is derived from a saturated count and is no
++    // longer accurate, so neither `last` nor `next` can be emitted honestly.
++    // Clients should construct `?page=N+1` URLs themselves and stop on an
++    // empty response.
++    if (!totalCountIsCapped) {
++      ctx.append('Link', buildLink(ctx.request, totalPage, 'last'));
++      if (page < totalPage) {
++        ctx.append('Link', buildLink(ctx.request, page + 1, 'next'));
++      }
+     }
+   };
+ 
+diff --git a/packages/core/src/queries/log.ts b/packages/core/src/queries/log.ts
+index 91c83d8f9c72852f70f2b9abc3b531ec214696dd..c808e7c5e11e16b24cf0084425094462fe92afcd 100644
+--- a/packages/core/src/queries/log.ts
++++ b/packages/core/src/queries/log.ts
+@@ -25,6 +25,19 @@ type LogCondition = {
+   includeKeyPrefix?: AllowedKeyPrefix[];
+ };
+ 
++/**
++ * Bounds the rows counted to avoid a full `count(*)` traversal on tenants with
++ * very large `logs` tables. When the inner row count reaches `LOGS_COUNT_CAP + 1`,
++ * the outer aggregate stops and reports the sentinel value, sharply reducing the
++ * chance of hitting `statement_timeout`.
++ */
++const LOGS_COUNT_CAP = 10_000;
++
++type CountLogsResult = {
++  count: number;
++  isCapped?: boolean;
++};
++
+ const buildLogConditionSql = (logCondition: LogCondition) =>
+   conditionalSql(logCondition, ({ logKey, payload, startTimeExclusive, includeKeyPrefix = [] }) => {
+     const keyPrefixFilter = conditional(
+@@ -56,12 +69,33 @@ const buildLogConditionSql = (logCondition: LogCondition) =>
+ export const createLogQueries = (pool: CommonQueryMethods) => {
+   const insertLog = buildInsertIntoWithPool(pool)(Logs);
+ 
+-  const countLogs = async (condition: LogCondition) =>
+-    pool.one<{ count: number }>(sql`
++  const countLogs = async (
++    condition: LogCondition,
++    options?: { capped?: boolean }
++  ): Promise<CountLogsResult> => {
++    if (!options?.capped) {
++      // Postgres returns a bigint for count(*), which Slonik surfaces as a string.
++      const { count } = await pool.one<{ count: string }>(sql`
++        select count(*)
++        from ${table}
++        ${buildLogConditionSql(condition)}
++      `);
++      return { count: Number(count) };
++    }
++
++    const cappedLimit = LOGS_COUNT_CAP + 1;
++    const { count } = await pool.one<{ count: string }>(sql`
+       select count(*)
+-      from ${table}
+-      ${buildLogConditionSql(condition)}
++      from (
++        select 1
++        from ${table}
++        ${buildLogConditionSql(condition)}
++        limit ${cappedLimit}
++      ) s
+     `);
++    const numericCount = Number(count);
++    return { count: numericCount, isCapped: numericCount > LOGS_COUNT_CAP };
++  };
+ 
+   const findLogs = async (limit: number, offset: number, logCondition: LogCondition) =>
+     pool.any<Log>(sql`
+diff --git a/packages/core/src/routes/hook.test.ts b/packages/core/src/routes/hook.test.ts
+index 2c3347b6e664895626a75618e9ad7a90268e0276..76488ec1fc09d99544aabd163f4e09b260685f9b 100644
+--- a/packages/core/src/routes/hook.test.ts
++++ b/packages/core/src/routes/hook.test.ts
+@@ -147,12 +147,15 @@ describe('hook routes', () => {
+     await hookRequest.get(
+       `/hooks/${hookId}/recent-logs?logKey=${logKey}&page=${page}&page_size=${pageSize}`
+     );
+-    expect(countLogs).toHaveBeenCalledWith({
+-      payload: { hookId },
+-      logKey,
+-      startTimeExclusive,
+-      includeKeyPrefix: [hook.Type.TriggerHook],
+-    });
++    expect(countLogs).toHaveBeenCalledWith(
++      {
++        payload: { hookId },
++        logKey,
++        startTimeExclusive,
++        includeKeyPrefix: [hook.Type.TriggerHook],
++      },
++      { capped: false }
++    );
+     expect(findLogs).toHaveBeenCalledWith(5, 0, {
+       payload: { hookId },
+       logKey,
+@@ -163,6 +166,31 @@ describe('hook routes', () => {
+     jest.useRealTimers();
+   });
+ 
++  describe('GET /hooks/:id/recent-logs enableCap query param', () => {
++    afterEach(() => {
++      countLogs.mockResolvedValue({ count: 1 });
++    });
++
++    it('passes capped=true to countLogs and emits Total-Number-Is-Capped when enableCap=true', async () => {
++      countLogs.mockResolvedValueOnce({ count: 10_001, isCapped: true });
++
++      const response = await hookRequest.get(`/hooks/foo/recent-logs?enableCap=true`);
++      expect(response.status).toEqual(200);
++      expect(countLogs).toHaveBeenCalledWith(expect.any(Object), { capped: true });
++      expect(response.header).toHaveProperty('total-number', '10001');
++      expect(response.header).toHaveProperty('total-number-is-capped', 'true');
++      // Capped responses omit both `last` and `next` link rels.
++      const linkHeader = String(response.header.link ?? '');
++      expect(linkHeader).not.toContain('rel="last"');
++      expect(linkHeader).not.toContain('rel="next"');
++    });
++
++    it('passes capped=false to countLogs when enableCap is omitted', async () => {
++      await hookRequest.get(`/hooks/foo/recent-logs`);
++      expect(countLogs).toHaveBeenCalledWith(expect.any(Object), { capped: false });
++    });
++  });
++
+   it('POST /hooks', async () => {
+     const name = 'fooName';
+     const events: HookEvents = [InteractionHookEvent.PostRegister];
+diff --git a/packages/core/src/routes/hook.ts b/packages/core/src/routes/hook.ts
+index 1e2761e4524fa7fc9669e04271965e1eae93dc9f..17e2ca8b4bf62a9e0a09cd77c35fb5708433a410 100644
+--- a/packages/core/src/routes/hook.ts
++++ b/packages/core/src/routes/hook.ts
+@@ -121,7 +121,10 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+     koaPagination(),
+     koaGuard({
+       params: z.object({ id: z.string() }),
+-      query: z.object({ logKey: z.string().optional() }),
++      query: z.object({
++        logKey: z.string().optional(),
++        enableCap: z.string().optional(),
++      }),
+       response: Logs.guard.omit({ tenantId: true }).array(),
+       status: 200,
+     }),
+@@ -130,19 +133,22 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+ 
+       const {
+         params: { id },
+-        query: { logKey },
++        query: { logKey, enableCap },
+       } = ctx.guard;
+ 
+       const includeKeyPrefix: WebhookLogPrefix[] = [hook.Type.TriggerHook];
+       const startTimeExclusive = subDays(new Date(), 1).getTime();
+ 
+-      const [{ count }, logs] = await Promise.all([
+-        countLogs({
+-          logKey,
+-          payload: { hookId: id },
+-          startTimeExclusive,
+-          includeKeyPrefix,
+-        }),
++      const [{ count, isCapped }, logs] = await Promise.all([
++        countLogs(
++          {
++            logKey,
++            payload: { hookId: id },
++            startTimeExclusive,
++            includeKeyPrefix,
++          },
++          { capped: yes(enableCap) }
++        ),
+         findLogs(limit, offset, {
+           logKey,
+           payload: { hookId: id },
+@@ -152,6 +158,7 @@ export default function hookRoutes<T extends ManagementApiRouter>(
+       ]);
+ 
+       ctx.pagination.totalCount = count;
++      ctx.pagination.totalCountIsCapped = isCapped;
+       ctx.body = logs;
+ 
+       return next();
+diff --git a/packages/core/src/routes/log.test.ts b/packages/core/src/routes/log.test.ts
+index ba10759009b7eac9a7dcb193c0c8d53510c22f96..deeae975ea7febaacf9ddb25156fd41ff868b23a 100644
+--- a/packages/core/src/routes/log.test.ts
++++ b/packages/core/src/routes/log.test.ts
+@@ -42,19 +42,22 @@ describe('logRoutes', () => {
+       await logRequest.get(
+         `/logs?userId=${userId}&applicationId=${applicationId}&logKey=${logKey}&page=${page}&page_size=${pageSize}`
+       );
+-      expect(countLogs).toHaveBeenCalledWith({
+-        payload: { userId, applicationId },
+-        logKey,
+-        includeKeyPrefix: [
+-          token.Type.ExchangeTokenBy,
+-          token.Type.RevokeToken,
+-          token.Type.RevokeGrants,
+-          interaction.prefix,
+-          jwtCustomizer.prefix,
+-          saml.prefix,
+-          LogKeyUnknown,
+-        ],
+-      });
++      expect(countLogs).toHaveBeenCalledWith(
++        {
++          payload: { userId, applicationId },
++          logKey,
++          includeKeyPrefix: [
++            token.Type.ExchangeTokenBy,
++            token.Type.RevokeToken,
++            token.Type.RevokeGrants,
++            interaction.prefix,
++            jwtCustomizer.prefix,
++            saml.prefix,
++            LogKeyUnknown,
++          ],
++        },
++        { capped: false }
++      );
+       expect(findLogs).toHaveBeenCalledWith(5, 0, {
+         payload: { userId, applicationId },
+         logKey,
+@@ -75,6 +78,28 @@ describe('logRoutes', () => {
+       expect(response.status).toEqual(200);
+       expect(response.body).toEqual(mockLogs);
+       expect(response.header).toHaveProperty('total-number', `${mockLogs.length}`);
++      expect(response.header).not.toHaveProperty('total-number-is-capped');
++    });
++
++    describe('enableCap query param', () => {
++      afterEach(() => {
++        countLogs.mockResolvedValue({ count: mockLogs.length });
++      });
++
++      it('passes capped=true to countLogs when enableCap=true', async () => {
++        countLogs.mockResolvedValueOnce({ count: 10_001, isCapped: true });
++
++        const response = await logRequest.get(`/logs?enableCap=true`);
++        expect(response.status).toEqual(200);
++        expect(countLogs).toHaveBeenCalledWith(expect.any(Object), { capped: true });
++        expect(response.header).toHaveProperty('total-number', '10001');
++        expect(response.header).toHaveProperty('total-number-is-capped', 'true');
++      });
++
++      it('passes capped=false to countLogs when enableCap is omitted', async () => {
++        await logRequest.get(`/logs`);
++        expect(countLogs).toHaveBeenCalledWith(expect.any(Object), { capped: false });
++      });
+     });
+   });
+ 
+diff --git a/packages/core/src/routes/log.ts b/packages/core/src/routes/log.ts
+index 97c655b55a549407ec8de6b276552ccfc96b2cac..b4d68d2daafcb41e5be1697b32b8b3a13d02efae 100644
+--- a/packages/core/src/routes/log.ts
++++ b/packages/core/src/routes/log.ts
+@@ -7,6 +7,7 @@ import {
+   saml,
+   type AuditLogPrefix,
+ } from '@logto/schemas';
++import { yes } from '@silverhand/essentials';
+ import { object, string } from 'zod';
+ 
+ import koaGuard from '#src/middleware/koa-guard.js';
+@@ -27,6 +28,7 @@ export default function logRoutes<T extends ManagementApiRouter>(
+         userId: string().optional(),
+         applicationId: string().optional(),
+         logKey: string().optional(),
++        enableCap: string().optional(),
+       }),
+       response: Logs.guard.array(),
+       status: 200,
+@@ -34,7 +36,7 @@ export default function logRoutes<T extends ManagementApiRouter>(
+     async (ctx, next) => {
+       const { limit, offset } = ctx.pagination;
+       const {
+-        query: { userId, applicationId, logKey },
++        query: { userId, applicationId, logKey, enableCap },
+       } = ctx.guard;
+ 
+       const includeKeyPrefix: AuditLogPrefix[] = [
+@@ -48,12 +50,15 @@ export default function logRoutes<T extends ManagementApiRouter>(
+       ];
+ 
+       // TODO: @Gao refactor like user search
+-      const [{ count }, logs] = await Promise.all([
+-        countLogs({
+-          logKey,
+-          payload: { applicationId, userId },
+-          includeKeyPrefix,
+-        }),
++      const [{ count, isCapped }, logs] = await Promise.all([
++        countLogs(
++          {
++            logKey,
++            payload: { applicationId, userId },
++            includeKeyPrefix,
++          },
++          { capped: yes(enableCap) }
++        ),
+         findLogs(limit, offset, {
+           logKey,
+           payload: { userId, applicationId },
+@@ -63,6 +68,7 @@ export default function logRoutes<T extends ManagementApiRouter>(
+ 
+       // Return totalCount to pagination middleware
+       ctx.pagination.totalCount = count;
++      ctx.pagination.totalCountIsCapped = isCapped;
+       ctx.body = logs;
+ 
+       return next();
+diff --git a/packages/integration-tests/src/api/logs.ts b/packages/integration-tests/src/api/logs.ts
+index 446aebb3a31d66192e94af6b91ec2e482a1bcd90..4c8a37ecb480597b0fdf93e2836f34b854048adb 100644
+--- a/packages/integration-tests/src/api/logs.ts
++++ b/packages/integration-tests/src/api/logs.ts
+@@ -3,8 +3,13 @@ import { conditionalString } from '@silverhand/essentials';
+ 
+ import { authedAdminApi } from './api.js';
+ 
+-export const getAuditLogs = async (params?: URLSearchParams) =>
+-  authedAdminApi.get('logs?' + conditionalString(params?.toString())).json<Log[]>();
++export const getAuditLogsResponse = async (params?: URLSearchParams) =>
++  authedAdminApi.get('logs?' + conditionalString(params?.toString()));
++
++export const getAuditLogs = async (params?: URLSearchParams) => {
++  const response = await getAuditLogsResponse(params);
++  return response.json<Log[]>();
++};
+ 
+ export const getWebhookRecentLogs = async (hookId: string, params?: URLSearchParams) =>
+   authedAdminApi
+diff --git a/packages/integration-tests/src/tests/api/audit-logs/count-cap.test.ts b/packages/integration-tests/src/tests/api/audit-logs/count-cap.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6262d449fb222f698f49de8ee238e685035cd33e
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/audit-logs/count-cap.test.ts
+@@ -0,0 +1,31 @@
++import { getAuditLogsResponse } from '#src/api/logs.js';
++
++// The capped path is covered by unit tests in `koa-pagination.test.ts` and
++// `routes/log.test.ts`; reproducing it at integration level would require
++// seeding >10k matching rows per run.
++describe('GET /logs count cap signaling', () => {
++  it('emits the classic header set without enableCap', async () => {
++    const response = await getAuditLogsResponse(new URLSearchParams({ page_size: '20' }));
++
++    expect(response.status).toBe(200);
++    expect(response.headers.get('total-number')).not.toBeNull();
++    expect(response.headers.get('total-number-is-capped')).toBeNull();
++
++    const linkHeader = response.headers.get('link') ?? '';
++    expect(linkHeader).toContain('rel="first"');
++    expect(linkHeader).toContain('rel="last"');
++  });
++
++  it('opts into the capped query when enableCap=true but stays unsaturated on small data', async () => {
++    const response = await getAuditLogsResponse(
++      new URLSearchParams({ page_size: '20', enableCap: 'true' })
++    );
++
++    expect(response.status).toBe(200);
++    expect(response.headers.get('total-number')).not.toBeNull();
++    // Integration data is small, so the cap is opted into but not hit; behaves
++    // identically to the no-param path.
++    expect(response.headers.get('total-number-is-capped')).toBeNull();
++    expect(response.headers.get('link') ?? '').toContain('rel="last"');
++  });
++});

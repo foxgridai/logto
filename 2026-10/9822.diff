@@ -1,0 +1,154 @@
+diff --git a/packages/integration-tests/src/helpers/query-plan.ts b/packages/integration-tests/src/helpers/query-plan.ts
+index 2379dda74a176ec2c5f22c9c5bd79a41e9048fe9..4c176ecf1f7c89cba819c87fac6d642a70c2ede9 100644
+--- a/packages/integration-tests/src/helpers/query-plan.ts
++++ b/packages/integration-tests/src/helpers/query-plan.ts
+@@ -1,5 +1,10 @@
+ import { assert, type Nullable } from '@silverhand/essentials';
+-import { sql, type DatabasePool, type SqlSqlToken } from '@silverhand/slonik';
++import {
++  sql,
++  type DatabasePool,
++  type DatabasePoolConnection,
++  type SqlSqlToken,
++} from '@silverhand/slonik';
+ 
+ /**
+  * Explains `statement` as the tenant's database role, so row-level security applies and only
+@@ -8,30 +13,44 @@ import { sql, type DatabasePool, type SqlSqlToken } from '@silverhand/slonik';
+  * yield a plain index scan whose `Index Cond` and `Filter` lines show which clauses the planner
+  * may use.
+  *
++ * `seed` runs first as the pool's user, typically to insert rows and `analyze` the table: on an
++ * empty, never-analyzed table every index scan costs the same, so the chosen index would depend
++ * on index order instead of which clauses it can seek by. The transaction is always rolled back,
++ * so seeded rows never become visible; only `analyze`'s row count estimate in `pg_class` stays.
++ *
+  * The assertions below match lines anywhere in the plan, so a statement under test should scan
+  * the table once, or assert on a column that only the scan in question can carry.
+  */
+ export const explainAsTenant = async (
+   pool: DatabasePool,
+   tenantId: string,
+-  statement: SqlSqlToken
++  statement: SqlSqlToken,
++  seed?: (connection: DatabasePoolConnection) => Promise<void>
+ ): Promise<readonly string[]> =>
+-  pool.transaction(async (transaction) => {
+-    const { dbUser } = await transaction.one<{ dbUser: Nullable<string> }>(sql`
+-      select db_user as "dbUser" from tenants where id = ${tenantId}
+-    `);
++  pool.connect(async (connection) => {
++    await connection.query(sql`begin`);
++
++    try {
++      await seed?.(connection);
++
++      const { dbUser } = await connection.one<{ dbUser: Nullable<string> }>(sql`
++        select db_user as "dbUser" from tenants where id = ${tenantId}
++      `);
+ 
+-    assert(dbUser, new Error(`Tenant ${tenantId} has no database role to explain as`));
++      assert(dbUser, new Error(`Tenant ${tenantId} has no database role to explain as`));
+ 
+-    await transaction.query(sql`set local role ${sql.identifier([dbUser])}`);
+-    assert(
+-      await transaction.oneFirst<boolean>(sql`select row_security_active('tenants')`),
+-      new Error(`Role ${dbUser} bypasses row-level security, so its plans prove nothing`)
+-    );
+-    await transaction.query(sql`set local enable_seqscan = off`);
+-    await transaction.query(sql`set local enable_bitmapscan = off`);
++      await connection.query(sql`set local role ${sql.identifier([dbUser])}`);
++      assert(
++        await connection.oneFirst<boolean>(sql`select row_security_active('tenants')`),
++        new Error(`Role ${dbUser} bypasses row-level security, so its plans prove nothing`)
++      );
++      await connection.query(sql`set local enable_seqscan = off`);
++      await connection.query(sql`set local enable_bitmapscan = off`);
+ 
+-    return transaction.anyFirst<string>(sql`explain (costs off) ${statement}`);
++      return await connection.anyFirst<string>(sql`explain (costs off) ${statement}`);
++    } finally {
++      await connection.query(sql`rollback`);
++    }
+   });
+ 
+ // In non-verbose output a column reference prints unqualified as `(id = …)` or, with a cast,
+diff --git a/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts b/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
+index dd03bdd931f8cf96f707af79adf6441c1e673a92..2f96b9f375c3e62b1f0bc5258ae28246950e3bd2 100644
+--- a/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
++++ b/packages/integration-tests/src/tests/api/query-plan/oidc-model-instance.test.ts
+@@ -1,6 +1,13 @@
+ import { defaultTenantId } from '@logto/schemas';
+ import { assertEnv } from '@silverhand/essentials';
+-import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++import {
++  createInterceptorsPreset,
++  createPool,
++  sql,
++  type DatabasePool,
++  type DatabasePoolConnection,
++  type SqlSqlToken,
++} from '@silverhand/slonik';
+ 
+ import {
+   expectFilter,
+@@ -12,11 +19,28 @@ import {
+ // `explain` prints operators space-padded, unlike the query text.
+ const grantIdExpression = /payload ->> 'grantId'/;
+ 
++const seedRows = async (connection: DatabasePoolConnection) => {
++  await connection.query(sql`
++    insert into oidc_model_instances (tenant_id, model_name, id, payload, expires_at)
++    select
++      ${defaultTenantId},
++      'RefreshToken',
++      'query-plan-seed-' || n,
++      jsonb_build_object('grantId', 'query-plan-seed-grant-' || n),
++      now() + interval '1 hour'
++    from generate_series(1, 10) as n
++  `);
++  await connection.query(sql`analyze oidc_model_instances`);
++};
++
+ describe('oidc_model_instances query plans under the tenant role', () => {
+   /* eslint-disable @silverhand/fp/no-let -- pool handle assigned in beforeAll */
+   let pool: DatabasePool;
+   /* eslint-enable @silverhand/fp/no-let */
+ 
++  const explain = async (statement: SqlSqlToken) =>
++    explainAsTenant(pool, defaultTenantId, statement, seedRows);
++
+   beforeAll(async () => {
+     /* eslint-disable @silverhand/fp/no-mutation -- pool handle assigned in beforeAll */
+     pool = await createPool(assertEnv('DB_URL'), {
+@@ -30,9 +54,7 @@ describe('oidc_model_instances query plans under the tenant role', () => {
+   });
+ 
+   it('seeks by the tenant policy', async () => {
+-    const plan = await explainAsTenant(
+-      pool,
+-      defaultTenantId,
++    const plan = await explain(
+       sql`select id from oidc_model_instances where model_name = ${'RefreshToken'}`
+     );
+ 
+@@ -40,9 +62,7 @@ describe('oidc_model_instances query plans under the tenant role', () => {
+   });
+ 
+   it('seeks by id', async () => {
+-    const plan = await explainAsTenant(
+-      pool,
+-      defaultTenantId,
++    const plan = await explain(
+       sql`
+         select payload, consumed_at from oidc_model_instances
+         where model_name = ${'RefreshToken'} and id = ${'query-plan-test-id'}
+@@ -63,7 +83,7 @@ describe('oidc_model_instances query plans under the tenant role', () => {
+     `;
+ 
+     it('filters the grant id instead of seeking by it', async () => {
+-      const plan = await explainAsTenant(pool, defaultTenantId, statement);
++      const plan = await explain(statement);
+ 
+       expectIndexCondition(plan, 'tenant_id');
+       expectNoIndexCondition(plan, grantIdExpression);

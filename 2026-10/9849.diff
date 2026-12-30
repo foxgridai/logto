@@ -1,0 +1,623 @@
+diff --git a/.changeset/quiet-secrets-sleep.md b/.changeset/quiet-secrets-sleep.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee5980e2645750ea597e8670f945307e89af6b78
+--- /dev/null
++++ b/.changeset/quiet-secrets-sleep.md
+@@ -0,0 +1,9 @@
++---
++"@logto/core": patch
++---
++
++stop exposing the request of a failed outbound `got` request in error responses, audit logs, error logs and telemetry
++
++`got` keeps the full request options on its `RequestError` as an enumerable property: the form body of a social connector's token exchange (`code=…&client_id=…&client_secret=…`), the `Authorization` header or basic-auth password of an email connector, the query string of the connectors that exchange their code through it. Several connectors wrap such an error as the `data` of a `ConnectorError`, so a single network timeout towards the provider used to put the connector's secret in the error logs, in Application Insights, in the audit log entry of the request, and — through the `connector.general` response the connector error handler builds from it — in the body returned to the end user's browser.
++
++The error handlers now reduce such an error, and the `ConnectorError` / `RequestError` that wrap it, to its name, code and message (plus method and URL, origin and pathname only, in the server log) before logging, exporting or returning it.
+diff --git a/packages/core/src/middleware/koa-audit-log.test.ts b/packages/core/src/middleware/koa-audit-log.test.ts
+index b2fe6b3196d146ecc032f92f2b846f8f8042e576..f1fd1277ac56f179402a9eb0600cf0a253c04183 100644
+--- a/packages/core/src/middleware/koa-audit-log.test.ts
++++ b/packages/core/src/middleware/koa-audit-log.test.ts
+@@ -1,6 +1,8 @@
+ /* eslint-disable max-lines -- Audit log middleware behavior is covered end to end. */
++import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
+ import type { LogKey } from '@logto/schemas';
+ import { LogResult, VerificationType } from '@logto/schemas';
++import { Options, RequestError as GotRequestError } from 'got';
+ import i18next from 'i18next';
+ import type { Context } from 'koa';
+ import Router, { type IRouterParamContext } from 'koa-router';
+@@ -488,6 +490,41 @@ describe('koaAuditLog middleware', () => {
+       });
+     });
+ 
++    it('should log a connector error wrapping a `got` request error without the request', async () => {
++      const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
++      ctx.request.ip = ip;
++
++      // Inside the connector error handler, the audit log sees the raw `ConnectorError`, whose
++      // message stringifies the `got` error, request and `Authorization` header included.
++      const gotError = new GotRequestError(
++        'Timeout awaiting request',
++        { code: 'ETIMEDOUT' },
++        new Options({
++          method: 'POST',
++          url: 'https://api.sendgrid.com/v3/mail/send',
++          headers: { Authorization: 'Bearer sendgrid-api-key' },
++        })
++      );
++      const error = new ConnectorError(ConnectorErrorCodes.General, gotError);
++      expect(error.message).toContain('sendgrid-api-key');
++
++      const next = async () => {
++        const log = ctx.createLog(logKey);
++        log.append(mockPayload);
++        throw error;
++      };
++      await expect(koaLog(queries)(ctx, next)).rejects.toMatchError(error);
++
++      expect(insertLog).toHaveBeenCalledTimes(1);
++      const inserted: unknown = insertLog.mock.calls[0]?.[0];
++      const serialized = JSON.stringify(inserted);
++      expect(serialized).toContain('"result":"Error"');
++      expect(serialized).not.toContain('sendgrid-api-key');
++      expect(serialized).toContain(
++        'ConnectorError: (general) [ETIMEDOUT] Timeout awaiting request'
++      );
++    });
++
+     it('should update all logs with error result when next() throws a RequestError', async () => {
+       const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
+       ctx.request.ip = ip;
+diff --git a/packages/core/src/middleware/koa-audit-log.ts b/packages/core/src/middleware/koa-audit-log.ts
+index 50f70096a5a3cab0577deba2917027a40e6d05ee..f317f7933e5136846cef9f0cf4a8483d72931a0a 100644
+--- a/packages/core/src/middleware/koa-audit-log.ts
++++ b/packages/core/src/middleware/koa-audit-log.ts
+@@ -9,6 +9,7 @@ import { UAParser } from 'ua-parser-js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import { getInjectedHeaderValues } from '#src/utils/injected-header-mapping.js';
++import { sanitizeError } from '#src/utils/sanitize-error.js';
+ import {
+   sanitizeSensitiveDataRecord,
+   stripNullCharactersFromString,
+@@ -190,7 +191,8 @@ export default function koaAuditLog<StateT, ContextT extends IRouterParamContext
+           error:
+             error instanceof RequestError
+               ? pick(error, 'message', 'code', 'data')
+-              : { message: String(error) },
++              : // A connector error wrapping a `got` error stringifies the request into its message
++                { message: String(sanitizeError(error)) },
+         });
+       }
+       throw error;
+diff --git a/packages/core/src/middleware/koa-connector-error-handler.test.ts b/packages/core/src/middleware/koa-connector-error-handler.test.ts
+index 08d6f0b1e84a1a263f0008c91bb9143209f71596..66a319d9fecc9b4891cd857a1ed074a32d7c386c 100644
+--- a/packages/core/src/middleware/koa-connector-error-handler.test.ts
++++ b/packages/core/src/middleware/koa-connector-error-handler.test.ts
+@@ -1,4 +1,5 @@
+ import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
++import { Options, RequestError as GotRequestError } from 'got';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
+@@ -7,6 +8,16 @@ import koaConnectorErrorHandler from './koa-connector-error-handler.js';
+ 
+ const { jest } = import.meta;
+ 
++const rejection = async (promise: Promise<unknown>): Promise<unknown> => {
++  try {
++    await promise;
++  } catch (error: unknown) {
++    return error;
++  }
++
++  throw new Error('Expected the promise to reject');
++};
++
+ describe('koaConnectorErrorHandler middleware', () => {
+   const next = jest.fn();
+   const ctx = createContextWithRouteParameters();
+@@ -260,4 +271,34 @@ describe('koaConnectorErrorHandler middleware', () => {
+       )
+     );
+   });
++  it('General connector errors wrapping a `got` request error', async () => {
++    // What an email connector throws when its provider times out: the error carries the request,
++    // `Authorization` header included.
++    const gotError = new GotRequestError(
++      'Timeout awaiting request',
++      { code: 'ETIMEDOUT' },
++      new Options({
++        method: 'POST',
++        url: 'https://api.sendgrid.com/v3/mail/send',
++        headers: { Authorization: 'Bearer sendgrid-api-key' },
++        json: { personalizations: [{ to: [{ email: 'foo@bar.com' }] }] },
++      })
++    );
++    const error = new ConnectorError(ConnectorErrorCodes.General, gotError);
++    next.mockImplementationOnce(() => {
++      throw error;
++    });
++
++    const thrown = await rejection(koaConnectorErrorHandler()(ctx, next) as Promise<unknown>);
++
++    expect(thrown).toMatchError(
++      new RequestError(
++        { code: 'connector.general', status: 400, errorDescription: 'Timeout awaiting request' },
++        { name: 'RequestError', code: 'ETIMEDOUT', errorDescription: 'Timeout awaiting request' }
++      )
++    );
++    const serialized = JSON.stringify(thrown, Object.getOwnPropertyNames(thrown));
++    expect(serialized).not.toContain('sendgrid-api-key');
++    expect(serialized).not.toContain('foo@bar.com');
++  });
+ });
+diff --git a/packages/core/src/middleware/koa-connector-error-handler.ts b/packages/core/src/middleware/koa-connector-error-handler.ts
+index db09ed711ef1edc4ea99c9b2928f3c6995b9cb03..4ca5a0146ad14aef5fc6c3d26c1276115db610a9 100644
+--- a/packages/core/src/middleware/koa-connector-error-handler.ts
++++ b/packages/core/src/middleware/koa-connector-error-handler.ts
+@@ -4,6 +4,7 @@ import type { Middleware } from 'koa';
+ import { z } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
++import { toSafeConnectorErrorData } from '#src/utils/sanitize-error.js';
+ 
+ export default function koaConnectorErrorHandler<StateT, ContextT>(): Middleware<StateT, ContextT> {
+   // Too many error types :-)
+@@ -16,7 +17,10 @@ export default function koaConnectorErrorHandler<StateT, ContextT>(): Middleware
+         throw error;
+       }
+ 
+-      const { code, data } = error;
++      const { code } = error;
++      // A `got` error wrapped as `data` carries the request, secrets included: `data` reaches the
++      // client through `RequestError.toBody()` and the audit log.
++      const data = toSafeConnectorErrorData(error.data);
+ 
+       const errorDescriptionGuard = z.object({ errorDescription: z.string() });
+       const message =
+diff --git a/packages/core/src/middleware/koa-error-handler.test.ts b/packages/core/src/middleware/koa-error-handler.test.ts
+index e0cafb7a1a9874c0968ea0c31ca75c7252065ca2..d6b2c215289558f54ee64eeceff5664e409744e6 100644
+--- a/packages/core/src/middleware/koa-error-handler.test.ts
++++ b/packages/core/src/middleware/koa-error-handler.test.ts
+@@ -1,18 +1,57 @@
++import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
++import { ConsoleLog } from '@logto/shared';
++import { createMockUtils } from '@logto/shared/esm';
++import { Options, RequestError as GotRequestError } from 'got';
+ import createError from 'http-errors';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+ 
+ import { createContextWithRouteParameters } from '../utils/test-utils.js';
+ 
+-import koaErrorHandler from './koa-error-handler.js';
+-
+ const { jest } = import.meta;
+ 
+ const httpError = createError(404, 'Not Found');
+ 
+-describe('koaErrorHandler middleware', () => {
+-  const mockBody = { data: 'foo' };
++const { mockEsm } = createMockUtils(jest);
++
++// `isProduction` makes the handler log 500s; `isUnitTest` keeps the fallback console silent for
++// the contexts below that do not carry a `console`.
++mockEsm('#src/env-set/index.js', () => ({
++  EnvSet: { values: { isUnitTest: true, isProduction: true } },
++}));
++
++const trackException = jest.fn();
++mockEsm('@logto/app-insights/node', () => ({
++  appInsights: { trackException },
++}));
++
++const { default: koaErrorHandler } = await import('./koa-error-handler.js');
++
++const mockBody = { data: 'foo' };
++
++const createContext = () => {
++  const consoleLog = new ConsoleLog();
++  const errorLog = jest.spyOn(consoleLog, 'error').mockImplementation(() => {
++    // Keep the test output clean
++  });
++  const ctx = createContextWithRouteParameters({
++    customProperties: { body: mockBody, console: consoleLog },
++  });
++
++  return { ctx, errorLog };
++};
+ 
++/** Stringify with the own properties of every `Error` met, like the telemetry sink does. */
++const serialize = (value: unknown) =>
++  JSON.stringify(value, (_, value: unknown) =>
++    value instanceof Error
++      ? Object.fromEntries(
++          Object.getOwnPropertyNames(value).map((key) => [key, Reflect.get(value, key)])
++        )
++      : value
++  );
++
++describe('koaErrorHandler middleware', () => {
+   const next = jest.fn().mockReturnValue(Promise.resolve());
+   afterEach(() => {
+     jest.clearAllMocks();
+@@ -65,4 +104,137 @@ describe('koaErrorHandler middleware', () => {
+     await koaErrorHandler()(ctx, next);
+     expect(ctx.status).toEqual(500);
+   });
++
++  describe('outbound `got` request errors', () => {
++    it('expect to log a `got` request error without its request body', async () => {
++      const { ctx, errorLog } = createContext();
++      // What a social connector throws when the token exchange with the IdP times out: `got`
++      // keeps the whole request options (including the form body) on the error object.
++      const options = new Options({
++        method: 'POST',
++        url: 'https://oauth2.googleapis.com/token',
++        form: { code: 'auth-code', client_id: 'client-id', client_secret: 'super-secret' },
++      });
++      const error = new GotRequestError('connect ETIMEDOUT', { code: 'ETIMEDOUT' }, options);
++      next.mockRejectedValueOnce(error);
++
++      await koaErrorHandler()(ctx, next);
++
++      expect(ctx.status).toEqual(500);
++      expect(errorLog).toHaveBeenCalledTimes(1);
++      const logged = serialize(errorLog.mock.calls[0]);
++      expect(logged).not.toContain('super-secret');
++      expect(logged).not.toContain('client_secret');
++      expect(logged).toContain('ETIMEDOUT');
++      expect(logged).toContain('https://oauth2.googleapis.com/token');
++
++      // The telemetry sink serializes every property of what it receives: same payload.
++      expect(trackException).toHaveBeenCalledTimes(1);
++      const tracked = serialize(trackException.mock.calls[0]);
++      expect(tracked).not.toContain('super-secret');
++      expect(tracked).toContain('ETIMEDOUT');
++    });
++
++    it('expect to log the URL of a `got` request error without its query string', async () => {
++      const { ctx, errorLog } = createContext();
++      // Some connectors exchange their code through the query string.
++      const options = new Options({
++        method: 'GET',
++        url: 'https://graph.facebook.com/v13.0/oauth/access_token',
++        searchParams: { code: 'auth-code', client_id: 'client-id', client_secret: 'super-secret' },
++      });
++      const error = new GotRequestError('Timeout awaiting request', { code: 'ETIMEDOUT' }, options);
++      next.mockRejectedValueOnce(error);
++
++      await koaErrorHandler()(ctx, next);
++
++      const logged = serialize(errorLog.mock.calls[0]);
++      expect(logged).not.toContain('super-secret');
++      expect(logged).not.toContain('auth-code');
++      expect(logged).toContain('https://graph.facebook.com/v13.0/oauth/access_token');
++      expect(serialize(trackException.mock.calls[0])).not.toContain('super-secret');
++    });
++
++    it('expect to log a connector error wrapping a `got` request error without the request', async () => {
++      const { ctx, errorLog } = createContext();
++      // What an email connector throws when its provider times out:
++      // `new ConnectorError(ConnectorErrorCodes.General, error)`. The connector error stringifies
++      // its `data` into its own message.
++      const options = new Options({
++        method: 'POST',
++        url: 'https://api.sendgrid.com/v3/mail/send',
++        headers: { Authorization: 'Bearer sendgrid-api-key' },
++        username: 'api',
++        password: 'mailgun-api-key',
++        json: { personalizations: [{ to: [{ email: 'foo@bar.com' }] }] },
++      });
++      const gotError = new GotRequestError(
++        'Timeout awaiting request',
++        { code: 'ETIMEDOUT' },
++        options
++      );
++      const error = new ConnectorError(ConnectorErrorCodes.General, gotError);
++      expect(error.message).toContain('sendgrid-api-key');
++      next.mockRejectedValueOnce(error);
++
++      await koaErrorHandler()(ctx, next);
++
++      expect(ctx.status).toEqual(500);
++      expect(errorLog).toHaveBeenCalledTimes(1);
++      const logged = serialize(errorLog.mock.calls[0]);
++      expect(logged).not.toContain('sendgrid-api-key');
++      expect(logged).not.toContain('mailgun-api-key');
++      expect(logged).not.toContain('foo@bar.com');
++      expect(logged).toContain('ConnectorError');
++      expect(logged).toContain(ConnectorErrorCodes.General);
++      expect(logged).toContain('ETIMEDOUT');
++      expect(logged).toContain('https://api.sendgrid.com/v3/mail/send');
++
++      const tracked = serialize(trackException.mock.calls[0]);
++      expect(tracked).not.toContain('sendgrid-api-key');
++      expect(tracked).not.toContain('mailgun-api-key');
++      expect(tracked).toContain('ETIMEDOUT');
++    });
++
++    it('expect to export a request error wrapping a `got` request error without the request', async () => {
++      const { ctx } = createContext();
++      // What reaches this middleware once the connector error handler has translated the
++      // connector error above: a `RequestError` whose `data` is still the `got` error.
++      const options = new Options({
++        method: 'POST',
++        url: 'https://api.mailgun.net/v3/example.com/messages',
++        username: 'api',
++        password: 'mailgun-api-key',
++        form: { to: 'foo@bar.com' },
++      });
++      const gotError = new GotRequestError(
++        'Timeout awaiting request',
++        { code: 'ETIMEDOUT' },
++        options
++      );
++      const error = new RequestError(
++        { code: 'connector.general', status: 400, errorDescription: JSON.stringify(gotError) },
++        gotError
++      );
++      next.mockRejectedValueOnce(error);
++
++      await koaErrorHandler()(ctx, next);
++
++      expect(ctx.status).toEqual(400);
++      // What the end user's browser receives
++      const body = JSON.stringify(ctx.body);
++      expect(body).not.toContain('mailgun-api-key');
++      expect(body).not.toContain('foo@bar.com');
++      expect(body).toContain('connector.general');
++      expect(body).toContain('Timeout awaiting request');
++
++      expect(trackException).toHaveBeenCalledTimes(1);
++      const tracked = serialize(trackException.mock.calls[0]);
++      expect(tracked).not.toContain('mailgun-api-key');
++      expect(tracked).not.toContain('foo@bar.com');
++      expect(tracked).toContain('connector.general');
++      expect(tracked).toContain('ETIMEDOUT');
++      expect(tracked).toContain('https://api.mailgun.net/v3/example.com/messages');
++    });
++  });
+ });
+diff --git a/packages/core/src/middleware/koa-error-handler.ts b/packages/core/src/middleware/koa-error-handler.ts
+index 12e3aac97d21751930d94b5a1759dd358ec82415..1c00396f279c684642238a2f184584925535553e 100644
+--- a/packages/core/src/middleware/koa-error-handler.ts
++++ b/packages/core/src/middleware/koa-error-handler.ts
+@@ -1,4 +1,5 @@
+ import { appInsights } from '@logto/app-insights/node';
++import type { LogtoErrorI18nKey } from '@logto/phrases';
+ import type { RequestErrorBody } from '@logto/schemas';
+ import { isHttpError } from 'http-errors';
+ import type { Middleware } from 'koa';
+@@ -7,9 +8,27 @@ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { getConsoleLogFromContext } from '#src/utils/console.js';
+ import { buildAppInsightsTelemetry } from '#src/utils/request.js';
++import {
++  isGotRequestError,
++  sanitizeError,
++  toSafeConnectorErrorData,
++} from '#src/utils/sanitize-error.js';
+ 
+ import { type WithI18nContext } from './koa-i18next.js';
+ 
++const toSafeBody = (body: RequestErrorBody, i18n: WithI18nContext['i18n']): RequestErrorBody => {
++  const data = toSafeConnectorErrorData(body.data);
++
++  return {
++    ...body,
++    data,
++    message: i18n.t<string, LogtoErrorI18nKey>(`errors:${body.code}`, {
++      ...(typeof data === 'object' && data !== null ? data : {}),
++      interpolation: { escapeValue: false },
++    }),
++  };
++};
++
+ /**
+  * The middleware to handle errors.
+  *
+@@ -26,16 +45,22 @@ export default function koaErrorHandler<
+     try {
+       await next();
+     } catch (error: unknown) {
++      const loggable = sanitizeError(error);
++
+       if (!EnvSet.values.isUnitTest && !EnvSet.values.isProduction) {
+-        consoleLog.error(error);
++        consoleLog.error(loggable);
+       }
+ 
+       // Report all exceptions to ApplicationInsights
+-      void appInsights.trackException(error, buildAppInsightsTelemetry(ctx));
++      void appInsights.trackException(loggable, buildAppInsightsTelemetry(ctx));
+ 
+       if (error instanceof RequestError) {
+         ctx.status = error.status;
+-        ctx.body = error.toBody(ctx.i18n);
++        const body = error.toBody(ctx.i18n);
++        // `koaConnectorErrorHandler` reduces a `got` error before it becomes `data`; this is the
++        // belt for a `RequestError` built elsewhere with the raw error, whose message may also
++        // have been interpolated with it.
++        ctx.body = isGotRequestError(body.data) ? toSafeBody(body, ctx.i18n) : body;
+ 
+         return;
+       }
+@@ -58,7 +83,7 @@ export default function koaErrorHandler<
+ 
+       // Should log 500 errors in prod anyway
+       if (EnvSet.values.isProduction) {
+-        consoleLog.error(error);
++        consoleLog.error(loggable);
+       }
+ 
+       ctx.status = 500;
+diff --git a/packages/core/src/utils/sanitize-error.ts b/packages/core/src/utils/sanitize-error.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ac6e48945ebd5d334397ab5c419d70b5b7b0daf
+--- /dev/null
++++ b/packages/core/src/utils/sanitize-error.ts
+@@ -0,0 +1,162 @@
++/**
++ * @file Reduce the errors that carry an outbound `got` request to what is safe to log, export or
++ * return.
++ *
++ * `got` attaches the full request `Options` to its `RequestError` as an **enumerable** property
++ * (`request` and `response` are not), and `Options.toJSON()` returns its internals: headers
++ * (`Authorization`), basic-auth credentials (also embedded in the serialized URL), form and JSON
++ * bodies, query string. Several connectors wrap such an error as the `data` of a `ConnectorError`
++ * (`new ConnectorError(ConnectorErrorCodes.General, error)`), which stringifies it into its
++ * `message`; the connector error handler then builds a `RequestError` whose `data` and
++ * `errorDescription` carry it, and `RequestError.toBody()` returns `data` to the client.
++ */
++
++/** The slice of a `got` `RequestError` this module reads. */
++type GotRequestErrorLike = Error & {
++  code: string;
++  options: { method: string; url?: URL | string };
++};
++
++/**
++ * Duck-typed check for a `got` `RequestError` (and its subclasses: `TimeoutError`, `HTTPError`…).
++ * Connectors ship their own copy of `got`, so an `instanceof` check against core's copy would
++ * silently miss the errors thrown from a connector package.
++ */
++export const isGotRequestError = (error: unknown): error is GotRequestErrorLike =>
++  error instanceof Error &&
++  'code' in error &&
++  typeof error.code === 'string' &&
++  'options' in error &&
++  typeof error.options === 'object' &&
++  error.options !== null &&
++  'method' in error.options &&
++  typeof error.options.method === 'string';
++
++/**
++ * An error that carries a `got` `RequestError` as its `data`: `ConnectorError` when a connector
++ * wraps the failed request (`new ConnectorError(ConnectorErrorCodes.General, error)`), and the
++ * `RequestError` the connector error handler builds from it. Both serialize `data` into their
++ * `message`, so the message itself has to be rebuilt.
++ */
++type WrappedGotRequestError = Error & { code?: unknown; data: GotRequestErrorLike };
++
++const isWrappedGotRequestError = (error: unknown): error is WrappedGotRequestError =>
++  error instanceof Error && 'data' in error && isGotRequestError(error.data);
++
++/**
++ * Origin and pathname only. Several connectors send their token exchange through the query string
++ * (`client_secret`, `code`, `fb_exchange_token`…), and a URL can also carry basic credentials.
++ */
++const toSafeUrl = (url: URL | string | undefined): string | undefined => {
++  if (url === undefined) {
++    return undefined;
++  }
++
++  try {
++    const { origin, pathname } = new URL(String(url));
++    return origin + pathname;
++  } catch {
++    return undefined;
++  }
++};
++
++/** The stack frames of an error, without its first line (`${name}: ${message}`). */
++const stackFramesOf = (stack: string | undefined): string => {
++  if (stack === undefined) {
++    return '';
++  }
++
++  const index = stack.indexOf('\n    at ');
++  return index === -1 ? '' : stack.slice(index);
++};
++
++type SafeErrorInput = {
++  name: string;
++  stack?: string;
++  code?: string;
++  method?: string;
++  url?: string;
++  data?: Error;
++};
++
++/**
++ * What remains of an error once reduced to what is safe to print or export: name, message, code,
++ * the method and URL of the failed request, the stack frames. The stack is rebuilt because its
++ * first line repeats the original message.
++ */
++class SafeError extends Error {
++  code?: string;
++  method?: string;
++  url?: string;
++  data?: Error;
++
++  constructor(message: string, { name, stack, code, method, url, data }: SafeErrorInput) {
++    super(message);
++    this.name = name;
++    this.stack = `${name}: ${message}${stackFramesOf(stack)}`;
++    this.code = code;
++    this.method = method;
++    this.url = url;
++    this.data = data;
++  }
++}
++
++/**
++ * Keep the diagnostic value of a `got` error (name, code, message, method, URL, stack) and drop
++ * its `options`.
++ */
++const toSafeGotRequestError = (error: GotRequestErrorLike): SafeError =>
++  new SafeError(error.message, {
++    name: error.name,
++    stack: error.stack,
++    code: error.code,
++    method: error.options.method,
++    url: toSafeUrl(error.options.url),
++  });
++
++/**
++ * Reduce an error to what is safe to print or export.
++ *
++ * `got` attaches the full request `Options` to its `RequestError` as an **enumerable** property
++ * (`request` and `response` are not), so `console.error(error)` dumps the request: the form body
++ * of a social connector's token exchange (`code=…&client_id=…&client_secret=…`), the
++ * `Authorization` header or the basic-auth password of an email connector, the query string of
++ * the connectors that exchange their code through it. One network timeout towards the provider
++ * was enough to print the connector's secret in plain text in the production logs.
++ *
++ * The same request options travel inside the errors that wrap a `got` error as `data`
++ * (`ConnectorError`, then the `RequestError` built from it): `JSON.stringify(data)` lands in their
++ * `message`, and Application Insights serializes every property of what it receives.
++ */
++export const sanitizeError = (error: unknown): unknown => {
++  if (isGotRequestError(error)) {
++    return toSafeGotRequestError(error);
++  }
++
++  if (isWrappedGotRequestError(error)) {
++    const data = toSafeGotRequestError(error.data);
++    const code = typeof error.code === 'string' ? error.code : undefined;
++    // `ConnectorError` does not set its `name`
++    const name = error.name === 'Error' ? error.constructor.name : error.name;
++
++    // Read as `${name}: ${message}` once stringified: the connector code, then the network code
++    return new SafeError(`${code ? `(${code}) ` : ''}[${data.code}] ${data.message}`, {
++      name,
++      stack: error.stack,
++      code,
++      data,
++    });
++  }
++
++  return error;
++};
++
++/**
++ * What a `got` error carried as the `data` of a connector error may become: its name, code and
++ * message, under the `errorDescription` key the connector error handler reads. Nothing of the
++ * request itself, which can carry the connector's secret and an admin-configured endpoint.
++ */
++export const toSafeConnectorErrorData = (data: unknown): unknown =>
++  isGotRequestError(data)
++    ? { name: data.name, code: data.code, errorDescription: data.message }
++    : data;

@@ -1,0 +1,315 @@
+diff --git a/packages/integration-tests/src/helpers/query-plan.ts b/packages/integration-tests/src/helpers/query-plan.ts
+index 4c176ecf1f7c89cba819c87fac6d642a70c2ede9..5c2529a577aeac949c847f27b9288c7b34d2aa47 100644
+--- a/packages/integration-tests/src/helpers/query-plan.ts
++++ b/packages/integration-tests/src/helpers/query-plan.ts
+@@ -1,4 +1,4 @@
+-import { assert, type Nullable } from '@silverhand/essentials';
++import { assert } from '@silverhand/essentials';
+ import {
+   sql,
+   type DatabasePool,
+@@ -6,12 +6,13 @@ import {
+   type SqlSqlToken,
+ } from '@silverhand/slonik';
+ 
++import { switchToTenantRole } from './tenant-role.js';
++
+ /**
+- * Explains `statement` as the tenant's database role, so row-level security applies and only
+- * leakproof predicates can become index conditions. The pool's user must be allowed to `set role`
+- * to that role. Sequential and bitmap scans are turned off so the tiny integration tables still
+- * yield a plain index scan whose `Index Cond` and `Filter` lines show which clauses the planner
+- * may use.
++ * Explains `statement` as the tenant's database role (see `switchToTenantRole`), so only leakproof
++ * predicates can become index conditions. Sequential and bitmap scans are turned off so the tiny
++ * integration tables still yield a plain index scan whose `Index Cond` and `Filter` lines show
++ * which clauses the planner may use.
+  *
+  * `seed` runs first as the pool's user, typically to insert rows and `analyze` the table: on an
+  * empty, never-analyzed table every index scan costs the same, so the chosen index would depend
+@@ -33,17 +34,7 @@ export const explainAsTenant = async (
+     try {
+       await seed?.(connection);
+ 
+-      const { dbUser } = await connection.one<{ dbUser: Nullable<string> }>(sql`
+-        select db_user as "dbUser" from tenants where id = ${tenantId}
+-      `);
+-
+-      assert(dbUser, new Error(`Tenant ${tenantId} has no database role to explain as`));
+-
+-      await connection.query(sql`set local role ${sql.identifier([dbUser])}`);
+-      assert(
+-        await connection.oneFirst<boolean>(sql`select row_security_active('tenants')`),
+-        new Error(`Role ${dbUser} bypasses row-level security, so its plans prove nothing`)
+-      );
++      await switchToTenantRole(connection, tenantId);
+       await connection.query(sql`set local enable_seqscan = off`);
+       await connection.query(sql`set local enable_bitmapscan = off`);
+ 
+diff --git a/packages/integration-tests/src/helpers/tenant-role.ts b/packages/integration-tests/src/helpers/tenant-role.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8e3cc8374e70aff70de57a5a7f8856a85ac11b6
+--- /dev/null
++++ b/packages/integration-tests/src/helpers/tenant-role.ts
+@@ -0,0 +1,39 @@
++import { assert, type Nullable } from '@silverhand/essentials';
++import {
++  sql,
++  type CommonQueryMethods,
++  type DatabasePool,
++  type DatabaseTransactionConnection,
++} from '@silverhand/slonik';
++
++/**
++ * Switches the current transaction to the tenant's database role, the one core queries as, so
++ * row-level security applies. The pool's user must be allowed to `set role` to that role.
++ *
++ * @throws If the tenant has no role, or the role bypasses row-level security.
++ */
++export const switchToTenantRole = async (connection: CommonQueryMethods, tenantId: string) => {
++  const { dbUser } = await connection.one<{ dbUser: Nullable<string> }>(sql`
++    select db_user as "dbUser" from tenants where id = ${tenantId}
++  `);
++
++  assert(dbUser, new Error(`Tenant ${tenantId} has no database role`));
++
++  await connection.query(sql`set local role ${sql.identifier([dbUser])}`);
++  assert(
++    await connection.oneFirst<boolean>(sql`select row_security_active('tenants')`),
++    new Error(`Role ${dbUser} bypasses row-level security`)
++  );
++};
++
++/** Runs `step` in a transaction as the tenant's database role (see `switchToTenantRole`). */
++export const runAsTenant = async <T>(
++  pool: DatabasePool,
++  tenantId: string,
++  step: (transaction: DatabaseTransactionConnection) => Promise<T>
++): Promise<T> =>
++  pool.transaction(async (transaction) => {
++    await switchToTenantRole(transaction, tenantId);
++
++    return step(transaction);
++  });
+diff --git a/packages/integration-tests/src/tests/api/oidc/model-instance-payload-keys.test.ts b/packages/integration-tests/src/tests/api/oidc/model-instance-payload-keys.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3df152bce01c5db3985bef1ace17c580ab2e81c1
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/oidc/model-instance-payload-keys.test.ts
+@@ -0,0 +1,119 @@
++import { defaultTenantId, type OidcModelInstance } from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assertEnv } from '@silverhand/essentials';
++import {
++  createInterceptorsPreset,
++  createPool,
++  sql,
++  type DatabasePool,
++  type SqlSqlToken,
++} from '@silverhand/slonik';
++
++import { runAsTenant } from '#src/helpers/tenant-role.js';
++
++type PayloadKeys = Pick<
++  OidcModelInstance,
++  'payloadGrantId' | 'payloadAccountId' | 'payloadUid' | 'payloadUserCode'
++>;
++
++describe('oidc_model_instances payload key columns', () => {
++  const modelName = 'RefreshToken';
++  const id = generateStandardId();
++  const thisRow = sql`tenant_id = ${defaultTenantId} and model_name = ${modelName} and id = ${id}`;
++  /* eslint-disable @silverhand/fp/no-let -- pool handle assigned in beforeAll */
++  let pool: DatabasePool;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  // Writes run as the tenant's database role, the way core writes.
++  const writeAsTenant = async (statement: SqlSqlToken) =>
++    runAsTenant(pool, defaultTenantId, async (transaction) => transaction.query(statement));
++
++  // The same upsert shape as the OIDC adapter's `upsertInstance`.
++  const upsert = async (payload: Record<string, string>) =>
++    writeAsTenant(sql`
++      insert into oidc_model_instances (tenant_id, model_name, id, payload, expires_at)
++      values (${defaultTenantId}, ${modelName}, ${id}, ${sql.jsonb(payload)}, now() + interval '1 hour')
++      on conflict (tenant_id, model_name, id) do update
++        set payload = excluded.payload, expires_at = excluded.expires_at
++    `);
++
++  const findKeys = async () =>
++    pool.one<PayloadKeys>(sql`
++      select
++        payload_grant_id,
++        payload_account_id,
++        payload_uid,
++        payload_user_code
++      from oidc_model_instances
++      where ${thisRow}
++    `);
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation -- pool handle assigned in beforeAll */
++    pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    /* eslint-enable @silverhand/fp/no-mutation */
++  });
++
++  afterAll(async () => {
++    await pool.query(sql`
++      delete from oidc_model_instances
++      where ${thisRow}
++    `);
++    await pool.end();
++  });
++
++  it('fills the columns on insert and leaves absent keys null', async () => {
++    await upsert({ grantId: 'grant-1', accountId: 'account-1', uid: 'uid-1' });
++
++    await expect(findKeys()).resolves.toEqual({
++      payloadGrantId: 'grant-1',
++      payloadAccountId: 'account-1',
++      payloadUid: 'uid-1',
++      payloadUserCode: null,
++    });
++  });
++
++  it('refreshes the columns when an upsert rewrites the payload', async () => {
++    await upsert({ grantId: 'grant-2', userCode: 'code-2' });
++
++    await expect(findKeys()).resolves.toEqual({
++      payloadGrantId: 'grant-2',
++      payloadAccountId: null,
++      payloadUid: null,
++      payloadUserCode: 'code-2',
++    });
++  });
++
++  it('skips the trigger on a consume, which only sets consumed_at', async () => {
++    // A marker the trigger would overwrite from the payload if it fired, planted with triggers
++    // suppressed, since a plain write to the column fires the trigger itself.
++    await pool.transaction(async (transaction) => {
++      await transaction.query(sql`set local session_replication_role = replica`);
++      await transaction.query(sql`
++        update oidc_model_instances
++        set payload_user_code = 'marker'
++        where ${thisRow}
++      `);
++    });
++
++    await writeAsTenant(sql`
++      update oidc_model_instances
++      set consumed_at = now()
++      where ${thisRow}
++    `);
++
++    await expect(findKeys()).resolves.toMatchObject({ payloadUserCode: 'marker' });
++  });
++
++  it('overwrites a direct write to a key column from the payload', async () => {
++    await writeAsTenant(sql`
++      update oidc_model_instances
++      set payload_grant_id = 'drifted'
++      where ${thisRow}
++    `);
++
++    await expect(findKeys()).resolves.toMatchObject({ payloadGrantId: 'grant-2' });
++  });
++});
+diff --git a/packages/schemas/alterations/next-1792636889-add-oidc-model-instance-key-columns.ts b/packages/schemas/alterations/next-1792636889-add-oidc-model-instance-key-columns.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7c4a40ded2fea287eff62805aa1b5be67eb7b05
+--- /dev/null
++++ b/packages/schemas/alterations/next-1792636889-add-oidc-model-instance-key-columns.ts
+@@ -0,0 +1,50 @@
++import { sql } from '@silverhand/slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++// The function body must match `tables/oidc_model_instances.sql` exactly, indentation included:
++// `.scripts/compare-database.js` compares `pg_get_functiondef` output.
++const createSetPayloadKeysFunction = sql`
++  create function oidc_model_instances__set_payload_keys() returns trigger as
++$$ begin
++  new.payload_grant_id = new.payload->>'grantId';
++  new.payload_account_id = new.payload->>'accountId';
++  new.payload_uid = new.payload->>'uid';
++  new.payload_user_code = new.payload->>'userCode';
++  return new;
++end; $$ language plpgsql;
++`;
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    // `alter table` is catalog-only but queues for an exclusive lock behind running queries, and
++    // new traffic queues behind it; fail fast instead. One round trip keeps the lock short.
++    await pool.query(sql`
++      set local lock_timeout = '3s';
++      alter table oidc_model_instances
++        add column payload_grant_id varchar(128),
++        add column payload_account_id varchar(128),
++        add column payload_uid varchar(128),
++        add column payload_user_code varchar(128);
++      ${createSetPayloadKeysFunction}
++      create trigger oidc_model_instances__set_payload_keys
++        before insert or update of payload, payload_grant_id, payload_account_id, payload_uid, payload_user_code
++        on oidc_model_instances
++        for each row execute procedure oidc_model_instances__set_payload_keys();
++    `);
++  },
++  down: async (pool) => {
++    await pool.query(sql`
++      set local lock_timeout = '3s';
++      drop trigger oidc_model_instances__set_payload_keys on oidc_model_instances;
++      drop function oidc_model_instances__set_payload_keys;
++      alter table oidc_model_instances
++        drop column payload_grant_id,
++        drop column payload_account_id,
++        drop column payload_uid,
++        drop column payload_user_code;
++    `);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/tables/oidc_model_instances.sql b/packages/schemas/tables/oidc_model_instances.sql
+index d29efa7e22e21b3e3929e96b42f363d12342455f..3ea6251e4761a06136ab7fcef703ebdfdddd5aa9 100644
+--- a/packages/schemas/tables/oidc_model_instances.sql
++++ b/packages/schemas/tables/oidc_model_instances.sql
+@@ -8,6 +8,14 @@ create table oidc_model_instances (
+   payload jsonb /* @use OidcModelInstancePayload */ not null,
+   expires_at timestamptz not null,
+   consumed_at timestamptz,
++  /** Copy of `payload->>'grantId'` kept by a trigger for lookups. Never written directly. */
++  payload_grant_id varchar(128),
++  /** Copy of `payload->>'accountId'` kept by a trigger for lookups. Never written directly. */
++  payload_account_id varchar(128),
++  /** Copy of `payload->>'uid'` kept by a trigger for lookups. Never written directly. */
++  payload_uid varchar(128),
++  /** Copy of `payload->>'userCode'` kept by a trigger for lookups. Never written directly. */
++  payload_user_code varchar(128),
+   primary key (id),
+   constraint oidc_model_instances__model_name_id
+     unique (tenant_id, model_name, id)
+@@ -47,6 +55,21 @@ create index oidc_model_instances__model_name_payload_account_id_partial
+   on oidc_model_instances (tenant_id, model_name, (payload->>'accountId'))
+   where payload ? 'accountId';
+ 
++/** Copies the payload keys used for lookups into their `payload_*` columns. */
++create function oidc_model_instances__set_payload_keys() returns trigger as
++$$ begin
++  new.payload_grant_id = new.payload->>'grantId';
++  new.payload_account_id = new.payload->>'accountId';
++  new.payload_uid = new.payload->>'uid';
++  new.payload_user_code = new.payload->>'userCode';
++  return new;
++end; $$ language plpgsql;
++
++create trigger oidc_model_instances__set_payload_keys
++  before insert or update of payload, payload_grant_id, payload_account_id, payload_uid, payload_user_code
++    on oidc_model_instances
++  for each row execute procedure oidc_model_instances__set_payload_keys();
++
+ alter table oidc_model_instances set (
+   autovacuum_vacuum_scale_factor = 0.05,
+   autovacuum_analyze_scale_factor = 0.02,

@@ -1,0 +1,218 @@
+diff --git a/packages/core/src/app/init.ts b/packages/core/src/app/init.ts
+index 1134cee76be5e94e960267400df63750fc0db893..69625a27148e0c27a11925bab725c9141dc73023 100644
+--- a/packages/core/src/app/init.ts
++++ b/packages/core/src/app/init.ts
+@@ -6,6 +6,7 @@ import koaLogger from 'koa-logger';
+ 
+ import { port } from '@/env/consts';
+ import koaErrorHandler from '@/middleware/koa-error-handler';
++import koaErrorLogHandler from '@/middleware/koa-error-log-handler';
+ import koaI18next from '@/middleware/koa-i18next';
+ import koaUIProxy from '@/middleware/koa-ui-proxy';
+ import initOidc from '@/oidc/init';
+@@ -13,6 +14,7 @@ import initRouter from '@/routes/init';
+ 
+ export default async function initApp(app: Koa): Promise<void> {
+   app.use(koaErrorHandler());
++  app.use(koaErrorLogHandler());
+   app.use(koaLogger());
+   app.use(koaI18next());
+ 
+diff --git a/packages/core/src/errors/RequestError/index.ts b/packages/core/src/errors/RequestError/index.ts
+index 1a88856f671049721f36721791d87b083bf5344e..abdab633ab753ff440d3ad405cf6bd284f5907b0 100644
+--- a/packages/core/src/errors/RequestError/index.ts
++++ b/packages/core/src/errors/RequestError/index.ts
+@@ -1,8 +1,10 @@
+ import { LogtoErrorCode, LogtoErrorI18nKey } from '@logto/phrases';
+-import { RequestErrorBody, RequestErrorMetadata } from '@logto/schemas';
++import { RequestErrorBody, RequestErrorMetadata, UserLogDBEntry } from '@logto/schemas';
+ import i18next from 'i18next';
+ import pick from 'lodash.pick';
+ 
++import { OmitAutoSetFields } from '@/database/utils';
++
+ export default class RequestError extends Error {
+   code: LogtoErrorCode;
+   status: number;
+@@ -29,3 +31,16 @@ export default class RequestError extends Error {
+     return pick(this, 'message', 'code', 'data');
+   }
+ }
++
++export class RequestErrorWithUserLog extends RequestError {
++  payload: OmitAutoSetFields<UserLogDBEntry>;
++
++  constructor(
++    input: RequestErrorMetadata | LogtoErrorCode,
++    payload: OmitAutoSetFields<UserLogDBEntry>,
++    data?: unknown
++  ) {
++    super(input, data);
++    this.payload = payload;
++  }
++}
+diff --git a/packages/core/src/middleware/koa-error-log-handler.ts b/packages/core/src/middleware/koa-error-log-handler.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..106ff98bdf7acb4e3804af1a4dc9e3fdca013abd
+--- /dev/null
++++ b/packages/core/src/middleware/koa-error-log-handler.ts
+@@ -0,0 +1,26 @@
++import { RequestErrorBody } from '@logto/schemas';
++import { Middleware } from 'koa';
++
++import { RequestErrorWithUserLog } from '@/errors/RequestError';
++import { insertUserLog } from '@/queries/user-log';
++
++export default function koaErrorLogHandler<StateT, ContextT>(): Middleware<
++  StateT,
++  ContextT,
++  RequestErrorBody
++> {
++  return async (ctx, next) => {
++    try {
++      await next();
++    } catch (error: unknown) {
++      if (!(error instanceof RequestErrorWithUserLog)) {
++        throw error;
++      }
++
++      await insertUserLog(error.payload);
++
++      // Throw it to next middleware
++      throw error;
++    }
++  };
++}
+diff --git a/packages/core/src/oidc/adapter.ts b/packages/core/src/oidc/adapter.ts
+index 209aaa9f29f163dc4971a71b8a4251558859fd72..24e64bc2455907cdf015b5df8de2b2f0950b285d 100644
+--- a/packages/core/src/oidc/adapter.ts
++++ b/packages/core/src/oidc/adapter.ts
+@@ -1,5 +1,6 @@
+-import { ApplicationDBEntry } from '@logto/schemas';
++import { ApplicationDBEntry, UserLogResult, UserLogType } from '@logto/schemas';
+ import dayjs from 'dayjs';
++import { nanoid } from 'nanoid';
+ import { AdapterFactory, AllClientMetadata } from 'oidc-provider';
+ import snakecaseKeys from 'snakecase-keys';
+ 
+@@ -12,6 +13,7 @@ import {
+   revokeInstanceByGrantId,
+   upsertInstance,
+ } from '@/queries/oidc-model-instance';
++import { insertUserLog } from '@/queries/user-log';
+ 
+ export default function postgresAdapter(modelName: string): ReturnType<AdapterFactory> {
+   if (modelName === 'Client') {
+@@ -38,13 +40,36 @@ export default function postgresAdapter(modelName: string): ReturnType<AdapterFa
+   }
+ 
+   return {
+-    upsert: async (id, payload, expiresIn) =>
+-      upsertInstance({
++    upsert: async (id, payload, expiresIn) => {
++      if (modelName === 'AccessToken' && payload.accountId) {
++        await insertUserLog({
++          id: nanoid(),
++          userId: payload.accountId,
++          type: UserLogType.ExchangeAccessToken,
++          result: UserLogResult.Success,
++          payload: {
++            applicationId: payload.clientId,
++            applicationName:
++              (payload.clientId && (await findApplicationById(payload.clientId)).name) ?? undefined,
++            details: {
++              scope: payload.scope,
++              grantId: payload.grantId,
++              sessionUid: payload.sessionUid,
++              exp: payload.exp,
++              iat: payload.iat,
++              gty: payload.gty,
++            },
++          },
++        });
++      }
++
++      return upsertInstance({
+         modelName,
+         id,
+         payload,
+         expiresAt: dayjs().add(expiresIn, 'second').valueOf(),
+-      }),
++      });
++    },
+     find: async (id) => findPayloadById(modelName, id),
+     findByUserCode: async (userCode) => findPayloadByPayloadField(modelName, 'userCode', userCode),
+     findByUid: async (uid) => findPayloadByPayloadField(modelName, 'uid', uid),
+diff --git a/packages/core/src/queries/user-log.ts b/packages/core/src/queries/user-log.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..80f99c42634254f0dc2110f8043576fbe1225f2d
+--- /dev/null
++++ b/packages/core/src/queries/user-log.ts
+@@ -0,0 +1,18 @@
++import { UserLogDBEntry, UserLogs } from '@logto/schemas';
++import { sql } from 'slonik';
++
++import { buildInsertInto } from '@/database/insert-into';
++import pool from '@/database/pool';
++import { convertToIdentifiers } from '@/database/utils';
++
++const { table, fields } = convertToIdentifiers(UserLogs);
++
++export const insertUserLog = buildInsertInto<UserLogDBEntry>(pool, UserLogs);
++
++export const findLogsByUserId = async (userId: string) =>
++  pool.many<UserLogDBEntry>(sql`
++    select ${sql.join(Object.values(fields), sql`,`)}
++    from ${table}
++    where ${fields.userId}=${userId}
++    order by created_at desc
++  `);
+diff --git a/packages/core/src/routes/session.ts b/packages/core/src/routes/session.ts
+index 37661e689190cdfd646d52c6340196e26f181ca6..66281e326a7bf1825705044d2187bebaf471013d 100644
+--- a/packages/core/src/routes/session.ts
++++ b/packages/core/src/routes/session.ts
+@@ -1,11 +1,14 @@
+ import { LogtoErrorCode } from '@logto/phrases';
++import { UserLogResult, UserLogType } from '@logto/schemas';
+ import { conditional } from '@silverhand/essentials';
++import { nanoid } from 'nanoid';
+ import { Provider } from 'oidc-provider';
+ import { object, string } from 'zod';
+ 
+-import RequestError from '@/errors/RequestError';
++import RequestError, { RequestErrorWithUserLog } from '@/errors/RequestError';
+ import koaGuard from '@/middleware/koa-guard';
+ import { findUserByUsername } from '@/queries/user';
++import { insertUserLog } from '@/queries/user-log';
+ import assertThat from '@/utils/assert-that';
+ import { encryptPassword } from '@/utils/password';
+ 
+@@ -34,12 +37,27 @@ export default function sessionRoutes<T extends AnonymousRouter>(router: T, prov
+             passwordEncrypted && passwordEncryptionMethod && passwordEncryptionSalt,
+             'session.invalid_sign_in_method'
+           );
++
+           assertThat(
+             encryptPassword(id, password, passwordEncryptionSalt, passwordEncryptionMethod) ===
+               passwordEncrypted,
+-            'session.invalid_credentials'
++            new RequestErrorWithUserLog('session.invalid_credentials', {
++              id: nanoid(),
++              userId: id,
++              type: UserLogType.SignInUsernameAndPassword,
++              result: UserLogResult.Failed,
++              payload: {},
++            })
+           );
+ 
++          await insertUserLog({
++            id: nanoid(),
++            userId: id,
++            type: UserLogType.SignInUsernameAndPassword,
++            result: UserLogResult.Success,
++            payload: {},
++          });
++
+           const redirectTo = await provider.interactionResult(
+             ctx.req,
+             ctx.res,

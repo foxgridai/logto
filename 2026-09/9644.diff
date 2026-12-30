@@ -1,0 +1,1023 @@
+diff --git a/packages/core/src/libraries/subscription.test.ts b/packages/core/src/libraries/subscription.test.ts
+index 228e4d9528b393d296dd6d53f67d1da277ac053a..b456da874541acb6323579cf9207d3ef8fe5cf99 100644
+--- a/packages/core/src/libraries/subscription.test.ts
++++ b/packages/core/src/libraries/subscription.test.ts
+@@ -187,6 +187,8 @@ describe('get self-hosted subscription data', () => {
+       payload,
+       installedAt: '2026-09-14T00:00:00.000Z',
+       quota: resolveLicenseQuota(payload.quota),
++      lastRefreshedAt: new Date(payload.iat * 1000).toISOString(),
++      graceEndsAt: new Date(payload.iat * 1000 + 30 * 24 * 60 * 60 * 1000).toISOString(),
+     });
+ 
+     const subscriptionData = await subscription.getSelfHostedSubscription();
+@@ -214,6 +216,8 @@ describe('get self-hosted subscription data', () => {
+       payload: buildLicensePayload({ plan: ReservedPlanId.SelfHostedEnterprise }),
+       installedAt: '2026-09-14T00:00:00.000Z',
+       quota: resolveLicenseQuota(),
++      lastRefreshedAt: new Date().toISOString(),
++      graceEndsAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+     });
+ 
+     const { planId, isEnterprisePlan } = await subscription.getSelfHostedSubscription();
+@@ -237,6 +241,40 @@ describe('get self-hosted subscription data', () => {
+     });
+   });
+ 
++  it('should remain entitled when the signed key is past exp but still within grace', async () => {
++    const payload = buildLicensePayload({ exp: Math.floor(Date.now() / 1000) - 1 });
++    const lastRefreshedAt = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
++    readLicense.mockResolvedValueOnce({
++      payload,
++      installedAt: '2026-09-14T00:00:00.000Z',
++      quota: { ...ossDefaultQuota, hideLogtoBranding: true },
++      lastRefreshedAt,
++      graceEndsAt: new Date(Date.now() + 29 * 24 * 60 * 60 * 1000).toISOString(),
++    });
++
++    await expect(subscription.getSelfHostedSubscription()).resolves.toMatchObject({
++      planId: ReservedPlanId.SelfHostedPro,
++      quota: { hideLogtoBranding: true },
++    });
++  });
++
++  it('should fall back to OSS defaults after the refresh grace period', async () => {
++    const payload = buildLicensePayload({ quota: { hideLogtoBranding: true } });
++    const graceEndsAt = new Date(Date.now() - 1).toISOString();
++    readLicense.mockResolvedValueOnce({
++      payload,
++      installedAt: '2026-09-14T00:00:00.000Z',
++      quota: { ...ossDefaultQuota, hideLogtoBranding: true },
++      lastRefreshedAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
++      graceEndsAt,
++    });
++
++    await expect(subscription.getSelfHostedSubscription()).resolves.toMatchObject({
++      planId: ReservedPlanId.Development,
++      quota: ossDefaultQuota,
++    });
++  });
++
+   it('should leave the tenant subscription cache alone', async () => {
+     const cache = new TtlCache<string, string>(60_000);
+     const getFromCache = jest.spyOn(cache, 'get');
+diff --git a/packages/core/src/libraries/subscription.ts b/packages/core/src/libraries/subscription.ts
+index 65500a8e23fa9df93d32bedbf98dbc171a5348c0..66c520d37af84956d6ff2768680bfc4a595f50ee 100644
+--- a/packages/core/src/libraries/subscription.ts
++++ b/packages/core/src/libraries/subscription.ts
+@@ -107,7 +107,7 @@ export class SubscriptionLibrary {
+      */
+     const license = await LicenseReader.shared.read(await EnvSet.sharedPool);
+ 
+-    if (!license) {
++    if (!license || Date.parse(license.graceEndsAt) <= Date.now()) {
+       const now = new Date().toISOString();
+ 
+       // There is no period without a license; the values only keep the envelope complete.
+diff --git a/packages/core/src/license/LicenseReader.test.ts b/packages/core/src/license/LicenseReader.test.ts
+index 0731ce96dfac94e01c68ef25d6e11e4d4bfd7dba..181f566d45a78a656efeeccb3361b58a424a0b0b 100644
+--- a/packages/core/src/license/LicenseReader.test.ts
++++ b/packages/core/src/license/LicenseReader.test.ts
+@@ -1,8 +1,9 @@
+-import { LicenseKey, ossDefaultQuota } from '@logto/schemas';
++import { LicenseKey, licenseRefreshStateGuard, ossDefaultQuota } from '@logto/schemas';
+ import { createMockUtils, pickDefault } from '@logto/shared/esm';
+ import { noop } from '@silverhand/essentials';
+ import { createMockPool } from '@silverhand/slonik';
+ import { type CryptoKey, type JWK, importJWK } from 'jose';
++import nock from 'nock';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import {
+@@ -20,8 +21,13 @@ const pool = createMockPool({ query: jest.fn() });
+ 
+ // `maybeOne` resolves to `null` when the row is absent.
+ const findSystemByKey = jest.fn(async (_key: string): Promise<unknown> => null);
++const upsertSystem = jest.fn(async (key: string, value: unknown) => ({ key, value }));
+ mockEsm('#src/queries/system.js', () => ({
+-  createSystemsQuery: () => ({ findSystemByKey }),
++  createSystemsQuery: () => ({
++    findSystemByKey,
++    findSystemByKeyForUpdate: findSystemByKey,
++    upsertSystem,
++  }),
+ }));
+ 
+ const error = jest.spyOn(licenseConsoleLog, 'error').mockImplementation(noop);
+@@ -34,9 +40,25 @@ const getLicensePublicKey: () => Promise<CryptoKey | Uint8Array> = async () => t
+ mockEsm('./public-key.js', () => ({ getLicensePublicKey }));
+ 
+ const LicenseReader = await pickDefault(import('./LicenseReader.js'));
++const { licenseRefreshTimeout } = await import('./LicenseReader.js');
+ 
+ const installedAt = '2026-09-14T00:00:00.000Z';
+ 
++const waitFor = async (condition: () => boolean, attempts = 100): Promise<void> => {
++  if (condition()) {
++    return;
++  }
++
++  if (attempts === 0) {
++    throw new Error('Timed out waiting for the license refresh.');
++  }
++
++  await new Promise((resolve) => {
++    setTimeout(resolve, 5);
++  });
++  return waitFor(condition, attempts - 1);
++};
++
+ /** Put a license key into the `systems` table, as `PUT /api/systems/license` does. */
+ const install = (jwt: string) => {
+   findSystemByKey.mockImplementation(async (key) =>
+@@ -51,8 +73,10 @@ describe('LicenseReader', () => {
+   afterEach(() => {
+     Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', isDevFeaturesEnabled);
+     jest.clearAllMocks();
++    nock.cleanAll();
+     findSystemByKey.mockReset();
+     findSystemByKey.mockResolvedValue(null);
++    upsertSystem.mockReset();
+     reader.invalidate();
+   });
+ 
+@@ -78,6 +102,8 @@ describe('LicenseReader', () => {
+         hideLogtoBranding: true,
+         samlApplicationsLimit: null,
+       },
++      lastRefreshedAt: new Date(payload.iat * 1000).toISOString(),
++      graceEndsAt: new Date(payload.iat * 1000 + 30 * 24 * 60 * 60 * 1000).toISOString(),
+     });
+   });
+ 
+@@ -100,11 +126,254 @@ describe('LicenseReader', () => {
+ 
+     await Promise.all([reader.read(pool), reader.read(pool)]);
+     await reader.read(pool);
+-    expect(findSystemByKey).toHaveBeenCalledTimes(1);
++    expect(findSystemByKey).toHaveBeenCalledTimes(3);
++
++    reader.invalidate();
++    await reader.read(pool);
++    expect(findSystemByKey).toHaveBeenCalledTimes(6);
++  });
++
++  it('should refresh an installed key asynchronously on the first read', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt, exp: issuedAt - 1 });
++    const refreshedPayload = buildLicensePayload();
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const refreshedJwt = await signLicenseKey(refreshedPayload, keyPair.privateKey);
++    const refreshState = {
++      lastRefreshedAt: new Date(issuedAt * 1000).toISOString(),
++      lastAttemptAt: new Date(issuedAt * 1000).toISOString(),
++    };
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: refreshState };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const { endpoint } = EnvSet.values.cloudUrlSet;
++    const request = nock(endpoint.origin)
++      .post(
++        `/api/self-hosted-licenses/${payload.licenseId}/refresh`,
++        (body: { license: string; deploymentId: string; logtoVersion: string }) =>
++          body.license === jwt &&
++          body.deploymentId === 'deployment_1' &&
++          body.logtoVersion.length > 0
++      )
++      .reply(200, { license: refreshedJwt });
++
++    const [firstResult, secondResult] = await Promise.all([reader.read(pool), reader.read(pool)]);
++
++    expect(firstResult?.payload).toEqual(payload);
++    expect(secondResult?.payload).toEqual(payload);
++
++    await waitFor(() => request.isDone());
++    await waitFor(() => upsertSystem.mock.calls.some(([key]) => key === LicenseKey.License));
++
++    expect(request.isDone()).toBe(true);
++    const refreshStateWrite = upsertSystem.mock.calls.find(
++      ([key]) => key === LicenseKey.LicenseRefreshState
++    );
++    expect(refreshStateWrite).toBeDefined();
++    const parsedRefreshState = licenseRefreshStateGuard.parse(refreshStateWrite?.[1]);
++    expect(typeof parsedRefreshState.lastAttemptAt).toBe('string');
++    expect(upsertSystem).toHaveBeenCalledWith(LicenseKey.License, {
++      jwt: refreshedJwt,
++      installedAt,
++    });
++  });
++
++  it('should keep the last successful refresh when the service refuses a refresh', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt, exp: issuedAt - 1 });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++      .reply(403, { reason: 'canceled' });
++
++    await reader.read(pool);
++    await waitFor(() => request.isDone());
++    await waitFor(() =>
++      upsertSystem.mock.calls.some(
++        ([key, value]) =>
++          key === LicenseKey.LicenseRefreshState &&
++          typeof value === 'object' &&
++          value !== null &&
++          'refusalReason' in value
++      )
++    );
++
++    expect(request.isDone()).toBe(true);
++    const refreshStateWrite = upsertSystem.mock.calls.find(
++      ([key, value]) =>
++        key === LicenseKey.LicenseRefreshState &&
++        typeof value === 'object' &&
++        value !== null &&
++        'refusalReason' in value
++    );
++    expect(refreshStateWrite).toBeDefined();
++    const parsedRefreshState = licenseRefreshStateGuard.parse(refreshStateWrite?.[1]);
++    expect(parsedRefreshState).toMatchObject({ lastRefreshedAt, refusalReason: 'canceled' });
++    expect(typeof parsedRefreshState.lastAttemptAt).toBe('string');
++    expect(upsertSystem).not.toHaveBeenCalledWith(LicenseKey.License, expect.anything());
++  });
++
++  it('should drop a refresh response once the installed key has been replaced', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const replacementJwt = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    const refreshedJwt = await signLicenseKey(buildLicensePayload(), keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++    const installed = { jwt };
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt: installed.jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++      .reply(() => {
++        // An admin installs another key while the refresh is in flight.
++        // eslint-disable-next-line @silverhand/fp/no-mutation -- simulates a concurrent install
++        installed.jwt = replacementJwt;
++        return [200, { license: refreshedJwt }];
++      });
++
++    await reader.read(pool);
++    await waitFor(() => request.isDone());
++    // Let the refresh settle after the response.
++    await new Promise((resolve) => {
++      setTimeout(resolve, 50);
++    });
++
++    expect(upsertSystem).toHaveBeenCalledTimes(1);
++    expect(upsertSystem).not.toHaveBeenCalledWith(LicenseKey.License, expect.anything());
++  });
++
++  it('should skip a refresh another instance has already claimed', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++    const refreshStateReads = { count: 0 };
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        // Another instance records its attempt after this instance cached the refresh state.
++        // eslint-disable-next-line @silverhand/fp/no-mutation -- counts reads to simulate it
++        const isCachedRead = refreshStateReads.count++ === 0;
++        return {
++          value: {
++            lastRefreshedAt,
++            lastAttemptAt: isCachedRead ? lastRefreshedAt : new Date().toISOString(),
++          },
++        };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
++
++    const request = nock(EnvSet.values.cloudUrlSet.endpoint.origin)
++      .post(`/api/self-hosted-licenses/${payload.licenseId}/refresh`)
++      .reply(200, {});
++
++    await reader.read(pool);
++    await waitFor(() => refreshStateReads.count > 1);
++    await new Promise((resolve) => {
++      setTimeout(resolve, 50);
++    });
++
++    expect(request.isDone()).toBe(false);
++    expect(upsertSystem).not.toHaveBeenCalled();
++  });
++
++  it('should time out a hung refresh so a later read can try again', async () => {
++    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
++    const payload = buildLicensePayload({ iat: issuedAt });
++    const jwt = await signLicenseKey(payload, keyPair.privateKey);
++    const lastRefreshedAt = new Date(issuedAt * 1000).toISOString();
++
++    findSystemByKey.mockImplementation(async (key) => {
++      if (key === LicenseKey.License) {
++        return { value: { jwt, installedAt } };
++      }
++      if (key === LicenseKey.LicenseRefreshState) {
++        return { value: { lastRefreshedAt, lastAttemptAt: lastRefreshedAt } };
++      }
++      if (key === LicenseKey.LicenseDeploymentId) {
++        return { value: 'deployment_1' };
++      }
++      return null;
++    });
+ 
++    const warn = jest.spyOn(licenseConsoleLog, 'warn').mockImplementation(noop);
++    const path = `/api/self-hosted-licenses/${payload.licenseId}/refresh`;
++    const { origin } = EnvSet.values.cloudUrlSet.endpoint;
++    const hung = nock(origin)
++      .post(path)
++      .delay(licenseRefreshTimeout * 2)
++      .reply(200, {});
++
++    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
++
++    try {
++      await reader.read(pool);
++      // Step the clock while letting the request's I/O callbacks run in between.
++      for (const _ of Array.from({ length: (licenseRefreshTimeout + 1000) / 500 })) {
++        jest.advanceTimersByTime(500);
++        // eslint-disable-next-line no-await-in-loop -- each step must settle before the next
++        await new Promise((resolve) => {
++          setImmediate(resolve);
++        });
++      }
++      expect(hung.isDone()).toBe(true);
++      expect(warn).toHaveBeenCalled();
++    } finally {
++      jest.useRealTimers();
++      // Drop nock's delayed reply timer for the hung request.
++      nock.abortPendingRequests();
++    }
++
++    const retried = nock(origin).post(path).reply(200, {});
+     reader.invalidate();
+     await reader.read(pool);
+-    expect(findSystemByKey).toHaveBeenCalledTimes(2);
++    await waitFor(() => retried.isDone());
+   });
+ 
+   it('should not cache a failed database read', async () => {
+@@ -112,7 +381,7 @@ describe('LicenseReader', () => {
+ 
+     await expect(reader.read(pool)).rejects.toThrow('Connection terminated');
+     await expect(reader.read(pool)).resolves.toBeUndefined();
+-    expect(findSystemByKey).toHaveBeenCalledTimes(2);
++    expect(findSystemByKey).toHaveBeenCalledTimes(6);
+   });
+ 
+   it('should grant nothing while the self-hosted plans feature is not launched', async () => {
+@@ -154,17 +423,17 @@ describe('LicenseReader cache expiry', () => {
+     install(await signLicenseKey(buildLicensePayload(), keyPair.privateKey));
+ 
+     await expect(reader.read(pool)).resolves.toBeDefined();
+-    expect(findSystemByKey).toHaveBeenCalledTimes(1);
++    expect(findSystemByKey).toHaveBeenCalledTimes(3);
+ 
+     now.mockReturnValue(startedAt + 30_000);
+     await expect(reader.read(pool)).resolves.toBeDefined();
+-    expect(findSystemByKey).toHaveBeenCalledTimes(1);
++    expect(findSystemByKey).toHaveBeenCalledTimes(3);
+ 
+     // Another instance removed the license; `invalidate()` there never reached this process.
+     now.mockReturnValue(startedAt + 60_001);
+     findSystemByKey.mockResolvedValue(null);
+ 
+     await expect(reader.read(pool)).resolves.toBeUndefined();
+-    expect(findSystemByKey).toHaveBeenCalledTimes(2);
++    expect(findSystemByKey).toHaveBeenCalledTimes(6);
+   });
+ });
+diff --git a/packages/core/src/license/LicenseReader.ts b/packages/core/src/license/LicenseReader.ts
+index 35f24f6c8dd25ef008f14f27422d10c977db7df1..4a10710c1c6da9cd2ac956aa017bc0f91062727b 100644
+--- a/packages/core/src/license/LicenseReader.ts
++++ b/packages/core/src/license/LicenseReader.ts
+@@ -1,17 +1,23 @@
+ import {
+   LicenseKey,
++  licenseRefreshStateGuard,
+   type LicensePayload,
+   type LicenseQuota,
++  type InstalledLicense,
+   installedLicenseGuard,
+   resolveLicenseQuota,
+ } from '@logto/schemas';
+ import { TtlCache } from '@logto/shared';
+ import { type Optional } from '@silverhand/essentials';
+ import { type CommonQueryMethods } from '@silverhand/slonik';
++import { got } from 'got';
++import { z } from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ import { createSystemsQuery } from '#src/queries/system.js';
+ 
++import packageJson from '../../package.json' with { type: 'json' };
++
+ import { licenseConsoleLog } from './console.js';
+ import { LicenseVerificationError, verifyLicenseKey } from './verify.js';
+ 
+@@ -26,6 +32,12 @@ export type VerifiedLicense = {
+    * everything the key does not override.
+    */
+   quota: LicenseQuota;
++  /** The last successful refresh, used as the start of the offline grace period. */
++  lastRefreshedAt: string;
++  /** The end of the offline grace period. */
++  graceEndsAt: string;
++  /** The last refusal reason returned by the license service, if any. */
++  refusalReason?: string;
+ };
+ 
+ /**
+@@ -42,6 +54,37 @@ const licenseCacheTtl = 60_000;
+ /** The reader caches one license, so the key only has to be stable. */
+ const cacheKey = 'license';
+ 
++const refreshInterval = 7 * 24 * 60 * 60 * 1000;
++const refreshAttemptInterval = 60 * 60 * 1000;
++export const licenseGracePeriod = 30 * 24 * 60 * 60 * 1000;
++/** A hung request would otherwise hold the per-instance refresh slot until restart. */
++export const licenseRefreshTimeout = 10_000;
++
++/** The production license service is fixed; development uses the configured Cloud endpoint. */
++export const selfHostedLicenseServiceUrl = new URL('https://cloud.logto.io');
++
++const refreshResponseGuard = z.object({ license: z.string().min(1) });
++const refreshRefusalGuard = z.object({ reason: z.string().min(1) });
++
++const getLicenseServiceUrl = () =>
++  EnvSet.values.isProduction ? selfHostedLicenseServiceUrl : EnvSet.values.cloudUrlSet.endpoint;
++
++const getGraceEndsAt = (lastRefreshedAt: string) =>
++  new Date(new Date(lastRefreshedAt).getTime() + licenseGracePeriod).toISOString();
++
++const isOlderThan = (value: string | undefined, age: number) =>
++  value === undefined || Date.parse(value) + age <= Date.now();
++
++type RefreshState = z.infer<typeof licenseRefreshStateGuard>;
++
++type RefreshContext = {
++  pool: CommonQueryMethods;
++  license: VerifiedLicense;
++  deploymentId: string;
++  refreshState: RefreshState;
++  installedJwt: string;
++};
++
+ /**
+  * Reads the license installed on this deployment and verifies it offline.
+  *
+@@ -66,6 +109,9 @@ export default class LicenseReader {
+    */
+   readonly #cache = new TtlCache<string, Promise<Optional<VerifiedLicense>>>(licenseCacheTtl);
+ 
++  /** A refresh is intentionally not awaited by a request, but only one may run per instance. */
++  #refreshing?: Promise<void>;
++
+   /**
+    * The verified license installed on this deployment, or `undefined` when there is none, it does
+    * not verify against the trusted public key, or its claims are not a license payload. Every one
+@@ -113,7 +159,11 @@ export default class LicenseReader {
+ 
+   async #read(pool: CommonQueryMethods): Promise<Optional<VerifiedLicense>> {
+     const { findSystemByKey } = createSystemsQuery(pool);
+-    const record = await findSystemByKey(LicenseKey.License);
++    const [record, refreshStateRecord, deploymentIdRecord] = await Promise.all([
++      findSystemByKey(LicenseKey.License),
++      findSystemByKey(LicenseKey.LicenseRefreshState),
++      findSystemByKey(LicenseKey.LicenseDeploymentId),
++    ]);
+ 
+     if (!record) {
+       return;
+@@ -129,14 +179,55 @@ export default class LicenseReader {
+       return;
+     }
+ 
+-    try {
+-      const payload = await verifyLicenseKey(installed.data.jwt);
++    return this.#readVerifiedLicense(
++      pool,
++      installed.data,
++      refreshStateRecord ?? undefined,
++      deploymentIdRecord ?? undefined
++    );
++  }
+ 
+-      return {
++  async #readVerifiedLicense(
++    pool: CommonQueryMethods,
++    installed: InstalledLicense,
++    refreshStateRecord: Record<string, unknown> | undefined,
++    deploymentIdRecord: Record<string, unknown> | undefined
++  ): Promise<VerifiedLicense | undefined> {
++    try {
++      const payload = await verifyLicenseKey(installed.jwt);
++      const parsedRefreshState = licenseRefreshStateGuard.safeParse(refreshStateRecord?.value);
++      const refreshState: RefreshState = parsedRefreshState.success
++        ? parsedRefreshState.data
++        : { lastRefreshedAt: new Date(payload.iat * 1000).toISOString() };
++      const deploymentValue = deploymentIdRecord?.value;
++      const deploymentId = typeof deploymentValue === 'string' ? deploymentValue : undefined;
++      const { lastRefreshedAt } = refreshState;
++      const license = {
+         payload,
+-        installedAt: installed.data.installedAt,
++        installedAt: installed.installedAt,
+         quota: resolveLicenseQuota(payload.quota),
++        lastRefreshedAt,
++        graceEndsAt: getGraceEndsAt(lastRefreshedAt),
++        ...(refreshState.refusalReason && { refusalReason: refreshState.refusalReason }),
+       };
++
++      // A newly installed key has no attempt timestamp, so the first read registers it immediately.
++      const shouldRefresh =
++        refreshState.lastAttemptAt === undefined ||
++        (isOlderThan(lastRefreshedAt, refreshInterval) &&
++          isOlderThan(refreshState.lastAttemptAt, refreshAttemptInterval));
++
++      if (deploymentId && shouldRefresh) {
++        this.#startRefresh({
++          pool,
++          license,
++          deploymentId,
++          refreshState,
++          installedJwt: installed.jwt,
++        });
++      }
++
++      return license;
+     } catch (error: unknown) {
+       if (!(error instanceof LicenseVerificationError)) {
+         throw error;
+@@ -147,4 +238,135 @@ export default class LicenseReader {
+       );
+     }
+   }
++
++  #startRefresh(context: RefreshContext) {
++    if (this.#refreshing) {
++      return;
++    }
++
++    const refreshing = this.#refresh(context);
++    this.#refreshing = refreshing;
++    void this.#clearRefresh(refreshing);
++  }
++
++  async #clearRefresh(refreshing: Promise<void>) {
++    try {
++      await refreshing;
++    } finally {
++      if (this.#refreshing === refreshing) {
++        this.#refreshing = undefined;
++      }
++    }
++  }
++
++  /**
++   * Run `write` only while `installedJwt` is still the installed key, holding its row lock so a
++   * concurrent `PUT /api/systems/license` cannot be overwritten by a refresh started for the
++   * previous key. Returns whether the write ran; `write` may return `false` to report a skip.
++   */
++  async #writeIfInstalled(
++    pool: CommonQueryMethods,
++    installedJwt: string,
++    write: (queries: ReturnType<typeof createSystemsQuery>) => Promise<unknown>
++  ): Promise<boolean> {
++    return pool.transaction(async (connection) => {
++      const queries = createSystemsQuery(connection);
++      const record = await queries.findSystemByKeyForUpdate(LicenseKey.License);
++      const current = installedLicenseGuard.safeParse(record?.value);
++
++      if (!current.success || current.data.jwt !== installedJwt) {
++        return false;
++      }
++
++      return (await write(queries)) !== false;
++    });
++  }
++
++  async #refresh({ pool, license, deploymentId, refreshState, installedJwt }: RefreshContext) {
++    const lastAttemptAt = new Date().toISOString();
++
++    try {
++      const shouldRequest = await this.#writeIfInstalled(
++        pool,
++        installedJwt,
++        async ({ findSystemByKey, upsertSystem }) => {
++          // Another instance may have claimed this attempt since our cached read; the license row
++          // lock serializes the claim, so only one instance of the deployment sends the request.
++          const currentRecord = await findSystemByKey(LicenseKey.LicenseRefreshState);
++          const current = licenseRefreshStateGuard.safeParse(currentRecord?.value);
++
++          if (current.success && current.data.lastAttemptAt !== refreshState.lastAttemptAt) {
++            return false;
++          }
++
++          await upsertSystem(LicenseKey.LicenseRefreshState, {
++            ...refreshState,
++            lastAttemptAt,
++          });
++        }
++      );
++
++      if (!shouldRequest) {
++        return;
++      }
++
++      const response = await got.post(
++        new URL(
++          `/api/self-hosted-licenses/${encodeURIComponent(license.payload.licenseId)}/refresh`,
++          getLicenseServiceUrl()
++        ),
++        {
++          json: {
++            license: installedJwt,
++            deploymentId,
++            logtoVersion: packageJson.version,
++          },
++          responseType: 'json',
++          throwHttpErrors: false,
++          timeout: { request: licenseRefreshTimeout },
++        }
++      );
++
++      if (response.statusCode === 403) {
++        const refusal = refreshRefusalGuard.safeParse(response.body);
++        const refusalReason = refusal.success ? refusal.data.reason : 'unknown';
++
++        await this.#writeIfInstalled(pool, installedJwt, async ({ upsertSystem }) =>
++          upsertSystem(LicenseKey.LicenseRefreshState, {
++            ...refreshState,
++            lastAttemptAt,
++            refusalReason,
++          })
++        );
++        this.invalidate();
++        return;
++      }
++
++      if (response.statusCode < 200 || response.statusCode >= 300) {
++        throw new Error(`License refresh failed with status ${response.statusCode}.`);
++      }
++
++      const refreshed = refreshResponseGuard.parse(response.body);
++      const refreshedPayload = await verifyLicenseKey(refreshed.license);
++      const lastRefreshedAt = new Date(refreshedPayload.iat * 1000).toISOString();
++
++      // The key may have been replaced while the request was in flight; drop a stale response.
++      await this.#writeIfInstalled(pool, installedJwt, async ({ upsertSystem }) => {
++        await upsertSystem(LicenseKey.License, {
++          jwt: refreshed.license,
++          installedAt: license.installedAt,
++        });
++        await upsertSystem(LicenseKey.LicenseRefreshState, {
++          lastRefreshedAt,
++          lastAttemptAt,
++        });
++      });
++      this.invalidate();
++    } catch (error: unknown) {
++      licenseConsoleLog.warn(
++        'Unable to refresh the self-hosted license; the current key remains active.',
++        error
++      );
++    }
++  }
+ }
+diff --git a/packages/core/src/queries/system.ts b/packages/core/src/queries/system.ts
+index ada253a646d269a939adc0c63acdbafbb81e33c3..670c75b44b503ca650eb32c34a7bb3f6bc09aa78 100644
+--- a/packages/core/src/queries/system.ts
++++ b/packages/core/src/queries/system.ts
+@@ -14,6 +14,14 @@ export const createSystemsQuery = (pool: CommonQueryMethods) => {
+       where ${fields.key} = ${key}
+     `);
+ 
++  /** Read the value of a system key and lock its row until the enclosing transaction ends. */
++  const findSystemByKeyForUpdate = async (key: SystemKey) =>
++    pool.maybeOne<Record<string, unknown>>(sql`
++      select ${fields.value} from ${table}
++      where ${fields.key} = ${key}
++      for update
++    `);
++
+   /** Write the value of a system key, typed by the guard the key is registered with. */
+   const upsertSystem = async <Key extends SystemKey>(key: Key, value: z.infer<SystemGuard[Key]>) =>
+     pool.query(sql`
+@@ -24,6 +32,7 @@ export const createSystemsQuery = (pool: CommonQueryMethods) => {
+ 
+   return {
+     findSystemByKey,
++    findSystemByKeyForUpdate,
+     upsertSystem,
+   };
+ };
+diff --git a/packages/core/src/routes/system.openapi.json b/packages/core/src/routes/system.openapi.json
+index dfb073a5a443ae1a3ca419789a4f2796f6a11d66..f9b6a3001946b72c7ddd127e3770a7b137af1553 100644
+--- a/packages/core/src/routes/system.openapi.json
++++ b/packages/core/src/routes/system.openapi.json
+@@ -21,7 +21,7 @@
+       "get": {
+         "tags": ["Dev feature"],
+         "summary": "Get the installed license.",
+-        "description": "Get the license installed on this self-hosted deployment, i.e. the plan it grants, the entitlements it unlocks, and its expiration. The license key itself is never returned. Returns 404 when no license is installed, and 501 on Logto Cloud.",
++        "description": "Get the license installed on this self-hosted deployment, i.e. the plan it grants, the entitlements it unlocks, its expiration, and its refresh/grace status. The license key itself is never returned. Returns 404 when no license is installed, and 501 on Logto Cloud.",
+         "responses": {
+           "200": {
+             "description": "The installed license."
+diff --git a/packages/core/src/routes/system.test.ts b/packages/core/src/routes/system.test.ts
+index afc67ba423bceeaf8bebb6971c2508f67c5a3a73..7f4d0159b93a2cdfd823e1596d7a14bccb94a77a 100644
+--- a/packages/core/src/routes/system.test.ts
++++ b/packages/core/src/routes/system.test.ts
+@@ -86,7 +86,7 @@ const installLicense = async (payload = buildLicensePayload()) => {
+ 
+ /** Point the mocked `systems` row at what the last `PUT` wrote. */
+ const useInstalledLicenseFromLastPut = () => {
+-  const [, installed] = upsertSystem.mock.calls.at(-1) ?? [];
++  const [, installed] = upsertSystem.mock.calls.find(([key]) => key === LicenseKey.License) ?? [];
+   findSystemByKey.mockResolvedValue({ value: installed });
+ };
+ 
+@@ -132,6 +132,11 @@ describe('system license route', () => {
+ 
+     expect(key).toEqual(LicenseKey.License);
+     expect(installed).toMatchObject({ jwt });
++    expect(upsertSystem).toHaveBeenCalledWith(
++      LicenseKey.LicenseRefreshState,
++      expect.objectContaining({ lastRefreshedAt: new Date(payload.iat * 1000).toISOString() })
++    );
++    expect(upsertSystem).toHaveBeenCalledWith(LicenseKey.LicenseDeploymentId, expect.any(String));
+ 
+     useInstalledLicenseFromLastPut();
+ 
+diff --git a/packages/core/src/routes/system.ts b/packages/core/src/routes/system.ts
+index c0a3b162f2caea7ca6fa7718676dadbcf8627cd5..b23141760c326993757d8bfa8beb23576d2db24d 100644
+--- a/packages/core/src/routes/system.ts
++++ b/packages/core/src/routes/system.ts
+@@ -1,4 +1,11 @@
+-import { LicenseEnv, LicenseKey, licenseQuotaGuard, selfHostedPlanIds } from '@logto/schemas';
++import {
++  LicenseEnv,
++  LicenseKey,
++  licenseDeploymentIdGuard,
++  licenseQuotaGuard,
++  selfHostedPlanIds,
++} from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
+ import { z } from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+@@ -27,6 +34,9 @@ const licenseResponseGuard = z.object({
+   quota: licenseQuotaGuard,
+   expiresAt: z.string(),
+   installedAt: z.string(),
++  lastRefreshedAt: z.string(),
++  graceEndsAt: z.string(),
++  refusalReason: z.string().optional(),
+ });
+ 
+ /**
+@@ -114,6 +124,9 @@ export default function systemRoutes<T extends ManagementApiRouter>(
+           quota: license.quota,
+           expiresAt: new Date(license.payload.exp * 1000).toISOString(),
+           installedAt: license.installedAt,
++          lastRefreshedAt: license.lastRefreshedAt,
++          graceEndsAt: license.graceEndsAt,
++          ...(license.refusalReason && { refusalReason: license.refusalReason }),
+         };
+ 
+         return next();
+@@ -130,7 +143,7 @@ export default function systemRoutes<T extends ManagementApiRouter>(
+         assertNotCloud();
+ 
+         const { license } = ctx.guard.body;
+-        const { exp } = await readLicensePayload(license);
++        const { iat, exp } = await readLicensePayload(license);
+ 
+         // A key past `exp` is a stale copy. An installed key keeps its entitlements past its own
+         // expiration, so installing is the one place the claim is checked.
+@@ -141,12 +154,23 @@ export default function systemRoutes<T extends ManagementApiRouter>(
+          * role, so the license is read and written through the shared pool, like
+          * `SystemContext`'s provider configs.
+          */
+-        const { upsertSystem } = createSystemsQuery(await EnvSet.sharedPool);
++        const { findSystemByKey, upsertSystem } = createSystemsQuery(await EnvSet.sharedPool);
++        const deploymentIdRecord = await findSystemByKey(LicenseKey.LicenseDeploymentId);
++        const deploymentIdResult = licenseDeploymentIdGuard.safeParse(deploymentIdRecord?.value);
++        const deploymentId = deploymentIdResult.success
++          ? deploymentIdResult.data
++          : generateStandardId();
+ 
+         await upsertSystem(LicenseKey.License, {
+           jwt: license,
+           installedAt: new Date().toISOString(),
+         });
++        await upsertSystem(LicenseKey.LicenseRefreshState, {
++          lastRefreshedAt: new Date(iat * 1000).toISOString(),
++        });
++        if (!deploymentIdResult.success) {
++          await upsertSystem(LicenseKey.LicenseDeploymentId, deploymentId);
++        }
+         LicenseReader.shared.invalidate();
+ 
+         ctx.status = 204;
+diff --git a/packages/core/tsconfig.test.json b/packages/core/tsconfig.test.json
+index 994249b42947193c10ec4692ac054d283fe9b84c..b518c11fc7632773fdce3d83746710293a83eb5e 100644
+--- a/packages/core/tsconfig.test.json
++++ b/packages/core/tsconfig.test.json
+@@ -3,6 +3,7 @@
+   "compilerOptions": {
+     "isolatedModules": false,
+     "allowJs": true,
++    "rootDir": "src",
+     "sourceMap": true,
+   },
+   "include": [
+diff --git a/packages/integration-tests/src/api/system.ts b/packages/integration-tests/src/api/system.ts
+index 7693f6206b847ee49ee10b9c2ef09003990bd2ee..43220867322a90f2aef5f528c01a166a6056e668 100644
+--- a/packages/integration-tests/src/api/system.ts
++++ b/packages/integration-tests/src/api/system.ts
+@@ -14,6 +14,9 @@ export type SystemLicenseResponse = {
+   quota: LicenseQuota;
+   expiresAt: string;
+   installedAt: string;
++  lastRefreshedAt: string;
++  graceEndsAt: string;
++  refusalReason?: string;
+ };
+ 
+ export const getSystemLicense = async () =>
+diff --git a/packages/integration-tests/src/tests/api/system-license.test.ts b/packages/integration-tests/src/tests/api/system-license.test.ts
+index 62a1467804b1e0c806ec3acc558961c40a938a47..43ba6d39171706b0d28ebce0087b3c1b4de85c7d 100644
+--- a/packages/integration-tests/src/tests/api/system-license.test.ts
++++ b/packages/integration-tests/src/tests/api/system-license.test.ts
+@@ -39,7 +39,7 @@ devFeatureTest.describe('self-hosted license', () => {
+   });
+ 
+   it('should return the entitlements of the installed license', async () => {
+-    const { installedAt, ...entitlements } = await getSystemLicense();
++    const { installedAt, lastRefreshedAt, graceEndsAt, ...entitlements } = await getSystemLicense();
+ 
+     expect(entitlements).toEqual({
+       plan: ReservedPlanId.SelfHostedPro,
+@@ -52,6 +52,8 @@ devFeatureTest.describe('self-hosted license', () => {
+       expiresAt: new Date(payload.exp * 1000).toISOString(),
+     });
+     expect(new Date(installedAt).toISOString()).toEqual(installedAt);
++    expect(new Date(lastRefreshedAt).toISOString()).toEqual(lastRefreshedAt);
++    expect(new Date(graceEndsAt).toISOString()).toEqual(graceEndsAt);
+   });
+ 
+   it('should never return the raw license key', async () => {
+@@ -60,7 +62,9 @@ devFeatureTest.describe('self-hosted license', () => {
+     expect(Object.keys(response).slice().sort()).toEqual([
+       'env',
+       'expiresAt',
++      'graceEndsAt',
+       'installedAt',
++      'lastRefreshedAt',
+       'plan',
+       'quota',
+     ]);
+@@ -106,7 +110,7 @@ devFeatureTest.describe('self-hosted license', () => {
+ 
+     expect(response.status).toEqual(204);
+ 
+-    const { installedAt, ...entitlements } = await getSystemLicense();
++    const { installedAt, lastRefreshedAt, graceEndsAt, ...entitlements } = await getSystemLicense();
+ 
+     expect(entitlements).toEqual({
+       plan: ReservedPlanId.SelfHostedEnterprise,
+@@ -115,5 +119,7 @@ devFeatureTest.describe('self-hosted license', () => {
+       expiresAt: new Date(replacement.exp * 1000).toISOString(),
+     });
+     expect(new Date(installedAt).toISOString()).toEqual(installedAt);
++    expect(new Date(lastRefreshedAt).toISOString()).toEqual(lastRefreshedAt);
++    expect(new Date(graceEndsAt).toISOString()).toEqual(graceEndsAt);
+   });
+ });
+diff --git a/packages/schemas/src/types/system.test.ts b/packages/schemas/src/types/system.test.ts
+index d0af660e57b3631614172111bc76be5444943db3..9cc0011c684dcabc94c672ced7e3039082404206 100644
+--- a/packages/schemas/src/types/system.test.ts
++++ b/packages/schemas/src/types/system.test.ts
+@@ -5,6 +5,8 @@ import { LicenseKey, systemGuards, systemKeys } from './system.js';
+ describe('license system entries', () => {
+   it('registers the license key, so the CLI accepts it', () => {
+     expect(systemKeys).toContain(LicenseKey.License);
++    expect(systemKeys).toContain(LicenseKey.LicenseRefreshState);
++    expect(systemKeys).toContain(LicenseKey.LicenseDeploymentId);
+   });
+ 
+   it('parses an installed license row', () => {
+@@ -19,4 +21,17 @@ describe('license system entries', () => {
+         .success
+     ).toBe(false);
+   });
++
++  it('parses refresh state and a deployment ID', () => {
++    const state = {
++      lastRefreshedAt: '2026-01-01T00:00:00.000Z',
++      lastAttemptAt: '2026-01-02T00:00:00.000Z',
++      refusalReason: 'canceled',
++    };
++
++    expect(systemGuards[LicenseKey.LicenseRefreshState].parse(state)).toEqual(state);
++    expect(systemGuards[LicenseKey.LicenseDeploymentId].parse('deployment_123')).toBe(
++      'deployment_123'
++    );
++  });
+ });
+diff --git a/packages/schemas/src/types/system.ts b/packages/schemas/src/types/system.ts
+index a7cf6b8f655f1fde692fa96005eaf1e2b30d71f0..5c346e51b11da9b39476a84d30d38c34470f5835 100644
+--- a/packages/schemas/src/types/system.ts
++++ b/packages/schemas/src/types/system.ts
+@@ -241,16 +241,39 @@ export type InstalledLicense = z.infer<typeof installedLicenseGuard>;
+ 
+ export enum LicenseKey {
+   License = 'license',
++  LicenseRefreshState = 'licenseRefreshState',
++  LicenseDeploymentId = 'licenseDeploymentId',
+ }
+ 
+ export type LicenseType = {
+   [LicenseKey.License]: InstalledLicense;
++  [LicenseKey.LicenseRefreshState]: LicenseRefreshState;
++  [LicenseKey.LicenseDeploymentId]: LicenseDeploymentId;
+ };
+ 
++/** The state shared by all instances while they lazily refresh the installed license. */
++export const licenseRefreshStateGuard = z.object({
++  /** The last successful refresh, or the `iat` of the installed key. */
++  lastRefreshedAt: z.string(),
++  /** The last refresh attempt. Absent before the first read after installation. */
++  lastAttemptAt: z.string().optional(),
++  /** The refusal reason returned by the license service, if the last attempt was refused. */
++  refusalReason: z.string().optional(),
++});
++
++export type LicenseRefreshState = z.infer<typeof licenseRefreshStateGuard>;
++
++/** The stable identifier shared by every Core instance using this `systems` table. */
++export const licenseDeploymentIdGuard = z.string().min(1);
++
++export type LicenseDeploymentId = z.infer<typeof licenseDeploymentIdGuard>;
++
+ export const licenseGuard: Readonly<{
+   [key in LicenseKey]: ZodType<LicenseType[key]>;
+ }> = Object.freeze({
+   [LicenseKey.License]: installedLicenseGuard,
++  [LicenseKey.LicenseRefreshState]: licenseRefreshStateGuard,
++  [LicenseKey.LicenseDeploymentId]: licenseDeploymentIdGuard,
+ });
+ 
+ // Summary

@@ -1,0 +1,1342 @@
+diff --git a/.changeset/action-validation-rejection-log.md b/.changeset/action-validation-rejection-log.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..19bf83969f68e3398684c8b5ea9d12ad88f30c7d
+--- /dev/null
++++ b/.changeset/action-validation-rejection-log.md
+@@ -0,0 +1,8 @@
++---
++"@logto/core": patch
++"@logto/schemas": patch
++---
++
++record why Logto rejected an action result in the action audit log
++
++When a post first-factor verification or post sign-in action returns a result that Logto does not accept, such as an invalid user patch, a malformed migrated MFA factor, a changed sign-in identifier, or an identity conflict, the action audit log entry is now marked as an error and carries a `validation` field with the rejection reason. It names the failing field paths, or the index, type, and reason of the rejected MFA factor, and never includes values from the result such as secrets or backup codes. Accepted results are recorded with `validation: { outcome: 'accepted' }`.
+diff --git a/packages/core/src/libraries/action-sanitization.test.ts b/packages/core/src/libraries/action-sanitization.test.ts
+index 5c5bfe1345a103b790f44b5c59a7035c66cbe265..e9c88d56fe5fb32b5ba66bb7d3d41753b70f3768 100644
+--- a/packages/core/src/libraries/action-sanitization.test.ts
++++ b/packages/core/src/libraries/action-sanitization.test.ts
+@@ -11,6 +11,7 @@ import {
+   buildSafeActionErrorSummary,
+   toLoggableActionEvent,
+   toLoggableActionResult,
++  toLoggableActionResultIssues,
+ } from './action-sanitization.js';
+ 
+ describe('toLoggableActionEvent', () => {
+@@ -302,3 +303,51 @@ describe('buildActionTelemetryError', () => {
+     });
+   });
+ });
++
++describe('toLoggableActionResultIssues', () => {
++  it('keeps known field paths and drops issue messages and received values', () => {
++    const issues = toLoggableActionResultIssues([
++      {
++        code: 'invalid_type',
++        path: ['mfaVerifications', 2, 'secret'],
++        expected: 'string',
++        received: 'number',
++        message: 'leaked-message',
++      },
++      {
++        code: 'invalid_literal',
++        path: ['passwordVerified'],
++        expected: true,
++        received: 'leaked-received',
++        message: 'Invalid literal value',
++      },
++    ]);
++
++    expect(issues).toEqual([
++      { path: ['mfaVerifications', 2, 'secret'], code: 'invalid_type' },
++      { path: ['passwordVerified'], code: 'invalid_literal' },
++    ]);
++    expect(JSON.stringify(issues)).not.toContain('leaked');
++  });
++
++  it('cuts paths at the first segment authored by the script', () => {
++    expect(
++      toLoggableActionResultIssues(
++        [{ code: 'custom', path: ['customData', 'leaked-key', 'profile', 0], message: '' }],
++        ['user']
++      )
++    ).toEqual([{ path: ['user', 'customData', '*'], code: 'custom' }]);
++  });
++
++  it('caps the number of issues', () => {
++    expect(
++      toLoggableActionResultIssues(
++        Array.from({ length: 12 }, (_, index) => ({
++          code: 'custom' as const,
++          path: ['mfaVerifications', index],
++          message: '',
++        }))
++      )
++    ).toHaveLength(10);
++  });
++});
+diff --git a/packages/core/src/libraries/action-sanitization.ts b/packages/core/src/libraries/action-sanitization.ts
+index 1c780a995cacf23def5c92c904cb3f16e8eb4da6..191b503fc1b81f2e002a91ff5245bee207ed161a 100644
+--- a/packages/core/src/libraries/action-sanitization.ts
++++ b/packages/core/src/libraries/action-sanitization.ts
+@@ -1,11 +1,17 @@
+ import {
++  actionMfaVerificationGuard,
+   actionUserPatchFields,
+   LogtoActionKey,
+   loggablePostFirstFactorVerificationEventGuard,
+   loggablePostSignInEventGuard,
++  userProfileAddressKeys,
++  userProfileKeys,
++  Users,
++  type ActionResultRejection,
+   type LoggableActionEvent,
+   type LoggableActionResult,
+ } from '@logto/schemas';
++import { conditional } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
+ import { isArray, isRecord } from '#src/utils/type.js';
+@@ -81,6 +87,67 @@ export const toLoggableActionResult = (
+   }
+ };
+ 
++const maxLoggableResultIssueCount = 10;
++const truncatedPathSegment = '*';
++
++/**
++ * Field names an Action result is defined with. Any other path segment is authored by the
++ * script, such as a `customData` key, and is not logged.
++ */
++const loggableResultPathSegments: ReadonlySet<string> = new Set([
++  'action',
++  'user',
++  'passwordVerified',
++  'mfaVerifications',
++  ...actionUserPatchFields,
++  ...userProfileKeys,
++  ...userProfileAddressKeys,
++  ...actionMfaVerificationGuard.options.flatMap((option) => Object.keys(option.shape)),
++]);
++
++/**
++ * Keys an `unrecognized_keys` issue may name in the log: result field names and user columns that
++ * a user patch must not set, such as `id`. Other keys are authored by the script.
++ */
++const loggableUnrecognizedKeys: ReadonlySet<string> = new Set([
++  ...loggableResultPathSegments,
++  ...Users.guard.keyof().options,
++]);
++
++const toLoggableResultPath = (path: Array<string | number>) => {
++  const truncateAt = path.findIndex(
++    (segment) => typeof segment === 'string' && !loggableResultPathSegments.has(segment)
++  );
++
++  return truncateAt === -1 ? path : [...path.slice(0, truncateAt), truncatedPathSegment];
++};
++
++/**
++ * Reduce Zod issues raised while validating an Action result to their code, path, and the known
++ * field names among unrecognized keys.
++ *
++ * Issue messages and fields such as `received` can echo values from the result, including
++ * credentials, so they are dropped. Paths are cut at the first segment that is not a known field
++ * name, unrecognized keys keep only known field names, and the number of issues is capped to bound
++ * the log size.
++ */
++export const toLoggableActionResultIssues = (
++  issues: readonly z.ZodIssue[],
++  pathPrefix: string[] = []
++): NonNullable<ActionResultRejection['issues']> =>
++  issues.slice(0, maxLoggableResultIssueCount).map((issue) => {
++    const keys =
++      issue.code === z.ZodIssueCode.unrecognized_keys
++        ? issue.keys.filter((key) => loggableUnrecognizedKeys.has(key))
++        : [];
++
++    return {
++      path: toLoggableResultPath([...pathPrefix, ...issue.path]),
++      code: issue.code,
++      ...conditional(keys.length > 0 && { keys }),
++    };
++  });
++
+ const stringifyUnknownError = (error: unknown) => {
+   try {
+     return String(error);
+diff --git a/packages/core/src/libraries/action.cloud.test.ts b/packages/core/src/libraries/action.cloud.test.ts
+index c7e61e61625e37be995ec178e228d41a840e55bd..210fab97bc9c411d7adc392ba52305159c01ab1c 100644
+--- a/packages/core/src/libraries/action.cloud.test.ts
++++ b/packages/core/src/libraries/action.cloud.test.ts
+@@ -68,11 +68,13 @@ type RunActionInput<Event> = {
+   key: LogtoActionKey;
+ } & ({ event: Event } | { getEvent: () => Promise<Event> });
+ 
++const acceptResult = (result: unknown) => ({ result });
++
+ describe('ActionLibrary Cloud execution routing', () => {
+   const library = createLibrary();
+   const { createLog, mockAppend } = createMockLogContext();
+   const runAction = async <Event>(input: RunActionInput<Event>) =>
+-    library.runAction({ ...input, auditContext: { createLog } });
++    library.runAction({ ...input, auditContext: { createLog }, validateResult: acceptResult });
+ 
+   beforeEach(() => {
+     jest.spyOn(EnvSet.values, 'scriptRunnerEndpoint', 'get').mockReturnValue(scriptRunnerEndpoint);
+@@ -417,7 +419,7 @@ describe('ActionLibrary Cloud execution routing on the Azure Functions fallback'
+   const library = createLibrary();
+   const { createLog } = createMockLogContext();
+   const runAction = async <Event>(input: RunActionInput<Event>) =>
+-    library.runAction({ ...input, auditContext: { createLog } });
++    library.runAction({ ...input, auditContext: { createLog }, validateResult: acceptResult });
+ 
+   beforeEach(() => {
+     // An unset script runner endpoint is what selects the Azure Functions runtime.
+diff --git a/packages/core/src/libraries/action.test.ts b/packages/core/src/libraries/action.test.ts
+index 06d03d11fc0aa297a9284c73e27d6d182e0abd42..8f4d3124e2a4e45bd6d46566159db82425487e4d 100644
+--- a/packages/core/src/libraries/action.test.ts
++++ b/packages/core/src/libraries/action.test.ts
+@@ -5,6 +5,7 @@ import {
+   InteractionEvent,
+   LogResult,
+   LogtoActionKey,
++  MfaFactor,
+   SignInIdentifier,
+   VerificationType,
+ } from '@logto/schemas';
+@@ -63,11 +64,13 @@ type RunActionInput<Event> = {
+   key: LogtoActionKey;
+ } & ({ event: Event } | { getEvent: () => Promise<Event> });
+ 
++const acceptResult = (result: unknown) => ({ result });
++
+ describe('ActionLibrary', () => {
+   const library = createLibrary();
+   const { createLog, mockAppend } = createMockLogContext();
+   const runAction = async <Event>(input: RunActionInput<Event>) =>
+-    library.runAction({ ...input, auditContext: { createLog } });
++    library.runAction({ ...input, auditContext: { createLog }, validateResult: acceptResult });
+ 
+   beforeEach(() => {
+     // eslint-disable-next-line @silverhand/fp/no-mutation -- Provide an AppInsights client for metric assertions.
+@@ -176,7 +179,7 @@ describe('ActionLibrary', () => {
+ 
+       await expect(runAction({ key, event: {} })).resolves.toEqual({ action: resultAction });
+ 
+-      expect(mockAppend).toHaveBeenLastCalledWith({
++      expect(mockAppend).toHaveBeenNthCalledWith(2, {
+         // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
+         durationMs: expect.any(Number),
+         decision,
+@@ -371,6 +374,7 @@ describe('ActionLibrary', () => {
+           applicationId: 'application-id',
+           userId: 'user-id',
+         },
++        validateResult: acceptResult,
+       })
+     ).resolves.toEqual(result);
+ 
+@@ -440,7 +444,8 @@ describe('ActionLibrary', () => {
+ 
+     await runAction({ key: LogtoActionKey.PostSignIn, event: {} });
+ 
+-    expect(mockAppend).toHaveBeenLastCalledWith(
++    expect(mockAppend).toHaveBeenNthCalledWith(
++      2,
+       expect.objectContaining({
+         decision: 'invalid',
+         actionResult: { passwordVerified: false, userFields: [], unknownFieldCount: 0 },
+@@ -470,7 +475,7 @@ describe('ActionLibrary', () => {
+     jest.spyOn(library, 'executeScript').mockResolvedValueOnce(result);
+ 
+     await expect(runAction({ key: LogtoActionKey.PostSignIn, event: {} })).resolves.toBe(result);
+-    expect(mockAppend).toHaveBeenLastCalledWith({
++    expect(mockAppend).toHaveBeenNthCalledWith(2, {
+       // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
+       durationMs: expect.any(Number),
+       decision: 'noop',
+@@ -478,6 +483,76 @@ describe('ActionLibrary', () => {
+     });
+   });
+ 
++  it('records accepted results after the result summary', async () => {
++    getAction.mockResolvedValueOnce({
++      enabled: true,
++      script: 'const runAction = () => ({ action: "updateUser", user: { name: "Jane" } });',
++    });
++
++    await runAction({ key: LogtoActionKey.PostSignIn, event: {} });
++
++    expect(mockAppend).toHaveBeenCalledTimes(3);
++    expect(mockAppend).toHaveBeenNthCalledWith(3, { validation: { outcome: 'accepted' } });
++  });
++
++  it('records why a result was rejected while keeping the requested decision', async () => {
++    const leakedSecret = 'leaked-totp-secret';
++    const validationError = new RequestError({ code: 'session.verification_failed', status: 400 });
++    // Not part of the loggable shape: must be stripped before it reaches the log.
++    const extraRejectionField: Record<string, unknown> = { secret: leakedSecret };
++    getAction.mockResolvedValueOnce({
++      enabled: true,
++      script: `const runAction = () => ({ action: "updateUser", user: { name: "${leakedSecret}" } });`,
++    });
++
++    await expect(
++      library.runAction({
++        key: LogtoActionKey.PostSignIn,
++        event: {},
++        auditContext: { createLog },
++        validateResult: () => ({
++          error: validationError,
++          rejection: {
++            reason: 'invalid_mfa_verification',
++            mfaVerification: { index: 1, type: MfaFactor.TOTP, reason: 'invalid_totp_secret' },
++            ...extraRejectionField,
++          },
++        }),
++      })
++    ).rejects.toBe(validationError);
++
++    expect(mockAppend).toHaveBeenNthCalledWith(
++      2,
++      expect.objectContaining({ decision: 'updateUser' })
++    );
++    expect(mockAppend).toHaveBeenNthCalledWith(3, {
++      result: LogResult.Error,
++      validation: {
++        outcome: 'rejected',
++        reason: 'invalid_mfa_verification',
++        mfaVerification: { index: 1, type: MfaFactor.TOTP, reason: 'invalid_totp_secret' },
++      },
++    });
++    expect(JSON.stringify(mockAppend.mock.calls[2])).not.toContain(leakedSecret);
++  });
++
++  it('validates an absent result without writing a log when no action is enabled', async () => {
++    const validateResult = jest.fn(() => ({ result: 'rejected-by-default' }));
++    getAction.mockResolvedValueOnce({ enabled: false, script: '' });
++
++    await expect(
++      library.runAction({
++        key: LogtoActionKey.PostFirstFactorVerification,
++        event: {},
++        auditContext: { createLog },
++        validateResult,
++      })
++    ).resolves.toBe('rejected-by-default');
++
++    expect(validateResult).toHaveBeenCalledWith();
++    expect(createLog).not.toHaveBeenCalled();
++  });
++
+   it('does not run disabled actions', async () => {
+     getAction.mockResolvedValueOnce({
+       enabled: false,
+diff --git a/packages/core/src/libraries/action.ts b/packages/core/src/libraries/action.ts
+index 00e4e232fc9d5b36c4d843c08d09417317e02a33..3b7c0f7aa41d59c26dd1210322957cc47161c86d 100644
+--- a/packages/core/src/libraries/action.ts
++++ b/packages/core/src/libraries/action.ts
+@@ -5,8 +5,11 @@ import {
+   action as actionLog,
+   LogResult,
+   LogtoActionKey,
++  loggableActionValidationGuard,
+   type ActionExecutionErrorPolicy,
+   type ActionExecutionRequestBody,
++  type ActionResultRejection,
++  type LoggableActionValidation,
+ } from '@logto/schemas';
+ import { got, HTTPError } from 'got';
+ 
+@@ -81,10 +84,33 @@ type ActionEventSource<Event> =
+       getEvent: () => Promise<Event>;
+     };
+ 
+-type RunActionData<Event> = ActionEventSource<Event> & {
++/**
++ * How the caller handles an Action result: the value to continue with, or the error to fail with.
++ * `rejection` explains, for the audit log, why Logto did not accept what the script returned.
++ */
++export type ActionResultValidation<Result> =
++  | { result: Result; rejection?: ActionResultRejection }
++  | { error: RequestError; rejection: ActionResultRejection };
++
++export const resolveActionResultValidation = <Result>(
++  validation: ActionResultValidation<Result>
++): Result => {
++  if ('error' in validation) {
++    throw validation.error;
++  }
++
++  return validation.result;
++};
++
++type RunActionData<Event, Result> = ActionEventSource<Event> & {
+   key: LogtoActionKey;
+   auditContext: Pick<LogContext, 'createLog'> &
+     Pick<LogPayload, 'applicationId' | 'cimdClientId' | 'sessionId' | 'userId'>;
++  /**
++   * Validate what the script returned. Also called with the error-policy fallback when the script
++   * fails, and with `undefined` when no Action runs, so every path yields a validated result.
++   */
++  validateResult: (result?: unknown) => ActionResultValidation<Result>;
+ };
+ 
+ type ActionExecutionErrorHandlingData = {
+@@ -158,6 +184,26 @@ const getActionResultActionSummary = (key: LogtoActionKey, result: unknown) => {
+   }
+ };
+ 
++const toLoggableActionValidation = ({
++  rejection,
++}: ActionResultValidation<unknown>): { validation: LoggableActionValidation } & Pick<
++  LogPayload,
++  'result'
++> => {
++  if (!rejection) {
++    return { validation: { outcome: 'accepted' } };
++  }
++
++  // Parsing strips anything outside the loggable shape, in case a rejection carries more than
++  // its type declares.
++  const parsed = loggableActionValidationGuard.safeParse({ outcome: 'rejected', ...rejection });
++
++  return {
++    result: LogResult.Error,
++    validation: parsed.success ? parsed.data : { outcome: 'rejected', reason: rejection.reason },
++  };
++};
++
+ const getActionErrorFallback = (key: LogtoActionKey): ActionExecutionErrorPolicyDecision => {
+   switch (key) {
+     case LogtoActionKey.PostFirstFactorVerification: {
+@@ -339,19 +385,16 @@ export class ActionLibrary {
+     return result.value;
+   }
+ 
+-  async runAction<Event>({
++  async runAction<Event, Result>({
+     key,
+     auditContext: { createLog, ...auditContext },
++    validateResult,
+     ...eventSource
+-  }: RunActionData<Event>): Promise<unknown> {
++  }: RunActionData<Event, Result>): Promise<Result> {
+     const action = await this.findEnabledAction(key);
+ 
+-    if (!action) {
+-      return;
+-    }
+-
+-    if (!(await this.isActionsEnabledByQuota())) {
+-      return;
++    if (!action || !(await this.isActionsEnabledByQuota())) {
++      return resolveActionResultValidation(validateResult());
+     }
+ 
+     const event = 'getEvent' in eventSource ? await eventSource.getEvent() : eventSource.event;
+@@ -415,7 +458,11 @@ export class ActionLibrary {
+           properties: telemetryProperties,
+         });
+ 
+-        return applyActionExecutionErrorPolicyDecision(decision);
++        // The fallback is Logto's own value, not a script result, so any rejection it gets
++        // (such as `invalid_result` for `rejectInvalidCredentials`) is meaningless and not logged.
++        return resolveActionResultValidation(
++          validateResult(applyActionExecutionErrorPolicyDecision(decision))
++        );
+       }
+ 
+       const { result } = executionOutcome;
+@@ -427,7 +474,10 @@ export class ActionLibrary {
+         actionResult: toLoggableActionResult(result),
+       });
+ 
+-      return result;
++      const validation = validateResult(result);
++      log.append(toLoggableActionValidation(validation));
++
++      return resolveActionResultValidation(validation);
+     } finally {
+       trackActionExecutionMetrics({ durationMs, properties: telemetryProperties });
+     }
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 4124d20944d77342eaf8ed66330a18510a989a23..e2045b1e7f74b7f98567b42367ba816dceeefcf7 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -41,6 +41,10 @@ import {
+   mockUserWithMfaVerifications,
+ } from '#src/__mocks__/user.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import {
++  type ActionResultValidation,
++  resolveActionResultValidation,
++} from '#src/libraries/action.js';
+ import { HookContextManager } from '#src/libraries/hook/context-manager.js';
+ import { type InsertUserResult } from '#src/libraries/user.js';
+ import { LogEntry } from '#src/middleware/koa-audit-log.js';
+@@ -215,17 +219,22 @@ const createSignInInteraction = ({
+   const runActionHandler = jest.fn(
+     async (_input: { event: unknown; key: LogtoActionKey }): Promise<unknown> => undefined
+   );
+-  const runAction = jest.fn(
+-    async <Event>(
+-      input: { key: LogtoActionKey; auditContext: unknown } & (
+-        | { event: Event }
+-        | { getEvent: () => Promise<Event> }
+-      )
+-    ): Promise<unknown> => {
+-      const event = 'getEvent' in input ? await input.getEvent() : input.event;
+-      return runActionHandler({ key: input.key, event });
+-    }
+-  );
++  type RunActionInput<Event, Result> = {
++    key: LogtoActionKey;
++    auditContext: unknown;
++    validateResult: (result: unknown) => ActionResultValidation<Result>;
++  } & ({ event: Event } | { getEvent: () => Promise<Event> });
++  // Records calls; `jest.fn` would drop the generic signature `ActionLibrary.runAction` needs.
++  const runAction = jest.fn<void, [RunActionInput<unknown, unknown>]>();
++  const runActionWithValidation = async <Event, Result>(
++    input: RunActionInput<Event, Result>
++  ): Promise<Result> => {
++    runAction(input);
++    const event = 'getEvent' in input ? await input.getEvent() : input.event;
++    return resolveActionResultValidation(
++      input.validateResult(await runActionHandler({ key: input.key, event }))
++    );
++  };
+   const getUserContext = jest.fn().mockResolvedValue(mockJwtCustomizerUserContext);
+   const interactionDetailsMock = jest.fn();
+   const provider = withPersistedResult
+@@ -243,7 +252,7 @@ const createSignInInteraction = ({
+     {
+       users: userLibraries,
+       ssoConnectors,
+-      actions: { runAction },
++      actions: { runAction: runActionWithValidation },
+       jwtCustomizers: { getUserContext },
+     }
+   );
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 475343a026984740a427d05ae92934e75e46da5b..a5a4d520ee13b6b064fdb1dfb344a1c954c9a716 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -1654,27 +1654,25 @@ export default class ExperienceInteraction {
+     const {
+       libraries: { actions, jwtCustomizers },
+     } = this.tenant;
+-    const actionResult = validatePostSignInActionResult({
+-      userId,
+-      result: await actions.runAction({
++    const actionResult = await actions.runAction({
++      key: LogtoActionKey.PostSignIn,
++      auditContext: {
++        createLog: this.ctx.createLog,
++        sessionId: this.ctx.interactionDetails.jti,
++        ...getClientIdentifierPayload(
++          conditional(
++            typeof this.ctx.interactionDetails.params.client_id === 'string' &&
++              this.ctx.interactionDetails.params.client_id
++          )
++        ),
++        userId,
++      },
++      getEvent: async (): Promise<PostSignInEvent> => ({
+         key: LogtoActionKey.PostSignIn,
+-        auditContext: {
+-          createLog: this.ctx.createLog,
+-          sessionId: this.ctx.interactionDetails.jti,
+-          ...getClientIdentifierPayload(
+-            conditional(
+-              typeof this.ctx.interactionDetails.params.client_id === 'string' &&
+-                this.ctx.interactionDetails.params.client_id
+-            )
+-          ),
+-          userId,
+-        },
+-        getEvent: async (): Promise<PostSignInEvent> => ({
+-          key: LogtoActionKey.PostSignIn,
+-          interactionEvent: InteractionEvent.SignIn,
+-          user: await jwtCustomizers.getUserContext(userId),
+-        }),
++        interactionEvent: InteractionEvent.SignIn,
++        user: await jwtCustomizers.getUserContext(userId),
+       }),
++      validateResult: (result) => validatePostSignInActionResult({ userId, result }),
+     });
+ 
+     if (actionResult.action === 'updateUser') {
+diff --git a/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts b/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
+index 601202a077fe36dd035cd25d088dace81b6a0f71..ecd902f50aa7dacf4455e49a8b0445593604a628 100644
+--- a/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
++++ b/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
+@@ -9,15 +9,23 @@ import {
+ 
+ import { mockUser } from '#src/__mocks__/user.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { resolveActionResultValidation } from '#src/libraries/action.js';
+ import { WorkerThreadScriptRunner } from '#src/libraries/script-runner/worker-thread-script-runner.js';
+ 
+ import {
+   type ValidatedPostFirstFactorVerificationActionResult,
+   type ValidatedPostSignInActionResult,
+-  validatePostFirstFactorVerificationActionResult,
+-  validatePostSignInActionResult,
++  validatePostFirstFactorVerificationActionResult as validateFirstFactorResult,
++  validatePostSignInActionResult as validateSignInResult,
+ } from './action-result-validation.js';
+ 
++// Resolve validations the way `ActionLibrary.runAction` does: return the result or throw.
++const validatePostFirstFactorVerificationActionResult = (
++  input: Parameters<typeof validateFirstFactorResult>[0]
++) => resolveActionResultValidation(validateFirstFactorResult(input));
++const validatePostSignInActionResult = (input: Parameters<typeof validateSignInResult>[0]) =>
++  resolveActionResultValidation(validateSignInResult(input));
++
+ // Jest's asymmetric matcher is typed as `any`; the cast keeps the expected objects typed.
+ const anyString = expect.any(String) as string;
+ const signInIdentifier = {
+@@ -95,9 +103,6 @@ const migratedMfaVerifications: ActionMfaVerification[] = [
+ 
+ describe('validatePostFirstFactorVerificationActionResult', () => {
+   it.each([
+-    undefined,
+-    null,
+-    {},
+     [],
+     { action: 'createUser', user: { name: 'Jane Doe' } },
+     { action: 'createUser', passwordVerified: true },
+@@ -280,19 +285,25 @@ describe('validatePostFirstFactorVerificationActionResult', () => {
+   });
+ 
+   it.each([
+-    { type: MfaFactor.TOTP, secret: 'invalid' },
+-    { type: MfaFactor.BackupCode, codes: ['invalid'] },
+-    { type: MfaFactor.BackupCode, codes: [] },
+-    { type: MfaFactor.BackupCode, codes: [...backupCodes, 'abcdef0123'] },
+-    {
+-      type: MfaFactor.WebAuthn,
+-      credentialId: 'AQIDBA',
+-      publicKey: 'not base64url!',
+-      counter: 0,
+-    },
+-  ])('rejects malformed MFA credential %#', (mfaVerification) => {
++    [{ type: MfaFactor.TOTP, secret: 'invalid' }, 'invalid_totp_secret'],
++    [{ type: MfaFactor.BackupCode, codes: ['invalid'] }, 'invalid_backup_code_format'],
++    [{ type: MfaFactor.BackupCode, codes: [] }, 'invalid_backup_code_count'],
++    [
++      { type: MfaFactor.BackupCode, codes: [...backupCodes, 'abcdef0123'] },
++      'invalid_backup_code_count',
++    ],
++    [
++      {
++        type: MfaFactor.WebAuthn,
++        credentialId: 'AQIDBA',
++        publicKey: 'not base64url!',
++        counter: 0,
++      },
++      'invalid_webauthn_credential',
++    ],
++  ] as const)('rejects malformed MFA credential %#', (mfaVerification, reason) => {
+     expect(
+-      validatePostFirstFactorVerificationActionResult({
++      validateFirstFactorResult({
+         event: p1Event(null),
+         result: {
+           action: 'createUser',
+@@ -303,7 +314,92 @@ describe('validatePostFirstFactorVerificationActionResult', () => {
+           mfaVerifications: [mfaVerification],
+         },
+       })
+-    ).toEqual(invalidCredentialsResult);
++    ).toEqual({
++      result: invalidCredentialsResult,
++      rejection: {
++        reason: 'invalid_mfa_verification',
++        mfaVerification: { index: 0, type: mfaVerification.type, reason },
++      },
++    });
++  });
++
++  it('reports the first invalid MFA factor without echoing credentials', () => {
++    const leakedSecret = 'leaked-totp-secret';
++    const leakedBackupCode = 'leaked-backup-code';
++    const validation = validateFirstFactorResult({
++      event: p1Event(null),
++      result: {
++        action: 'createUser',
++        passwordVerified: true,
++        user: { name: 'Jane Doe' },
++        mfaVerifications: [
++          { type: MfaFactor.TOTP, secret: totpSecret },
++          { type: MfaFactor.TOTP, secret: leakedSecret },
++          { type: MfaFactor.BackupCode, codes: [leakedBackupCode] },
++        ],
++      },
++    });
++
++    expect(validation).toEqual({
++      result: invalidCredentialsResult,
++      rejection: {
++        reason: 'invalid_mfa_verification',
++        mfaVerification: { index: 1, type: MfaFactor.TOTP, reason: 'invalid_totp_secret' },
++      },
++    });
++    expect(JSON.stringify(validation)).not.toContain(leakedSecret);
++    expect(JSON.stringify(validation)).not.toContain(leakedBackupCode);
++  });
++
++  it.each([
++    [
++      { action: 'createUser', passwordVerified: 'leaked-literal', user: { name: 'Jane Doe' } },
++      {
++        reason: 'invalid_result',
++        issues: [{ path: ['passwordVerified'], code: 'invalid_literal' }],
++      },
++    ],
++    [
++      {
++        action: 'createUser',
++        passwordVerified: true,
++        user: { name: 'Jane Doe', passwordEncrypted: 'leaked-literal' },
++      },
++      {
++        reason: 'invalid_user_patch',
++        issues: [{ path: ['user'], code: 'unrecognized_keys', keys: ['passwordEncrypted'] }],
++      },
++    ],
++  ])('reports why a malformed result is rejected without its values %#', (result, rejection) => {
++    const validation = validateFirstFactorResult({ event: p1Event(null), result });
++
++    expect(validation).toEqual({ result: invalidCredentialsResult, rejection });
++    expect(JSON.stringify(validation)).not.toContain('leaked-literal');
++  });
++
++  it.each([undefined, null, {}])('declines without a rejection for no-op result %#', (result) => {
++    expect(validateFirstFactorResult({ event: p1Event(null), result })).toEqual({
++      result: invalidCredentialsResult,
++    });
++  });
++
++  it('reports identity conflicts and identifier changes as rejections', () => {
++    expect(
++      validateFirstFactorResult({
++        event: p1Event(actionUser),
++        result: { action: 'createUser', passwordVerified: true, user: { name: 'Jane Doe' } },
++      })
++    ).toMatchObject({ rejection: { reason: 'identity_conflict' } });
++    expect(
++      validateFirstFactorResult({
++        event: p1Event(actionUser),
++        result: {
++          action: 'updateUser',
++          passwordVerified: true,
++          user: { primaryEmail: 'other@example.com' },
++        },
++      })
++    ).toMatchObject({ rejection: { reason: 'sign_in_identifier_changed' } });
+   });
+ 
+   it('throws identity conflict when createUser is returned for an existing event user', () => {
+@@ -428,6 +524,21 @@ describe('validatePostFirstFactorVerificationActionResult', () => {
+ });
+ 
+ describe('validatePostSignInActionResult', () => {
++  it('reports an invalid user patch with the rejected field path', () => {
++    expect(
++      validateSignInResult({
++        userId: actionUser.id,
++        result: { action: 'updateUser', user: { id: 'not-allowed', scriptOnlyKey: 'value' } },
++      })
++    ).toEqual({
++      error: new RequestError({ code: 'session.verification_failed', status: 400 }),
++      rejection: {
++        reason: 'invalid_user_patch',
++        issues: [{ path: ['user'], code: 'unrecognized_keys', keys: ['id'] }],
++      },
++    });
++  });
++
+   it.each([undefined, null, {}, { action: 'updateUser' }])(
+     'returns continue for no-op result %#',
+     (result) => {
+@@ -550,6 +661,9 @@ describe('validatePostSignInActionResult', () => {
+     { action: 'updateUser', user: null },
+     { action: 'updateUser', user: { id: 'not-allowed' } },
+   ])('throws verification failure for invalid result %#', (result) => {
++    expect(validateSignInResult({ userId: actionUser.id, result })).toMatchObject({
++      rejection: { reason: expect.stringMatching(/^invalid_(result|user_patch)$/) as string },
++    });
+     expect(() =>
+       validatePostSignInActionResult({
+         userId: actionUser.id,
+diff --git a/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts b/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
+index ea23fad2ea6b9f256260955c31064197f68158f1..4e4628ea94a43279f892f1921b26a81e0f87d486 100644
+--- a/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
++++ b/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
+@@ -1,6 +1,6 @@
+ import {
+   type ActionMfaVerification,
+-  type ActionUserPatch,
++  type ActionResultRejection,
+   type InteractionIdentifier,
+   type MfaVerification,
+   MfaFactor,
+@@ -10,15 +10,17 @@ import {
+ } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+ import { conditional, isPlainObject } from '@silverhand/essentials';
++import { ZodError } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { doesActionPreserveSignInIdentifier } from '#src/libraries/action-identifier-validation.js';
++import { toLoggableActionResultIssues } from '#src/libraries/action-sanitization.js';
++import { type ActionResultValidation } from '#src/libraries/action.js';
+ import {
+   backupCodeCount,
+   isValidBackupCode,
+ } from '#src/libraries/verification-helpers/backup-code-validation.js';
+ import { validateTotpSecret } from '#src/libraries/verification-helpers/totp-validation.js';
+-import assertThat from '#src/utils/assert-that.js';
+ 
+ import { type ActionProvisioningProfile } from '../../types.js';
+ 
+@@ -55,46 +57,73 @@ export type ValidatedPostSignInActionResult =
+ const isActionResultObject = (result: unknown): result is Record<string, unknown> =>
+   isPlainObject(result);
+ 
+-const invalidCredentialsResult = (): ActionRejectInvalidCredentialsResult => ({
+-  action: 'rejectInvalidCredentials',
++/** `null`, `undefined`, and `{}` are how a script returns no decision. */
++const isEmptyActionResult = (result: unknown) =>
++  result === null ||
++  result === undefined ||
++  (isActionResultObject(result) && Object.keys(result).length === 0);
++
++type PostFirstFactorVerificationActionResultValidation =
++  ActionResultValidation<ValidatedPostFirstFactorVerificationActionResult>;
++
++type PostSignInActionResultValidation = ActionResultValidation<ValidatedPostSignInActionResult>;
++
++type ActionMfaVerificationRejectionReason = NonNullable<
++  ActionResultRejection['mfaVerification']
++>['reason'];
++
++const rejectInvalidCredentials = (
++  rejection: ActionResultRejection
++): PostFirstFactorVerificationActionResultValidation => ({
++  result: { action: 'rejectInvalidCredentials' },
++  rejection,
+ });
+ 
+ const continueResult = (): ValidatedPostSignInActionResult => ({
+   action: 'continue',
+ });
+ 
+-const identityConflictError = () =>
+-  new RequestError({ code: 'session.identity_conflict', status: 409 });
++const identityConflict = (): PostFirstFactorVerificationActionResultValidation => ({
++  error: new RequestError({ code: 'session.identity_conflict', status: 409 }),
++  rejection: { reason: 'identity_conflict' },
++});
+ 
+-const verificationFailedError = () =>
+-  new RequestError({ code: 'session.verification_failed', status: 400 });
++const signInIdentifierChanged = (
++  identifier: InteractionIdentifier
++): PostFirstFactorVerificationActionResultValidation => ({
++  error: new RequestError(
++    { code: 'action.sign_in_identifier_changed', status: 422 },
++    { identifierType: identifier.type }
++  ),
++  rejection: { reason: 'sign_in_identifier_changed' },
++});
+ 
+-const toActionProvisioningProfileSafe = (user: unknown) => {
++const verificationFailed = (
++  rejection: ActionResultRejection
++): PostSignInActionResultValidation => ({
++  error: new RequestError({ code: 'session.verification_failed', status: 400 }),
++  rejection,
++});
++
++const parseActionProvisioningProfile = (
++  user: unknown
++): { profile: ActionProvisioningProfile } | { rejection: ActionResultRejection } => {
+   try {
+-    return toActionProvisioningProfile(user);
+-  } catch {
+-    // eslint-disable-next-line unicorn/no-useless-undefined -- explicit undefined; bare `return` trips no-useless-return
+-    return undefined;
++    return { profile: toActionProvisioningProfile(user) };
++  } catch (error: unknown) {
++    return {
++      rejection: {
++        reason: 'invalid_user_patch',
++        ...conditional(
++          error instanceof ZodError && {
++            issues: toLoggableActionResultIssues(error.issues, ['user']),
++          }
++        ),
++      },
++    };
+   }
+ };
+ 
+-const assertActionPreservesSignInIdentifier = (
+-  identifier: InteractionIdentifier,
+-  userPatch: ActionUserPatch
+-) => {
+-  assertThat(
+-    doesActionPreserveSignInIdentifier(identifier, userPatch),
+-    new RequestError(
+-      { code: 'action.sign_in_identifier_changed', status: 422 },
+-      { identifierType: identifier.type }
+-    )
+-  );
+-};
+-
+-type MfaVerificationsResult =
+-  | { success: true; mfaVerifications?: MfaVerification[] }
+-  | { success: false };
+-
+ /** WebAuthn credential IDs and public keys are unpadded Base64URL strings. */
+ const isBase64Url = (value: string) => /^[\w-]+$/.test(value) && value.length % 4 !== 1;
+ 
+@@ -114,18 +143,27 @@ const normalizeTotpSecret = (secret: string) => {
+  * Migrated users may have used some of their backup codes, so scripts pass only the unused ones:
+  * accept up to a full set instead of exactly one.
+  */
+-const isValidMigratedBackupCodes = (codes: string[]) =>
+-  codes.length > 0 &&
+-  codes.length <= backupCodeCount &&
+-  codes.every((code) => isValidBackupCode(code));
++const getMigratedBackupCodesRejectionReason = (
++  codes: string[]
++): ActionMfaVerificationRejectionReason | undefined => {
++  if (codes.length === 0 || codes.length > backupCodeCount) {
++    return 'invalid_backup_code_count';
++  }
++
++  if (!codes.every((code) => isValidBackupCode(code))) {
++    return 'invalid_backup_code_format';
++  }
++};
+ 
+ /**
+  * Convert one script-supplied MFA factor into a stored verification.
+  *
+- * Returns `undefined` when the factor carries invalid credential material. Format errors never
+- * echo the credential, so a malformed secret or backup code cannot leak through an error message.
++ * Returns the rejection reason when the factor carries invalid credential material. The reason
++ * never echoes the credential, so a malformed secret or backup code cannot leak through it.
+  */
+-const toMfaVerification = (input: ActionMfaVerification): MfaVerification | undefined => {
++const toMfaVerification = (
++  input: ActionMfaVerification
++): { verification: MfaVerification } | { reason: ActionMfaVerificationRejectionReason } => {
+   const base = {
+     id: generateStandardId(),
+     createdAt: new Date().toISOString(),
+@@ -136,57 +174,62 @@ const toMfaVerification = (input: ActionMfaVerification): MfaVerification | unde
+       const secret = normalizeTotpSecret(input.secret);
+ 
+       return validateTotpSecret(secret)
+-        ? {
+-            ...base,
+-            type: input.type,
+-            key: secret,
+-          }
+-        : undefined;
++        ? { verification: { ...base, type: input.type, key: secret } }
++        : { reason: 'invalid_totp_secret' };
+     }
+     case MfaFactor.BackupCode: {
+-      return isValidMigratedBackupCodes(input.codes)
+-        ? {
+-            ...base,
+-            type: input.type,
+-            codes: input.codes.map((code) => ({ code })),
+-          }
+-        : undefined;
++      const reason = getMigratedBackupCodesRejectionReason(input.codes);
++
++      return reason
++        ? { reason }
++        : {
++            verification: {
++              ...base,
++              type: input.type,
++              codes: input.codes.map((code) => ({ code })),
++            },
++          };
+     }
+     case MfaFactor.WebAuthn: {
+       return isValidWebAuthnCredential(input.credentialId, input.publicKey)
+         ? {
+-            ...base,
+-            type: input.type,
+-            credentialId: input.credentialId,
+-            publicKey: input.publicKey,
+-            counter: input.counter,
+-            ...conditional(input.transports !== undefined && { transports: input.transports }),
+-            agent: input.agent ?? '',
+-            ...conditional(input.name !== undefined && { name: input.name }),
++            verification: {
++              ...base,
++              type: input.type,
++              credentialId: input.credentialId,
++              publicKey: input.publicKey,
++              counter: input.counter,
++              ...conditional(input.transports !== undefined && { transports: input.transports }),
++              agent: input.agent ?? '',
++              ...conditional(input.name !== undefined && { name: input.name }),
++            },
+           }
+-        : undefined;
++        : { reason: 'invalid_webauthn_credential' };
+     }
+   }
+ };
+ 
+-const toMfaVerifications = (
+-  inputs: ActionMfaVerification[] | undefined
+-): MfaVerificationsResult => {
+-  if (!inputs || inputs.length === 0) {
+-    return { success: true };
+-  }
+-
+-  const mfaVerifications = inputs.reduce<MfaVerification[] | undefined>((verifications, input) => {
+-    if (!verifications) {
+-      return;
+-    }
++/** Convert every migrated factor, or reject with the index and type of the first invalid one. */
++const toMfaVerifications = (inputs: ActionMfaVerification[] = []) =>
++  inputs.reduce<{ mfaVerifications: MfaVerification[] } | { rejection: ActionResultRejection }>(
++    (converted, input, index) => {
++      if ('rejection' in converted) {
++        return converted;
++      }
+ 
+-    const verification = toMfaVerification(input);
+-    return verification ? [...verifications, verification] : undefined;
+-  }, []);
++      const verification = toMfaVerification(input);
+ 
+-  return mfaVerifications ? { success: true, mfaVerifications } : { success: false };
+-};
++      return 'reason' in verification
++        ? {
++            rejection: {
++              reason: 'invalid_mfa_verification',
++              mfaVerification: { index, type: input.type, reason: verification.reason },
++            },
++          }
++        : { mfaVerifications: [...converted.mfaVerifications, verification.verification] };
++    },
++    { mfaVerifications: [] }
++  );
+ 
+ export const validatePostFirstFactorVerificationActionResult = ({
+   event,
+@@ -194,47 +237,65 @@ export const validatePostFirstFactorVerificationActionResult = ({
+ }: {
+   event: Pick<PostFirstFactorVerificationEvent, 'user' | 'identifier'>;
+   result: unknown;
+-}): ValidatedPostFirstFactorVerificationActionResult => {
++}): PostFirstFactorVerificationActionResultValidation => {
++  // Returning nothing is how a script declines, as the console's default script does when the
++  // password does not match. That is a valid result, not a malformed one.
++  if (isEmptyActionResult(result)) {
++    return { result: { action: 'rejectInvalidCredentials' } };
++  }
++
+   const parsed = postFirstFactorVerificationResultGuard.safeParse(result);
+ 
+   if (!parsed.success) {
+-    return invalidCredentialsResult();
++    return rejectInvalidCredentials({
++      reason: 'invalid_result',
++      issues: toLoggableActionResultIssues(parsed.error.issues),
++    });
+   }
+ 
+-  const profile = toActionProvisioningProfileSafe(parsed.data.user);
++  const parsedProfile = parseActionProvisioningProfile(parsed.data.user);
+ 
+-  if (!profile) {
+-    return invalidCredentialsResult();
++  if ('rejection' in parsedProfile) {
++    return rejectInvalidCredentials(parsedProfile.rejection);
+   }
+ 
+-  const mfaVerificationsResult = toMfaVerifications(parsed.data.mfaVerifications);
++  const convertedMfaVerifications = toMfaVerifications(parsed.data.mfaVerifications);
+ 
+-  if (!mfaVerificationsResult.success) {
+-    return invalidCredentialsResult();
++  if ('rejection' in convertedMfaVerifications) {
++    return rejectInvalidCredentials(convertedMfaVerifications.rejection);
+   }
+ 
+-  const { mfaVerifications } = mfaVerificationsResult;
++  const { profile } = parsedProfile;
++  const { mfaVerifications } = convertedMfaVerifications;
+ 
+-  assertActionPreservesSignInIdentifier(event.identifier, profile);
++  if (!doesActionPreserveSignInIdentifier(event.identifier, profile)) {
++    return signInIdentifierChanged(event.identifier);
++  }
++
++  const migratedMfaVerifications = conditional(mfaVerifications.length > 0 && { mfaVerifications });
+ 
+   switch (parsed.data.action) {
+     case 'createUser': {
+-      assertThat(event.user === null, identityConflictError());
++      if (event.user !== null) {
++        return identityConflict();
++      }
+ 
+       return {
+-        action: 'createUser',
+-        user: profile,
+-        ...conditional(mfaVerifications && { mfaVerifications }),
++        result: { action: 'createUser', user: profile, ...migratedMfaVerifications },
+       };
+     }
+     case 'updateUser': {
+-      assertThat(event.user, identityConflictError());
++      if (!event.user) {
++        return identityConflict();
++      }
+ 
+       return {
+-        action: 'updateUser',
+-        userId: event.user.id,
+-        user: profile,
+-        ...conditional(mfaVerifications && { mfaVerifications }),
++        result: {
++          action: 'updateUser',
++          userId: event.user.id,
++          user: profile,
++          ...migratedMfaVerifications,
++        },
+       };
+     }
+   }
+@@ -246,38 +307,37 @@ export const validatePostSignInActionResult = ({
+ }: {
+   userId: string;
+   result: unknown;
+-}): ValidatedPostSignInActionResult => {
+-  if (result === null || result === undefined) {
+-    return continueResult();
++}): PostSignInActionResultValidation => {
++  if (isEmptyActionResult(result)) {
++    return { result: continueResult() };
+   }
+ 
+   if (!isActionResultObject(result)) {
+-    throw verificationFailedError();
+-  }
+-
+-  if (Object.keys(result).length === 0) {
+-    return continueResult();
++    return verificationFailed({ reason: 'invalid_result' });
+   }
+ 
+   const parsed = postSignInResultGuard.safeParse(result);
+ 
+-  assertThat(parsed.success, verificationFailedError());
++  if (!parsed.success) {
++    return verificationFailed({
++      reason: 'invalid_result',
++      issues: toLoggableActionResultIssues(parsed.error.issues),
++    });
++  }
+ 
+   switch (parsed.data.action) {
+     case 'updateUser': {
+       if (parsed.data.user === undefined) {
+-        return continueResult();
++        return { result: continueResult() };
+       }
+ 
+-      const profile = toActionProvisioningProfileSafe(parsed.data.user);
++      const parsedProfile = parseActionProvisioningProfile(parsed.data.user);
+ 
+-      assertThat(profile, verificationFailedError());
++      if ('rejection' in parsedProfile) {
++        return verificationFailed(parsedProfile.rejection);
++      }
+ 
+-      return {
+-        action: 'updateUser',
+-        userId,
+-        user: profile,
+-      };
++      return { result: { action: 'updateUser', userId, user: parsedProfile.profile } };
+     }
+   }
+ };
+diff --git a/packages/core/src/routes/experience/verification-routes/password-verification.test.ts b/packages/core/src/routes/experience/verification-routes/password-verification.test.ts
+index b90b9518dfec6eb6a1300015dc9e205015aae964..4e613dc92f46e4024c79db69f7efb66e3944cb36 100644
+--- a/packages/core/src/routes/experience/verification-routes/password-verification.test.ts
++++ b/packages/core/src/routes/experience/verification-routes/password-verification.test.ts
+@@ -13,6 +13,10 @@ import { createMockUtils } from '@logto/shared/esm';
+ 
+ import { mockUser } from '#src/__mocks__/user.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import {
++  type ActionResultValidation,
++  resolveActionResultValidation,
++} from '#src/libraries/action.js';
+ 
+ const { jest } = import.meta;
+ const { mockEsm } = createMockUtils(jest);
+@@ -191,7 +195,10 @@ const registerRoute = () => {
+     {
+       libraries: {
+         actions: {
+-          runAction,
++          // `runAction` mocks the raw script result; validation runs as it does in `ActionLibrary`.
++          runAction: async <Result>(input: {
++            validateResult: (result: unknown) => ActionResultValidation<Result>;
++          }) => resolveActionResultValidation(input.validateResult(await runAction(input))),
+         },
+       },
+       queries: {
+@@ -305,6 +312,8 @@ describe('password verification route PostFirstFactorVerification fallback', ()
+     await expect(getSentinelPromise()).rejects.toBe(invalidCredentialsError);
+     expect(runAction).toHaveBeenCalledWith({
+       key: LogtoActionKey.PostFirstFactorVerification,
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
++      validateResult: expect.any(Function),
+       auditContext: {
+         createLog,
+         sessionId,
+@@ -427,6 +436,8 @@ describe('password verification route PostFirstFactorVerification fallback', ()
+ 
+     expect(runAction).toHaveBeenCalledWith({
+       key: LogtoActionKey.PostFirstFactorVerification,
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
++      validateResult: expect.any(Function),
+       auditContext: {
+         createLog,
+         sessionId,
+diff --git a/packages/core/src/routes/experience/verification-routes/password-verification.ts b/packages/core/src/routes/experience/verification-routes/password-verification.ts
+index 10c839448fd4c2f16582b7351b5d5d61fe8dbb9d..9920e229669ae2e0365415119af6ee6a809f6cf8 100644
+--- a/packages/core/src/routes/experience/verification-routes/password-verification.ts
++++ b/packages/core/src/routes/experience/verification-routes/password-verification.ts
+@@ -196,23 +196,22 @@ const verifyIdentifierPassword = async (
+           password,
+         };
+ 
+-        const actionResult = validatePostFirstFactorVerificationActionResult({
++        const actionResult = await libraries.actions.runAction({
++          key: LogtoActionKey.PostFirstFactorVerification,
+           event,
+-          result: await libraries.actions.runAction({
+-            key: LogtoActionKey.PostFirstFactorVerification,
+-            event,
+-            auditContext: {
+-              createLog: ctx.createLog,
+-              sessionId: ctx.interactionDetails.jti,
+-              ...getClientIdentifierPayload(
+-                conditional(
+-                  typeof ctx.interactionDetails.params.client_id === 'string' &&
+-                    ctx.interactionDetails.params.client_id
+-                )
+-              ),
+-              userId: existingUser?.id,
+-            },
+-          }),
++          auditContext: {
++            createLog: ctx.createLog,
++            sessionId: ctx.interactionDetails.jti,
++            ...getClientIdentifierPayload(
++              conditional(
++                typeof ctx.interactionDetails.params.client_id === 'string' &&
++                  ctx.interactionDetails.params.client_id
++              )
++            ),
++            userId: existingUser?.id,
++          },
++          validateResult: (result) =>
++            validatePostFirstFactorVerificationActionResult({ event, result }),
+         });
+ 
+         if (actionResult.action === 'rejectInvalidCredentials') {
+diff --git a/packages/schemas/src/types/logto-config/action.ts b/packages/schemas/src/types/logto-config/action.ts
+index daa095327830015abc9a796ecf2baed001023d7e..6d589cf861fc25ea48c98125af3ae5c1abd0b64f 100644
+--- a/packages/schemas/src/types/logto-config/action.ts
++++ b/packages/schemas/src/types/logto-config/action.ts
+@@ -206,3 +206,65 @@ export type LoggableActionResult = {
+   userFields: Array<keyof ActionUserPatch>;
+   unknownFieldCount: number;
+ };
++
++export const actionResultRejectionReasons = Object.freeze([
++  /** The result does not match the result shape of the Action type. */
++  'invalid_result',
++  /** The user patch contains a field or value that Logto does not accept. */
++  'invalid_user_patch',
++  /** A migrated MFA factor carries invalid credential material. */
++  'invalid_mfa_verification',
++  /** The user patch changes the identifier the end user signed in with. */
++  'sign_in_identifier_changed',
++  /** The requested action does not match whether the end user exists. */
++  'identity_conflict',
++] as const);
++
++export const actionMfaVerificationRejectionReasons = Object.freeze([
++  'invalid_totp_secret',
++  'invalid_backup_code_count',
++  'invalid_backup_code_format',
++  'invalid_webauthn_credential',
++] as const);
++
++/**
++ * Why Logto rejected an Action result, in a form that is safe to persist in audit logs.
++ *
++ * Results can carry credentials such as TOTP secrets and backup codes, so this only names enum
++ * reasons, Zod issue codes, known field names and paths, and the index and type of a rejected MFA
++ * factor. It never carries a value from the result.
++ */
++export const actionResultRejectionGuard = z.object({
++  reason: z.enum(actionResultRejectionReasons),
++  issues: z
++    .object({
++      path: z.union([z.string(), z.number()]).array(),
++      code: z.nativeEnum(z.ZodIssueCode),
++      /** For `unrecognized_keys`, the rejected keys that are known field names. */
++      keys: z.string().array().optional(),
++    })
++    .array()
++    .optional(),
++  mfaVerification: z
++    .object({
++      index: z.number().int().nonnegative(),
++      type: z.nativeEnum(MfaFactor),
++      reason: z.enum(actionMfaVerificationRejectionReasons),
++    })
++    .optional(),
++});
++
++export type ActionResultRejection = z.infer<typeof actionResultRejectionGuard>;
++
++/**
++ * The audit-log record of whether Logto accepted an Action result.
++ *
++ * `accepted` means the result passed validation, not that it was applied: later steps such as
++ * provisioning can still fail, for example on an MFA factor or email the user store already has.
++ */
++export const loggableActionValidationGuard = z.discriminatedUnion('outcome', [
++  z.object({ outcome: z.literal('accepted') }),
++  actionResultRejectionGuard.extend({ outcome: z.literal('rejected') }),
++]);
++
++export type LoggableActionValidation = z.infer<typeof loggableActionValidationGuard>;

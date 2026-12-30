@@ -1,0 +1,366 @@
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 7b16384ad76ac9f09ddce8a97d0f82d12ca57c1b..48d57c834f1f4bb62addd091dcfbe5c22e391b03 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -314,6 +314,28 @@ const createSignInInteraction = ({
+   };
+ };
+ 
++const createRegisterInteraction = () => {
++  const interaction = createSignInInteraction({
++    headers: { 'user-agent': 'pre-register-test-agent' },
++    interactionEvent: InteractionEvent.Register,
++    interactionResult: { userId: undefined },
++    signInExperienceOverrides: {
++      signUp: { identifiers: [SignInIdentifier.Email], password: false, verify: true },
++    },
++  });
++  const { libraries, queries } = interaction.signInTenant;
++  const record = new EmailCodeVerification(libraries, queries, {
++    id: 'pre_register_email_verification_id',
++    type: VerificationType.EmailVerificationCode,
++    identifier: { type: SignInIdentifier.Email, value: mockEmail },
++    templateType: TemplateType.Register,
++    verified: true,
++  });
++  interaction.experienceInteraction.setVerificationRecord(record);
++
++  return { ...interaction, record };
++};
++
+ describe('ExperienceInteraction class', () => {
+   const tenant = new MockTenant(
+     createMockProvider(mockProviderInteractionDetails),
+@@ -325,13 +347,14 @@ describe('ExperienceInteraction class', () => {
+     { users: userLibraries, ssoConnectors }
+   );
+ 
+-  // @ts-expect-error --mock test context
+   const ctx: WithHooksAndLogsContext = {
+     assignReleaseOnSuccessInteractionHookResult: jest.fn(),
+     assignReleaseAnywayInteractionHookResult: jest.fn(),
+     appendDataHookContext: jest.fn(),
++    appendExceptionHookContext: jest.fn(),
+     ...createContextWithRouteParameters(),
+     ...createMockLogContext(),
++    interactionDetails: { params: {} } as unknown as Interaction,
+   };
+   const { libraries, queries } = tenant;
+ 
+@@ -715,6 +738,56 @@ describe('ExperienceInteraction class', () => {
+       expect(runAction).not.toHaveBeenCalled();
+     });
+ 
++    describe('PreRegister action', () => {
++      it('runs before the user is created with the final profile and request context', async () => {
++        setDevFeaturesEnabled(true);
++        const { experienceInteraction, record, runActionHandler } = createRegisterInteraction();
++        const createUser = jest.spyOn(experienceInteraction.provisionLibrary, 'createUser');
++
++        await experienceInteraction.createUser(record.id);
++
++        expect(runActionHandler).toHaveBeenCalledWith({
++          key: LogtoActionKey.PreRegister,
++          event: {
++            key: LogtoActionKey.PreRegister,
++            interactionEvent: InteractionEvent.Register,
++            verificationTypes: [VerificationType.EmailVerificationCode],
++            user: { primaryEmail: mockEmail },
++            applicationId: adminConsoleApplicationId,
++            // The mock request has no IP, so only the user agent is present.
++            request: { userAgent: 'pre-register-test-agent' },
++          },
++        });
++        expect(runActionHandler.mock.invocationCallOrder[0]).toBeLessThan(
++          createUser.mock.invocationCallOrder[0]!
++        );
++      });
++
++      it('does not create the user when the action denies the registration', async () => {
++        setDevFeaturesEnabled(true);
++        const { experienceInteraction, record, runActionHandler } = createRegisterInteraction();
++        const createUser = jest.spyOn(experienceInteraction.provisionLibrary, 'createUser');
++        runActionHandler.mockResolvedValueOnce({ action: 'deny', message: 'Use a work email.' });
++
++        await expect(experienceInteraction.createUser(record.id)).rejects.toMatchError(
++          new RequestError(
++            { code: 'action.registration_denied', status: 422 },
++            { message: 'Use a work email.' }
++          )
++        );
++        expect(createUser).not.toHaveBeenCalled();
++      });
++
++      it('does not run when dev features are disabled', async () => {
++        setDevFeaturesEnabled(false);
++        const { experienceInteraction, record, runAction } = createRegisterInteraction();
++
++        await experienceInteraction.createUser(record.id);
++
++        expect(runAction).not.toHaveBeenCalled();
++      });
++    });
++
+     it('updates user when PostSignIn action returns updateUser', async () => {
+       const { experienceInteraction, runActionHandler } = createSignInInteraction();
+       const updateUser = jest.spyOn(experienceInteraction.provisionLibrary, 'updateUser');
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 4b5faaf38639f00a16431d2374054a84254785c5..fb98e1f7874fc799e5a299224939b134e57a1dcf 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -21,6 +21,7 @@ import {
+   type AuthenticationProof,
+   type InteractionAuthenticationContext,
+   type PostSignInEvent,
++  type PreRegisterEvent,
+   type RequestedAuthenticationContext,
+   type SignInExperience,
+   type SubjectProofConnector,
+@@ -29,9 +30,10 @@ import {
+   type User,
+ } from '@logto/schemas';
+ import { maskEmail, maskPhone } from '@logto/shared';
+-import { conditional, trySafe } from '@silverhand/essentials';
++import { conditional, pick, removeUndefinedKeys, trySafe } from '@silverhand/essentials';
+ import { z } from 'zod';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { isMfaRequiredByUser } from '#src/libraries/sign-in-experience/mfa-policy.js';
+ import { buildUserPasswordPayload } from '#src/libraries/user.utils.js';
+@@ -57,7 +59,10 @@ import {
+   mergeUserMfaVerifications,
+   parseMfaPropertiesToUserConfig,
+ } from './helpers.js';
+-import { validatePostSignInActionResult } from './libraries/action-result-validation.js';
++import {
++  validatePostSignInActionResult,
++  validatePreRegisterActionResult,
++} from './libraries/action-result-validation.js';
+ import { AdaptiveMfaValidator } from './libraries/adaptive-mfa-validator/index.js';
+ import { type AdaptiveMfaResult } from './libraries/adaptive-mfa-validator/types.js';
+ import {
+@@ -576,6 +581,11 @@ export default class ExperienceInteraction {
+       hasVerifiedSsoIdentity: this.hasVerifiedSsoIdentity,
+     });
+ 
++    // Pre-register action
++    if (EnvSet.values.isDevFeaturesEnabled) {
++      await this.triggerPreRegisterAction();
++    }
++
+     const user = await this.provisionLibrary.createUser(this.profile.data);
+     log?.append({ user });
+ 
+@@ -1686,6 +1696,94 @@ export default class ExperienceInteraction {
+     }
+   }
+ 
++  /**
++   * @throws {RequestError} with 422 `action.registration_denied` if the script denies the registration
++   * @throws {RequestError} with 422 `action.general` if the script fails under the `block` policy or
++   * returns an invalid result
++   */
++  private async triggerPreRegisterAction() {
++    const { actions } = this.tenant.libraries;
++    const clientId = conditional(
++      typeof this.ctx.interactionDetails.params.client_id === 'string' &&
++        this.ctx.interactionDetails.params.client_id
++    );
++    const clientIdentifier = getClientIdentifierPayload(clientId);
++
++    const actionResult = await actions.runAction({
++      key: LogtoActionKey.PreRegister,
++      auditContext: {
++        createLog: this.ctx.createLog,
++        sessionId: this.ctx.interactionDetails.jti,
++        ...clientIdentifier,
++      },
++      getEvent: async (): Promise<PreRegisterEvent> => this.getPreRegisterEvent(clientIdentifier),
++      validateResult: validatePreRegisterActionResult,
++    });
++
++    if (actionResult.action === 'deny') {
++      throw new RequestError(
++        { code: 'action.registration_denied', status: 422 },
++        conditional(actionResult.message && { message: actionResult.message })
++      );
++    }
++  }
++
++  private getPreRegisterEvent({
++    applicationId,
++  }: ReturnType<typeof getClientIdentifierPayload>): PreRegisterEvent {
++    const { socialIdentity, enterpriseSsoIdentity } = this.profile.data;
++    const userAgent = this.ctx.request.headers['user-agent'];
++
++    return {
++      key: LogtoActionKey.PreRegister,
++      interactionEvent: InteractionEvent.Register,
++      verificationTypes: this.verificationRecordsArray
++        .filter(({ isVerified }) => isVerified)
++        .map(({ type }) => type),
++      user: {
++        ...removeUndefinedKeys(
++          pick(
++            this.profile.data,
++            'username',
++            'primaryEmail',
++            'primaryPhone',
++            'name',
++            'avatar',
++            'profile',
++            'customData'
++          )
++        ),
++        // The IdP raw data and SSO detail are left out: their size is unbounded and scripts
++        // that screen sign-ups do not need them.
++        ...conditional(
++          socialIdentity && {
++            socialIdentity: {
++              target: socialIdentity.target,
++              userInfo: removeUndefinedKeys(
++                pick(socialIdentity.userInfo, 'id', 'email', 'phone', 'name', 'avatar')
++              ),
++            },
++          }
++        ),
++        ...conditional(
++          enterpriseSsoIdentity && {
++            enterpriseSsoIdentity: pick(
++              enterpriseSsoIdentity,
++              'ssoConnectorId',
++              'issuer',
++              'identityId'
++            ),
++          }
++        ),
++      },
++      ...conditional(applicationId && { applicationId }),
++      request: {
++        ...conditional(this.ctx.request.ip && { ip: this.ctx.request.ip }),
++        ...conditional(userAgent && { userAgent }),
++      },
++    };
++  }
++
+   private get verificationRecordsArray() {
+     return this.verificationRecords.array();
+   }
+diff --git a/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts b/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
+index ecd902f50aa7dacf4455e49a8b0445593604a628..b0be4c0ef6ffd5d36d7a3a13e364b712a3d4b941 100644
+--- a/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
++++ b/packages/core/src/routes/experience/classes/libraries/action-result-validation.test.ts
+@@ -17,6 +17,7 @@ import {
+   type ValidatedPostSignInActionResult,
+   validatePostFirstFactorVerificationActionResult as validateFirstFactorResult,
+   validatePostSignInActionResult as validateSignInResult,
++  validatePreRegisterActionResult,
+ } from './action-result-validation.js';
+ 
+ // Resolve validations the way `ActionLibrary.runAction` does: return the result or throw.
+@@ -672,4 +673,32 @@ describe('validatePostSignInActionResult', () => {
+     ).toMatchError(new RequestError({ code: 'session.verification_failed', status: 400 }));
+   });
+ });
++describe('validatePreRegisterActionResult', () => {
++  it.each([undefined, null, {}, { action: 'allow' }])('continues for %p', (result) => {
++    expect(validatePreRegisterActionResult(result)).toEqual({ result: { action: 'continue' } });
++  });
++
++  it('denies with the script message', () => {
++    expect(
++      validatePreRegisterActionResult({ action: 'deny', message: 'Use a work email.' })
++    ).toEqual({ result: { action: 'deny', message: 'Use a work email.' } });
++    expect(validatePreRegisterActionResult({ action: 'deny', message: '' })).toEqual({
++      result: { action: 'deny' },
++    });
++  });
++
++  it.each([
++    { action: 'updateUser', user: {} },
++    { action: 'deny', message: 'x'.repeat(257) },
++    { action: 'allow', user: { name: 'Jane' } },
++    'deny',
++  ])('rejects the invalid result %p with action.general', (result) => {
++    const validation = validatePreRegisterActionResult(result);
++
++    expect(validation).toMatchObject({
++      error: { code: 'action.general', status: 422 },
++      rejection: { reason: 'invalid_result' },
++    });
++  });
++});
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts b/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
+index 4e4628ea94a43279f892f1921b26a81e0f87d486..ca969e7ba5281875ed54de587d3b97c40dee1b85 100644
+--- a/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
++++ b/packages/core/src/routes/experience/classes/libraries/action-result-validation.ts
+@@ -7,6 +7,7 @@ import {
+   type PostFirstFactorVerificationEvent,
+   postFirstFactorVerificationResultGuard,
+   postSignInResultGuard,
++  preRegisterResultGuard,
+ } from '@logto/schemas';
+ import { generateStandardId } from '@logto/shared';
+ import { conditional, isPlainObject } from '@silverhand/essentials';
+@@ -54,6 +55,10 @@ export type ValidatedPostSignInActionResult =
+       user: ActionProvisioningProfile;
+     };
+ 
++type ValidatedPreRegisterActionResult =
++  | { action: 'continue' }
++  | { action: 'deny'; message?: string };
++
+ const isActionResultObject = (result: unknown): result is Record<string, unknown> =>
+   isPlainObject(result);
+ 
+@@ -341,3 +346,35 @@ export const validatePostSignInActionResult = ({
+     }
+   }
+ };
++
++/**
++ * An invalid result fails the registration regardless of the error policy: the policy covers a
++ * script that could not run, not one that returned something Logto does not understand.
++ */
++export const validatePreRegisterActionResult = (
++  result: unknown
++): ActionResultValidation<ValidatedPreRegisterActionResult> => {
++  if (isEmptyActionResult(result)) {
++    return { result: { action: 'continue' } };
++  }
++
++  const parsed = preRegisterResultGuard.safeParse(result);
++
++  if (!parsed.success) {
++    return {
++      error: new RequestError({ code: 'action.general', status: 422 }),
++      rejection: {
++        reason: 'invalid_result',
++        issues: toLoggableActionResultIssues(parsed.error.issues),
++      },
++    };
++  }
++
++  if (parsed.data.action === 'allow') {
++    return { result: { action: 'continue' } };
++  }
++
++  const { message } = parsed.data;
++
++  return { result: { action: 'deny', ...conditional(message && { message }) } };
++};
+diff --git a/packages/core/src/routes/experience/experience.openapi.json b/packages/core/src/routes/experience/experience.openapi.json
+index cea6fcb1959360fa92bc225f38e917f861299454..0e1a87744266e58120b05a42843762cb12af8687 100644
+--- a/packages/core/src/routes/experience/experience.openapi.json
++++ b/packages/core/src/routes/experience/experience.openapi.json
+@@ -105,7 +105,7 @@
+             "description": "The interaction has already been identified with a different user account."
+           },
+           "422": {
+-            "description": "The request failed validation, check error message for more details. <br/>- `user.<identifier>_already_in_use:` The given identifier is already in use by another user account. (Register only) <br/>- `user.missing_profile:` Sign-in experience required user identifier or profile data is missing. (Register only) <br/>- `user.social_provider_already_linked:` The user matched by the social account's email or phone already has another account from this provider linked. (SignIn only)"
++            "description": "The request failed validation, check error message for more details. <br/>- `user.<identifier>_already_in_use:` The given identifier is already in use by another user account. (Register only) <br/>- `user.missing_profile:` Sign-in experience required user identifier or profile data is missing. (Register only) <br/>- `user.social_provider_already_linked:` The user matched by the social account's email or phone already has another account from this provider linked. (SignIn only) <br/>- `action.registration_denied:` The pre-register action denied the registration. `data.message`, when present, is the message the action returned for the end user. (Register only) <br/>- `action.general:` The pre-register action failed or returned an invalid result. (Register only)"
+           }
+         }
+       }

@@ -1,0 +1,800 @@
+diff --git a/packages/core/src/env-set/index.ts b/packages/core/src/env-set/index.ts
+index b983a4f27a3243641b8f58c2ee86e8755e663314..ad6bb1b332868a66d8cfeafbddcc1b4f523c49ac 100644
+--- a/packages/core/src/env-set/index.ts
++++ b/packages/core/src/env-set/index.ts
+@@ -11,7 +11,7 @@ import { createLogtoConfigQueries } from '#src/queries/logto-config.js';
+ import createPoolByEnv from './create-pool.js';
+ import loadOidcValues from './oidc.js';
+ import { throwNotLoadedError } from './throw-errors.js';
+-import { getTenantEndpoint } from './utils.js';
++import { getTenantEndpoint, loadSmokeTestTrust } from './utils.js';
+ 
+ /** Apps (also paths) for user tenants. */
+ export enum UserApps {
+@@ -33,6 +33,7 @@ export enum AdminApps {
+ export class EnvSet {
+   /** The value set for global configurations.  */
+   static values = new GlobalValues();
++  static readonly smokeTestTrust = loadSmokeTestTrust(this.values);
+ 
+   static get dbUrl() {
+     return this.values.dbUrl;
+diff --git a/packages/core/src/env-set/utils.ts b/packages/core/src/env-set/utils.ts
+index 3cb9f20edc39c8c4fa313a4d6802c2e262ff36c8..3575562ab792270fcde1b0c880fc3bd652ca72e1 100644
+--- a/packages/core/src/env-set/utils.ts
++++ b/packages/core/src/env-set/utils.ts
+@@ -1,9 +1,43 @@
+ import path from 'node:path';
+ 
+ import { adminTenantId } from '@logto/schemas';
+-import type { GlobalValues } from '@logto/shared';
++import { ConsoleLog, type GlobalValues } from '@logto/shared';
+ import type { Optional } from '@silverhand/essentials';
+ import { deduplicate, trySafe } from '@silverhand/essentials';
++import { z } from 'zod';
++
++import { safeParseJson } from '#src/utils/json.js';
++
++const smokeTestTrustGuard = z
++  .object({
++    repositoryId: z.string().regex(/^[1-9]\d*$/),
++    workflow: z.string().regex(/^[\w.-]+\.ya?ml$/),
++  })
++  .strict();
++
++/** Validate the smoke test configuration once at startup, without logging its contents. */
++export const loadSmokeTestTrust = ({
++  isCloud,
++  smokeTestGithubTrust,
++  adminUrlSet,
++}: GlobalValues) => {
++  if (!isCloud || !smokeTestGithubTrust) {
++    return;
++  }
++
++  const trust = smokeTestTrustGuard.safeParse(safeParseJson(smokeTestGithubTrust));
++  // The implicit localhost URL can also use HTTPS. Never derive the token audience from it.
++  const endpoint = process.env.ADMIN_ENDPOINT ? trySafe(() => adminUrlSet.endpoint) : undefined;
++  if (trust.success && endpoint?.protocol === 'https:') {
++    return { ...trust.data, origin: endpoint.origin };
++  }
++
++  new ConsoleLog('env-set').warn(
++    trust.success
++      ? 'Ignoring SMOKE_TEST_GITHUB_TRUST because ADMIN_ENDPOINT must be an HTTPS URL.'
++      : 'Ignoring invalid SMOKE_TEST_GITHUB_TRUST. Expected JSON with a numeric repositoryId string and a workflow filename.'
++  );
++};
+ 
+ export const getTenantEndpoint = (
+   id: string,
+diff --git a/packages/core/src/libraries/sign-in-experience/captcha.ts b/packages/core/src/libraries/sign-in-experience/captcha.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..704e33f7c822c3f6b2611029d5cf525791f29fd1
+--- /dev/null
++++ b/packages/core/src/libraries/sign-in-experience/captcha.ts
+@@ -0,0 +1,93 @@
++import {
++  adminTenantId,
++  type CaptchaProvider,
++  CaptchaType,
++  turnstileAlwaysPassConfig,
++} from '@logto/schemas';
++import { createRemoteJWKSet, errors as joseErrors, type JWTPayload, jwtVerify } from 'jose';
++import type { Context } from 'koa';
++
++import { EnvSet } from '#src/env-set/index.js';
++import type { LogEntry } from '#src/middleware/koa-audit-log.js';
++
++export const captchaTestAuthorizationHeader = 'logto-captcha-test-authorization';
++
++const githubActionsIssuer = 'https://token.actions.githubusercontent.com';
++// Share the signing key cache across requests. jose only fetches keys on verification.
++const githubKeys = createRemoteJWKSet(new URL('/.well-known/jwks', githubActionsIssuer));
++
++export type CaptchaRequestContext = Pick<Context, 'get' | 'set'>;
++
++const matchesWorkflow = (payload: JWTPayload, workflow: string) => {
++  const { repository, ref } = payload;
++  return (
++    payload.event_name === 'workflow_dispatch' &&
++    typeof repository === 'string' &&
++    typeof ref === 'string' &&
++    ref.startsWith('refs/heads/') &&
++    payload.workflow_ref === `${repository}/.github/workflows/${workflow}@${ref}` &&
++    (payload.job_workflow_ref === undefined || payload.job_workflow_ref === payload.workflow_ref)
++  );
++};
++
++const getTrustedRunId = async (token: string, log?: LogEntry) => {
++  const { smokeTestTrust: trust } = EnvSet;
++  if (!trust) {
++    return;
++  }
++
++  try {
++    const { payload } = await jwtVerify(token, githubKeys, {
++      issuer: githubActionsIssuer,
++      audience: new URL('/smoke-test', trust.origin).href,
++      algorithms: ['RS256'],
++      requiredClaims: ['exp'],
++    });
++    const { run_id: runId } = payload;
++    if (
++      payload.repository_id === trust.repositoryId &&
++      matchesWorkflow(payload, trust.workflow) &&
++      typeof runId === 'string' &&
++      /^[1-9]\d*$/.test(runId)
++    ) {
++      return runId;
++    }
++  } catch (error: unknown) {
++    // Some jose errors contain the token payload. Only record the library's error code.
++    log?.append({
++      captchaTrustError: error instanceof joseErrors.JOSEError ? error.code : 'verification_failed',
++    });
++    return;
++  }
++
++  log?.append({ captchaTrustError: 'claims_mismatch' });
++};
++
++/** Resolve both Turnstile keys per request without modifying the stored provider. */
++export const resolveCaptchaProvider = async (
++  provider: CaptchaProvider,
++  ctx?: CaptchaRequestContext,
++  log?: LogEntry
++): Promise<CaptchaProvider> => {
++  if (
++    provider.tenantId !== adminTenantId ||
++    provider.config.type !== CaptchaType.Turnstile ||
++    !ctx
++  ) {
++    return provider;
++  }
++
++  const token = ctx.get(captchaTestAuthorizationHeader);
++  if (!token) {
++    return provider;
++  }
++
++  const githubRunId = await getTrustedRunId(token, log);
++  if (!githubRunId) {
++    return provider;
++  }
++
++  log?.append({ captchaTrust: 'github-smoke-test', githubRunId });
++  ctx.set('Cache-Control', 'private, no-store');
++  return { ...provider, config: turnstileAlwaysPassConfig };
++};
+diff --git a/packages/core/src/libraries/sign-in-experience/index.ts b/packages/core/src/libraries/sign-in-experience/index.ts
+index c78e458ff40d867f43982a354e8ce31e1fd343e6..42ccf4ec10dd7811d48a324158df7c5ad69e51d4 100644
+--- a/packages/core/src/libraries/sign-in-experience/index.ts
++++ b/packages/core/src/libraries/sign-in-experience/index.ts
+@@ -32,6 +32,7 @@ import {
+   buildApplicationSignInExperienceOverride,
+   type SignInExperienceOverride,
+ } from './application.js';
++import { type CaptchaRequestContext, resolveCaptchaProvider } from './captcha.js';
+ 
+ export * from './sign-up.js';
+ export * from './sign-in.js';
+@@ -208,13 +209,14 @@ export const createSignInExperienceLibrary = (
+    *
+    * @returns The public config of the captcha provider.
+    */
+-  const findCaptchaPublicConfig = async () => {
+-    const provider = await findCaptchaProvider();
++  const findCaptchaPublicConfig = async (ctx?: CaptchaRequestContext) => {
++    const storedProvider = await findCaptchaProvider();
+ 
+-    if (!provider) {
++    if (!storedProvider) {
+       return;
+     }
+ 
++    const provider = await resolveCaptchaProvider(storedProvider, ctx);
+     const { type, siteKey } = provider.config;
+ 
+     return {
+@@ -241,10 +243,12 @@ export const createSignInExperienceLibrary = (
+     locale,
+     organizationId,
+     appId,
++    ctx,
+   }: {
+     locale: string;
+     organizationId?: string;
+     appId?: string;
++    ctx?: CaptchaRequestContext;
+   }): Promise<FullSignInExperience> => {
+     const [
+       signInExperience,
+@@ -364,7 +368,7 @@ export const createSignInExperienceLibrary = (
+       isDevelopmentTenant,
+       googleOneTap: getGoogleOneTap(),
+       captchaConfig: signInExperience.captchaPolicy.enabled
+-        ? await findCaptchaPublicConfig()
++        ? await findCaptchaPublicConfig(ctx)
+         : undefined,
+       customProfileFields: signUpCustomProfileFields,
+       customProfileFieldCatalog: customProfileFields,
+diff --git a/packages/core/src/middleware/koa-experience-ssr.ts b/packages/core/src/middleware/koa-experience-ssr.ts
+index ea89094ec6609f4818dc2f5255cae14777d26506..b4f18e86e90cc9e3451dd793450fde62a23070fc 100644
+--- a/packages/core/src/middleware/koa-experience-ssr.ts
++++ b/packages/core/src/middleware/koa-experience-ssr.ts
+@@ -61,6 +61,7 @@ export default function koaExperienceSsr<StateT, ContextT extends WithI18nContex
+       libraries.signInExperiences.getFullSignInExperience({
+         locale: ctx.locale,
+         ...logtoUiCookie,
++        ctx,
+       }),
+       queries.customPhrases.findAllCustomLanguageTags(),
+     ]);
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 7872282c424c5e32d617461a2663f27b0cc7db3e..2a533e7b3eba24d62b39e8e76d9c2e9e2075a694 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -44,6 +44,7 @@ import { z } from 'zod';
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { updateInteractionResult } from '#src/libraries/session/interaction.js';
++import { resolveCaptchaProvider } from '#src/libraries/sign-in-experience/captcha.js';
+ import { isMfaRequiredByUser } from '#src/libraries/sign-in-experience/mfa-policy.js';
+ import { buildUserPasswordPayload } from '#src/libraries/user.utils.js';
+ import { type LogEntry } from '#src/middleware/koa-audit-log.js';
+@@ -991,7 +992,10 @@ export default class ExperienceInteraction {
+ 
+     assertThat(captchaProvider, new RequestError({ code: 'session.captcha_failed', status: 422 }));
+ 
+-    const captchaValidator = new CaptchaValidator(captchaProvider, log);
++    const captchaValidator = new CaptchaValidator(
++      await resolveCaptchaProvider(captchaProvider, this.ctx, log),
++      log
++    );
+     const isVerified = await captchaValidator.verifyCaptcha(token, this.ctx.URL.hostname);
+ 
+     assertThat(isVerified, new RequestError({ code: 'session.captcha_failed', status: 422 }));
+diff --git a/packages/core/src/routes/experience/smoke-test.test.ts b/packages/core/src/routes/experience/smoke-test.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d0122b67f29e3bd0b75f65c9b48956082dbafd0
+--- /dev/null
++++ b/packages/core/src/routes/experience/smoke-test.test.ts
+@@ -0,0 +1,349 @@
++import {
++  adminTenantId,
++  CaptchaType,
++  InteractionEvent,
++  ssrPlaceholder,
++  turnstileAlwaysPassConfig,
++} from '@logto/schemas';
++import { GlobalValues } from '@logto/shared';
++import { noop } from '@silverhand/essentials';
++import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
++
++import { mockCaptchaProvider } from '#src/__mocks__/captcha.js';
++import { mockSignInExperience } from '#src/__mocks__/sign-in-experience.js';
++import { EnvSet } from '#src/env-set/index.js';
++import { loadSmokeTestTrust } from '#src/env-set/utils.js';
++import { resolveCaptchaProvider } from '#src/libraries/sign-in-experience/captcha.js';
++import koaAuditLog, { type LogContext, LogEntry } from '#src/middleware/koa-audit-log.js';
++import koaErrorHandler from '#src/middleware/koa-error-handler.js';
++import koaExperienceSsr from '#src/middleware/koa-experience-ssr.js';
++import koaI18next, { type WithI18nContext } from '#src/middleware/koa-i18next.js';
++import {
++  buildExperienceApiBaseDocument,
++  buildManagementApiBaseDocument,
++} from '#src/routes/swagger/utils/documents.js';
++import wellKnownRoutes from '#src/routes/well-known/index.js';
++import type Queries from '#src/tenants/Queries.js';
++import { MockTenant } from '#src/test-utils/tenant.js';
++import { createContextWithRouteParameters, createRequester } from '#src/utils/test-utils.js';
++
++import experienceRoutes from './index.js';
++
++const { jest } = import.meta;
++const githubActionsIssuer = 'https://token.actions.githubusercontent.com';
++const adminEndpoint = 'https://example.com';
++const header = 'logto-captcha-test-authorization';
++const repository = 'example/app';
++const reference = 'refs/heads/release/test';
++const workflow = 'smoke.yml';
++const repositoryId = '12345';
++const runId = '9876543210';
++const trust = JSON.stringify({ repositoryId, workflow });
++const provider = { ...mockCaptchaProvider, tenantId: adminTenantId };
++const { publicKey, privateKey } = await generateKeyPair('RS256');
++const publicJwk = await exportJWK(publicKey);
++const sign = async (overrides: JWTPayload = {}) =>
++  new SignJWT({
++    iss: githubActionsIssuer,
++    aud: `${adminEndpoint}/smoke-test`,
++    exp: Math.floor(Date.now() / 1000) + 300,
++    repository,
++    repository_id: repositoryId,
++    run_id: runId,
++    event_name: 'workflow_dispatch',
++    ref: reference,
++    workflow_ref: `${repository}/.github/workflows/${workflow}@${reference}`,
++    ...overrides,
++  })
++    .setProtectedHeader({ alg: 'RS256' })
++    .sign(privateKey);
++
++const token = await sign();
++const siteverify = jest.fn(
++  ({ secret }: Record<string, string>) => secret === turnstileAlwaysPassConfig.secretKey
++);
++const insertLog = jest.fn<Promise<void>, Parameters<Queries['logs']['insertLog']>>();
++const getCaptchaLog = () =>
++  insertLog.mock.calls.find(([entry]) => entry.key === 'Interaction.Create.Captcha')?.[0].payload;
++const tenant = new MockTenant(
++  undefined,
++  {
++    captchaProviders: { findCaptchaProvider: async () => provider },
++    signInExperiences: {
++      findDefaultSignInExperience: async () => ({
++        ...mockSignInExperience,
++        singleSignOnEnabled: false,
++        captchaPolicy: { enabled: true },
++      }),
++    },
++    tenants: { findTenantMetadataById: jest.fn().mockResolvedValue({}) },
++    logs: { insertLog },
++  },
++  { getLogtoConnectors: async () => [] },
++  { phrases: { getPhrases: jest.fn().mockResolvedValue({}) } }
++);
++
++const settings = createRequester({ tenantContext: tenant, anonymousRoutes: wellKnownRoutes });
++const requester = createRequester<unknown, WithI18nContext & LogContext, unknown>({
++  tenantContext: tenant,
++  anonymousRoutes: experienceRoutes,
++  middlewares: [koaI18next(), koaErrorHandler(), koaAuditLog(tenant.queries)],
++});
++
++const originalEnv = process.env;
++const originalValues = EnvSet.values;
++const originalTrust = EnvSet.smokeTestTrust;
++const configure = (options: NodeJS.ProcessEnv = {}) => {
++  process.env = {
++    ...originalEnv,
++    IS_CLOUD: '1',
++    ADMIN_ENDPOINT: adminEndpoint,
++    SMOKE_TEST_GITHUB_TRUST: trust,
++    ...options,
++  };
++  Reflect.set(EnvSet, 'values', new GlobalValues());
++  Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++  Reflect.set(EnvSet, 'smokeTestTrust', loadSmokeTestTrust(EnvSet.values));
++};
++
++beforeAll(() => {
++  jest.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
++    if (String(input) === `${githubActionsIssuer}/.well-known/jwks`) {
++      return Response.json({ keys: [publicJwk] });
++    }
++
++    if (
++      input instanceof Request &&
++      input.url === 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
++    ) {
++      const form = new URLSearchParams(await input.text());
++      return Response.json({ success: siteverify(Object.fromEntries(form)) });
++    }
++
++    throw new Error('Unexpected fetch');
++  });
++});
++
++beforeEach(() => {
++  configure();
++  jest.clearAllMocks();
++});
++
++afterAll(() => {
++  process.env = originalEnv;
++  Reflect.set(EnvSet, 'values', originalValues);
++  Reflect.set(EnvSet, 'smokeTestTrust', originalTrust);
++  jest.restoreAllMocks();
++});
++
++describe('Turnstile smoke tests', () => {
++  it.each(['sign-in-exp', 'experience'])(
++    'only sends the public test key on the trusted %s request',
++    async (path) => {
++      const url = `/.well-known/${path}`;
++      const response = await settings.get(url).set(header, token).expect(200);
++      expect(response.headers['cache-control']).toContain('no-store');
++      expect(response.body.captchaConfig).toEqual({
++        type: CaptchaType.Turnstile,
++        siteKey: turnstileAlwaysPassConfig.siteKey,
++      });
++      const normal = await settings.get(url).expect(200);
++      expect(normal.body.captchaConfig).toEqual({
++        type: CaptchaType.Turnstile,
++        siteKey: provider.config.siteKey,
++      });
++    }
++  );
++
++  it('renders the same public test key in the initial experience HTML', async () => {
++    const ctx = {
++      ...createContextWithRouteParameters(),
++      path: '/',
++      query: {},
++      body: `<script>const logtoSsr=${ssrPlaceholder};</script>`,
++      get: jest.fn().mockReturnValue(token),
++      set: jest.fn(),
++    };
++    await koaExperienceSsr(tenant.libraries, tenant.queries)(ctx, jest.fn());
++    expect(ctx.body).toContain(turnstileAlwaysPassConfig.siteKey);
++    expect(ctx.body).not.toContain(turnstileAlwaysPassConfig.secretKey);
++    expect(ctx.body).not.toContain(token);
++  });
++
++  it('still calls Siteverify and independently checks trust on each registration', async () => {
++    const body = { interactionEvent: InteractionEvent.Register, captchaToken: 'widget-token' };
++    await requester.put('/experience').set(header, token).send(body).expect(204);
++    expect(getCaptchaLog()).toMatchObject({
++      captchaTrust: 'github-smoke-test',
++      githubRunId: runId,
++      success: true,
++    });
++    expect(JSON.stringify(insertLog.mock.calls)).not.toContain(token);
++    expect(siteverify).toHaveBeenLastCalledWith({
++      secret: turnstileAlwaysPassConfig.secretKey,
++      response: body.captchaToken,
++    });
++    insertLog.mockClear();
++    const untrusted = await sign({ repository_id: '456' });
++    await requester.put('/experience').set(header, untrusted).send(body).expect(422);
++    expect(getCaptchaLog()).toMatchObject({ captchaTrustError: 'claims_mismatch', success: false });
++    expect(getCaptchaLog()).not.toHaveProperty('captchaTrust');
++    expect(getCaptchaLog()).not.toHaveProperty('githubRunId');
++    expect(JSON.stringify(insertLog.mock.calls)).not.toContain(untrusted);
++    expect(siteverify).toHaveBeenLastCalledWith({
++      secret: provider.config.secretKey,
++      response: body.captchaToken,
++    });
++  });
++
++  it('logs only the error code for an expired authorization', async () => {
++    const expired = await sign({ exp: 1 });
++    const body = { interactionEvent: InteractionEvent.Register, captchaToken: 'widget-token' };
++    const response = await requester.put('/experience').set(header, expired).send(body).expect(422);
++    expect(response.body).toMatchObject({ code: 'session.captcha_failed' });
++    expect(getCaptchaLog()).toMatchObject({ captchaTrustError: 'ERR_JWT_EXPIRED' });
++    expect(JSON.stringify(insertLog.mock.calls)).not.toContain(expired);
++    expect(JSON.stringify(insertLog.mock.calls)).not.toContain(repository);
++  });
++
++  it('keeps network errors out of the log when fetching signing keys fails', async () => {
++    const ctx = { get: jest.fn().mockReturnValue(token), set: jest.fn() };
++    const log = new LogEntry('Interaction.Create.Captcha');
++    // Advance beyond the shared JWKS cache lifetime so this request must fetch the keys.
++    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60 * 60 * 1000);
++    try {
++      jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('private network details'));
++      await expect(resolveCaptchaProvider(provider, ctx, log)).resolves.toBe(provider);
++      expect(log.payload).toMatchObject({ captchaTrustError: 'verification_failed' });
++      expect(JSON.stringify(log.payload)).not.toContain('private network details');
++    } finally {
++      clock.mockRestore();
++    }
++  });
++
++  it('rejects a trusted registration when Siteverify fails', async () => {
++    siteverify.mockReturnValueOnce(false);
++    const body = { interactionEvent: InteractionEvent.Register, captchaToken: 'widget-token' };
++    const response = await requester.put('/experience').set(header, token).send(body).expect(422);
++    expect(response.body).toMatchObject({ code: 'session.captcha_failed' });
++    expect(siteverify).toHaveBeenCalledWith({
++      secret: turnstileAlwaysPassConfig.secretKey,
++      response: body.captchaToken,
++    });
++    expect(getCaptchaLog()).toMatchObject({
++      captchaTrust: 'github-smoke-test',
++      githubRunId: runId,
++      success: false,
++    });
++    expect(getCaptchaLog()).not.toHaveProperty('captchaTrustError');
++  });
++
++  it.each([
++    { iss: 'https://other.example.com' },
++    { aud: 'https://other.example.com/smoke-test' },
++    { exp: 1 },
++    { exp: undefined },
++    { nbf: Math.floor(Date.now() / 1000) + 3600 },
++    { repository_id: '456' },
++    { run_id: undefined },
++    { run_id: 'invalid' },
++    { event_name: 'pull_request' },
++    { job_workflow_ref: `${repository}/.github/workflows/other.yml@${reference}` },
++    { workflow_ref: `${repository}/.github/workflows/other.yml@${reference}` },
++    { workflow_ref: `fork/app/.github/workflows/${workflow}@${reference}` },
++    { workflow_ref: `${repository}/.github/workflows/${workflow}@refs/heads/other` },
++    {
++      ref: 'refs/tags/v1',
++      workflow_ref: `${repository}/.github/workflows/${workflow}@refs/tags/v1`,
++    },
++  ])('keeps the original provider for invalid signed claims %j', async (claims) => {
++    const ctx = { get: jest.fn().mockReturnValue(await sign(claims)), set: jest.fn() };
++    await expect(resolveCaptchaProvider(provider, ctx)).resolves.toBe(provider);
++  });
++
++  it('rejects a token with a different signature', async () => {
++    const other = await sign({ repository_id: '456' });
++    const forged = `${token.slice(0, token.lastIndexOf('.'))}${other.slice(other.lastIndexOf('.'))}`;
++    const ctx = { get: jest.fn().mockReturnValue(forged), set: jest.fn() };
++    await expect(resolveCaptchaProvider(provider, ctx)).resolves.toBe(provider);
++  });
++
++  it.each([{ IS_CLOUD: '0' }, { SMOKE_TEST_GITHUB_TRUST: undefined }])(
++    'silently ignores the header when trust is disabled %j',
++    async (options) => {
++      const warn = jest.spyOn(console, 'warn').mockImplementation(noop);
++      configure(options);
++      const ctx = { get: jest.fn().mockReturnValue(token), set: jest.fn() };
++      const log = new LogEntry('Interaction.Create.Captcha');
++      await expect(resolveCaptchaProvider(provider, ctx, log)).resolves.toBe(provider);
++      expect(log.payload).not.toHaveProperty('captchaTrustError');
++      expect(warn).not.toHaveBeenCalled();
++      expect(fetch).not.toHaveBeenCalled();
++      warn.mockRestore();
++    }
++  );
++
++  it.each([
++    { ADMIN_ENDPOINT: undefined },
++    {
++      ADMIN_ENDPOINT: undefined,
++      ADMIN_DISABLE_LOCALHOST: '0',
++      HTTPS_CERT_PATH: 'cert.pem',
++      HTTPS_KEY_PATH: 'key.pem',
++    },
++    { ADMIN_ENDPOINT: 'http://example.com' },
++    { SMOKE_TEST_GITHUB_TRUST: '{' },
++    { SMOKE_TEST_GITHUB_TRUST: JSON.stringify({ repositoryId: 12_345, workflow }) },
++    { SMOKE_TEST_GITHUB_TRUST: JSON.stringify({ repositoryId }) },
++    { SMOKE_TEST_GITHUB_TRUST: JSON.stringify({ repositoryId, workflow: '*' }) },
++  ])('warns only at startup for invalid configuration %j', async (options) => {
++    const warn = jest.spyOn(console, 'warn').mockImplementation(noop);
++    configure(options);
++    expect(EnvSet.smokeTestTrust).toBeUndefined();
++    expect(warn).toHaveBeenCalledTimes(1);
++    expect(JSON.stringify(warn.mock.calls)).toContain('SMOKE_TEST_GITHUB_TRUST');
++    expect(JSON.stringify(warn.mock.calls)).not.toContain(repositoryId);
++    const ctx = { get: jest.fn().mockReturnValue(token), set: jest.fn() };
++    await expect(resolveCaptchaProvider(provider, ctx)).resolves.toBe(provider);
++    expect(warn).toHaveBeenCalledTimes(1);
++    expect(fetch).not.toHaveBeenCalled();
++    warn.mockRestore();
++  });
++
++  it('documents the header only for the configured admin origin', () => {
++    const paths = new Map([
++      ['/api/.well-known/experience', { get: { responses: {} } }],
++      ['/api/.well-known/sign-in-exp', { get: { responses: {} } }],
++      ['/api/experience', { put: { responses: {} } }],
++    ]);
++    const parameter = { name: header, in: 'header' };
++    const management = buildManagementApiBaseDocument(paths, new Set(), adminEndpoint);
++    const experience = buildExperienceApiBaseDocument(paths, new Set(), adminEndpoint);
++    expect(management.paths['/api/.well-known/experience']?.get?.parameters).toMatchObject([
++      parameter,
++    ]);
++    expect(management.paths['/api/.well-known/sign-in-exp']?.get?.parameters).toMatchObject([
++      parameter,
++    ]);
++    expect(experience.paths['/api/experience']?.put?.parameters).toMatchObject([parameter]);
++    const customer = buildExperienceApiBaseDocument(paths, new Set(), 'https://tenant.example.com');
++    expect(JSON.stringify(customer)).not.toContain(header);
++    configure({ SMOKE_TEST_GITHUB_TRUST: undefined });
++    expect(
++      JSON.stringify(buildManagementApiBaseDocument(paths, new Set(), adminEndpoint))
++    ).not.toContain(header);
++  });
++
++  it('never replaces a customer tenant or another CAPTCHA provider', async () => {
++    const ctx = { get: jest.fn().mockReturnValue(token), set: jest.fn() };
++    const geetest = {
++      ...provider,
++      config: { ...provider.config, type: CaptchaType.Geetest } as const,
++    };
++    await expect(resolveCaptchaProvider(mockCaptchaProvider, ctx)).resolves.toBe(
++      mockCaptchaProvider
++    );
++    await expect(resolveCaptchaProvider(geetest, ctx)).resolves.toBe(geetest);
++    expect(fetch).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/core/src/routes/swagger/utils/documents.ts b/packages/core/src/routes/swagger/utils/documents.ts
+index 01d363cfd271aa8d2c8ffd972a44cd371eaf0eb8..c3a0686b590e79e3d220fb12bf812d1b620c8b6e 100644
+--- a/packages/core/src/routes/swagger/utils/documents.ts
++++ b/packages/core/src/routes/swagger/utils/documents.ts
+@@ -28,6 +28,7 @@ import {
+   validateSupplement,
+   validateSwaggerDocument,
+ } from './general.js';
++import { buildPaths } from './operation.js';
+ import { buildPathIdParameters, customParameters, mergeParameters } from './parameters.js';
+ 
+ // Add more components here to cover more ID parameters in paths. For example, if there is a new API
+@@ -107,7 +108,7 @@ export const buildManagementApiBaseDocument = (
+       ),
+     version: 'Cloud',
+   },
+-  paths: Object.fromEntries(pathMap),
++  paths: buildPaths(pathMap, origin),
+   security: [{ OAuth2: ['all'] }],
+   components: {
+     securitySchemes: {
+@@ -164,7 +165,7 @@ export const buildExperienceApiBaseDocument = (
+       ),
+     version: 'Cloud',
+   },
+-  paths: Object.fromEntries(pathMap),
++  paths: buildPaths(pathMap, origin),
+   security: [{ cookieAuth: ['all'] }],
+   components: {
+     schemas: translationSchemas,
+diff --git a/packages/core/src/routes/swagger/utils/operation.ts b/packages/core/src/routes/swagger/utils/operation.ts
+index fdf77c8b08e4e6645c7e31bc6e7b5042895b513e..b17f9e5b71b96fbb8637ac869528f7c342c2fabb 100644
+--- a/packages/core/src/routes/swagger/utils/operation.ts
++++ b/packages/core/src/routes/swagger/utils/operation.ts
+@@ -5,6 +5,8 @@ import type Router from 'koa-router';
+ import { type IMiddleware } from 'koa-router';
+ import { type OpenAPIV3 } from 'openapi-types';
+ 
++import { EnvSet } from '#src/env-set/index.js';
++import { captchaTestAuthorizationHeader } from '#src/libraries/sign-in-experience/captcha.js';
+ import { type WithGuardConfig, isGuardMiddleware } from '#src/middleware/koa-guard.js';
+ import {
+   isManagementApiPermissionMiddleware,
+@@ -227,3 +229,37 @@ export const groupRoutesByPath = (routes: RouteObject[]) => {
+ 
+   return { pathMap, tags };
+ };
++
++/** Document the smoke test header only on the configured origin. */
++export const buildPaths = (
++  pathMap: Map<string, OpenAPIV3.PathItemObject>,
++  origin: string | undefined
++) => {
++  if (!origin || origin !== EnvSet.smokeTestTrust?.origin) {
++    return Object.fromEntries(pathMap);
++  }
++
++  const paths = new Map(pathMap);
++  const parameter: OpenAPIV3.ParameterObject = {
++    name: captchaTestAuthorizationHeader,
++    in: 'header',
++    schema: { type: 'string', format: 'jwt' },
++    description:
++      'GitHub Actions OIDC token for a trusted smoke test. Send it on both the settings and interaction requests to use Turnstile test keys. Missing or invalid tokens leave the configured keys in use.',
++  };
++  for (const [path, method] of [
++    ['/api/.well-known/sign-in-exp', 'get'],
++    ['/api/.well-known/experience', 'get'],
++    ['/api/experience', 'put'],
++  ] as const) {
++    const item = paths.get(path);
++    const operation = item?.[method];
++    if (operation) {
++      paths.set(path, {
++        ...item,
++        [method]: { ...operation, parameters: [...(operation.parameters ?? []), parameter] },
++      });
++    }
++  }
++  return Object.fromEntries(paths);
++};
+diff --git a/packages/core/src/routes/well-known/index.ts b/packages/core/src/routes/well-known/index.ts
+index 02810dd8eb4db8d2e9c0897005b94c2653050780..431c416ab014c832bc3c94fb96200d46580ad58b 100644
+--- a/packages/core/src/routes/well-known/index.ts
++++ b/packages/core/src/routes/well-known/index.ts
+@@ -53,7 +53,7 @@ export default function wellKnownRoutes<T extends AnonymousRouter>(
+     }),
+     async (ctx, next) => {
+       const { organizationId, appId } = ctx.guard.query;
+-      ctx.body = await getFullSignInExperience({ locale: ctx.locale, organizationId, appId });
++      ctx.body = await getFullSignInExperience({ locale: ctx.locale, organizationId, appId, ctx });
+ 
+       return next();
+     }
+diff --git a/packages/core/src/routes/well-known/well-known.experience.ts b/packages/core/src/routes/well-known/well-known.experience.ts
+index 5e8331720ef9e9f05415b1cf541300b24b5fd9c1..6da436dfc5d86007a78fbb9dc8cb886b1b6c8601 100644
+--- a/packages/core/src/routes/well-known/well-known.experience.ts
++++ b/packages/core/src/routes/well-known/well-known.experience.ts
+@@ -19,7 +19,7 @@ export default function experienceRoutes<T extends AnonymousRouter>(
+     }),
+     async (ctx, next) => {
+       const { organizationId, appId } = ctx.guard.query;
+-      ctx.body = await getFullSignInExperience({ locale: ctx.locale, organizationId, appId });
++      ctx.body = await getFullSignInExperience({ locale: ctx.locale, organizationId, appId, ctx });
+ 
+       return next();
+     }
+diff --git a/packages/integration-tests/src/helpers/captcha.ts b/packages/integration-tests/src/helpers/captcha.ts
+index d685fd7a04113d9935ac916b91f95bd4bb415cbf..c0bac942ad28761905adaa5ee8ef9215e5351512 100644
+--- a/packages/integration-tests/src/helpers/captcha.ts
++++ b/packages/integration-tests/src/helpers/captcha.ts
+@@ -1,22 +1,9 @@
+-import { CaptchaType } from '@logto/schemas';
++import { turnstileAlwaysFailConfig, turnstileAlwaysPassConfig } from '@logto/schemas';
+ 
+ import { updateCaptchaProvider } from '#src/api/captcha-provider.js';
+ 
+-// @see https://developers.cloudflare.com/turnstile/troubleshooting/testing/
+ export const setAlwaysPassCaptcha = async () =>
+-  updateCaptchaProvider({
+-    config: {
+-      type: CaptchaType.Turnstile,
+-      siteKey: '1x00000000000000000000AA',
+-      secretKey: '1x0000000000000000000000000000000AA',
+-    },
+-  });
++  updateCaptchaProvider({ config: turnstileAlwaysPassConfig });
+ 
+ export const setAlwaysFailCaptcha = async () =>
+-  updateCaptchaProvider({
+-    config: {
+-      type: CaptchaType.Turnstile,
+-      siteKey: '1x00000000000000000000AA',
+-      secretKey: '6LeIxAcTAAAAAGG-2x0000000000000000000000000000000AA',
+-    },
+-  });
++  updateCaptchaProvider({ config: turnstileAlwaysFailConfig });
+diff --git a/packages/schemas/src/consts/captcha.ts b/packages/schemas/src/consts/captcha.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..15a266adb252dd9f6f8894fbfcecc140817cfc74
+--- /dev/null
++++ b/packages/schemas/src/consts/captcha.ts
+@@ -0,0 +1,21 @@
++import { CaptchaType, type TurnstileConfig } from '../foundations/jsonb-types/captcha.js';
++
++/**
++ * Public Turnstile test keys that always pass.
++ * @see {@link https://developers.cloudflare.com/turnstile/troubleshooting/testing/}
++ */
++export const turnstileAlwaysPassConfig = Object.freeze({
++  type: CaptchaType.Turnstile,
++  siteKey: '1x00000000000000000000AA',
++  secretKey: '1x0000000000000000000000000000000AA',
++} satisfies TurnstileConfig);
++
++/**
++ * Public Turnstile test keys that always fail.
++ * @see {@link https://developers.cloudflare.com/turnstile/troubleshooting/testing/}
++ */
++export const turnstileAlwaysFailConfig = Object.freeze({
++  type: CaptchaType.Turnstile,
++  siteKey: '2x00000000000000000000AB',
++  secretKey: '2x0000000000000000000000000000000AA',
++} satisfies TurnstileConfig);
+diff --git a/packages/schemas/src/consts/index.ts b/packages/schemas/src/consts/index.ts
+index 160ae551e7789dbd4138c1063047b242067691c4..679a1ff86396bee635cb31de3386d0e1e8915a19 100644
+--- a/packages/schemas/src/consts/index.ts
++++ b/packages/schemas/src/consts/index.ts
+@@ -1,4 +1,5 @@
+ export * from './cookie.js';
++export * from './captcha.js';
+ export * from './system.js';
+ export * from './oidc.js';
+ export * from './date.js';
+diff --git a/packages/shared/src/node/env/GlobalValues.ts b/packages/shared/src/node/env/GlobalValues.ts
+index 033c1586b9d9313bbc10471d29a21bdeb5a1d756..e69ad30b3ec9a85e36a705499bd77007090e2eb9 100644
+--- a/packages/shared/src/node/env/GlobalValues.ts
++++ b/packages/shared/src/node/env/GlobalValues.ts
+@@ -196,6 +196,9 @@ export default class GlobalValues {
+   /** If the env explicitly indicates it's in the cloud environment. */
+   public readonly isCloud = yes(getEnv('IS_CLOUD'));
+ 
++  /** Optional JSON with the repository ID and workflow filename trusted for Turnstile smoke tests. */
++  public readonly smokeTestGithubTrust = getEnv('SMOKE_TEST_GITHUB_TRUST');
++
+   /**
+    * Whether a self-hosted deployment stops sending its usage counts with the license refresh. The
+    * refresh itself still runs, and usage is still evaluated locally.

@@ -1,0 +1,154 @@
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 28a7dda1082fd82812350eff3f42b37a7a2cc60f..6a349558d4945c1cfaf69fd9170c17dd456061ed 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -2822,6 +2822,69 @@ describe('ExperienceInteraction class', () => {
+       });
+     });
+ 
++    it('offers TOTP enrollment instead of an undeliverable code and completes once bound', async () => {
++      setDevFeaturesEnabled(true);
++      const { experienceInteraction, signInTenant, provider } = createSignInInteraction({
++        // The tenant enables the phone MFA factor and the user has a phone, but no SMS connector can
++        // deliver its code. TOTP is not enrolled yet, so binding it is what reaches `mfa`.
++        connectors: [],
++        signInExperienceOverrides: {
++          mfa: {
++            policy: MfaPolicy.NoPrompt,
++            factors: [MfaFactor.TOTP, MfaFactor.PhoneVerificationCode],
++          },
++        },
++        interactionResult: {
++          authenticationContext: { requestedAcrValues: [LogtoAcr.Mfa, LogtoAcr.FirstFactor] },
++          authenticationProofs: [passwordProof(AuthenticationProofRole.Identify)],
++        },
++      });
++
++      // The projection offers only the TOTP binding, so the gate must not ask for the undeliverable
++      // phone code and leave the user with no way to complete the sign-in.
++      await expect(experienceInteraction.toSanitizedJson()).resolves.toMatchObject({
++        authenticationContext: { availableMethods: [], enrollableFactors: [MfaFactor.TOTP] },
++      });
++      await expect(experienceInteraction.submit()).rejects.toMatchObject({
++        code: 'user.missing_mfa',
++        status: 422,
++        data: { availableFactors: [MfaFactor.TOTP] },
++      });
++
++      const { libraries, queries } = signInTenant;
++      experienceInteraction.setVerificationRecord(
++        new TotpVerification(libraries, queries, {
++          id: 'totp-enroll-id',
++          type: VerificationType.TOTP,
++          userId: mockUser.id,
++          secret: 'new-secret',
++          verified: true,
++        })
++      );
++      await experienceInteraction.mfa.addTotpByVerificationId('totp-enroll-id');
++
++      // Binding the factor completes the requested class, and the tenant policy must not ask for the
++      // phone code again: a factor bound in this interaction never counts as its verification, so
++      // the gate would otherwise re-offer the one challenge the enrollment just replaced.
++      await experienceInteraction.submit();
++
++      expect(provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: mockUser.id,
++            acr: LogtoAcr.Mfa,
++            amr: [
++              AuthenticationMethodReference.Password,
++              AuthenticationMethodReference.Otp,
++              AuthenticationMethodReference.Mfa,
++            ],
++          },
++        })
++      );
++    });
++
+     it('enforces a requested ACR on registration only through what the flow can drive', async () => {
+       setDevFeaturesEnabled(true);
+       const createRegistration = (acrValues: LogtoAcr[], factors: MfaFactor[]) =>
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 233f2aa57943ba43cd59ef54461f7e2641c63a3e..bbe8504ef978d0e02aea13435255d1ae60d814ad 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -673,9 +673,10 @@ export default class ExperienceInteraction {
+     // A requested `mfa` is a requirement of the relying party, not of the tenant's sign-in MFA
+     // policy: `skipMfaOnSignIn`, an adaptive-MFA non-trigger result and a trusted device are all
+     // decisions about the tenant's policy, so none of them satisfies a class the client asked for.
+-    const isRequestedMfaUnmet = await this.isRequestedMfaUnmet();
++    const pursued = await this.getPursuedRequestedAcr();
++    const isRequestedMfaUnmet = pursued?.acr === LogtoAcr.Mfa;
+ 
+-    if (!isRequestedMfaUnmet && (this.hasVerifiedSsoIdentity || this.hasVerifiedSignInPasskey)) {
++    if (!isRequestedMfaUnmet && this.isMfaGateFulfilled()) {
+       return;
+     }
+ 
+@@ -685,11 +686,16 @@ export default class ExperienceInteraction {
+ 
+     const mfaValidator = new MfaValidator(mfaSettings, user, adaptiveMfaResult);
+ 
+-    // A requested `mfa` only offers the factors that pair with the first factor already proven:
+-    // a factor of the same kind (an MFA email code after an email sign-in) counts once and never
+-    // lifts the context to `mfa`.
++    // A requested `mfa` only offers the factors that pair with the first factor already proven and
++    // that the eligibility offers: a factor of the same kind (an MFA email code after an email
++    // sign-in) counts once and never lifts the context to `mfa`, and a code whose connector is
++    // unavailable cannot be delivered at all. A user left with none of them reaches the enrollment
++    // requirement of `assertMfaFulfilled`, which offers a factor that does reach the class.
+     const availableFactors = isRequestedMfaUnmet
+-      ? this.getPairableMfaFactors(mfaValidator.availableUserMfaVerificationTypes)
++      ? this.getPairableMfaFactors(mfaValidator.availableUserMfaVerificationTypes).filter(
++          (factor) =>
++            (pursued.decision?.availableMethods ?? []).includes(mfaFactorToVerificationType[factor])
++        )
+       : mfaValidator.availableUserMfaVerificationTypes;
+ 
+     // Declared non-proof: an adaptive-MFA non-trigger result skips the gate and proves nothing,
+@@ -1601,6 +1607,23 @@ export default class ExperienceInteraction {
+     return this.verificationRecords.array();
+   }
+ 
++  /**
++   * Whether what the interaction proved already fulfills the tenant MFA gate while no requested
++   * `mfa` is owed: an SSO or passkey sign-in satisfies the policy without a verification, and a
++   * request that listed `mfa` and reached it here has proved a first factor plus a distinct MFA
++   * factor, at least what the policy asks for. A factor bound in this interaction is a new-bind
++   * record the gate never accepts, so without the latter the gate could only re-offer the
++   * challenge the enrollment just replaced.
++   */
++  private isMfaGateFulfilled(): boolean {
++    return (
++      this.hasVerifiedSsoIdentity ||
++      this.hasVerifiedSignInPasskey ||
++      (this.requestedAcrValues.includes(LogtoAcr.Mfa) &&
++        acrSatisfies(achieveAcr(this.countedAuthenticationProofs), LogtoAcr.Mfa))
++    );
++  }
++
+   /**
+    * The factors that can fill the `mfa` side of a pair with the first factors this interaction has
+    * proven: a factor is kept when one of those first factors is of a different kind, so the two
+@@ -1725,17 +1748,6 @@ export default class ExperienceInteraction {
+     );
+   }
+ 
+-  /**
+-   * Whether a requested `mfa` is still owed: the class being pursued is `mfa` and what the
+-   * interaction has proven does not reach it yet. The class the relying party asked for is one
+-   * requirement of its own, so the tenant policy's skips and exemptions never satisfy it.
+-   */
+-  private async isRequestedMfaUnmet(): Promise<boolean> {
+-    const pursued = await this.getPursuedRequestedAcr();
+-
+-    return pursued?.acr === LogtoAcr.Mfa;
+-  }
+-
+   /**
+    * The step-up decision for the subject and the class the interaction pursues: what
+    * `PUT /experience` acts on and `GET /experience/interaction` projects, computed from the same

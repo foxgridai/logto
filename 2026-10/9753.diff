@@ -1,0 +1,561 @@
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.test.ts b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+index 8ef0e8b0e4bc9a0573b32438e42f56b9c99079c0..5c0ddff5827b504c7393b651fecf100d0046470f 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.test.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.test.ts
+@@ -31,7 +31,11 @@ import { createMockUtils, pickDefault } from '@logto/shared/esm';
+ import { conditional } from '@silverhand/essentials';
+ 
+ import { mockSignInExperience } from '#src/__mocks__/sign-in-experience.js';
+-import { mockUser, mockUserWithMfaVerifications } from '#src/__mocks__/user.js';
++import {
++  mockUser,
++  mockUserTotpMfaVerification,
++  mockUserWithMfaVerifications,
++} from '#src/__mocks__/user.js';
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { HookContextManager } from '#src/libraries/hook/context-manager.js';
+@@ -1582,11 +1586,17 @@ describe('ExperienceInteraction class', () => {
+     };
+ 
+     const createSocialOnlyStepUp = ({
++      user = socialOnlyUser,
++      authenticationContext = firstFactorContext,
+       signInExperienceOverrides,
+-    }: { signInExperienceOverrides?: Partial<SignInExperience> } = {}) => {
++    }: {
++      user?: User;
++      authenticationContext?: Record<string, unknown>;
++      signInExperienceOverrides?: Partial<SignInExperience>;
++    } = {}) => {
+       const result = createInteraction({
+-        details: { authenticationContext: firstFactorContext },
+-        user: socialOnlyUser,
++        details: { authenticationContext },
++        user,
+ 
+         connectors: [githubConnector as unknown as { type: ConnectorType }],
+         signInExperienceOverrides,
+@@ -1798,6 +1808,95 @@ describe('ExperienceInteraction class', () => {
+       ]);
+     });
+ 
++    it('lets a social-only user with an enrolled TOTP establish a password and achieve mfa', async () => {
++      jest.clearAllMocks();
++      const user: User = { ...socialOnlyUser, mfaVerifications: [mockUserTotpMfaVerification] };
++      const { experienceInteraction, stepUpTenant, provider } = createSocialOnlyStepUp({
++        user,
++        authenticationContext: stepUpContext,
++      });
++      const { libraries, queries } = stepUpTenant;
++
++      // The TOTP reaches `1fa` only and nothing pairs with it, so establishing a first factor is
++      // what makes the class reachable.
++      await expect(experienceInteraction.finishUnreachableStepUp()).resolves.toBeUndefined();
++      await expect(experienceInteraction.getStepUpEligibility()).resolves.toMatchObject({
++        availableMethods: [],
++        establishableMethods: [],
++        subjectProofConnectors: [{ type: 'social', connectorId: 'github-connector' }],
++      });
++
++      await proveSubjectWithSocial(experienceInteraction, stepUpTenant, user);
++      await expect(experienceInteraction.getStepUpEligibility()).resolves.toMatchObject({
++        establishableMethods: [MissingProfile.password],
++        subjectProofConnectors: [],
++      });
++
++      experienceInteraction.profile.unsafeSet({
++        passwordEncrypted: 'new-encrypted-password',
++        passwordEncryptionMethod: UsersPasswordEncryptionMethod.Argon2i,
++      });
++      await expect(experienceInteraction.getStepUpEligibility()).resolves.toMatchObject({
++        availableMethods: [VerificationType.TOTP],
++        establishableMethods: [],
++      });
++
++      experienceInteraction.setVerificationRecord(
++        new TotpVerification(libraries, queries, {
++          id: 'totp-verification-id',
++          type: VerificationType.TOTP,
++          userId: user.id,
++          verified: true,
++        })
++      );
++      experienceInteraction.consumeForMfa(VerificationType.TOTP, 'totp-verification-id');
++      await experienceInteraction.submitStepUp();
++
++      expect(provider.interactionResult).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.anything(),
++        expect.objectContaining({
++          login: {
++            accountId: user.id,
++            acr: LogtoAcr.Mfa,
++            amr: [
++              AuthenticationMethodReference.Federated,
++              AuthenticationMethodReference.Password,
++              AuthenticationMethodReference.Otp,
++              AuthenticationMethodReference.Mfa,
++            ],
++          },
++        })
++      );
++      // The established password is the only user write; the enrolled TOTP is left as it was.
++      expect(stepUpTenant.queries.users.updateUserById).toHaveBeenCalledTimes(1);
++      expect(
++        Object.keys(
++          jest.mocked(stepUpTenant.queries.users.updateUserById).mock.calls[0]?.[1] ?? {}
++        ).toSorted()
++      ).toEqual([
++        'isPasswordExpired',
++        'passwordEncrypted',
++        'passwordEncryptionMethod',
++        'passwordUpdatedAt',
++      ]);
++    });
++
++    it('never offers establishing to a social-only user whose TOTP reaches 1fa', async () => {
++      const user: User = { ...socialOnlyUser, mfaVerifications: [mockUserTotpMfaVerification] };
++      const { experienceInteraction, stepUpTenant } = createSocialOnlyStepUp({ user });
++
++      await expect(experienceInteraction.getStepUpEligibility()).resolves.toMatchObject({
++        availableMethods: [VerificationType.TOTP],
++        subjectProofConnectors: [],
++      });
++
++      await proveSubjectWithSocial(experienceInteraction, stepUpTenant, user);
++      await expect(experienceInteraction.getStepUpEligibility()).resolves.toMatchObject({
++        establishableMethods: [],
++      });
++    });
++
+     /** A verified TOTP enrollment, bound to the step-up subject. */
+     const bindNewTotp = async (
+       experienceInteraction: InstanceType<typeof ExperienceInteraction>,
+diff --git a/packages/core/src/routes/experience/classes/experience-interaction.ts b/packages/core/src/routes/experience/classes/experience-interaction.ts
+index 301951a46e5d0bed78b9474a82f6be0892702127..5a89646a52dbda1941f6ce5524f5e949b55d4a28 100644
+--- a/packages/core/src/routes/experience/classes/experience-interaction.ts
++++ b/packages/core/src/routes/experience/classes/experience-interaction.ts
+@@ -71,7 +71,7 @@ import { ProvisionLibrary } from './libraries/provision-library.js';
+ import { SignInExperienceValidator } from './libraries/sign-in-experience-validator.js';
+ import {
+   computeStepUpEligibility,
+-  getEligibleMethods,
++  mayEstablishFirstFactor,
+   mfaFactorToVerificationType,
+   type EstablishableMethod,
+   type StepUpEligibility,
+@@ -1558,22 +1558,20 @@ export default class ExperienceInteraction {
+       sms: connectors.some(({ type }) => type === ConnectorType.Sms),
+     };
+ 
+-    return computeStepUpEligibility({
++    const input = {
+       user,
+       mfaSettings,
+       selectedAcr,
+       connectors: messageConnectors,
+       carried: this.carriedContributions,
+       proofs: this.authenticationProofs.proofs,
++    } satisfies StepUpEligibilityInput;
++
++    return computeStepUpEligibility({
++      ...input,
+       // Establishing a first factor and enrolling a factor are offered only in pure step-up here;
+       // a sign-in with requested ACR keeps its existing completion requirements.
+-      ...(this.isStepUp &&
+-        (await this.getStepUpEnrollmentInput({
+-          user,
+-          mfaSettings,
+-          connectors,
+-          messageConnectors,
+-        }))),
++      ...(this.isStepUp && (await this.getStepUpEnrollmentInput(input, connectors))),
+     });
+   }
+ 
+@@ -1581,17 +1579,11 @@ export default class ExperienceInteraction {
+    * The inputs a pure step-up adds to its eligibility: the two enrollment predicates, read only
+    * from the proofs of this interaction, and what the tenant lets a user establish or enroll.
+    */
+-  private async getStepUpEnrollmentInput({
+-    user,
+-    mfaSettings,
+-    connectors,
+-    messageConnectors,
+-  }: {
+-    user: User;
+-    mfaSettings: StepUpEligibilityInput['mfaSettings'];
+-    connectors: Awaited<ReturnType<TenantContext['connectors']['getLogtoConnectors']>>;
+-    messageConnectors: StepUpEligibilityInput['connectors'];
+-  }): Promise<Partial<StepUpEligibilityInput>> {
++  private async getStepUpEnrollmentInput(
++    input: StepUpEligibilityInput,
++    connectors: Awaited<ReturnType<TenantContext['connectors']['getLogtoConnectors']>>
++  ): Promise<Partial<StepUpEligibilityInput>> {
++    const { user, connectors: messageConnectors } = input;
+     const { hasFreshSubjectProof } = this;
+     const [
+       {
+@@ -1617,11 +1609,12 @@ export default class ExperienceInteraction {
+         : []),
+     ];
+ 
+-    // The linked connectors only matter to a user with nothing to verify who holds no subject
+-    // proof yet, so every other read skips the lookups.
++    // The linked connectors only matter to a user who may establish a first factor, holds no
++    // subject proof yet, and has something to establish, so every other read skips the lookups.
+     const needsSubjectProof =
++      tenantEstablishableMethods.length > 0 &&
+       !hasFreshSubjectProof &&
+-      getEligibleMethods(user, mfaSettings, messageConnectors).length === 0;
++      mayEstablishFirstFactor(input);
+ 
+     return {
+       hasFreshSubjectProof,
+diff --git a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.test.ts b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.test.ts
+index daaddd91afc60d51f45e9f100671c4340495659e..a0cfb39e12172dd6452b19ebe2e58b57b512e591 100644
+--- a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.test.ts
++++ b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.test.ts
+@@ -560,23 +560,79 @@ describe('computeStepUpEligibility', () => {
+       });
+     });
+ 
+-    it('never offers establishing to a user with any verifiable method', () => {
+-      for (const user of [
+-        passwordUser,
+-        { ...socialOnlyUser, primaryEmail: mockUser.primaryEmail },
+-        withTotp(socialOnlyUser),
++    it('never offers establishing to a user whose methods reach the class or fill the first-factor role', () => {
++      for (const { user, selectedAcr, mfaSettings = allFactors } of [
++        { user: passwordUser, selectedAcr: LogtoAcr.FirstFactor },
++        {
++          user: { ...socialOnlyUser, primaryEmail: mockUser.primaryEmail },
++          selectedAcr: LogtoAcr.FirstFactor,
++        },
++        // The TOTP reaches `1fa` alone, so a first factor would only be an alternative to it.
++        { user: withTotp(socialOnlyUser), selectedAcr: LogtoAcr.FirstFactor },
++        { user: withTotp(passwordUser), selectedAcr: LogtoAcr.Mfa },
++        // The password cannot reach `mfa` without the TOTP the tenant disables, but it is a first
++        // factor the user can verify: enrolling is their path, not establishing.
++        {
++          user: withTotp(passwordUser),
++          selectedAcr: LogtoAcr.Mfa,
++          mfaSettings: { ...allFactors, factors: [MfaFactor.WebAuthn] },
++        },
+       ]) {
++        const input = {
++          user,
++          selectedAcr,
++          mfaSettings,
++          tenantEstablishableMethods,
++          linkedConnectors: [github],
++        };
++
++        expect(compute(input)).toMatchObject({ subjectProofConnectors: [] });
+         expect(
+-          compute({
+-            user,
+-            hasFreshSubjectProof: true,
+-            tenantEstablishableMethods,
+-            linkedConnectors: [github],
+-          })
++          compute({ ...input, proofs: [federatedProof], hasFreshSubjectProof: true })
+         ).toMatchObject({ establishableMethods: [], subjectProofConnectors: [] });
+       }
+     });
+ 
++    it('offers establishing to a social-only user whose TOTP cannot reach `mfa` alone', () => {
++      const input = {
++        user: withTotp(socialOnlyUser),
++        selectedAcr: LogtoAcr.Mfa,
++        tenantEstablishableMethods,
++        linkedConnectors: [github],
++      };
++
++      // The TOTP reaches `1fa` only and nothing pairs with it; establishing a first factor under a
++      // subject proof the linked connector can provide is the missing half of the pair.
++      expect(compute(input)).toMatchObject({
++        availableMethods: [],
++        isReachable: true,
++        establishableMethods: [],
++        subjectProofConnectors: [github],
++      });
++      expect(
++        compute({ ...input, proofs: [federatedProof], hasFreshSubjectProof: true })
++      ).toMatchObject({
++        availableMethods: [],
++        isReachable: true,
++        establishableMethods: tenantEstablishableMethods,
++        subjectProofConnectors: [],
++      });
++      // Once a password is established the TOTP is still required, and nothing else is offered.
++      expect(
++        compute({
++          ...input,
++          proofs: [federatedProof, establishedPasswordProof],
++          hasFreshSubjectProof: true,
++          hasFreshFirstFactor: true,
++        })
++      ).toMatchObject({
++        availableMethods: [VerificationType.TOTP],
++        isReachable: true,
++        establishableMethods: [],
++        subjectProofConnectors: [],
++      });
++    });
++
+     it('stops offering establishing once a first factor is established', () => {
+       expect(
+         compute({
+diff --git a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
+index 20cdcc318752e0c442b5eb5e4267984c2e64f9c8..8befdfef9a3184152f1f538aec3382e4ab76d97f 100644
+--- a/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
++++ b/packages/core/src/routes/experience/classes/libraries/step-up-eligibility.ts
+@@ -71,7 +71,7 @@ export type StepUpEligibilityInput = {
+   linkedConnectors?: readonly SubjectProofConnector[];
+ };
+ 
+-/** The first factors a user without any eligible method may establish. */
++/** The first factors a user lacking one to reach the class with may establish. */
+ export type EstablishableMethod =
+   | MissingProfile.password
+   | MissingProfile.email
+@@ -101,8 +101,9 @@ export type StepUpEligibility = {
+    */
+   isReachable: boolean;
+   /**
+-   * The first factors the user may establish: non-empty only under a fresh subject proof, when the
+-   * user has no eligible method at all and the class is not reached yet.
++   * The first factors the user may establish: non-empty only under a fresh subject proof and
++   * before any fresh first factor, when the user has no eligible method at all, or when their
++   * enrolled methods cannot reach the class and none of them fills the first-factor role.
+    */
+   establishableMethods: EstablishableMethod[];
+   /**
+@@ -170,7 +171,7 @@ const getMfaMethods = (
+  * Every method the user can verify with, in the eligibility-table order: the `1fa`-role methods,
+  * then the enrolled MFA factors the tenant enables.
+  */
+-export const getEligibleMethods = (
++const getEligibleMethods = (
+   user: User,
+   mfaSettings: Mfa,
+   connectors: MessageConnectorAvailability
+@@ -289,6 +290,52 @@ const contributesTo = (
+   );
+ };
+ 
++/**
++ * Whether the subject is one establishing a first factor is meant for: a user with no eligible
++ * method at all, or one whose enrolled methods cannot reach the class and none of which fills the
++ * first-factor role. The latter is a social-only user with an enrolled TOTP requesting `mfa`: the
++ * TOTP reaches `1fa` only, nothing pairs with it, and enrolling needs a fresh first factor they
++ * cannot give. A first factor is then the missing half of the pair, not an alternative to the
++ * TOTP, which the class still requires. Where an enrolled method reaches the class (the same TOTP
++ * for `1fa`) or can be proven as a first factor, establishing stays off.
++ */
++const lacksFirstFactorFor = ({
++  candidates,
++  isReachableWithEnrolled,
++}: {
++  candidates: readonly VerificationType[];
++  isReachableWithEnrolled: boolean;
++}) =>
++  candidates.length === 0 ||
++  (!isReachableWithEnrolled &&
++    !candidates.some((candidate) => fillsFirstFactorRole(toContribution(candidate))));
++
++/**
++ * {@link lacksFirstFactorFor} from the eligibility inputs, for a caller that decides whether the
++ * preconditions of establishing (the linked connectors a subject proof can come from) are worth
++ * looking up before computing the eligibility.
++ */
++export const mayEstablishFirstFactor = ({
++  user,
++  mfaSettings,
++  connectors,
++  selectedAcr,
++  carried,
++  proofs,
++}: Pick<
++  StepUpEligibilityInput,
++  'user' | 'mfaSettings' | 'connectors' | 'selectedAcr' | 'carried' | 'proofs'
++>) => {
++  const candidates = getEligibleMethods(user, mfaSettings, connectors);
++
++  return lacksFirstFactorFor({
++    candidates,
++    isReachableWithEnrolled: Number.isFinite(
++      distanceTo({ target: selectedAcr, carried, proofs, candidates })
++    ),
++  });
++};
++
+ /** The factors that reach the class once enrolled on top of what is proven. */
+ const filterFactorsReaching = (
+   factors: readonly MfaFactor[],
+@@ -358,11 +405,13 @@ const computeEnrollment = ({
+   candidates: readonly VerificationType[];
+   isReachableWithEnrolled: boolean;
+ }) => {
+-  // Establishing is only possible for a user with no eligible method at all, and only under a
+-  // subject proof held or obtainable. Once a first factor is proven or established there is
+-  // nothing left to establish.
++  // Establishing is only possible for a user lacking a first factor to reach the class with (see
++  // `lacksFirstFactorFor`), and only under a subject proof held or obtainable. Once a first factor
++  // is proven or established there is nothing left to establish.
+   const establishable =
+-    candidates.length > 0 || hasFreshFirstFactor ? [] : [...tenantEstablishableMethods];
++    hasFreshFirstFactor || !lacksFirstFactorFor({ candidates, isReachableWithEnrolled })
++      ? []
++      : [...tenantEstablishableMethods];
+   const canEstablish =
+     establishable.length > 0 && (hasFreshSubjectProof || linkedConnectors.length > 0);
+   const isReachable =
+diff --git a/packages/core/src/routes/experience/profile-routes.step-up.openapi.json b/packages/core/src/routes/experience/profile-routes.step-up.openapi.json
+index 244d21c0afb0b0a0b9f07f7311b6095dd455851a..2af5fea90272423f81aa22e51a37c75217a68343 100644
+--- a/packages/core/src/routes/experience/profile-routes.step-up.openapi.json
++++ b/packages/core/src/routes/experience/profile-routes.step-up.openapi.json
+@@ -9,7 +9,7 @@
+       "post": {
+         "responses": {
+           "403": {
+-            "description": "`SignIn` interaction only: MFA is enabled for the user but has not been verified. The user must verify MFA before updating non-social profile data. <br/>- In a step-up authentication, only a `password`, `email`, or `phone` the user may establish is accepted (`session.step_up.forbidden_route`): the user has no verifiable method at all and the interaction holds a fresh subject proof."
++            "description": "`SignIn` interaction only: MFA is enabled for the user but has not been verified. The user must verify MFA before updating non-social profile data. <br/>- In a step-up authentication, only a `password`, `email`, or `phone` the user may establish is accepted (`session.step_up.forbidden_route`): the user has no verifiable method at all, or none that can reach the requested authentication context and none that serves as a first factor, and the interaction holds a fresh subject proof."
+           }
+         }
+       }
+diff --git a/packages/core/src/routes/experience/verification-routes/verification-code.ts b/packages/core/src/routes/experience/verification-routes/verification-code.ts
+index 86948aae05b755911bc31f273e5fbc5fa21b0751..ee30b4c335626a574562ec3805d13154eef6c9cb 100644
+--- a/packages/core/src/routes/experience/verification-routes/verification-code.ts
++++ b/packages/core/src/routes/experience/verification-routes/verification-code.ts
+@@ -41,9 +41,9 @@ import {
+ 
+ /**
+  * A pure step-up never accepts a raw identifier to verify with: the subject-bound variant reads
+- * it from the pinned user. The one exception is establishing a first factor: a user with no
+- * eligible method may prove control of a new email or phone, which `POST /profile` then stages,
+- * but only while that identifier type is in `establishableMethods`.
++ * it from the pinned user. The one exception is establishing a first factor: a user lacking one
++ * to reach the selected class with may prove control of a new email or phone, which
++ * `POST /profile` then stages, but only while that identifier type is in `establishableMethods`.
+  *
+  * @throws {RequestError} with 403 if a pure step-up supplies an identifier it cannot establish
+  */
+diff --git a/packages/integration-tests/src/tests/api/experience-api/step-up-interaction/enrollment.test.ts b/packages/integration-tests/src/tests/api/experience-api/step-up-interaction/enrollment.test.ts
+index be08ee281ff7fa8ae0b233d999b3aa9f5360820d..e25115458585b86cfa0ee12cf2aa41610150b411 100644
+--- a/packages/integration-tests/src/tests/api/experience-api/step-up-interaction/enrollment.test.ts
++++ b/packages/integration-tests/src/tests/api/experience-api/step-up-interaction/enrollment.test.ts
+@@ -1,7 +1,8 @@
+ import { Prompt } from '@logto/node';
+-import { ConnectorType, InteractionEvent, MfaFactor } from '@logto/schemas';
++import { ConnectorType, InteractionEvent, MfaFactor, VerificationType } from '@logto/schemas';
+ import { assert } from '@silverhand/essentials';
+ import ky from 'ky';
++import { authenticator } from 'otplib';
+ 
+ import { mockSocialConnectorTarget } from '#src/__mocks__/connectors-mock.js';
+ import {
+@@ -9,7 +10,12 @@ import {
+   getAccountCenter,
+   updateAccountCenter,
+ } from '#src/api/account-center.js';
+-import { getUser, getUserMfaVerifications, verifyUserPassword } from '#src/api/admin-user.js';
++import {
++  getUser,
++  getUserMfaVerifications,
++  updateUserLogtoConfig,
++  verifyUserPassword,
++} from '#src/api/admin-user.js';
+ import api, { authedAdminApi, baseApi } from '#src/api/api.js';
+ import { updatePassword } from '#src/api/my-account.js';
+ import { getSignInExperience, updateSignInExperience } from '#src/api/sign-in-experience.js';
+@@ -26,6 +32,7 @@ import {
+ } from '#src/helpers/experience/authorization.js';
+ import { identifyUserWithUsernamePassword } from '#src/helpers/experience/index.js';
+ import {
++  createTotp,
+   expectAuthenticationContext,
+   finishSignIn,
+   firstFactorAcr,
+@@ -34,7 +41,10 @@ import {
+   mfaAcr,
+   nowInSeconds,
+ } from '#src/helpers/experience/sign-in-with-acr.js';
+-import { successfullyCreateAndVerifyTotp } from '#src/helpers/experience/totp-verification.js';
++import {
++  successfullyCreateAndVerifyTotp,
++  successfullyVerifyTotp,
++} from '#src/helpers/experience/totp-verification.js';
+ import { expectRejects } from '#src/helpers/index.js';
+ import {
+   enableAllPasswordSignInMethods,
+@@ -204,6 +214,67 @@ devFeatureTest.describe('establishing and enrolling inside pure step-up', () =>
+     await verifyUserPassword(id, password);
+   });
+ 
++  it('lets a social-only user with an enrolled TOTP establish a password and reach mfa', async () => {
++    const { id } = await userApi.create({});
++    const secret = await createTotp(id);
++    // Let the upstream sign-in establish the session without an MFA challenge; the requested `mfa`
++    // ignores this preference, so the enrolled factor still has to be verified in the step-up.
++    await updateUserLogtoConfig(id, { mfa: { skipMfaOnSignIn: true }, passkeySignIn: {} });
++    const socialUserId = await linkSocialIdentity(id, connectorId);
++    const client = await initExperienceClient();
++    await identifyWithSocial(client, connectorId, socialUserId);
++    expect(await finishSignIn(client)).toMatchObject({ amr: ['fed'] });
++
++    const before = await getUser(id);
++    // The TOTP reaches `1fa` only and nothing pairs with it, so establishing a first factor is the
++    // missing half of the pair: creation must offer it instead of fast-failing.
++    await startStepUp(client, mfaAcr);
++    const unproven = await client.getInteractionData();
++    expect(unproven.authenticationContext).toMatchObject({
++      availableMethods: [],
++      establishableMethods: [],
++      enrollableFactors: [],
++      subjectProofConnectors: [{ type: 'social', connectorId }],
++    });
++
++    await identifyWithSocial(client, connectorId, socialUserId);
++    const proven = await client.getInteractionData();
++    expect(proven.authenticationContext).toMatchObject({
++      establishableMethods: ['password', 'email'],
++      subjectProofConnectors: [],
++    });
++
++    const password = generatePassword();
++    await client.updateProfile({ type: 'password', value: password });
++    expect(await getUser(id)).toEqual(before);
++    // Only the established credential is staged; the enrolled factor is still owed and is the only
++    // method left to offer.
++    const established = await client.getInteractionData();
++    expect(established.authenticationContext).toMatchObject({
++      availableMethods: [VerificationType.TOTP],
++      establishableMethods: [],
++      enrollableFactors: [],
++    });
++    await successfullyVerifyTotp(client, { code: authenticator.generate(secret) });
++
++    const submittedAt = nowInSeconds();
++    expectAuthenticationContext(
++      await submitStepUp(client),
++      { sub: id, acr: mfaAcr, amr: ['fed', 'pwd', 'otp', 'mfa'] },
++      submittedAt
++    );
++    // The established password is the only user write; the enrolled TOTP is left as it was.
++    expect(await getUserMfaVerifications(id)).toEqual([
++      expect.objectContaining({ type: MfaFactor.TOTP }),
++    ]);
++    expect(await getUser(id)).toEqual({
++      ...before,
++      hasPassword: true,
++      updatedAt: expect.any(Number) as unknown,
++    });
++    await verifyUserPassword(id, password);
++  });
++
+   it.each(['another account', 'no account'])(
+     'rejects subject proof resolving to %s',
+     async (target) => {

@@ -1,0 +1,415 @@
+diff --git a/packages/core/src/libraries/jwt-customizer.ts b/packages/core/src/libraries/jwt-customizer.ts
+index 846e96fccf0254ba840f6ae54fb838df7613afdb..b5074a6b6e6daa2d203791b6eefa7c0208eea98e 100644
+--- a/packages/core/src/libraries/jwt-customizer.ts
++++ b/packages/core/src/libraries/jwt-customizer.ts
+@@ -1,3 +1,4 @@
++import { appInsights } from '@logto/app-insights/node';
+ import {
+   type CustomJwtErrorBody,
+   CustomJwtErrorCode,
+@@ -14,6 +15,8 @@ import {
+ import { type ConsoleLog } from '@logto/shared';
+ import { assert, deduplicate, pick, pickState } from '@silverhand/essentials';
+ import deepmerge from 'deepmerge';
++import { got, HTTPError } from 'got';
++import { type UnknownObject, type KoaContextWithOIDC } from 'oidc-provider';
+ import { ZodError, z } from 'zod';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+@@ -28,7 +31,9 @@ import {
+   runScriptFunctionInLocalVm,
+   buildLocalVmErrorBody,
+   type CustomJwtDeployRequestBody,
++  parseAzureFunctionsResponseError,
+ } from '#src/utils/custom-jwt/index.js';
++import { buildAppInsightsTelemetry } from '#src/utils/request.js';
+ 
+ import { type CloudConnectionLibrary } from './cloud-connection.js';
+ 
+@@ -235,4 +240,55 @@ export class JwtCustomizerLibrary {
+       body: deepmerge(customizerScriptsFromDatabase, newCustomizerScripts),
+     });
+   }
++
++  /**
++   * @remarks
++   * For Logto cloud use only. Run the custom JWT claims script remotely in an isolated environment.
++   * For OSS version, use @see JwtCustomizerLibrary.runScriptInLocalVm instead.
++   */
++  async runScriptRemotely(
++    payload: CustomJwtFetcher,
++    ctx: KoaContextWithOIDC
++  ): Promise<UnknownObject | undefined> {
++    const {
++      isDevFeaturesEnabled,
++      azureFunctionUntrustedAppKey,
++      azureFunctionUntrustedAppEndpoint,
++    } = EnvSet.values;
++
++    if (isDevFeaturesEnabled && azureFunctionUntrustedAppEndpoint && azureFunctionUntrustedAppKey) {
++      try {
++        const result = await got
++          .post(new URL('/api/custom-jwt', azureFunctionUntrustedAppEndpoint), {
++            json: payload,
++            headers: {
++              'x-functions-key': azureFunctionUntrustedAppKey,
++            },
++          })
++          .json<unknown>();
++
++        const parsedResult = z.record(z.unknown()).parse(result);
++        // TODO: log the result
++        return parsedResult;
++      } catch (error: unknown) {
++        // Convert got HTTPError to WithTyped client ResponseError for unified error handling.
++        if (error instanceof HTTPError) {
++          const responseError = parseAzureFunctionsResponseError(error);
++          void appInsights.trackException(responseError, buildAppInsightsTelemetry(ctx));
++          throw responseError;
++        }
++
++        // TODO: log the error
++        void appInsights.trackException(error, buildAppInsightsTelemetry(ctx));
++        throw error;
++      }
++    }
++
++    // Fallback to use cloud connection to call the custom JWT API.
++    const client = await this.cloudConnection.getClient();
++    return client.post(`/api/services/custom-jwt`, {
++      body: payload,
++      search: {},
++    });
++  }
+ }
+diff --git a/packages/core/src/oidc/extra-token-claims.ts b/packages/core/src/oidc/extra-token-claims.ts
+index dcacc49beb500b22d004e8261a7cfea6cd957726..277e0e13077efd69fbc7ec175ffe9b3a48939441 100644
+--- a/packages/core/src/oidc/extra-token-claims.ts
++++ b/packages/core/src/oidc/extra-token-claims.ts
+@@ -122,6 +122,31 @@ const getInteractionLastSubmission = async (
+   return interactionData.data;
+ };
+ 
++/**
++ * Safely retrieves the associated subject token for a given access token.
++ *
++ * - Only processes tokens issued via the Token Exchange grant type.
++ * - Safely parses the `extra` field of the access token to extract the `subjectTokenId`.
++ * - Fetches the subject token if the `subjectTokenId` is present and valid.
++ */
++const getAssociatedSubjectToken = async (queries: Queries, token: AccessToken) => {
++  if (token.gty !== GrantType.TokenExchange) {
++    return;
++  }
++
++  const tokenExtraResult = z
++    .object({
++      subjectTokenId: z.string(),
++    })
++    .safeParse(token.extra);
++
++  if (!tokenExtraResult.success) {
++    return;
++  }
++
++  return queries.subjectTokens.findSubjectToken(tokenExtraResult.data.subjectTokenId);
++};
++
+ /* eslint-disable complexity */
+ export const getExtraTokenClaimsForJwtCustomization = async (
+   ctx: KoaContextWithOIDC,
+@@ -131,7 +156,6 @@ export const getExtraTokenClaimsForJwtCustomization = async (
+     queries,
+     libraries,
+     logtoConfigs,
+-    cloudConnection,
+   }: {
+     envSet: EnvSet;
+     queries: Queries;
+@@ -148,7 +172,7 @@ export const getExtraTokenClaimsForJwtCustomization = async (
+     return;
+   }
+ 
+-  const isTokenClientCredentials = token instanceof ctx.oidc.provider.ClientCredentials;
++  const isClientCredentialsToken = token instanceof ctx.oidc.provider.ClientCredentials;
+ 
+   try {
+     /**
+@@ -159,7 +183,7 @@ export const getExtraTokenClaimsForJwtCustomization = async (
+     const { script, environmentVariables } =
+       (await trySafe(
+         logtoConfigs.getJwtCustomizer(
+-          isTokenClientCredentials
++          isClientCredentialsToken
+             ? LogtoJwtTokenKey.ClientCredentials
+             : LogtoJwtTokenKey.AccessToken
+         )
+@@ -169,43 +193,39 @@ export const getExtraTokenClaimsForJwtCustomization = async (
+       return;
+     }
+ 
+-    const pickedFields = isTokenClientCredentials
++    // Pick only the fields that will be included in the token payload based on the token type.
++    const pickedFields = isClientCredentialsToken
+       ? ctx.oidc.provider.ClientCredentials.IN_PAYLOAD
+       : ctx.oidc.provider.AccessToken.IN_PAYLOAD;
+-    const readOnlyToken = Object.fromEntries(
++
++    const originalTokenPayload = Object.fromEntries(
+       pickedFields
+         .filter((field) => Reflect.get(token, field) !== undefined)
+         .map((field) => [field, Reflect.get(token, field)])
+     );
+ 
+-    // We pass context to the cloud API only when it is a user's access token.
++    // Fetch user info context for user access token.
+     const logtoUserInfo = conditional(
+-      !isTokenClientCredentials &&
++      !isClientCredentialsToken &&
+         token.accountId &&
+         (await libraries.jwtCustomizers.getUserContext(token.accountId))
+     );
+ 
+-    const interactionContext = isTokenClientCredentials
+-      ? undefined
+-      : await getInteractionLastSubmission(queries, token);
+-
+-    const subjectTokenResult = z
+-      .object({
+-        subjectTokenId: z.string(),
+-      })
+-      .safeParse(token.extra);
+-    const subjectToken =
+-      isTokenClientCredentials || token.gty !== GrantType.TokenExchange
+-        ? undefined
+-        : subjectTokenResult.success
+-          ? await queries.subjectTokens.findSubjectToken(subjectTokenResult.data.subjectTokenId)
+-          : undefined;
++    // Fetch user interaction context for user access token.
++    const interactionContext = conditional(
++      !isClientCredentialsToken && (await getInteractionLastSubmission(queries, token))
++    );
++
++    // Safely retrieve the associated subject token for user access token (Token Exchange grant type only).
++    const subjectToken = conditional(
++      !isClientCredentialsToken && (await getAssociatedSubjectToken(queries, token))
++    );
+ 
+     const payload: CustomJwtFetcher = {
+       script,
+       environmentVariables,
+-      token: readOnlyToken,
+-      ...(isTokenClientCredentials
++      token: originalTokenPayload,
++      ...(isClientCredentialsToken
+         ? { tokenType: LogtoJwtTokenKeyType.ClientCredentials }
+         : {
+             tokenType: LogtoJwtTokenKeyType.AccessToken,
+@@ -232,17 +252,14 @@ export const getExtraTokenClaimsForJwtCustomization = async (
+     };
+ 
+     if (EnvSet.values.isCloud) {
+-      const client = await cloudConnection.getClient();
+-      return await client.post(`/api/services/custom-jwt`, {
+-        body: payload,
+-        search: {},
+-      });
++      return await libraries.jwtCustomizers.runScriptRemotely(payload, ctx);
+     }
++
+     return await JwtCustomizerLibrary.runScriptInLocalVm(payload);
+   } catch (error: unknown) {
+     const entry = new LogEntry(
+       `${jwtCustomizerLog.prefix}.${
+-        isTokenClientCredentials
++        isClientCredentialsToken
+           ? jwtCustomizerLog.Type.ClientCredentials
+           : jwtCustomizerLog.Type.AccessToken
+       }`
+diff --git a/packages/core/src/utils/custom-jwt/index.test.ts b/packages/core/src/utils/custom-jwt/index.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b218a354e9be63f468cf4c3e41b0f2cb1c08140
+--- /dev/null
++++ b/packages/core/src/utils/custom-jwt/index.test.ts
+@@ -0,0 +1,87 @@
++import { CustomJwtErrorCode } from '@logto/schemas';
++import { ResponseError } from '@withtyped/client';
++import type { HTTPError } from 'got';
++
++import RequestError from '#src/errors/RequestError/index.js';
++
++import { parseAzureFunctionsResponseError, parseCustomJwtResponseError } from './index.js';
++
++describe('parseCustomJwtResponseError', () => {
++  it('returns parsed custom JWT error body', async () => {
++    const customErrorBody = {
++      code: CustomJwtErrorCode.AccessDenied,
++      message: 'denied',
++    };
++
++    const response = new Response(
++      JSON.stringify({
++        message: 'outer message',
++        error: customErrorBody,
++      }),
++      { status: 403 }
++    );
++
++    const responseError = new ResponseError(response);
++
++    await expect(parseCustomJwtResponseError(responseError)).resolves.toEqual(customErrorBody);
++  });
++
++  it('throws RequestError when body is not a standard custom JWT error', async () => {
++    const response = new Response(
++      JSON.stringify({
++        message: 'outer message',
++        error: { unexpected: true },
++      }),
++      { status: 422 }
++    );
++
++    const responseError = new ResponseError(response);
++
++    await expect(parseCustomJwtResponseError(responseError)).rejects.toBeInstanceOf(RequestError);
++  });
++});
++
++describe('parseAzureFunctionsResponseError', () => {
++  const baseResponse = {
++    statusCode: 500,
++    statusMessage: 'Internal Server Error',
++    headers: { 'content-type': 'application/json' },
++  };
++
++  it('wraps HTTPError with JSON body into ResponseError', async () => {
++    const body = { message: 'function failed' };
++    const httpError = {
++      message: 'Response code 500 (Internal Server Error)',
++      response: {
++        ...baseResponse,
++        body: JSON.stringify(body),
++      },
++    } as unknown as HTTPError;
++
++    const wrapped = parseAzureFunctionsResponseError(httpError);
++
++    await expect(wrapped.response.json()).resolves.toEqual({
++      message: 'function failed',
++      error: body,
++    });
++    expect(wrapped.response.status).toBe(500);
++  });
++
++  it('falls back to original message when body is not JSON', async () => {
++    const rawBody = '<html>error</html>';
++    const httpError = {
++      message: 'Response code 500 (Internal Server Error)',
++      response: {
++        ...baseResponse,
++        body: rawBody,
++      },
++    } as unknown as HTTPError;
++
++    const wrapped = parseAzureFunctionsResponseError(httpError);
++
++    await expect(wrapped.response.json()).resolves.toEqual({
++      message: httpError.message,
++      error: rawBody,
++    });
++  });
++});
+diff --git a/packages/core/src/utils/custom-jwt/index.ts b/packages/core/src/utils/custom-jwt/index.ts
+index 96c6906d1b89b1623cf04647c40027993be6b430..acaadd93baa8e165ad706600d97306505e131ed4 100644
+--- a/packages/core/src/utils/custom-jwt/index.ts
++++ b/packages/core/src/utils/custom-jwt/index.ts
+@@ -4,7 +4,9 @@ import {
+   customJwtErrorBodyGuard,
+   type CustomJwtErrorBody,
+ } from '@logto/schemas';
+-import { type ResponseError } from '@withtyped/client';
++import { conditional, trySafe } from '@silverhand/essentials';
++import { ResponseError } from '@withtyped/client';
++import { type HTTPError } from 'got';
+ import { z } from 'zod';
+ 
+ import RequestError from '../../errors/RequestError/index.js';
+@@ -30,6 +32,8 @@ const errorResponseGuard = z.object({
+   error: z.unknown().optional(),
+ });
+ 
++type ErrorResponse = z.infer<typeof errorResponseGuard>;
++
+ /**
+  * Parse the CustomJwtErrorBody from the response.
+  *
+@@ -54,6 +58,7 @@ export const parseCustomJwtResponseError = async (
+   }
+ 
+   const errorResponseData = errorResponse.data;
++
+   const errorBody = customJwtErrorBodyGuard.safeParse(errorResponseData.error);
+ 
+   // Not a standard CustomJwtError body.
+@@ -69,3 +74,38 @@ export const parseCustomJwtResponseError = async (
+ 
+   return errorBody.data;
+ };
++
++/**
++ * This function is used to convert the GOT @see {HTTPError} from Azure Functions response
++ * to WithTyped client @see {ResponseError} for unified error handling.
++ *
++ * - extract the response body from  @see {HTTPError}
++ * - convert to @see {ErrorResponse} type
++ * - create a new @see {ResponseError} with the extracted data
++ */
++export const parseAzureFunctionsResponseError = (error: HTTPError): ResponseError => {
++  const { statusCode, statusMessage, headers, body } = error.response;
++
++  const responseBody =
++    conditional(
++      typeof body === 'string' &&
++        // eslint-disable-next-line no-restricted-syntax
++        trySafe(() => JSON.parse(body) as unknown)
++    ) ?? body;
++
++  const parsedBody = errorResponseGuard.omit({ error: true }).safeParse(responseBody);
++  const errorResponseData: ErrorResponse = {
++    message: parsedBody.success ? parsedBody.data.message : error.message,
++    error: responseBody,
++  };
++
++  // Generate a new Response object to create ResponseError
++  const errorResponse = new Response(JSON.stringify(errorResponseData), {
++    status: statusCode,
++    statusText: statusMessage,
++    // eslint-disable-next-line no-restricted-syntax
++    headers: headers as HeadersInit,
++  });
++
++  return new ResponseError(errorResponse);
++};
+diff --git a/packages/shared/src/node/env/GlobalValues.ts b/packages/shared/src/node/env/GlobalValues.ts
+index f4edaa1847d534a2db4a9f2c314a80824b866e08..552e673b3ac47356b963bbca2ce379053fd5d400 100644
+--- a/packages/shared/src/node/env/GlobalValues.ts
++++ b/packages/shared/src/node/env/GlobalValues.ts
+@@ -170,6 +170,18 @@ export default class GlobalValues {
+     return getEnv('AZURE_FUNCTION_APP_KEY');
+   }
+ 
++  /**
++   * For cloud use only.
++   * Define regional Untrusted Azure function app endpoint and key to enable the Logto Azure Functions integration for untrusted operations.
++   */
++  public get azureFunctionUntrustedAppEndpoint() {
++    return getEnv('AZURE_FUNCTION_UNTRUSTED_APP_ENDPOINT');
++  }
++
++  public get azureFunctionUntrustedAppKey() {
++    return getEnv('AZURE_FUNCTION_UNTRUSTED_APP_KEY');
++  }
++
+   /**
+    * The key encryption key (KEK) for the secret vault.
+    * It is used to encrypt and decrypt secret DEKs (data encryption keys) in the secret vault.

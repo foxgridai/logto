@@ -1,0 +1,1186 @@
+diff --git a/packages/core/src/libraries/inline-hook-sanitization.test.ts b/packages/core/src/libraries/inline-hook-sanitization.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7deafd6f68e188bd92671e550fc1f007dc8fbe3a
+--- /dev/null
++++ b/packages/core/src/libraries/inline-hook-sanitization.test.ts
+@@ -0,0 +1,105 @@
++import {
++  buildSafeInlineHookErrorSummary,
++  buildSafeInlineHookTelemetryError,
++  sanitizeInlineHookEvent,
++  sanitizeInlineHookResult,
++} from './inline-hook-sanitization.js';
++
++describe('sanitizeInlineHookResult', () => {
++  it('redacts sensitive values from untrusted property names', () => {
++    const sensitiveValue = 'environment-secret-value';
++    const sanitizedResult = sanitizeInlineHookResult(
++      {
++        [sensitiveValue]: true,
++        nested: {
++          [`prefix-${sensitiveValue}`]: 'safe value',
++        },
++      },
++      [sensitiveValue]
++    );
++
++    expect(sanitizedResult).toEqual({
++      '[redacted]': '******',
++      nested: {
++        'prefix-[redacted]': '******',
++      },
++    });
++    expect(JSON.stringify(sanitizedResult)).not.toContain(sensitiveValue);
++  });
++
++  it('redacts sensitive values from events and telemetry errors', () => {
++    const sensitiveValue = 'plain-text-password';
++    const sanitizedEvent = sanitizeInlineHookEvent(
++      {
++        password: sensitiveValue,
++        note: `received ${sensitiveValue}`,
++      },
++      [sensitiveValue]
++    );
++    const telemetryError = buildSafeInlineHookTelemetryError(
++      new Error(`execution failed for ${sensitiveValue}`),
++      [sensitiveValue]
++    );
++
++    expect(sanitizedEvent).toEqual({
++      password: '******',
++      note: 'received [redacted]',
++    });
++    expect(telemetryError).toMatchObject({
++      name: 'Error',
++      message: 'execution failed for [redacted]',
++    });
++    expect(JSON.stringify({ sanitizedEvent, telemetryError })).not.toContain(sensitiveValue);
++  });
++
++  it('uses the shared sensitive-data policy while preserving safe metadata', () => {
++    const sanitizedEvent = sanitizeInlineHookEvent(
++      {
++        javaScript: 'private script',
++        environmentVariablesBackup: { TOKEN: 'private environment value' },
++        applicationSecret: { name: 'rotation-2' },
++        unsafeApplicationSecret: { name: 'rotation-2', value: 'private application secret' },
++        passwordVerified: true,
++      },
++      []
++    );
++
++    expect(sanitizedEvent).toEqual({
++      applicationSecret: { name: 'rotation-2' },
++      unsafeApplicationSecret: '******',
++      passwordVerified: true,
++    });
++  });
++
++  it('keeps only safe validation issue fields from wrapped runner errors', () => {
++    const sensitiveValue = 'private-field-name';
++    const summary = buildSafeInlineHookErrorSummary(
++      {
++        message: `Invalid ${sensitiveValue}`,
++        error: {
++          errors: [
++            {
++              path: ['event', sensitiveValue, 0],
++              code: 'invalid_type',
++              message: sensitiveValue,
++              received: sensitiveValue,
++            },
++            {
++              path: sensitiveValue,
++              code: `unknown-${sensitiveValue}`,
++            },
++          ],
++          request: { authorization: sensitiveValue },
++        },
++      },
++      [sensitiveValue]
++    );
++
++    expect(summary).toEqual({
++      name: 'Error',
++      message: 'Invalid [redacted]',
++      errors: [{ path: ['event', '[redacted]', 0], code: 'invalid_type' }],
++    });
++    expect(JSON.stringify(summary)).not.toContain(sensitiveValue);
++  });
++});
+diff --git a/packages/core/src/libraries/inline-hook-sanitization.ts b/packages/core/src/libraries/inline-hook-sanitization.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d1d3ffb8230e9718fb2896a0552b35fc56ecd2c
+--- /dev/null
++++ b/packages/core/src/libraries/inline-hook-sanitization.ts
+@@ -0,0 +1,318 @@
++import type { InlineHookExecutionRequestBody } from '@logto/schemas';
++import { z } from 'zod';
++
++import {
++  isArray,
++  isRecord,
++  isSensitiveDataKey,
++  normalizeSensitiveDataKey,
++  sensitiveDataMask,
++  shouldOmitSensitiveDataKey,
++  stripNullCharactersFromString,
++} from '#src/utils/sensitive-data.js';
++
++const redactedValue = '[redacted]';
++const fallbackErrorMessage = 'Inline hook execution failed.';
++const safeResultActions = new Set(['createUser', 'updateUser']);
++const safeValidationIssueCodes = new Set<string>(Object.values(z.ZodIssueCode));
++
++const collectStringLeaves = (value: unknown): string[] => {
++  if (typeof value === 'string') {
++    return value ? [value] : [];
++  }
++
++  if (isArray(value)) {
++    return value.flatMap((element) => collectStringLeaves(element));
++  }
++
++  if (isRecord(value)) {
++    return Object.values(value).flatMap((element) => collectStringLeaves(element));
++  }
++
++  return [];
++};
++
++const collectSensitiveValues = (value: unknown): string[] => {
++  if (isArray(value)) {
++    return value.flatMap((element) => collectSensitiveValues(element));
++  }
++
++  if (!isRecord(value)) {
++    return [];
++  }
++
++  return Object.entries(value).flatMap(([key, element]) => {
++    if (shouldOmitSensitiveDataKey(key) || isSensitiveDataKey(key, element)) {
++      return collectStringLeaves(element);
++    }
++
++    return collectSensitiveValues(element);
++  });
++};
++
++export const getInlineHookSensitiveValues = ({
++  script,
++  event,
++  environmentVariables,
++}: Pick<InlineHookExecutionRequestBody, 'script' | 'event' | 'environmentVariables'>) =>
++  [
++    script,
++    ...script
++      .split('\n')
++      .map((line) => line.trim())
++      .filter((line) => line.length > 2),
++    ...Object.values(environmentVariables ?? {}),
++    ...collectSensitiveValues(event),
++  ]
++    .map((value) => stripNullCharactersFromString(value))
++    .filter(Boolean)
++    .filter((value, index, values) => values.indexOf(value) === index)
++    .toSorted((left, right) => right.length - left.length);
++
++const redactInlineHookSensitiveText = (value: string, sensitiveValues: readonly string[]) =>
++  sensitiveValues.reduce((redacted, sensitiveValue) => {
++    const sanitizedSensitiveValue = stripNullCharactersFromString(sensitiveValue);
++
++    return sanitizedSensitiveValue
++      ? redacted.replaceAll(sanitizedSensitiveValue, redactedValue)
++      : redacted;
++  }, stripNullCharactersFromString(value));
++
++type SanitizeOptions = {
++  redactReturnedUser?: boolean;
++};
++
++const sanitizeInlineHookData = (
++  value: unknown,
++  sensitiveValues: readonly string[],
++  { redactReturnedUser = false }: SanitizeOptions = {},
++  seen = new WeakSet<Record<string, unknown> | unknown[]>()
++): unknown => {
++  if (typeof value === 'string') {
++    return redactInlineHookSensitiveText(value, sensitiveValues);
++  }
++
++  if (typeof value === 'number') {
++    return Number.isFinite(value) ? value : null;
++  }
++
++  if (typeof value === 'boolean' || value === null) {
++    return value;
++  }
++
++  if (typeof value === 'bigint') {
++    return String(value);
++  }
++
++  if (isArray(value)) {
++    if (seen.has(value)) {
++      return '[circular]';
++    }
++
++    seen.add(value);
++    return value
++      .map((element) =>
++        sanitizeInlineHookData(element, sensitiveValues, { redactReturnedUser }, seen)
++      )
++      .filter((element) => element !== undefined);
++  }
++
++  if (isRecord(value)) {
++    if (seen.has(value)) {
++      return '[circular]';
++    }
++
++    seen.add(value);
++    return Object.fromEntries(
++      Object.entries(value).flatMap(([key, element]) => {
++        if (shouldOmitSensitiveDataKey(key)) {
++          return [];
++        }
++
++        const normalizedKey = normalizeSensitiveDataKey(key);
++        const sanitizedKey = redactInlineHookSensitiveText(key, sensitiveValues);
++
++        if (redactReturnedUser && normalizedKey === 'user') {
++          return [[sanitizedKey, redactedValue]];
++        }
++
++        if (redactReturnedUser && normalizedKey === 'action') {
++          return [
++            [
++              sanitizedKey,
++              typeof element === 'string' && safeResultActions.has(element) ? element : 'invalid',
++            ],
++          ];
++        }
++
++        return [
++          [
++            sanitizedKey,
++            isSensitiveDataKey(key, element)
++              ? sensitiveDataMask
++              : sanitizeInlineHookData(element, sensitiveValues, { redactReturnedUser }, seen),
++          ],
++        ];
++      })
++    );
++  }
++};
++
++const safelySanitizeInlineHookData = (
++  value: unknown,
++  sensitiveValues: readonly string[],
++  options?: SanitizeOptions
++) => {
++  try {
++    return sanitizeInlineHookData(value, sensitiveValues, options);
++  } catch {
++    return '[unavailable]';
++  }
++};
++
++export const sanitizeInlineHookEvent = (event: unknown, sensitiveValues: readonly string[]) =>
++  safelySanitizeInlineHookData(event, sensitiveValues);
++
++export const sanitizeInlineHookResult = (result: unknown, sensitiveValues: readonly string[]) =>
++  safelySanitizeInlineHookData(result, sensitiveValues, { redactReturnedUser: true });
++
++const stringifyUnknownError = (error: unknown) => {
++  try {
++    return String(error);
++  } catch {
++    return fallbackErrorMessage;
++  }
++};
++
++type SafeInlineHookErrorSummary = {
++  name: string;
++  message: string;
++  status?: number;
++  errors?: SafeInlineHookValidationIssue[];
++};
++
++type SafeInlineHookValidationIssue = {
++  path: string | Array<string | number>;
++  code: string;
++};
++
++const getNumberProperty = (record: Record<string, unknown> | undefined, key: string) => {
++  const value = record?.[key];
++  return typeof value === 'number' ? value : undefined;
++};
++
++const getRecordProperty = (record: Record<string, unknown> | undefined, key: string) => {
++  const value = record?.[key];
++  return isRecord(value) ? value : undefined;
++};
++
++const getStringProperty = (record: Record<string, unknown> | undefined, key: string) => {
++  const value = record?.[key];
++  return typeof value === 'string' ? value : undefined;
++};
++
++const sanitizeInlineHookValidationPath = (
++  value: unknown,
++  sensitiveValues: readonly string[]
++): SafeInlineHookValidationIssue['path'] | undefined => {
++  if (typeof value === 'string') {
++    return redactInlineHookSensitiveText(value, sensitiveValues);
++  }
++
++  if (
++    isArray(value) &&
++    value.every(
++      (segment): segment is string | number =>
++        typeof segment === 'string' || (typeof segment === 'number' && Number.isFinite(segment))
++    )
++  ) {
++    return value.map((segment) =>
++      typeof segment === 'string'
++        ? redactInlineHookSensitiveText(segment, sensitiveValues)
++        : segment
++    );
++  }
++};
++
++const sanitizeInlineHookValidationIssue = (
++  value: unknown,
++  sensitiveValues: readonly string[]
++): SafeInlineHookValidationIssue | undefined => {
++  if (!isRecord(value)) {
++    return;
++  }
++
++  const { code } = value;
++  const path = sanitizeInlineHookValidationPath(value.path, sensitiveValues);
++
++  if (typeof code !== 'string' || !safeValidationIssueCodes.has(code) || path === undefined) {
++    return;
++  }
++
++  return { path, code };
++};
++
++const getValidationIssues = (record: Record<string, unknown> | undefined) => {
++  const nestedError = getRecordProperty(record, 'error');
++  const candidates = [record?.errors, record?.issues, nestedError?.errors, nestedError?.issues];
++
++  return candidates.find((value): value is unknown[] => isArray(value));
++};
++
++const getSafeInlineHookValidationIssues = (
++  records: Array<Record<string, unknown> | undefined>,
++  sensitiveValues: readonly string[]
++) => {
++  for (const record of records) {
++    const issues = getValidationIssues(record);
++
++    if (issues) {
++      return issues.flatMap((issue) => {
++        const sanitizedIssue = sanitizeInlineHookValidationIssue(issue, sensitiveValues);
++        return sanitizedIssue ? [sanitizedIssue] : [];
++      });
++    }
++  }
++
++  return [];
++};
++
++export const buildSafeInlineHookErrorSummary = (
++  error: unknown,
++  sensitiveValues: readonly string[]
++): SafeInlineHookErrorSummary => {
++  try {
++    const errorRecord = isRecord(error) ? error : undefined;
++    const errorData = getRecordProperty(errorRecord, 'data');
++    const message =
++      (error instanceof Error
++        ? (getStringProperty(errorData, 'message') ?? error.message)
++        : (getStringProperty(errorRecord, 'message') ??
++          getStringProperty(errorData, 'message') ??
++          stringifyUnknownError(error))) || fallbackErrorMessage;
++    const status = getNumberProperty(errorRecord, 'status');
++    const errors = getSafeInlineHookValidationIssues([errorData, errorRecord], sensitiveValues);
++
++    return {
++      name: 'Error',
++      message: redactInlineHookSensitiveText(message, sensitiveValues),
++      ...(status === undefined ? {} : { status }),
++      ...(errors.length === 0 ? {} : { errors }),
++    };
++  } catch {
++    return { name: 'Error', message: fallbackErrorMessage };
++  }
++};
++
++export const buildSafeInlineHookTelemetryError = (
++  error: unknown,
++  sensitiveValues: readonly string[]
++) => {
++  const summary = buildSafeInlineHookErrorSummary(error, sensitiveValues);
++  const telemetryError = new Error(summary.message);
++
++  // eslint-disable-next-line @silverhand/fp/no-mutation -- Preserve the safe error category only.
++  telemetryError.name = summary.name;
++
++  return telemetryError;
++};
+diff --git a/packages/core/src/middleware/koa-audit-log.test.ts b/packages/core/src/middleware/koa-audit-log.test.ts
+index 45bd10c8cacd08e31546b1cdddcd27e56d18cbc1..5bfb39ebe4acec74019a9eee56d6cc7b75066cbf 100644
+--- a/packages/core/src/middleware/koa-audit-log.test.ts
++++ b/packages/core/src/middleware/koa-audit-log.test.ts
+@@ -1,3 +1,4 @@
++/* eslint-disable max-lines -- Audit log middleware behavior is covered end to end. */
+ import type { LogKey } from '@logto/schemas';
+ import { LogResult, VerificationType } from '@logto/schemas';
+ import i18next from 'i18next';
+@@ -193,18 +194,24 @@ describe('koaAuditLog middleware', () => {
+     expect(insertLog).not.toBeCalled();
+   });
+ 
+-  it('should filter password sensitive data in log', async () => {
++  it('should filter sensitive data while preserving safe application secret metadata', async () => {
+     const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
+     ctx.request.ip = ip;
+ 
+     const additionalMockPayload = {
+       password: '123456',
+       interaction: { profile: { password: 123_456 } },
++      applicationSecret: { name: 'rotation-2' },
++      unsafe: {
++        applicationSecret: { name: 'rotation-2', value: 'raw-application-secret' },
++      },
+     };
+ 
+     const maskedAdditionalMockPayload = {
+       password: '******',
+       interaction: { profile: { password: '******' } },
++      applicationSecret: { name: 'rotation-2' },
++      unsafe: { applicationSecret: '******' },
+     };
+ 
+     const next = async () => {
+@@ -227,6 +234,7 @@ describe('koaAuditLog middleware', () => {
+         userAgentParsed,
+       },
+     });
++    expect(JSON.stringify(insertLog.mock.calls)).not.toContain('raw-application-secret');
+   });
+ 
+   it('should filter TOTP secret in log', async () => {
+@@ -270,6 +278,53 @@ describe('koaAuditLog middleware', () => {
+     });
+   });
+ 
++  it('should filter sensitive data added through common log context', async () => {
++    const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
++    ctx.request.ip = ip;
++
++    const next = async () => {
++      ctx.createLog(logKey);
++      ctx.prependAllLogEntries({
++        interaction: {
++          profile: {
++            Password: 'password-from-common-context',
++            clientSecret: 'secret-from-common-context',
++            Authorization: 'Bearer private-authorization',
++            passwordEncrypted: 'private-password-digest',
++            socialConnectorTokenSetSecret: 'private-token-set',
++            script: 'private-script',
++            environmentVariables: { TOKEN: 'private-environment-value' },
++            hasPassword: 'private-password-status',
++            passwordVerified: true,
++          },
++        },
++      });
++    };
++
++    await koaLog(queries)(ctx, next);
++
++    expect(insertLog).toHaveBeenCalledWith({
++      id: mockId,
++      key: logKey,
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
++      payload: expect.objectContaining({
++        interaction: {
++          profile: {
++            Password: '******',
++            clientSecret: '******',
++            Authorization: '******',
++            passwordEncrypted: '******',
++            socialConnectorTokenSetSecret: '******',
++            hasPassword: '******',
++            passwordVerified: true,
++          },
++        },
++      }),
++    });
++    const serializedPayload = JSON.stringify(insertLog.mock.calls);
++    expect(serializedPayload).not.toContain('private-');
++  });
++
+   it('should strip null characters so the payload is safe to store as jsonb', async () => {
+     const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
+     ctx.request.ip = ip;
+@@ -282,6 +337,8 @@ describe('koaAuditLog middleware', () => {
+           grant_type: `authorization_code${nul}`,
+           nested: [`a${nul}b`],
+           [`field${nul}name`]: 'value',
++          [`pass${nul}word`]: 'leaked-password',
++          [`sec${nul}ret`]: 'leaked-secret',
+         },
+       });
+     };
+@@ -291,7 +348,13 @@ describe('koaAuditLog middleware', () => {
+       id: mockId,
+       key: logKey,
+       payload: {
+-        params: { grant_type: 'authorization_code', nested: ['ab'], fieldname: 'value' },
++        params: {
++          grant_type: 'authorization_code',
++          nested: ['ab'],
++          fieldname: 'value',
++          password: '******',
++          secret: '******',
++        },
+         key: logKey,
+         result: LogResult.Success,
+         ip,
+@@ -301,6 +364,43 @@ describe('koaAuditLog middleware', () => {
+     });
+   });
+ 
++  it('should sanitize appended data immediately and protect reserved fields after canonicalization', async () => {
++    const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
++    ctx.request.ip = ip;
++
++    const next = async () => {
++      const log = ctx.createLog(logKey);
++      const nul = String.fromCodePoint(0);
++
++      log.append({
++        [`pass${nul}word`]: 'leaked-password',
++        [`${nul}key`]: 'Attacker.Controlled.Key',
++        [`${nul}result`]: LogResult.Error,
++      });
++
++      expect(log.payload).toMatchObject({
++        password: '******',
++        key: logKey,
++        result: LogResult.Success,
++      });
++      expect(JSON.stringify(log.payload)).not.toContain('leaked-password');
++      expect(JSON.stringify(log.payload)).not.toContain('Attacker.Controlled.Key');
++    };
++
++    await koaLog(queries)(ctx, next);
++
++    expect(insertLog).toHaveBeenCalledWith({
++      id: mockId,
++      key: logKey,
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
++      payload: expect.objectContaining({
++        password: '******',
++        key: logKey,
++        result: LogResult.Success,
++      }),
++    });
++  });
++
+   describe('should insert an error log with the error message when next() throws an error', () => {
+     it('should log with error message when next throws a normal Error', async () => {
+       const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
+@@ -365,5 +465,41 @@ describe('koaAuditLog middleware', () => {
+         },
+       });
+     });
++
++    it('should preserve an independent log result when the owning request later fails', async () => {
++      const ctx: TestContext = createTestContext({ 'user-agent': userAgent });
++      ctx.request.ip = ip;
++
++      const error = new Error('Owning flow failed');
++      const next = async () => {
++        const independentLog = ctx.createLog(logKey, { independent: true });
++        independentLog.append({ decision: 'updateUser' });
++        ctx.createLog(logKey);
++        throw error;
++      };
++
++      await expect(koaLog(queries)(ctx, next)).rejects.toBe(error);
++
++      expect(insertLog).toHaveBeenCalledTimes(2);
++      expect(insertLog).toHaveBeenCalledWith({
++        id: mockId,
++        key: logKey,
++        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
++        payload: expect.objectContaining({
++          decision: 'updateUser',
++          result: LogResult.Success,
++        }),
++      });
++      expect(insertLog).toHaveBeenCalledWith({
++        id: mockId,
++        key: logKey,
++        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Jest asymmetric matcher is typed as `any`.
++        payload: expect.objectContaining({
++          result: LogResult.Error,
++          error: { message: 'Error: Owning flow failed' },
++        }),
++      });
++    });
+   });
+ });
++/* eslint-enable max-lines */
+diff --git a/packages/core/src/middleware/koa-audit-log.ts b/packages/core/src/middleware/koa-audit-log.ts
+index a9a40413baf628ff0b9a95808ac55856bbbcfa9b..02fa5b44c9267796a5ae5bfe7bf21f0e234f78b3 100644
+--- a/packages/core/src/middleware/koa-audit-log.ts
++++ b/packages/core/src/middleware/koa-audit-log.ts
+@@ -9,75 +9,36 @@ import { UAParser } from 'ua-parser-js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import { getInjectedHeaderValues } from '#src/utils/injected-header-mapping.js';
++import {
++  isRecord,
++  sanitizeSensitiveDataRecord,
++  stripNullCharactersFromString,
++} from '#src/utils/sensitive-data.js';
+ 
+-const isRecord = (value: unknown): value is Record<string, unknown> =>
+-  typeof value === 'object' && value !== null && !Array.isArray(value);
+-
+-const sensitiveDataKeys = Object.freeze(['password', 'secret']);
+-
+-const sanitise = (value: unknown): unknown => {
+-  if (Array.isArray(value)) {
+-    return value.map((element) => sanitise(element));
+-  }
+-
+-  if (isRecord(value)) {
+-    return Object.fromEntries(
+-      Object.entries(value).map(([key, element]) => {
+-        return [key, sensitiveDataKeys.includes(key) ? '******' : sanitise(element)];
+-      })
+-    );
+-  }
+-
+-  return value;
+-};
++const removeUndefinedKeys = (object: Record<string, unknown>) =>
++  Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
+ 
+ /**
+- * Recursively strip null characters (U+0000) from every string in the value. PostgreSQL rejects
+- * null bytes in `jsonb` (error code `22P05`), so leaving them in would make `insertLog` throw. Since
+- * logs are inserted in a `finally` block, that throw would replace the original response with a 500.
++ * Reapply reserved fields after canonicalizing catch-all keys, so inputs such as `\0key` cannot
++ * collide with the fields that define the log entry.
+  */
+-const nullCharacter = String.fromCodePoint(0);
+-
+-const stripFromString = (value: string): string =>
+-  value.includes(nullCharacter) ? value.replaceAll(nullCharacter, '') : value;
+-
+-const stripNullCharacters = (value: unknown): unknown => {
+-  if (typeof value === 'string') {
+-    return stripFromString(value);
+-  }
+-
+-  if (Array.isArray(value)) {
+-    return value.map((element) => stripNullCharacters(element));
+-  }
+-
+-  if (isRecord(value)) {
+-    // Strip from keys as well: PostgreSQL rejects null bytes anywhere in `jsonb`, keys included.
+-    return Object.fromEntries(
+-      Object.entries(value).map(([key, element]) => [
+-        stripFromString(key),
+-        stripNullCharacters(element),
+-      ])
+-    );
+-  }
+-
+-  return value;
+-};
+-
+-const filterSensitiveData = (data: Record<string, unknown>): Record<string, unknown> => {
+-  return Object.fromEntries(
+-    Object.entries(data).map(([key, value]) => {
+-      return [key, sensitiveDataKeys.includes(key) ? '******' : sanitise(value)];
+-    })
+-  );
+-};
+-
+-const removeUndefinedKeys = (object: Record<string, unknown>) =>
+-  Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
++const sanitizeLogContextPayload = ({
++  key,
++  result,
++  ...payload
++}: LogContextPayload): LogContextPayload => ({
++  ...sanitizeSensitiveDataRecord(payload),
++  key: stripNullCharactersFromString(key),
++  result,
++});
+ 
+ export class LogEntry {
+   payload: LogContextPayload;
+ 
+-  constructor(public readonly key: LogKey) {
++  constructor(
++    public readonly key: LogKey,
++    public readonly independent = false
++  ) {
+     this.payload = {
+       key,
+       result: LogResult.Success,
+@@ -86,25 +47,30 @@ export class LogEntry {
+ 
+   /** Update payload by spreading `data` first, then spreading `this.payload`. */
+   prepend(data: Readonly<LogPayload>) {
+-    this.payload = {
++    this.payload = sanitizeLogContextPayload({
+       ...removeUndefinedKeys(data),
+       ...this.payload,
+-    };
++    });
+   }
+ 
+   /** Update payload by spreading `this.payload` first, then spreading `data`. */
+   append(data: Readonly<LogPayload>) {
+-    this.payload = {
++    this.payload = sanitizeLogContextPayload({
+       ...this.payload,
+-      ...filterSensitiveData(removeUndefinedKeys(data)),
+-    };
++      ...removeUndefinedKeys(data),
++    });
+   }
+ }
+ 
+ export type LogPayload = Partial<LogContextPayload>;
+ 
++export type CreateLogOptions = {
++  /** Keep this entry's own result when the remainder of the request fails. */
++  independent?: boolean;
++};
++
+ export type LogContext = {
+-  createLog: (key: LogKey) => LogEntry;
++  createLog: (key: LogKey, options?: CreateLogOptions) => LogEntry;
+   prependAllLogEntries: (payload: LogPayload) => void;
+ };
+ 
+@@ -188,8 +154,8 @@ export default function koaAuditLog<StateT, ContextT extends IRouterParamContext
+   return async (ctx, next) => {
+     const entries: LogEntry[] = [];
+ 
+-    ctx.createLog = (key: LogKey) => {
+-      const entry = new LogEntry(key);
++    ctx.createLog = (key: LogKey, { independent = false } = {}) => {
++      const entry = new LogEntry(key, independent);
+       // eslint-disable-next-line @silverhand/fp/no-mutating-methods
+       entries.push(entry);
+ 
+@@ -206,6 +172,10 @@ export default function koaAuditLog<StateT, ContextT extends IRouterParamContext
+       await next();
+     } catch (error: unknown) {
+       for (const entry of entries) {
++        if (entry.independent) {
++          continue;
++        }
++
+         entry.append({
+           result: LogResult.Error,
+           error:
+@@ -244,12 +214,13 @@ export default function koaAuditLog<StateT, ContextT extends IRouterParamContext
+ 
+       await Promise.all(
+         entries.map(async ({ payload }) => {
+-          const fullPayload = { ...basePayload, ...payload };
++          // Apply the recursive filter at the final insertion boundary too, so common context
++          // added through `prependAllLogEntries()` can never bypass sensitive-key masking.
++          const fullPayload = sanitizeLogContextPayload({ ...basePayload, ...payload });
+           return insertLog({
+             id: generateStandardId(),
+             key: payload.key,
+-            // eslint-disable-next-line no-restricted-syntax -- structural identity transform preserves the payload shape
+-            payload: stripNullCharacters(fullPayload) as typeof fullPayload,
++            payload: fullPayload,
+           });
+         })
+       );
+diff --git a/packages/core/src/routes/logto-config/inline-hook.test.ts b/packages/core/src/routes/logto-config/inline-hook.test.ts
+index 998291990455696cebff0df03d45c9f9bad3c41e..98a4b601ac3682d900438692820f87c06a35d4dd 100644
+--- a/packages/core/src/routes/logto-config/inline-hook.test.ts
++++ b/packages/core/src/routes/logto-config/inline-hook.test.ts
+@@ -13,6 +13,7 @@ import {
+   mockLogtoConfigRows,
+ } from '#src/__mocks__/index.js';
+ import { EnvSet } from '#src/env-set/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
+ import koaErrorHandler from '#src/middleware/koa-error-handler.js';
+ import koaI18next from '#src/middleware/koa-i18next.js';
+ import { mockLogtoConfigsLibrary } from '#src/test-utils/mock-libraries.js';
+@@ -263,11 +264,40 @@ describe('configs inline hook routes', () => {
+     expect(response.status).toEqual(422);
+   });
+ 
+-  it('POST /configs/inline-hooks/test should preserve the full ResponseError body as error details', async () => {
++  it('POST /configs/inline-hooks/test should return only a redacted ResponseError summary', async () => {
++    const script = 'const privateInlineHookScript = true;';
++    const environmentSecret = 'environment-secret-value';
++    const password = 'plain-text-password';
++    const payload: InlineHookExecutionRequestBody = {
++      hookType: LogtoInlineHookKey.PostFirstFactorVerification,
++      script,
++      environmentVariables: {
++        API_TOKEN: environmentSecret,
++      },
++      event: {
++        key: LogtoInlineHookKey.PostFirstFactorVerification,
++        password,
++      },
++    };
+     const errorBody = {
+-      message: 'Script failed',
+-      stack: 'Error: Script failed',
+-      errors: [{ path: 'event.user', code: 'invalid_type' }],
++      message: `Script failed ${script} ${environmentSecret} ${password}`,
++      stack: `Error: ${script}`,
++      errors: [
++        {
++          path: ['event', password],
++          code: 'invalid_type',
++          message: `Expected string, received ${password}`,
++          received: password,
++        },
++      ],
++      error: {
++        request: {
++          environmentVariables: { API_TOKEN: environmentSecret },
++        },
++        returnedUser: {
++          customData: { secret: 'returned-patch-secret' },
++        },
++      },
+     };
+ 
+     jest
+@@ -276,14 +306,60 @@ describe('configs inline hook routes', () => {
+ 
+     const response = await routeRequesterWithErrorHandler
+       .post('/configs/inline-hooks/test')
+-      .send(inlineHookTestPayload);
++      .send(payload);
+ 
+     expect(response.status).toEqual(422);
+     expect(response.body.code).toEqual('inline_hook.general');
+     expect(response.body.data).toEqual({
+-      message: 'Script failed',
+-      error: errorBody,
++      message: 'Script failed [redacted] [redacted] [redacted]',
++      errors: [{ path: ['event', '[redacted]'], code: 'invalid_type' }],
++    });
++    const serializedResponse = JSON.stringify(response.body);
++    expect(serializedResponse).not.toContain(script);
++    expect(serializedResponse).not.toContain(environmentSecret);
++    expect(serializedResponse).not.toContain(password);
++    expect(serializedResponse).not.toContain('returned-patch-secret');
++  });
++
++  it('POST /configs/inline-hooks/test should preserve safe RequestError semantics', async () => {
++    const sensitiveValue = 'request-error-secret';
++    const payload: InlineHookExecutionRequestBody = {
++      ...inlineHookTestPayload,
++      environmentVariables: { API_TOKEN: sensitiveValue },
++    };
++    const requestError = new RequestError(
++      { code: 'connector.general', status: 403 },
++      {
++        message: `Runner rejected ${sensitiveValue}`,
++        errors: [
++          {
++            path: ['event', sensitiveValue],
++            code: 'invalid_type',
++            message: sensitiveValue,
++            received: sensitiveValue,
++          },
++        ],
++        request: { authorization: `Bearer ${sensitiveValue}` },
++      }
++    );
++
++    jest
++      .spyOn(tenantContext.libraries.inlineHooks, 'executeScript')
++      .mockRejectedValueOnce(requestError);
++
++    const response = await routeRequesterWithErrorHandler
++      .post('/configs/inline-hooks/test')
++      .send(payload);
++
++    expect(response.status).toEqual(403);
++    expect(response.body.code).toEqual('connector.general');
++    expect(response.body.data).toEqual({
++      message: 'Runner rejected [redacted]',
++      errors: [{ path: ['event', '[redacted]'], code: 'invalid_type' }],
+     });
++    expect(response.text).not.toContain(sensitiveValue);
++    expect(response.text).not.toContain('authorization');
++    expect(response.text).not.toContain('received');
+   });
+ 
+   it.each([
+diff --git a/packages/core/src/routes/logto-config/inline-hook.ts b/packages/core/src/routes/logto-config/inline-hook.ts
+index 9221e630d0f1f84689908db11901a8bb63580c67..3decc6e89f3211cc6ba81b2daf2d01afcc9cbaf7 100644
+--- a/packages/core/src/routes/logto-config/inline-hook.ts
++++ b/packages/core/src/routes/logto-config/inline-hook.ts
+@@ -8,9 +8,14 @@ import { ResponseError } from '@withtyped/client';
+ import { z } from 'zod';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
++import {
++  buildSafeInlineHookErrorSummary,
++  getInlineHookSensitiveValues,
++} from '#src/libraries/inline-hook-sanitization.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import { koaQuotaGuard } from '#src/middleware/koa-quota-guard.js';
+ import { getConsoleLogFromContext } from '#src/utils/console.js';
++import { isRecord } from '#src/utils/sensitive-data.js';
+ 
+ import type { ManagementApiRouter, RouterInitArgs } from '../types.js';
+ 
+@@ -19,23 +24,38 @@ const inlineHookConfigsGuard = z.object({
+   value: inlineHookGuard,
+ });
+ 
+-const inlineHookResponseErrorGuard = z.object({
+-  message: z.string(),
+-});
++const parseInlineHookResponseError = async (error: ResponseError): Promise<unknown> => {
++  try {
++    const responseBody: unknown = await error.response.json();
+ 
+-const parseInlineHookResponseError = async (error: ResponseError) => {
+-  const responseBody: unknown = await error.response.json();
+-  const errorResponseResult = inlineHookResponseErrorGuard.safeParse(responseBody);
++    if (!isRecord(responseBody)) {
++      return error;
++    }
+ 
+-  return {
+-    message: errorResponseResult.success ? errorResponseResult.data.message : error.message,
+-    error: responseBody,
+-  };
++    return {
++      ...responseBody,
++      message: typeof responseBody.message === 'string' ? responseBody.message : error.message,
++    };
++  } catch {
++    return error;
++  }
+ };
+ 
+ const getInlineHookResponseErrorStatus = (status: number) =>
+   status === 400 || status === 403 || status === 422 ? status : 422;
+ 
++const buildSafeInlineHookRequestErrorData = (
++  error: unknown,
++  sensitiveValues: readonly string[]
++) => {
++  const { message, errors } = buildSafeInlineHookErrorSummary(error, sensitiveValues);
++
++  return {
++    message,
++    ...(errors ? { errors } : {}),
++  };
++};
++
+ export default function logtoConfigInlineHookRoutes<T extends ManagementApiRouter>(
+   ...[router, { queries, logtoConfigs, libraries }]: RouterInitArgs<T>
+ ) {
+@@ -73,31 +93,34 @@ export default function logtoConfigInlineHookRoutes<T extends ManagementApiRoute
+         ctx.body = await libraries.inlineHooks.executeScript(body);
+         ctx.status = 200;
+       } catch (error: unknown) {
++        const sensitiveValues = getInlineHookSensitiveValues(body);
++
+         if (error instanceof ResponseError) {
+-          const responseBody = await parseInlineHookResponseError(error);
+-          const { message, error: originalError } = responseBody;
++          const responseError = await parseInlineHookResponseError(error);
+ 
+           throw new RequestError(
+             {
+               code: 'inline_hook.general',
+               status: getInlineHookResponseErrorStatus(error.response.status),
+             },
+-            { message, error: originalError }
++            buildSafeInlineHookRequestErrorData(responseError, sensitiveValues)
+           );
+         }
+ 
+-        // Already-normalized Management API errors (e.g. remote runner not configured).
+         if (error instanceof RequestError) {
+-          throw error;
++          throw new RequestError(
++            {
++              code: error.code,
++              status: error.status,
++              expose: error.expose,
++            },
++            buildSafeInlineHookRequestErrorData(error, sensitiveValues)
++          );
+         }
+ 
+-        // Non-HTTP remote transport failures (e.g. Got TimeoutError) must stay within
+-        // the declared 4xx contract for Console dry runs.
+         throw new RequestError(
+           { code: 'inline_hook.general', status: 422 },
+-          {
+-            message: error instanceof Error ? error.message : String(error),
+-          }
++          buildSafeInlineHookRequestErrorData(error, sensitiveValues)
+         );
+       }
+ 
+diff --git a/packages/core/src/utils/sensitive-data.test.ts b/packages/core/src/utils/sensitive-data.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cd68f56b42e73b8b21430c91bc3b60bf2e1ad41
+--- /dev/null
++++ b/packages/core/src/utils/sensitive-data.test.ts
+@@ -0,0 +1,28 @@
++import { sanitizeSensitiveDataRecord } from './sensitive-data.js';
++
++describe('sanitizeSensitiveDataRecord', () => {
++  it('uses one canonical policy for omitted, masked, and explicitly safe fields', () => {
++    const nul = String.fromCodePoint(0);
++
++    expect(
++      sanitizeSensitiveDataRecord({
++        javaScript: 'private script',
++        scriptResult: 'private script result',
++        environmentVariablesBackup: { TOKEN: 'private environment value' },
++        [`pass${nul}word`]: 'private password',
++        hasPassword: true,
++        passwordVerified: 'private password status',
++        applicationSecret: { name: 'rotation-2' },
++        unsafeApplicationSecret: { name: 'rotation-2', value: 'private application secret' },
++        note: `safe${nul}value`,
++      })
++    ).toEqual({
++      password: '******',
++      hasPassword: true,
++      passwordVerified: '******',
++      applicationSecret: { name: 'rotation-2' },
++      unsafeApplicationSecret: '******',
++      note: 'safevalue',
++    });
++  });
++});
+diff --git a/packages/core/src/utils/sensitive-data.ts b/packages/core/src/utils/sensitive-data.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c1a9d9ac55500208376835335cac0dbada431c3
+--- /dev/null
++++ b/packages/core/src/utils/sensitive-data.ts
+@@ -0,0 +1,92 @@
++export const sensitiveDataMask = '******';
++
++export const isRecord = (value: unknown): value is Record<string, unknown> =>
++  typeof value === 'object' && value !== null && !Array.isArray(value);
++
++export const isArray = (value: unknown): value is unknown[] => Array.isArray(value);
++
++const nullCharacter = String.fromCodePoint(0);
++const safeSensitiveDataKeys = new Set(['passwordverified', 'haspassword']);
++const exactSensitiveDataKeys = new Set(['authorization', 'xfunctionskey', 'token']);
++const sensitiveDataKeyFragments = [
++  'secret',
++  'password',
++  'apikey',
++  'privatekey',
++  'credential',
++  'cookie',
++];
++
++/** PostgreSQL rejects U+0000 anywhere in `jsonb`, including object keys. */
++export const stripNullCharactersFromString = (value: string): string =>
++  value.includes(nullCharacter) ? value.replaceAll(nullCharacter, '') : value;
++
++export const normalizeSensitiveDataKey = (key: string) =>
++  stripNullCharactersFromString(key).replaceAll(/[_-]/g, '').toLowerCase();
++
++export const shouldOmitSensitiveDataKey = (key: string) => {
++  const normalizedKey = normalizeSensitiveDataKey(key);
++
++  return (
++    normalizedKey.startsWith('script') ||
++    normalizedKey.endsWith('script') ||
++    normalizedKey.includes('environmentvariables')
++  );
++};
++
++export const isSensitiveDataKey = (key: string, value: unknown) => {
++  const normalizedKey = normalizeSensitiveDataKey(key);
++  const isSafePasswordStatus =
++    safeSensitiveDataKeys.has(normalizedKey) && typeof value === 'boolean';
++  const isSafeApplicationSecretMetadata =
++    normalizedKey === 'applicationsecret' &&
++    isRecord(value) &&
++    Object.keys(value).length === 1 &&
++    typeof value.name === 'string';
++
++  return (
++    !isSafePasswordStatus &&
++    !isSafeApplicationSecretMetadata &&
++    (exactSensitiveDataKeys.has(normalizedKey) ||
++      normalizedKey.endsWith('token') ||
++      sensitiveDataKeyFragments.some((fragment) => normalizedKey.includes(fragment)))
++  );
++};
++
++export const sanitizeSensitiveDataRecord = (
++  value: Record<string, unknown>
++): Record<string, unknown> =>
++  Object.fromEntries(
++    Object.entries(value).flatMap(([key, element]) => {
++      const sanitizedKey = stripNullCharactersFromString(key);
++
++      if (shouldOmitSensitiveDataKey(sanitizedKey)) {
++        return [];
++      }
++
++      return [
++        [
++          sanitizedKey,
++          isSensitiveDataKey(sanitizedKey, element)
++            ? sensitiveDataMask
++            : sanitizeSensitiveData(element),
++        ],
++      ];
++    })
++  );
++
++const sanitizeSensitiveData = (value: unknown): unknown => {
++  if (typeof value === 'string') {
++    return stripNullCharactersFromString(value);
++  }
++
++  if (isArray(value)) {
++    return value.map((element) => sanitizeSensitiveData(element));
++  }
++
++  if (isRecord(value)) {
++    return sanitizeSensitiveDataRecord(value);
++  }
++
++  return value;
++};

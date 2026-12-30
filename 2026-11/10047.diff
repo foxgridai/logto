@@ -1,0 +1,278 @@
+diff --git a/.changeset/stale-user-sessions.md b/.changeset/stale-user-sessions.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f74a9e2084ee7c9d203488179c35097f23c60610
+--- /dev/null
++++ b/.changeset/stale-user-sessions.md
+@@ -0,0 +1,7 @@
++---
++"@logto/core": patch
++---
++
++let users sign in again when their browser session belongs to a deleted account
++
++Users no longer need to clear their browser cookies to sign in again. Deleting an account also revokes its authorization grants alongside its sessions and tokens.
+diff --git a/packages/core/src/libraries/user.ts b/packages/core/src/libraries/user.ts
+index 9ab4426ae499a873fa114d58d32e4880110f1d2a..d9290ddd5c5171ad700d1b62d73d4100b1e3d7f9 100644
+--- a/packages/core/src/libraries/user.ts
++++ b/packages/core/src/libraries/user.ts
+@@ -233,12 +233,13 @@ export const createUserLibrary = (tenantId: string, queries: Queries) => {
+     return user;
+   };
+ 
+-  const signOutUser = async (userId: string) => {
++  const signOutUser = async (userId: string, { revokeGrants = false } = {}) => {
+     await Promise.all([
+       revokeInstanceByUserId('AccessToken', userId),
+       revokeInstanceByUserId('RefreshToken', userId),
+       revokeInstanceByUserId('Session', userId),
+       oidcSessionExtensions.deleteByAccountId(userId),
++      ...(revokeGrants ? [revokeInstanceByUserId('Grant', userId)] : []),
+     ]);
+   };
+ 
+diff --git a/packages/core/src/oidc/init.test.ts b/packages/core/src/oidc/init.test.ts
+index c0c3fa195f67218df4d39404287731845b154321..39ab95cf7ce4d6fbaae2d0b6d172e7d88571f522 100644
+--- a/packages/core/src/oidc/init.test.ts
++++ b/packages/core/src/oidc/init.test.ts
+@@ -1,5 +1,6 @@
+ /* eslint-disable max-lines -- provider init tests share one harness; splitting fragments the shared mock setup. */
+ import assert from 'node:assert';
++import { generateKeyPairSync } from 'node:crypto';
+ 
+ import {
+   AuthenticationContextMode,
+@@ -9,9 +10,11 @@ import {
+   logtoCookieKey,
+   type Scope,
+ } from '@logto/schemas';
++import { NotFoundError } from '@silverhand/slonik';
+ import { errors, type KoaContextWithOIDC } from 'oidc-provider';
++import request from 'supertest';
+ 
+-import { mockResource, mockUser } from '#src/__mocks__/index.js';
++import { mockApplication, mockResource, mockUser } from '#src/__mocks__/index.js';
+ import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { JwtCustomizerLibrary } from '#src/libraries/jwt-customizer.js';
+@@ -53,10 +56,10 @@ const getResourceServerInfo = async (ctx: KoaContextWithOIDC, indicator: string)
+   );
+ };
+ 
+-const createProvider = (tenant: MockTenant) =>
++const createProvider = (tenant: MockTenant, envSet = tenant.envSet) =>
+   initOidc(
+     tenant.id,
+-    tenant.envSet,
++    envSet,
+     tenant.queries,
+     tenant.libraries,
+     tenant.logtoConfigs,
+@@ -888,7 +891,7 @@ describe('RefreshToken TTL', () => {
+ const findAccount = async (findUserById: () => Promise<typeof mockUser>) => {
+   const provider = createProvider(new MockTenant(undefined, { users: { findUserById } }));
+   const configuration = getProviderConfiguration(provider);
+-  return configuration.findAccount(createOidcContext({ provider }), accountId);
++  return configuration.findAccount(createOidcContext({ provider, route: 'token' }), accountId);
+ };
+ 
+ describe('findAccount', () => {
+@@ -901,7 +904,7 @@ describe('findAccount', () => {
+   it('should reject when the user cannot be found', async () => {
+     await expect(
+       findAccount(async () => {
+-        throw new Error('not found');
++        throw new NotFoundError();
+       })
+     ).rejects.toMatchError(new errors.InvalidGrant('user not found'));
+   });
+@@ -912,6 +915,83 @@ describe('findAccount', () => {
+     ).rejects.toMatchError(new errors.InvalidGrant('user is suspended'));
+   });
+ });
++
++describe('authorization with a session for a deleted user', () => {
++  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
++  const jwk = privateKey.export({ format: 'jwk' });
++
++  class AuthorizationEnvSet extends EnvSet {
++    override get oidc(): EnvSet['oidc'] {
++      return { ...mockEnvSet.oidc, cookieKeys: ['test-cookie-key'], privateJwks: [jwk] };
++    }
++  }
++
++  it.each([
++    ['login', 'sign-in'],
++    [undefined, 'sign-in'],
++    ['none', 'login_required'],
++  ])('should return %s as %s without reusing the session', async (prompt, expected) => {
++    const clientRedirectUri = 'https://client.example.com/callback';
++    const tenant = new MockTenant(undefined, {
++      applications: {
++        findApplicationById: async () => ({
++          ...mockApplication,
++          id: clientId,
++          oidcClientMetadata: {
++            ...mockApplication.oidcClientMetadata,
++            redirectUris: [clientRedirectUri],
++          },
++        }),
++      },
++      users: {
++        findUserById: async () => {
++          throw new NotFoundError();
++        },
++      },
++    });
++    const provider = createProvider(
++      tenant,
++      new AuthorizationEnvSet(defaultTenantId, EnvSet.values.dbUrl)
++    );
++    const session = new provider.Session();
++    session.loginAccount({ accountId, acr: LogtoAcr.Mfa });
++    // Resolve the real session model even though its user was deleted.
++    jest.spyOn(provider.Session, 'find').mockResolvedValueOnce(session);
++
++    provider.use(async (ctx, next) => {
++      if (ctx.path === '/seed-session-cookie') {
++        ctx.cookies.set('_session', session.jti, { signed: true });
++        ctx.status = 204;
++        return;
++      }
++
++      return next();
++    });
++
++    const agent = request.agent(provider.callback());
++    await agent.get('/seed-session-cookie').expect(204);
++    const response = await agent.get('/auth').query({
++      client_id: clientId,
++      redirect_uri: clientRedirectUri,
++      response_type: 'code',
++      scope: 'openid',
++      code_challenge: 'a'.repeat(43),
++      code_challenge_method: 'S256',
++      acr_values: LogtoAcr.Mfa,
++      ...(prompt && { prompt }),
++    });
++
++    expect(response.status).toBe(303);
++    const { location } = response.headers;
++    assert(location);
++    if (expected === 'sign-in') {
++      expect(location).toMatch(/^\/sign-in(?:\?|$)/);
++    } else {
++      expect(new URL(location).searchParams.get('error')).toBe(expected);
++    }
++  });
++});
++
+ describe('authentication context provider metadata', () => {
+   it('should advertise the Logto ACR values and the acr / amr / auth_time claims', () => {
+     const configuration = getProviderConfiguration(createProvider(new MockTenant()));
+diff --git a/packages/core/src/oidc/init.ts b/packages/core/src/oidc/init.ts
+index 1a51402d8c5a61434914ddd19eb2ed09f2870694..864b25ff33ff5634a0a73005aeb406e7fa0f8609 100644
+--- a/packages/core/src/oidc/init.ts
++++ b/packages/core/src/oidc/init.ts
+@@ -16,7 +16,8 @@ import {
+   ExtraParamsKey,
+   type Json,
+ } from '@logto/schemas';
+-import { conditional, trySafe, tryThat } from '@silverhand/essentials';
++import { conditional, trySafe } from '@silverhand/essentials';
++import { NotFoundError } from '@silverhand/slonik';
+ import { type i18n } from 'i18next';
+ import { type KoaContextWithOIDC, Provider, type ResourceServer, errors } from 'oidc-provider';
+ import getRawBody from 'raw-body';
+@@ -86,6 +87,10 @@ import { getAcceptedUserClaims, getUserClaimsData } from './scope.js';
+ // Temporarily removed 'EdDSA' since it's not supported by browser yet
+ const supportedSigningAlgs = Object.freeze(['RS256', 'PS256', 'ES256', 'ES384', 'ES512'] as const);
+ 
++// Routes where findAccount loads the browser session's account without rotating the session ID, so
++// destroying the session removes its stored row. `resume` and `device_resume` rotate it first.
++const sessionAccountRoutes = new Set(['authorization', 'code_verification']);
++
+ export default function initOidc(
+   tenantId: string,
+   envSet: EnvSet,
+@@ -493,16 +498,27 @@ export default function initOidc(
+     // built-in `acr` claim to `claims_supported` once at least one value is configured.
+     acrValues: [...logtoAcrValues],
+     // https://github.com/panva/node-oidc-provider/tree/main/docs#findaccount
+-    findAccount: async (_ctx, sub) => {
+-      // The user may be deleted after the token is issued
+-      const user = await tryThat(findUserById(sub), () => {
+-        throw new errors.InvalidGrant('user not found');
++    findAccount: async ({ oidc }, sub) => {
++      const user = await findUserById(sub).catch((error: unknown) => {
++        if (!(error instanceof NotFoundError)) {
++          throw new errors.InvalidGrant('user not found');
++        }
+       });
+ 
+-      // Suspension revokes the user's sessions and tokens; reject here as well so any token
+-      // that survives a partial revocation still cannot be used.
+-      if (user.isSuspended) {
+-        throw new errors.InvalidGrant('user is suspended');
++      if (!user || user.isSuspended) {
++        const { route, session, provider } = oidc;
++        if (sessionAccountRoutes.has(route) && session?.accountId === sub) {
++          // Returning undefined skips grant loading, but the login policy still checks the
++          // session's accountId. Replace the whole session so no stale grant or ACR is reused.
++          await session.destroy();
++          const anonymousSession = new provider.Session();
++          // eslint-disable-next-line @silverhand/fp/no-mutating-assign -- replace the provider's mutable session for the rest of this request
++          Object.assign(oidc, { session: anonymousSession });
++          oidc.entity('Session', anonymousSession);
++          return;
++        }
++
++        throw new errors.InvalidGrant(user ? 'user is suspended' : 'user not found');
+       }
+ 
+       return {
+diff --git a/packages/core/src/routes/admin-user/basic.openapi.json b/packages/core/src/routes/admin-user/basic.openapi.json
+index a1a69e686820ced8b08844d9e625e558c11848cb..c4e720e943e92061109772af0528909d80519ae6 100644
+--- a/packages/core/src/routes/admin-user/basic.openapi.json
++++ b/packages/core/src/routes/admin-user/basic.openapi.json
+@@ -97,7 +97,7 @@
+           }
+         },
+         "summary": "Delete user",
+-        "description": "Delete user with the given ID. Note all associated data will be deleted cascadingly."
++        "description": "Delete the user with the given ID and cascade deletion of associated data. Logto also attempts to revoke the user's sessions, tokens, and authorization grants. If revocation times out, the user is still deleted and remaining OIDC records are left to expire."
+       }
+     },
+     "/api/users/{userId}/custom-data": {
+diff --git a/packages/core/src/routes/admin-user/basics.test.ts b/packages/core/src/routes/admin-user/basics.test.ts
+index f8fe243a23b244d4136e8eb69f48d8e4bfd4c33d..5ed2e8c19e6e155d6679e1463eb90c90ffe46d0a 100644
+--- a/packages/core/src/routes/admin-user/basics.test.ts
++++ b/packages/core/src/routes/admin-user/basics.test.ts
+@@ -585,7 +585,7 @@ describe('adminUserRoutes', () => {
+     const userId = 'fooUser';
+     const response = await userRequest.delete(`/users/${userId}`);
+     expect(response.status).toEqual(204);
+-    expect(signOutUser).toHaveBeenCalledWith(userId);
++    expect(signOutUser).toHaveBeenCalledWith(userId, { revokeGrants: true });
+   });
+ 
+   it('DELETE /users/:userId should proceed with deletion when revocation times out', async () => {
+diff --git a/packages/core/src/routes/admin-user/basics.ts b/packages/core/src/routes/admin-user/basics.ts
+index 9f09213d30de37c72d541f3d881ff88233bef791..35007bda4d4a0288c1cb24c13ecd38550b96a81c 100644
+--- a/packages/core/src/routes/admin-user/basics.ts
++++ b/packages/core/src/routes/admin-user/basics.ts
+@@ -517,13 +517,13 @@ export default function adminUserBasicsRoutes<T extends ManagementApiRouter>(
+       // to resolve, and they are pruned after expiry. A revocation statement timeout on a
+       // pathological instance count must not leave the user permanently undeletable.
+       try {
+-        await signOutUser(userId);
++        await signOutUser(userId, { revokeGrants: true });
+       } catch (error: unknown) {
+         if (!(error instanceof StatementTimeoutError)) {
+           throw error;
+         }
+         getConsoleLogFromContext(ctx).error(
+-          `Failed to revoke sessions and tokens for user ${userId} before deletion. Proceeding with the deletion; remaining instances are left to expire.`,
++          `Failed to revoke sessions, tokens, and grants for user ${userId} before deletion. Proceeding with the deletion; remaining instances are left to expire.`,
+           error
+         );
+       }

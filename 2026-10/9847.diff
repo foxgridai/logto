@@ -1,0 +1,707 @@
+diff --git a/packages/core/src/oidc/init.test.ts b/packages/core/src/oidc/init.test.ts
+index 3e6d37129a73d18c79ac384dcb876cdf4dc807af..9e9750759745e96ea73c94100445657a9263772a 100644
+--- a/packages/core/src/oidc/init.test.ts
++++ b/packages/core/src/oidc/init.test.ts
+@@ -1,7 +1,14 @@
+ /* eslint-disable max-lines -- provider init tests share one harness; splitting fragments the shared mock setup. */
+ import assert from 'node:assert';
+ 
+-import { defaultTenantId, GrantType, logtoCookieKey, type Scope } from '@logto/schemas';
++import {
++  AuthenticationContextMode,
++  defaultTenantId,
++  GrantType,
++  LogtoAcr,
++  logtoCookieKey,
++  type Scope,
++} from '@logto/schemas';
+ import { errors, type KoaContextWithOIDC } from 'oidc-provider';
+ 
+ import { mockResource, mockUser } from '#src/__mocks__/index.js';
+@@ -625,12 +632,16 @@ describe('getResourceServerInfo for CIMD clients', () => {
+   });
+ });
+ 
+-const runInteractionUrl = (provider: ReturnType<typeof createProvider>, promptClientId: string) => {
++const runInteractionUrl = (
++  provider: ReturnType<typeof createProvider>,
++  promptClientId: string,
++  prompt?: Record<string, unknown>
++) => {
+   const configuration = getProviderConfiguration(provider);
+   const ctx = createOidcContext({ provider });
+   const interaction = {
+     params: { client_id: promptClientId },
+-    prompt: { name: 'consent', reasons: [], details: {} },
++    prompt: prompt ?? { name: 'consent', reasons: [], details: {} },
+   } as unknown as Parameters<typeof configuration.interactions.url>[1];
+ 
+   return { ctx, url: configuration.interactions.url(ctx, interaction) };
+@@ -677,6 +688,44 @@ describe('experience cookie for CIMD prompts', () => {
+   });
+ });
+ 
++describe('experience cookie for login prompts', () => {
++  it('should mark a normal login prompt as not step-up', async () => {
++    const provider = createProvider(new MockTenant());
++
++    const { ctx } = runInteractionUrl(provider, clientId, {
++      name: 'login',
++      details: { authenticationContext: { requestedAcrValues: [LogtoAcr.Mfa] } },
++    });
++
++    expect(ctx.cookies.set).toHaveBeenCalledWith(
++      logtoCookieKey,
++      JSON.stringify({ appId: clientId, isStepUp: false }),
++      expect.anything()
++    );
++  });
++
++  it('should mark a step-up login prompt', async () => {
++    const provider = createProvider(new MockTenant());
++
++    const { ctx } = runInteractionUrl(provider, clientId, {
++      name: 'login',
++      details: {
++        authenticationContext: {
++          requestedAcrValues: [LogtoAcr.Mfa],
++          selectedAcr: LogtoAcr.Mfa,
++          mode: AuthenticationContextMode.StepUp,
++        },
++      },
++    });
++
++    expect(ctx.cookies.set).toHaveBeenCalledWith(
++      logtoCookieKey,
++      JSON.stringify({ appId: clientId, isStepUp: true }),
++      expect.anything()
++    );
++  });
++});
++
+ describe('loadExistingGrant for CIMD clients', () => {
+   const cimdClientId = 'https://client.example.com/client-metadata.json';
+ 
+diff --git a/packages/core/src/oidc/init.ts b/packages/core/src/oidc/init.ts
+index 5fc8bdae93b4e6a7584aa424587f1d9fe6f52ccc..b6b79a1689ea32428e62429efec14773704ac835 100644
+--- a/packages/core/src/oidc/init.ts
++++ b/packages/core/src/oidc/init.ts
+@@ -41,6 +41,7 @@ import {
+   buildConsentPromptUrl,
+   buildLoginPromptUrl,
+   isOriginAllowed,
++  isStepUpPrompt,
+   readOptionalQueryString,
+   readOptionalTheme,
+   validateCustomClientMetadata,
+@@ -295,12 +296,23 @@ export default function initOidc(
+           ? { ...sharedParams, appId: undefined }
+           : sharedParams;
+ 
+-        // Cookies are required to apply the correct server-side rendering
+-        ctx.cookies.set(logtoCookieKey, JSON.stringify(buildSharedExperienceCookie(cookieParams)), {
+-          sameSite: 'lax',
+-          overwrite: true,
+-          httpOnly: false,
+-        });
++        const isLoginPrompt = prompt.name === 'login';
++
++        // Cookies are required to apply the correct server-side rendering. The login prompt also
++        // writes the entry guard's step-up hint here, before the SPA loads, so a normal entry page
++        // does not need a second interaction read. Core still enforces the route allow-list.
++        ctx.cookies.set(
++          logtoCookieKey,
++          JSON.stringify({
++            ...buildSharedExperienceCookie(cookieParams),
++            ...(isLoginPrompt && { isStepUp: isStepUpPrompt(prompt.details) }),
++          }),
++          {
++            sameSite: 'lax',
++            overwrite: true,
++            httpOnly: false,
++          }
++        );
+ 
+         if (params[ExtraParamsKey.GoogleOneTapCredential]) {
+           ctx.cookies.set(
+diff --git a/packages/core/src/oidc/utils.ts b/packages/core/src/oidc/utils.ts
+index 8c94c284e85f18905c1a1307d5a167dd307332f2..8c460b7df95317ecc63dcbcb210d3d3e2c019ad1 100644
+--- a/packages/core/src/oidc/utils.ts
++++ b/packages/core/src/oidc/utils.ts
+@@ -307,7 +307,7 @@ export const appendSharedExperienceSearchParams = (
+ /**
+  * The Experience SSR middleware reads `_logto` before the client bootstraps. Reusing the same
+  * cookie payload for the shared app / organization / locale params keeps device pages aligned
+- * with login pages without broadening the cookie to route-specific prompt parameters.
++ * with login pages; login-only hints are added by the login prompt handler in `init.ts`.
+  */
+ export const buildSharedExperienceCookie = ({
+   appId,
+@@ -326,8 +326,11 @@ export const buildSharedExperienceCookie = ({
+  * Whether the login prompt details carry a step-up authentication context: an authenticated
+  * session that does not satisfy the requested `acr_values` / `max_age`. The details are the
+  * provider's untyped prompt payload, so anything that does not parse is a regular sign-in.
++ *
++ * Used to route the initial prompt to the step-up tree and to write the entry guard's UX hint
++ * into the flow cookie.
+  */
+-const isStepUpPrompt = (promptDetails: unknown): boolean => {
++export const isStepUpPrompt = (promptDetails: unknown): boolean => {
+   const result = loginPromptAuthenticationContextDetailsGuard.safeParse(promptDetails ?? {});
+ 
+   if (!result.success || !result.data.authenticationContext) {
+diff --git a/packages/experience/src/App.test.tsx b/packages/experience/src/App.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..95135bde772e5f479e3862c80417cc2ebe3d8de3
+--- /dev/null
++++ b/packages/experience/src/App.test.tsx
+@@ -0,0 +1,73 @@
++import {
++  AuthenticationContextMode,
++  type InteractionAuthenticationContext,
++  LogtoAcr,
++  VerificationType,
++} from '@logto/schemas';
++import { render, screen, waitFor } from '@testing-library/react';
++import { type ReactNode } from 'react';
++
++import App from '@/App';
++import { mockSignInExperienceSettings } from '@/__mocks__/logto';
++import { getStepUpContext } from '@/apis/experience';
++import { getSignInExperienceSettings } from '@/utils/sign-in-experience';
++
++jest.mock('@/apis/experience');
++jest.mock('@/utils/sign-in-experience');
++jest.mock('@/i18n/init', () => ({
++  __esModule: true,
++  // eslint-disable-next-line @typescript-eslint/no-empty-function -- the mock resolves without doing anything
++  default: jest.fn(async () => {}),
++}));
++// The captcha provider imports a bundled WASM asset that Jest cannot resolve; it is irrelevant to
++// the route guard.
++jest.mock('@/Providers/CaptchaContextProvider', () => ({
++  __esModule: true,
++  default: ({ children }: { children: ReactNode }) => children,
++}));
++
++const mockedGetStepUpContext = getStepUpContext as jest.MockedFunction<typeof getStepUpContext>;
++const mockedGetSettings = getSignInExperienceSettings as jest.MockedFunction<
++  typeof getSignInExperienceSettings
++>;
++
++const stepUpContext: InteractionAuthenticationContext = {
++  requestedAcrValues: [LogtoAcr.FirstFactor],
++  selectedAcr: LogtoAcr.FirstFactor,
++  mode: AuthenticationContextMode.StepUp,
++  availableMethods: [VerificationType.Password],
++  establishableMethods: [],
++  enrollableFactors: [],
++  subjectProofConnectors: [],
++  maskedIdentifiers: {},
++};
++
++beforeEach(() => {
++  jest.clearAllMocks();
++  mockedGetSettings.mockResolvedValue(mockSignInExperienceSettings);
++  window.history.pushState({}, '', '/sign-in');
++});
++
++it.each(['/sign-in', '/register'])(
++  'sends the real %s route back to the step-up landing in pure step-up',
++  async (path) => {
++    window.history.pushState({}, '', path);
++    mockedGetStepUpContext.mockResolvedValue(stepUpContext);
++
++    render(<App />);
++
++    await waitFor(() => {
++      expect(window.location.pathname).toBe('/step-up');
++    });
++    expect(screen.queryByText('description.sign_in_to_your_account')).toBeNull();
++  }
++);
++
++it('keeps the real sign-in route without a step-up interaction', async () => {
++  mockedGetStepUpContext.mockRejectedValue(new Error('no interaction'));
++
++  render(<App />);
++
++  expect(await screen.findByText('description.sign_in_to_your_account')).not.toBeNull();
++  expect(screen.queryByText('error.invalid_session')).toBeNull();
++});
+diff --git a/packages/experience/src/App.tsx b/packages/experience/src/App.tsx
+index 839d70ea6ef41d2f5471290f33e4401bd4202705..22612e20c4a82ab69870a435e878ac79bcb47e84 100644
+--- a/packages/experience/src/App.tsx
++++ b/packages/experience/src/App.tsx
+@@ -13,6 +13,7 @@ import SettingsProvider from './Providers/SettingsProvider';
+ import UserInteractionContextProvider from './Providers/UserInteractionContextProvider';
+ import DevelopmentTenantNotification from './containers/DevelopmentTenantNotification';
+ import MfaVerificationGuard from './containers/MfaVerificationGuard';
++import StepUpEntryGuard from './containers/StepUpEntryGuard';
+ import StepUpGuard from './containers/StepUpGuard';
+ import StepUpRecoveryGuard from './containers/StepUpRecoveryGuard';
+ import Callback from './pages/Callback';
+@@ -87,14 +88,16 @@ const App = () => {
+                         element={<SocialSignInWebCallback />}
+                       />
+                     </Route>
+-                    <Route path="direct/:method/:target?" element={<DirectSignIn />} />
+-                    <Route path={experience.routes.oneTimeToken} element={<OneTimeToken />} />
++                    {/* Normal sign-in entries are blocked while a step-up pins the subject. */}
++                    <Route element={isDevFeaturesEnabled ? <StepUpEntryGuard /> : undefined}>
++                      <Route path="direct/:method/:target?" element={<DirectSignIn />} />
++                      <Route path={experience.routes.oneTimeToken} element={<OneTimeToken />} />
++                    </Route>
+                     <Route element={<AppLayout />}>
+                       <Route
+                         path={`${experience.routes.oneTimeToken}/error`}
+                         element={<OneTimeTokenErrorPage />}
+                       />
+-                      <Route path={experience.routes.switchAccount} element={<SwitchAccount />} />
+                       <Route
+                         path="unknown-session"
+                         element={<ErrorPage message="error.invalid_session" />}
+@@ -115,14 +118,71 @@ const App = () => {
+                         }
+                       />
+ 
+-                      {/* Sign-in */}
+-                      <Route path={experience.routes.signIn}>
+-                        <Route index element={<SignIn />} />
+-                        <Route path="password" element={<SignInPassword />} />
+-                        <Route path="passkey" element={<SignInPasskeyVerification />} />
++                      {/*
++                       * Normal entry routes. A pure step-up pins its subject, so every route that
++                       * could identify, create, or reset an account is blocked before its form
++                       * renders. Core enforces the same restriction; the guard only prevents a
++                       * form that can never complete.
++                       */}
++                      <Route element={isDevFeaturesEnabled ? <StepUpEntryGuard /> : undefined}>
++                        <Route path={experience.routes.switchAccount} element={<SwitchAccount />} />
++
++                        {/* Sign-in */}
++                        <Route path={experience.routes.signIn}>
++                          <Route index element={<SignIn />} />
++                          <Route path="password" element={<SignInPassword />} />
++                          <Route path="passkey" element={<SignInPasskeyVerification />} />
++                          <Route
++                            path="verification-methods"
++                            element={<SignInVerificationMethods />}
++                          />
++                        </Route>
++
++                        {/* Register */}
++                        <Route path={experience.routes.register}>
++                          <Route index element={<Register />} />
++                          <Route path="password" element={<RegisterPassword />} />
++                        </Route>
++
++                        {/* Forgot password */}
++                        <Route path="forgot-password">
++                          <Route index element={<ForgotPassword />} />
++                          <Route path="reset" element={<ResetPassword />} />
++                        </Route>
++
++                        {/* Single sign-on */}
++                        <Route path={experience.routes.sso}>
++                          {/* Single sign-on first screen landing page */}
++                          <Route index element={<SingleSignOnLanding />} />
++                          <Route path="email" element={<SingleSignOnEmail />} />
++                          <Route path="connectors" element={<SingleSignOnConnectors />} />
++                        </Route>
++
++                        {/*
++                         * Identifier sign-in (first screen)
++                         * The first screen which only display specific identifier-based sign-in methods to users
++                         */}
++                        <Route
++                          path={experience.routes.identifierSignIn}
++                          element={<IdentifierSignIn />}
++                        />
++
++                        {/*
++                         * Identifier register (first screen)
++                         * The first screen which only display specific identifier-based registration methods to users
++                         */}
++                        <Route
++                          path={experience.routes.identifierRegister}
++                          element={<IdentifierRegister />}
++                        />
++
++                        {/*
++                         * Reset password (first screen)
++                         * The first screen which allow users to directly access the password reset page
++                         */}
+                         <Route
+-                          path="verification-methods"
+-                          element={<SignInVerificationMethods />}
++                          path={experience.routes.resetPassword}
++                          element={<ResetPasswordLanding />}
+                         />
+                       </Route>
+ 
+@@ -132,18 +192,6 @@ const App = () => {
+                       {/* Trusted device */}
+                       <Route path={experience.routes.trustedDevice} element={<TrustedDevice />} />
+ 
+-                      {/* Register */}
+-                      <Route path={experience.routes.register}>
+-                        <Route index element={<Register />} />
+-                        <Route path="password" element={<RegisterPassword />} />
+-                      </Route>
+-
+-                      {/* Forgot password */}
+-                      <Route path="forgot-password">
+-                        <Route index element={<ForgotPassword />} />
+-                        <Route path="reset" element={<ResetPassword />} />
+-                      </Route>
+-
+                       {/* Step-up establishment and enrollment reuse the existing pages. */}
+                       <Route element={isDevFeaturesEnabled ? <StepUpRecoveryGuard /> : undefined}>
+                         {/* Passwordless verification code */}
+@@ -218,14 +266,6 @@ const App = () => {
+                         <Route path="landing/:connectorId" element={<SocialLanding />} />
+                       </Route>
+ 
+-                      {/* Single sign-on */}
+-                      <Route path={experience.routes.sso}>
+-                        {/* Single sign-on first screen landing page */}
+-                        <Route index element={<SingleSignOnLanding />} />
+-                        <Route path="email" element={<SingleSignOnEmail />} />
+-                        <Route path="connectors" element={<SingleSignOnConnectors />} />
+-                      </Route>
+-
+                       {/* Consent */}
+                       <Route path="consent" element={<Consent />} />
+ 
+@@ -236,32 +276,6 @@ const App = () => {
+                         element={<DeviceSuccess />}
+                       />
+ 
+-                      {/*
+-                       * Identifier sign-in (first screen)
+-                       * The first screen which only display specific identifier-based sign-in methods to users
+-                       */}
+-                      <Route
+-                        path={experience.routes.identifierSignIn}
+-                        element={<IdentifierSignIn />}
+-                      />
+-
+-                      {/*
+-                       * Identifier register (first screen)
+-                       * The first screen which only display specific identifier-based registration methods to users
+-                       */}
+-                      <Route
+-                        path={experience.routes.identifierRegister}
+-                        element={<IdentifierRegister />}
+-                      />
+-
+-                      {/*
+-                       * Reset password (first screen)
+-                       * The first screen which allow users to directly access the password reset page
+-                       */}
+-                      <Route
+-                        path={experience.routes.resetPassword}
+-                        element={<ResetPasswordLanding />}
+-                      />
+                       <Route path="*" element={<ErrorPage />} />
+                     </Route>
+                   </Route>
+diff --git a/packages/experience/src/containers/StepUpEntryGuard/index.test.tsx b/packages/experience/src/containers/StepUpEntryGuard/index.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6034f14778049174269fdff6cb2b9b49e905c81
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpEntryGuard/index.test.tsx
+@@ -0,0 +1,181 @@
++import {
++  AuthenticationContextMode,
++  type InteractionAuthenticationContext,
++  LogtoAcr,
++  VerificationType,
++} from '@logto/schemas';
++import { act, screen } from '@testing-library/react';
++import { HTTPError } from 'ky';
++import { Route, Routes } from 'react-router-dom';
++
++import renderWithPageContext from '@/__mocks__/RenderWithPageContext';
++import { getStepUpContext } from '@/apis/experience';
++import { logtoCookies } from '@/utils/cookies';
++
++import StepUpEntryGuard from '.';
++
++jest.mock('@/apis/experience', () => ({
++  getStepUpContext: jest.fn(),
++}));
++jest.mock('@/utils/cookies', () => ({
++  logtoCookies: {},
++}));
++
++const mockedGetStepUpContext = getStepUpContext as jest.MockedFunction<typeof getStepUpContext>;
++
++/**
++ * Build a ky `HTTPError` carrying a Logto error code. `Response` is not a global in the jsdom
++ * test environment, so a minimal fake is enough: the guard only rejects, it never reads the body.
++ */
++const createRequestError = (code: string, status = 404) => {
++  const body = { code, message: code };
++  const response = {
++    status,
++    statusText: status === 404 ? 'Not Found' : 'Internal Server Error',
++    json: async () => body,
++    clone: () => ({ json: async () => body }),
++  } as unknown as Response;
++
++  return new HTTPError(response, {} as Request, {} as never);
++};
++
++const stepUpContext: InteractionAuthenticationContext = {
++  requestedAcrValues: [LogtoAcr.FirstFactor],
++  selectedAcr: LogtoAcr.FirstFactor,
++  mode: AuthenticationContextMode.StepUp,
++  availableMethods: [VerificationType.Password],
++  establishableMethods: [],
++  enrollableFactors: [],
++  subjectProofConnectors: [],
++  maskedIdentifiers: {},
++};
++
++/** A sign-in with requested ACR: an authentication context without the step-up mode. */
++const requestedAcrContext: InteractionAuthenticationContext = {
++  requestedAcrValues: [LogtoAcr.FirstFactor],
++  availableMethods: [VerificationType.Password],
++  establishableMethods: [],
++  enrollableFactors: [],
++  subjectProofConnectors: [],
++  maskedIdentifiers: {},
++};
++
++const renderGuard = (path = '/sign-in') =>
++  renderWithPageContext(
++    <Routes>
++      <Route element={<StepUpEntryGuard />}>
++        <Route path="/sign-in" element={<div>sign in form</div>} />
++        <Route path="/register" element={<div>register form</div>} />
++      </Route>
++      <Route path="/step-up" element={<div>step-up landing</div>} />
++    </Routes>,
++    { initialEntries: [path] }
++  );
++
++describe('StepUpEntryGuard', () => {
++  afterEach(() => {
++    jest.resetAllMocks();
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- reset the mocked flow cookie hint
++    logtoCookies.isStepUp = undefined;
++  });
++
++  it('renders the entry route from the flow cookie without reading the interaction', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stage the mocked flow cookie hint
++    logtoCookies.isStepUp = false;
++
++    renderGuard();
++
++    expect(await screen.findByText('sign in form')).not.toBeNull();
++    expect(screen.queryByText('step-up landing')).toBeNull();
++    expect(mockedGetStepUpContext).not.toHaveBeenCalled();
++  });
++
++  it('returns to the step-up landing from the flow cookie without reading the interaction', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stage the mocked flow cookie hint
++    logtoCookies.isStepUp = true;
++
++    renderGuard();
++
++    expect(await screen.findByText('step-up landing')).not.toBeNull();
++    expect(screen.queryByText('sign in form')).toBeNull();
++    expect(mockedGetStepUpContext).not.toHaveBeenCalled();
++  });
++
++  it('renders the entry route when there is no interaction yet', async () => {
++    mockedGetStepUpContext.mockRejectedValue(createRequestError('session.interaction_not_found'));
++
++    renderGuard();
++
++    expect(await screen.findByText('sign in form')).not.toBeNull();
++    expect(screen.queryByText('step-up landing')).toBeNull();
++    expect(mockedGetStepUpContext).toHaveBeenCalledTimes(1);
++  });
++
++  it('renders the entry route for a normal sign-in interaction without a context', async () => {
++    mockedGetStepUpContext.mockResolvedValue(undefined);
++
++    renderGuard('/register');
++
++    expect(await screen.findByText('register form')).not.toBeNull();
++    expect(screen.queryByText('step-up landing')).toBeNull();
++  });
++
++  it('renders the entry route for a sign-in with requested ACR but no step-up mode', async () => {
++    mockedGetStepUpContext.mockResolvedValue(requestedAcrContext);
++
++    renderGuard();
++
++    expect(await screen.findByText('sign in form')).not.toBeNull();
++    expect(screen.queryByText('step-up landing')).toBeNull();
++  });
++
++  it('sends a pure step-up interaction back to the step-up landing', async () => {
++    mockedGetStepUpContext.mockResolvedValue(stepUpContext);
++
++    renderGuard();
++
++    expect(await screen.findByText('step-up landing')).not.toBeNull();
++    expect(screen.queryByText('sign in form')).toBeNull();
++  });
++
++  it('blocks registration as well, never only the first entry route', async () => {
++    mockedGetStepUpContext.mockResolvedValue(stepUpContext);
++
++    renderGuard('/register');
++
++    expect(await screen.findByText('step-up landing')).not.toBeNull();
++    expect(screen.queryByText('register form')).toBeNull();
++  });
++
++  it('never renders the form while the mode is unknown', async () => {
++    const deferred: { resolve?: (context: InteractionAuthenticationContext | undefined) => void } =
++      {};
++    mockedGetStepUpContext.mockImplementationOnce(
++      async () =>
++        new Promise<InteractionAuthenticationContext | undefined>((resolve) => {
++          // eslint-disable-next-line @silverhand/fp/no-mutation -- the test controls the deferred check settlement
++          deferred.resolve = resolve;
++        })
++    );
++
++    renderGuard();
++
++    expect(screen.queryByText('sign in form')).toBeNull();
++    expect(screen.queryByText('step-up landing')).toBeNull();
++
++    await act(async () => {
++      deferred.resolve?.(stepUpContext);
++    });
++
++    expect(await screen.findByText('step-up landing')).not.toBeNull();
++  });
++
++  it('renders the entry route when the interaction cannot be read', async () => {
++    mockedGetStepUpContext.mockRejectedValue(new Error('network down'));
++
++    renderGuard();
++
++    expect(await screen.findByText('sign in form')).not.toBeNull();
++    expect(screen.queryByText('step-up landing')).toBeNull();
++  });
++});
+diff --git a/packages/experience/src/containers/StepUpEntryGuard/index.tsx b/packages/experience/src/containers/StepUpEntryGuard/index.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..67b8b362d13700cfb47a30c5ae9c3c56f346f58e
+--- /dev/null
++++ b/packages/experience/src/containers/StepUpEntryGuard/index.tsx
+@@ -0,0 +1,85 @@
++import { AuthenticationContextMode } from '@logto/schemas';
++import { useEffect, useRef, useState } from 'react';
++import { Outlet } from 'react-router-dom';
++
++import { getStepUpContext } from '@/apis/experience';
++import { stepUpRoutes } from '@/constants/step-up';
++import useNavigateWithPreservedSearchParams from '@/hooks/use-navigate-with-preserved-search-params';
++import { logtoCookies } from '@/utils/cookies';
++
++type State = 'loading' | 'allowed' | 'blocked';
++
++/**
++ * Blocks the normal entry routes while a pure step-up interaction is active.
++ *
++ * A pure step-up pins its subject from the OIDC session and rejects every route that could
++ * identify, create, or switch to another account. Core enforces that allow-list; this guard keeps
++ * the client from rendering a form that can only fail on submission, so opening `/sign-in`,
++ * `/register`, or another entry route in the same tab sends the user back to the step-up landing.
++ * The landing reads the existing interaction without re-initializing it, so the proofs already
++ * recorded are kept.
++ *
++ * The login prompt writes the mode into the flow cookie before the SPA loads, so a normal entry
++ * page can decide before its first render. When the hint is absent (a page not preceded by a
++ * login prompt, or a cookie written by an older version), the guard falls back to
++ * `GET /experience/interaction`. A 404 is the ordinary case for a fresh sign-in: there is no
++ * interaction to inspect, and the entry route renders unchanged. Any other read failure also
++ * leaves the route alone.
++ *
++ * The cookie is a UX hint, not the security boundary: Core enforces the step-up allow-list, so a
++ * stale or edited hint can only change which page the client renders.
++ */
++const StepUpEntryGuard = () => {
++  const isStepUpHint = logtoCookies.isStepUp;
++  const [state, setState] = useState<State>(() =>
++    isStepUpHint === undefined ? 'loading' : isStepUpHint ? 'blocked' : 'allowed'
++  );
++  const isMountedRef = useRef(true);
++  const navigate = useNavigateWithPreservedSearchParams();
++
++  useEffect(() => {
++    if (isStepUpHint === undefined) {
++      const check = async () => {
++        try {
++          const authenticationContext = await getStepUpContext();
++
++          if (isMountedRef.current) {
++            setState(
++              authenticationContext?.mode === AuthenticationContextMode.StepUp
++                ? 'blocked'
++                : 'allowed'
++            );
++          }
++        } catch {
++          // No interaction yet, or a transient read failure: the entry route decides what to show.
++          if (isMountedRef.current) {
++            setState('allowed');
++          }
++        }
++      };
++
++      void check();
++    }
++
++    return () => {
++      // eslint-disable-next-line @silverhand/fp/no-mutation -- mark unmounted so the in-flight check cannot settle state
++      isMountedRef.current = false;
++    };
++  }, [isStepUpHint]);
++
++  useEffect(() => {
++    if (state === 'blocked') {
++      navigate(stepUpRoutes.landing, { replace: true });
++    }
++  }, [navigate, state]);
++
++  // The form must never render while the mode is unknown or blocked: in a pure step-up its
++  // submission is rejected, so rendering it would offer a flow that cannot complete.
++  if (state !== 'allowed') {
++    return null;
++  }
++
++  return <Outlet />;
++};
++
++export default StepUpEntryGuard;
+diff --git a/packages/schemas/src/types/cookie.ts b/packages/schemas/src/types/cookie.ts
+index 038769951b13da62763b8f0b7baf69fd74072707..0234056c6549f23910932ef886264a705ec82f28 100644
+--- a/packages/schemas/src/types/cookie.ts
++++ b/packages/schemas/src/types/cookie.ts
+@@ -7,6 +7,8 @@ export type LogtoUiCookie = Partial<{
+   organizationId: string;
+   uiLocales: string;
+   theme: string;
++  /** A UX hint for the entry guard; Core remains the security boundary. */
++  isStepUp: boolean;
+ }>;
+ 
+ export const logtoUiCookieGuard = z
+@@ -15,5 +17,6 @@ export const logtoUiCookieGuard = z
+     organizationId: z.string(),
+     uiLocales: z.string(),
+     theme: z.string(),
++    isStepUp: z.boolean(),
+   })
+   .partial() satisfies ToZodObject<LogtoUiCookie>;

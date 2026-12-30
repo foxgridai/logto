@@ -1,0 +1,479 @@
+diff --git a/packages/cloud/package.json b/packages/cloud/package.json
+index d9835cd7de8e7e387c7eacd672772b97595358e9..3191ef7c45203134fafb6f4fc7edcf85921a3ba1 100644
+--- a/packages/cloud/package.json
++++ b/packages/cloud/package.json
+@@ -19,11 +19,12 @@
+     "start": "NODE_ENV=production node ."
+   },
+   "dependencies": {
++    "@logto/cli": "workspace:*",
+     "@logto/core-kit": "workspace:*",
+     "@logto/schemas": "workspace:*",
+     "@logto/shared": "workspace:*",
+     "@silverhand/essentials": "2.2.0",
+-    "@withtyped/postgres": "^0.8.0",
++    "@withtyped/postgres": "^0.8.1",
+     "@withtyped/server": "^0.8.0",
+     "chalk": "^5.0.0",
+     "decamelize": "^6.0.0",
+diff --git a/packages/cloud/src/libraries/tenants.ts b/packages/cloud/src/libraries/tenants.ts
+index 8953117b0e810deade86f7f243215cc6a02e5990..3f784f44b2781c706dedf6687fba4ebf3fabc48f 100644
+--- a/packages/cloud/src/libraries/tenants.ts
++++ b/packages/cloud/src/libraries/tenants.ts
+@@ -1,6 +1,11 @@
++import {
++  generateOidcCookieKey,
++  generateOidcPrivateKey,
++} from '@logto/cli/lib/commands/database/utils.js';
+ import { generateStandardId } from '@logto/core-kit';
+-import type { TenantInfo, TenantModel } from '@logto/schemas';
++import type { LogtoOidcConfigType, TenantInfo, TenantModel } from '@logto/schemas';
+ import {
++  LogtoOidcConfigKey,
+   LogtoConfigs,
+   SignInExperiences,
+   createDefaultAdminConsoleConfig,
+@@ -25,6 +30,13 @@ export const tenantInfoGuard: ZodType<TenantInfo> = z.object({
+   indicator: z.string(),
+ });
+ 
++const oidcConfigBuilders: {
++  [key in LogtoOidcConfigKey]: () => Promise<LogtoOidcConfigType[key]>;
++} = {
++  [LogtoOidcConfigKey.CookieKeys]: async () => [generateOidcCookieKey()],
++  [LogtoOidcConfigKey.PrivateKeys]: async () => [await generateOidcPrivateKey()],
++};
++
+ export class TenantsLibrary {
+   constructor(public readonly queries: Queries) {}
+ 
+@@ -50,7 +62,7 @@ export class TenantsLibrary {
+     const tenants = createTenantsQueries(transaction);
+     const users = createUsersQueries(transaction);
+ 
+-    // Start
++    /* --- Start --- */
+     await transaction.start();
+ 
+     // Init tenant
+@@ -70,14 +82,24 @@ export class TenantsLibrary {
+ 
+     // Create initial configs
+     await Promise.all([
++      ...Object.entries(oidcConfigBuilders).map(async ([key, build]) =>
++        transaction.query(insertInto({ tenantId, key, value: await build() }, LogtoConfigs.table))
++      ),
+       transaction.query(insertInto(createDefaultAdminConsoleConfig(tenantId), LogtoConfigs.table)),
+       transaction.query(
+         insertInto(createDefaultSignInExperience(tenantId), SignInExperiences.table)
+       ),
+     ]);
+ 
+-    // End
++    // Update Redirect URI for Admin Console
++    await tenants.appendAdminConsoleRedirectUris(
++      ...['http://localhost:3003', 'https://cloud.logto.dev'].map(
++        (endpoint) => new URL(`/${tenantModel.id}/callback`, endpoint)
++      )
++    );
++
+     await transaction.end();
++    /* --- End --- */
+ 
+     return { id: tenantId, indicator: adminDataInAdminTenant.resource.indicator };
+   }
+diff --git a/packages/cloud/src/queries/tenants.ts b/packages/cloud/src/queries/tenants.ts
+index ea379dfaa679189df79aaad62734f7bed9b66aac..75d79262e0d88c878d1cb32c780eeee7dd04789f 100644
+--- a/packages/cloud/src/queries/tenants.ts
++++ b/packages/cloud/src/queries/tenants.ts
+@@ -3,13 +3,14 @@ import assert from 'node:assert';
+ import { generateStandardId } from '@logto/core-kit';
+ import type { AdminData, TenantModel } from '@logto/schemas';
+ import {
++  adminConsoleApplicationId,
+   adminTenantId,
+   getManagementApiResourceIndicator,
+   PredefinedScope,
+   CreateRolesScope,
+ } from '@logto/schemas';
+ import type { PostgreSql } from '@withtyped/postgres';
+-import { dangerousRaw, id, sql } from '@withtyped/postgres';
++import { jsonb, dangerousRaw, id, sql } from '@withtyped/postgres';
+ import type { Queryable } from '@withtyped/server';
+ 
+ import { insertInto } from '#src/utils/query.js';
+@@ -72,5 +73,26 @@ export const createTenantsQueries = (client: Queryable<PostgreSql>) => {
+     );
+   };
+ 
+-  return { getManagementApiLikeIndicatorsForUser, insertTenant, createTenantRole, insertAdminData };
++  const appendAdminConsoleRedirectUris = async (...urls: URL[]) => {
++    const metadataKey = id('oidc_client_metadata');
++
++    await client.query(sql`
++      update applications
++      set ${metadataKey} = jsonb_set(
++        ${metadataKey},
++        '{redirectUris}',
++        ${metadataKey}->'redirectUris' || ${jsonb(urls.map(String))}
++      )
++      where id = ${adminConsoleApplicationId}
++      and tenant_id = ${adminTenantId}
++    `);
++  };
++
++  return {
++    getManagementApiLikeIndicatorsForUser,
++    insertTenant,
++    createTenantRole,
++    insertAdminData,
++    appendAdminConsoleRedirectUris,
++  };
+ };
+diff --git a/packages/console/src/cloud/pages/Main/Tenants.tsx b/packages/console/src/cloud/pages/Main/Tenants.tsx
+index 9d52a43b2358483fef58a2a30026897197167fa7..67eaa69f76a4e1a5f95619c566256b1de06345ec 100644
+--- a/packages/console/src/cloud/pages/Main/Tenants.tsx
++++ b/packages/console/src/cloud/pages/Main/Tenants.tsx
+@@ -1,6 +1,7 @@
+ import type { TenantInfo } from '@logto/schemas';
+-import { useEffect } from 'react';
++import { useCallback, useEffect } from 'react';
+ 
++import { useCloudApi } from '@/cloud/hooks/use-cloud-api';
+ import { AppLoadingOffline } from '@/components/AppLoading/Offline';
+ import Button from '@/components/Button';
+ import DangerousRaw from '@/components/DangerousRaw';
+@@ -9,18 +10,27 @@ import * as styles from './index.module.scss';
+ 
+ type Props = {
+   data: TenantInfo[];
++  onAdd: (tenant: TenantInfo) => void;
+ };
+ 
+-const Tenants = ({ data }: Props) => {
++const Tenants = ({ data, onAdd }: Props) => {
++  const api = useCloudApi();
++
++  const createTenant = useCallback(async () => {
++    onAdd(await api.post('api/tenants').json<TenantInfo>());
++  }, [api, onAdd]);
++
+   useEffect(() => {
+-    if (data.length <= 1) {
+-      if (data[0]) {
+-        window.location.assign('/' + data[0].id);
+-      } else {
+-        // Todo: create tenant
+-      }
++    if (data.length > 1) {
++      return;
++    }
++
++    if (data[0]) {
++      window.location.assign('/' + data[0].id);
++    } else {
++      void createTenant();
+     }
+-  }, [data]);
++  }, [createTenant, data]);
+ 
+   if (data.length > 1) {
+     return (
+@@ -31,6 +41,8 @@ const Tenants = ({ data }: Props) => {
+             <Button title={<DangerousRaw>{id}</DangerousRaw>} />
+           </a>
+         ))}
++        <h3>Create a tenant</h3>
++        <Button title={<DangerousRaw>Create New</DangerousRaw>} onClick={createTenant} />
+       </div>
+     );
+   }
+diff --git a/packages/console/src/cloud/pages/Main/index.tsx b/packages/console/src/cloud/pages/Main/index.tsx
+index ee9eb627905163025d31672738eccc72d4c6edf1..1427bd1e58f8367797ea3e4d5e510c7c11825fb3 100644
+--- a/packages/console/src/cloud/pages/Main/index.tsx
++++ b/packages/console/src/cloud/pages/Main/index.tsx
+@@ -33,7 +33,14 @@ const Protected = () => {
+       return <Redirect tenants={tenants} toTenantId={currentTenantId} />;
+     }
+ 
+-    return <Tenants data={tenants} />;
++    return (
++      <Tenants
++        data={tenants}
++        onAdd={(tenant) => {
++          setTenants([...tenants, tenant]);
++        }}
++      />
++    );
+   }
+ 
+   return <AppLoadingOffline />;
+diff --git a/packages/core/nodemon.json b/packages/core/nodemon.json
+index 6ef4732b58ce5a6a4efe1ed870c3069a63587d6b..35c39ae5f48f5dda55a5308c5e2868af4f6ab5e0 100644
+--- a/packages/core/nodemon.json
++++ b/packages/core/nodemon.json
+@@ -8,7 +8,8 @@
+     "../*/lib/",
+     "../core/src/",
+     "../core/node_modules/",
+-    ".env"
++    ".env",
++    "../../.env"
+   ],
+   "ext": "json,js,jsx,ts,tsx",
+   "delay": 500
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 8b120eb26029844e51dd4ec686c8baa18abe81ff..0a73adc3090573da5e2f0b71d276a06fcf75810b 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -35,7 +35,7 @@
+     "@logto/schemas": "workspace:*",
+     "@logto/shared": "workspace:*",
+     "@silverhand/essentials": "2.2.0",
+-    "@withtyped/postgres": "^0.8.0",
++    "@withtyped/postgres": "^0.8.1",
+     "@withtyped/server": "^0.8.0",
+     "chalk": "^5.0.0",
+     "clean-deep": "^3.4.0",
+diff --git a/packages/core/src/env-set/GlobalValues.ts b/packages/core/src/env-set/GlobalValues.ts
+index 38c2a394d4d9512888877c87fe8356573e745629..13c705c20bfe9a0f68b1edfd3c209ed26b268cf0 100644
+--- a/packages/core/src/env-set/GlobalValues.ts
++++ b/packages/core/src/env-set/GlobalValues.ts
+@@ -1,14 +1,14 @@
+ import { tryThat } from '@logto/shared';
+-import { assertEnv, getEnv, getEnvAsStringArray } from '@silverhand/essentials';
++import { assertEnv, getEnv, getEnvAsStringArray, yes } from '@silverhand/essentials';
+ 
+ import UrlSet from './UrlSet.js';
+-import { isTrue } from './parameters.js';
+ import { throwErrorWithDsnMessage } from './throw-errors.js';
+ 
+ export default class GlobalValues {
+   public readonly isProduction = getEnv('NODE_ENV') === 'production';
+   public readonly isTest = getEnv('NODE_ENV') === 'test';
+-  public readonly isIntegrationTest = isTrue(getEnv('INTEGRATION_TEST'));
++  public readonly isIntegrationTest = yes(getEnv('INTEGRATION_TEST'));
++  public readonly isCloud = yes(process.env.IS_CLOUD);
+ 
+   public readonly httpsCert = process.env.HTTPS_CERT_PATH;
+   public readonly httpsKey = process.env.HTTPS_KEY_PATH;
+@@ -25,8 +25,8 @@ export default class GlobalValues {
+   public readonly developmentTenantId = getEnv('DEVELOPMENT_TENANT_ID');
+   public readonly userDefaultRoleNames = getEnvAsStringArray('USER_DEFAULT_ROLE_NAMES');
+   public readonly developmentUserId = getEnv('DEVELOPMENT_USER_ID');
+-  public readonly trustProxyHeader = isTrue(getEnv('TRUST_PROXY_HEADER'));
+-  public readonly ignoreConnectorVersionCheck = isTrue(getEnv('IGNORE_CONNECTOR_VERSION_CHECK'));
++  public readonly trustProxyHeader = yes(getEnv('TRUST_PROXY_HEADER'));
++  public readonly ignoreConnectorVersionCheck = yes(getEnv('IGNORE_CONNECTOR_VERSION_CHECK'));
+ 
+   public get dbUrl(): string {
+     return this.databaseUrl;
+diff --git a/packages/core/src/env-set/UrlSet.ts b/packages/core/src/env-set/UrlSet.ts
+index 7c01c7d02a61ac9d1a3699917c24fc20cb1a32e9..5937e62b1df7f8ef24147d5ed75ed2005eab86dc 100644
+--- a/packages/core/src/env-set/UrlSet.ts
++++ b/packages/core/src/env-set/UrlSet.ts
+@@ -1,12 +1,10 @@
+-import { deduplicate, getEnv, trySafe } from '@silverhand/essentials';
+-
+-import { isTrue } from './parameters.js';
++import { deduplicate, getEnv, trySafe, yes } from '@silverhand/essentials';
+ 
+ export default class UrlSet {
+   readonly #port = Number(getEnv(this.envPrefix + 'PORT') || this.defaultPort);
+   readonly #endpoint = getEnv(this.envPrefix + 'ENDPOINT');
+ 
+-  public readonly isLocalhostDisabled = isTrue(getEnv(this.envPrefix + 'DISABLE_LOCALHOST'));
++  public readonly isLocalhostDisabled = yes(getEnv(this.envPrefix + 'DISABLE_LOCALHOST'));
+ 
+   constructor(
+     public readonly isHttpsEnabled: boolean,
+diff --git a/packages/core/src/env-set/parameters.ts b/packages/core/src/env-set/parameters.ts
+deleted file mode 100644
+index 7fc824c990783337e3a68555870a2061c489d534..0000000000000000000000000000000000000000
+--- a/packages/core/src/env-set/parameters.ts
++++ /dev/null
+@@ -1,6 +0,0 @@
+-import type { Nullable } from '@silverhand/essentials';
+-
+-export const isTrue = (value?: Nullable<string>) =>
+-  // We need to leverage the native type guard
+-  // eslint-disable-next-line no-implicit-coercion
+-  !!value && ['1', 'true', 'y', 'yes', 'yep', 'yeah'].includes(value.toLowerCase());
+diff --git a/packages/core/src/oidc/adapter.ts b/packages/core/src/oidc/adapter.ts
+index 11b985f0572ba422841a28b5edfa2474825858dd..68a691023fd7bd0795acc240853558c4fce86c92 100644
+--- a/packages/core/src/oidc/adapter.ts
++++ b/packages/core/src/oidc/adapter.ts
+@@ -18,8 +18,11 @@ import { getConstantClientMetadata } from './utils.js';
+  * as Admin Console is attached to the admin tenant in OSS and its endpoints are dynamic (from env variable).
+  */
+ const transpileMetadata = (clientId: string, data: AllClientMetadata): AllClientMetadata => {
+-  const { adminUrlSet } = EnvSet.values;
+-  const urls = adminUrlSet.deduplicated().map((url) => appendPath(url, '/console').toString());
++  const { adminUrlSet, cloudUrlSet } = EnvSet.values;
++  const urls = [
++    ...adminUrlSet.deduplicated().map((url) => appendPath(url, '/console').toString()),
++    ...cloudUrlSet.deduplicated().map(String),
++  ];
+ 
+   if (clientId === adminConsoleApplicationId) {
+     return {
+diff --git a/packages/core/src/routes/resource.ts b/packages/core/src/routes/resource.ts
+index b503fc3c9d20725572d763270d566b706dc38e08..72ff5358e8f5880752d3df3b74467156a5806e3e 100644
+--- a/packages/core/src/routes/resource.ts
++++ b/packages/core/src/routes/resource.ts
+@@ -1,9 +1,9 @@
+ import { buildIdGenerator } from '@logto/core-kit';
+ import { Resources, Scopes } from '@logto/schemas';
+ import { tryThat } from '@logto/shared';
++import { yes } from '@silverhand/essentials';
+ import { object, string } from 'zod';
+ 
+-import { isTrue } from '#src/env-set/parameters.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
+@@ -54,7 +54,7 @@ export default function resourceRoutes<T extends AuthedRouter>(
+ 
+       if (disabled) {
+         const resources = await findAllResources();
+-        ctx.body = isTrue(includeScopes) ? await attachScopesToResources(resources) : resources;
++        ctx.body = yes(includeScopes) ? await attachScopesToResources(resources) : resources;
+ 
+         return next();
+       }
+@@ -65,7 +65,7 @@ export default function resourceRoutes<T extends AuthedRouter>(
+       ]);
+ 
+       ctx.pagination.totalCount = count;
+-      ctx.body = isTrue(includeScopes) ? await attachScopesToResources(resources) : resources;
++      ctx.body = yes(includeScopes) ? await attachScopesToResources(resources) : resources;
+ 
+       return next();
+     }
+diff --git a/packages/core/src/utils/search.ts b/packages/core/src/utils/search.ts
+index bbd113f6ea0b7bb8e12e969810ab32c1b7198440..af83c2220252e46c616686a743522fe899cbf72a 100644
+--- a/packages/core/src/utils/search.ts
++++ b/packages/core/src/utils/search.ts
+@@ -1,11 +1,9 @@
+ import { SearchJointMode, SearchMatchMode } from '@logto/schemas';
+ import type { Nullable, Optional } from '@silverhand/essentials';
+-import { conditionalString } from '@silverhand/essentials';
++import { yes, conditionalString } from '@silverhand/essentials';
+ import { sql } from 'slonik';
+ import { snakeCase } from 'snake-case';
+ 
+-import { isTrue } from '#src/env-set/parameters.js';
+-
+ import assertThat from './assert-that.js';
+ import { isEnum } from './type.js';
+ 
+@@ -83,7 +81,7 @@ const getSearchMetadata = (searchParameters: URLSearchParams, allowedFields?: st
+   const matchMode = new Map<Optional<string>, SearchMatchMode>();
+   const matchValues = new Map<Optional<string>, string[]>();
+   const joint = getJointMode(searchParameters.get('joint') ?? searchParameters.get('jointMode'));
+-  const isCaseSensitive = isTrue(searchParameters.get('isCaseSensitive') ?? 'false');
++  const isCaseSensitive = yes(searchParameters.get('isCaseSensitive') ?? 'false');
+ 
+   // Parse the following values and return:
+   // 1. Search modes per field, if available
+diff --git a/packages/core/src/utils/tenant.ts b/packages/core/src/utils/tenant.ts
+index 3db1543ebe0cbbf96e0b84e13548a420eeffd1c4..0ea8ee30768d1436dae4f43fb3640c34a3c95e9d 100644
+--- a/packages/core/src/utils/tenant.ts
++++ b/packages/core/src/utils/tenant.ts
+@@ -24,14 +24,16 @@ export const getTenantId = (url: URL) => {
+     adminUrlSet,
+   } = EnvSet.values;
+ 
+-  if ((!isProduction || isIntegrationTest) && developmentTenantId) {
+-    return developmentTenantId;
+-  }
+-
+   if (adminUrlSet.deduplicated().some((endpoint) => isEndpointOf(url, endpoint))) {
+     return adminTenantId;
+   }
+ 
++  if ((!isProduction || isIntegrationTest) && developmentTenantId) {
++    console.log(`Found dev tenant ID ${developmentTenantId}.`);
++
++    return developmentTenantId;
++  }
++
+   if (
+     !isDomainBasedMultiTenancy ||
+     (!urlSet.isLocalhostDisabled && isEndpointOf(url, urlSet.localhostUrl))
+diff --git a/packages/schemas/src/seeds/logto-config.ts b/packages/schemas/src/seeds/logto-config.ts
+index 0f8858ec16e62e0f28957db6f298479f5a3ce88d..2d2309abbaa33e65bee8e110860e823aa2897523 100644
+--- a/packages/schemas/src/seeds/logto-config.ts
++++ b/packages/schemas/src/seeds/logto-config.ts
+@@ -6,6 +6,7 @@ import { AdminConsoleConfigKey } from '../types/index.js';
+ export const createDefaultAdminConsoleConfig = (
+   forTenantId: string
+ ): Readonly<{
++  tenantId: string;
+   key: AdminConsoleConfigKey;
+   value: AdminConsoleData;
+ }> =>
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 5f4a85c6637047ff64983cae53d55fd4dc289893..35b7d9f136da1a6ad812e1ee786d65f353c06557 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -106,6 +106,7 @@ importers:
+ 
+   packages/cloud:
+     specifiers:
++      '@logto/cli': workspace:*
+       '@logto/core-kit': workspace:*
+       '@logto/schemas': workspace:*
+       '@logto/shared': workspace:*
+@@ -115,7 +116,7 @@ importers:
+       '@types/http-proxy': ^1.17.9
+       '@types/mime-types': ^2.1.1
+       '@types/node': ^18.11.18
+-      '@withtyped/postgres': ^0.8.0
++      '@withtyped/postgres': ^0.8.1
+       '@withtyped/server': ^0.8.0
+       chalk: ^5.0.0
+       decamelize: ^6.0.0
+@@ -131,11 +132,12 @@ importers:
+       typescript: ^4.9.4
+       zod: ^3.20.2
+     dependencies:
++      '@logto/cli': link:../cli
+       '@logto/core-kit': link:../toolkit/core-kit
+       '@logto/schemas': link:../schemas
+       '@logto/shared': link:../shared
+       '@silverhand/essentials': 2.2.0
+-      '@withtyped/postgres': 0.8.0_@withtyped+server@0.8.0
++      '@withtyped/postgres': 0.8.1_@withtyped+server@0.8.0
+       '@withtyped/server': 0.8.0
+       chalk: 5.1.2
+       decamelize: 6.0.0
+@@ -333,7 +335,7 @@ importers:
+       '@types/semver': ^7.3.12
+       '@types/sinon': ^10.0.13
+       '@types/supertest': ^2.0.11
+-      '@withtyped/postgres': ^0.8.0
++      '@withtyped/postgres': ^0.8.1
+       '@withtyped/server': ^0.8.0
+       chalk: ^5.0.0
+       clean-deep: ^3.4.0
+@@ -393,7 +395,7 @@ importers:
+       '@logto/schemas': link:../schemas
+       '@logto/shared': link:../shared
+       '@silverhand/essentials': 2.2.0
+-      '@withtyped/postgres': 0.8.0_@withtyped+server@0.8.0
++      '@withtyped/postgres': 0.8.1_@withtyped+server@0.8.0
+       '@withtyped/server': 0.8.0
+       chalk: 5.1.2
+       clean-deep: 3.4.0
+@@ -4563,8 +4565,8 @@ packages:
+       eslint-visitor-keys: 3.3.0
+     dev: true
+ 
+-  /@withtyped/postgres/0.8.0_@withtyped+server@0.8.0:
+-    resolution: {integrity: sha512-cyhHR1lEV1cs0yDfmHvqR4R52kxgI/JCDd2fizOCzgIE6Z9g3GjYjeVtTl/fTaoDz/QDaXKwfkuxd0N7HSY7uw==}
++  /@withtyped/postgres/0.8.1_@withtyped+server@0.8.0:
++    resolution: {integrity: sha512-BkX1SPDV8bZFn1LEI6jzTes+y/4BGuPEBOi8p6jH9ZBySTuaW0/JqgEb1aKk5GtJ0aFGXhgq4Fk+JkLOc6zehA==}
+     peerDependencies:
+       '@withtyped/server': ^0.8.0
+     dependencies:

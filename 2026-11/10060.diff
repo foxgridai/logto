@@ -1,0 +1,2586 @@
+diff --git a/packages/core/src/job-queue/index.test.ts b/packages/core/src/job-queue/index.test.ts
+index cc002c5bdbd0b042ef89adcb3751709816d78125..1479a0799dbeba44b2f68f25ed3a496a6f5e3ea7 100644
+--- a/packages/core/src/job-queue/index.test.ts
++++ b/packages/core/src/job-queue/index.test.ts
+@@ -1,8 +1,9 @@
+ import { appInsights } from '@logto/app-insights/node';
++import { InteractionHookEvent } from '@logto/schemas';
+ import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
+ 
+ import { CoreJobQueue, jobQueueMetricNames } from './index.js';
+-import { webhookJobType } from './webhook-handler.js';
++import { webhookJobType, webhookRetryMaxAgeMs } from './webhook-handler.js';
+ 
+ const { jest } = import.meta;
+ 
+@@ -18,7 +19,7 @@ describe('CoreJobQueue', () => {
+     trackMetric.mockReset();
+   });
+ 
+-  it('reports gauges and failed enqueues since the last report to Application Insights', async () => {
++  it('reports gauges, open circuits, failed enqueues, and exhausted deliveries to Application Insights', async () => {
+     // eslint-disable-next-line @silverhand/fp/no-mutation -- stub the shared client
+     appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
+     const queue = new CoreJobQueue();
+@@ -30,12 +31,15 @@ describe('CoreJobQueue', () => {
+       throw new Error('insert failed');
+     });
+     await queue.enqueue(async () => 'inserted');
++    queue.recordExhaustedDeliveries(3);
+     await queue.reportMetrics(async () => gauges);
+ 
+     expect(trackMetric.mock.calls.map(([metric]) => metric)).toEqual([
+       { name: jobQueueMetricNames.depth, value: 7 },
+       { name: jobQueueMetricNames.oldestWaitingAgeMs, value: 1200 },
++      { name: jobQueueMetricNames.openCircuits, value: 0 },
+       { name: jobQueueMetricNames.failedEnqueues, value: 2 },
++      { name: jobQueueMetricNames.exhaustedDeliveries, value: 3 },
+     ]);
+ 
+     trackMetric.mockReset();
+@@ -44,10 +48,30 @@ describe('CoreJobQueue', () => {
+     });
+ 
+     expect(trackMetric.mock.calls.map(([metric]) => metric)).toEqual([
++      { name: jobQueueMetricNames.openCircuits, value: 0 },
+       { name: jobQueueMetricNames.failedEnqueues, value: 0 },
++      { name: jobQueueMetricNames.exhaustedDeliveries, value: 0 },
+     ]);
+   });
+ 
++  it('reports worker openCircuitCount in metrics', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stub the shared client
++    appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
++    const query = jest.fn(async () => createMockQueryResult([]));
++    const queue = new CoreJobQueue();
++    const worker = queue.start(createMockPool({ query }));
++    jest.spyOn(worker, 'openCircuitCount', 'get').mockReturnValue(2);
++
++    await queue.reportMetrics(async () => gauges);
++
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.openCircuits,
++      value: 2,
++    });
++
++    await queue.drain();
++  });
++
+   it('stops the worker and waits for enqueues started before the servers closed', async () => {
+     const query = jest.fn(async () => createMockQueryResult([]));
+     const queue = new CoreJobQueue();
+@@ -111,7 +135,9 @@ describe('CoreJobQueue', () => {
+     expect(trackMetric.mock.calls.map(([metric]) => metric)).toEqual([
+       { name: jobQueueMetricNames.depth, value: 7 },
+       { name: jobQueueMetricNames.oldestWaitingAgeMs, value: 1200 },
++      { name: jobQueueMetricNames.openCircuits, value: 0 },
+       { name: jobQueueMetricNames.failedEnqueues, value: 2 },
++      { name: jobQueueMetricNames.exhaustedDeliveries, value: 0 },
+     ]);
+   });
+ 
+@@ -130,4 +156,61 @@ describe('CoreJobQueue', () => {
+     await queue.drain();
+     expect(worker.inFlightCount).toBe(0);
+   });
++
++  it('wires webhook handler onExhausted into exhaustedDeliveries metrics', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stub the shared client
++    appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
++    const now = Date.now();
++    const query = jest.fn(async (sqlText: string) => {
++      if (sqlText.includes('update jobs j')) {
++        const claimCallCount = query.mock.calls.filter(([text]) =>
++          String(text).includes('update jobs j')
++        ).length;
++        if (claimCallCount === 1) {
++          return createMockQueryResult([
++            {
++              tenantId: 't1',
++              id: 'j1',
++              type: webhookJobType,
++              groupKey: 'h1',
++              dedupeKey: 'j1',
++              payload: JSON.stringify({
++                event: InteractionHookEvent.PostSignIn,
++                hookId: 'h1',
++                deliveryId: 'j1',
++              }),
++              attempts: 12,
++              nextAttemptAt: now + 60_000,
++              claimedBy: 'w1',
++              createdAt: now - webhookRetryMaxAgeMs - 1000,
++            },
++          ]);
++        }
++      }
++
++      if (sqlText.includes('from hooks')) {
++        throw new Error('transient hook lookup error');
++      }
++
++      if (sqlText.includes('with settled as')) {
++        return createMockQueryResult([{ count: 1 }]);
++      }
++
++      return createMockQueryResult([]);
++    });
++
++    const queue = new CoreJobQueue();
++    queue.start(createMockPool({ query }));
++
++    await new Promise((resolve) => {
++      setTimeout(resolve, 30);
++    });
++    await queue.drain();
++    await queue.reportMetrics(async () => gauges);
++
++    expect(trackMetric).toHaveBeenCalledWith({
++      name: jobQueueMetricNames.exhaustedDeliveries,
++      value: 1,
++    });
++  });
+ });
+diff --git a/packages/core/src/job-queue/index.ts b/packages/core/src/job-queue/index.ts
+index bb80c771d398e7953b1c2fce311af26f0cb043af..ba461e4b98515c268edf2e6acf84371839609e75 100644
+--- a/packages/core/src/job-queue/index.ts
++++ b/packages/core/src/job-queue/index.ts
+@@ -11,7 +11,7 @@ import {
+   type JobQueueGauges,
+ } from '#src/queries/job-queue.js';
+ 
+-import { createWebhookJobHandler } from './webhook-handler.js';
++import { buildExpiredWebhookLog, createWebhookJobHandler } from './webhook-handler.js';
+ 
+ const jobQueueMetricsIntervalMs = 60_000;
+ const maxConcurrentJobsPerInstance = 100;
+@@ -19,7 +19,9 @@ const maxConcurrentJobsPerInstance = 100;
+ export const jobQueueMetricNames = Object.freeze({
+   depth: 'job_queue.depth',
+   oldestWaitingAgeMs: 'job_queue.oldest_waiting_age_ms',
++  openCircuits: 'job_queue.open_circuits',
+   failedEnqueues: 'job_queue.failed_enqueues',
++  exhaustedDeliveries: 'job_queue.exhausted_deliveries',
+ } as const);
+ 
+ const consoleLog = new ConsoleLog(chalk.magenta('job-queue'));
+@@ -32,6 +34,7 @@ export class CoreJobQueue {
+   #worker?: JobQueueWorker<CoreJobSettlementMeta>;
+   #metricsTimer?: NodeJS.Timeout;
+   #failedEnqueues = 0;
++  #exhaustedDeliveries = 0;
+   readonly #pendingEnqueues = new Set<Promise<void>>();
+ 
+   get worker(): JobQueueWorker<CoreJobSettlementMeta> | undefined {
+@@ -44,12 +47,23 @@ export class CoreJobQueue {
+       return this.#worker;
+     }
+ 
+-    const queries = createJobQueueQueries(pool);
++    const queries = createJobQueueQueries(pool, {
++      buildExpiredLog: buildExpiredWebhookLog,
++      onBulkExpired: (count) => {
++        this.recordExhaustedDeliveries(count);
++      },
++    });
+     const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries, {
+       log: consoleLog,
+       maxConcurrency: maxConcurrentJobsPerInstance,
+     });
+-    worker.register(createWebhookJobHandler(queries));
++    worker.register(
++      createWebhookJobHandler(queries, {
++        onExhausted: () => {
++          this.recordExhaustedDeliveries();
++        },
++      })
++    );
+ 
+     this.#worker = worker;
+     worker.start();
+@@ -69,6 +83,11 @@ export class CoreJobQueue {
+     consoleLog.error(error);
+   }
+ 
++  /** Count deliveries that permanently exhausted their retry window. */
++  recordExhaustedDeliveries(count = 1): void {
++    this.#exhaustedDeliveries += count;
++  }
++
+   /**
+    * Track an async enqueue workflow in `#pendingEnqueues` synchronously before its first `await`,
+    * so graceful shutdown waits for pre-insert lookups as well as the `jobs` insert itself.
+@@ -134,13 +153,17 @@ export class CoreJobQueue {
+ 
+     const failedEnqueues = this.#failedEnqueues;
+     this.#failedEnqueues = 0;
++    const exhaustedDeliveries = this.#exhaustedDeliveries;
++    this.#exhaustedDeliveries = 0;
+ 
+     const metrics: Record<string, number> = {
+       ...(gauges && {
+         [jobQueueMetricNames.depth]: gauges.depth,
+         [jobQueueMetricNames.oldestWaitingAgeMs]: gauges.oldestWaitingAgeMs,
+       }),
++      [jobQueueMetricNames.openCircuits]: this.#worker?.openCircuitCount ?? 0,
+       [jobQueueMetricNames.failedEnqueues]: failedEnqueues,
++      [jobQueueMetricNames.exhaustedDeliveries]: exhaustedDeliveries,
+     };
+ 
+     const { client } = appInsights;
+diff --git a/packages/core/src/job-queue/webhook-handler.test.ts b/packages/core/src/job-queue/webhook-handler.test.ts
+index fdc09606dcb4d1114809364fc5491827fc5c17d6..8546ab0894b5384b8d1cfc29bfe4990f26d7476e 100644
+--- a/packages/core/src/job-queue/webhook-handler.test.ts
++++ b/packages/core/src/job-queue/webhook-handler.test.ts
+@@ -1,10 +1,10 @@
+-import { type ClaimedJob } from '@logto/job-queue';
++import { JobQueueWorker, type ClaimedJob, type JobQueueQueries } from '@logto/job-queue';
+ import { InteractionHookEvent, LogResult } from '@logto/schemas';
+ import { createMockUtils } from '@logto/shared/esm';
+ import { type Nullable } from '@silverhand/essentials';
+-import { HTTPError, type NormalizedOptions } from 'ky';
++import { HTTPError, TimeoutError, type NormalizedOptions } from 'ky';
+ 
+-import { type WebhookDeliveryHook } from '#src/queries/job-queue.js';
++import { type CoreJobSettlementMeta, type WebhookDeliveryHook } from '#src/queries/job-queue.js';
+ 
+ import { type WebhookJobPayload } from './webhook-handler.js';
+ 
+@@ -20,19 +20,37 @@ await mockEsmWithActual('#src/libraries/hook/utils.js', () => ({
+ const {
+   createWebhookJobHandler,
+   parseWebhookJobPayload,
++  webhookCircuitBreakerFailureThreshold,
+   webhookDeliveryTimeoutMs,
+   webhookJobLeaseMs,
+   webhookJobType,
++  webhookPerHookConcurrency,
++  webhookPerTenantConcurrency,
++  webhookRetryMaxAgeMs,
++  webhookRetryMaxMs,
+ } = await import('./webhook-handler.js');
+ 
+ const createHookRecord = (overrides?: Partial<WebhookDeliveryHook>): WebhookDeliveryHook => ({
+   id: 'hook-1',
+-  config: { url: 'https://example.com/hook', headers: { 'x-test': '1' } },
++  config: { url: 'https://example.com/hook', headers: { 'x-test': '1' }, retries: 3 },
+   signingKey: 'live-signing-key',
+   enabled: true,
+   ...overrides,
+ });
+ 
++const createHttpError = (
++  status: number,
++  options?: { body?: string; headers?: Record<string, string> }
++) =>
++  new HTTPError(
++    new Response(options?.body ?? `status ${status}`, {
++      status,
++      headers: options?.headers,
++    }),
++    new Request('https://example.com/hook', { method: 'POST' }),
++    {} as NormalizedOptions
++  );
++
+ const rawPayload = JSON.stringify({
+   event: InteractionHookEvent.PostSignIn,
+   createdAt: '2026-11-20T00:00:00.000Z',
+@@ -68,16 +86,28 @@ describe('webhook job handler', () => {
+     jest.clearAllMocks();
+   });
+ 
+-  it('registers the expected lease and concurrency limits', () => {
++  it('registers the expected lease, retry, circuit breaker, and concurrency limits', () => {
+     const handler = createWebhookJobHandler({ findHookForDelivery });
+ 
+     expect(handler.type).toBe(webhookJobType);
+     expect(handler.leaseMs).toBe(webhookJobLeaseMs);
+     expect(webhookDeliveryTimeoutMs).toBeLessThan(webhookJobLeaseMs);
++    expect(handler.limits).toEqual({
++      perTenantConcurrency: webhookPerTenantConcurrency,
++      perGroupConcurrency: webhookPerHookConcurrency,
++    });
+     expect(handler.limits).toEqual({
+       perTenantConcurrency: 20,
+       perGroupConcurrency: 5,
+     });
++    expect(handler.circuitBreaker).toEqual({
++      failureThreshold: webhookCircuitBreakerFailureThreshold,
++    });
++    expect(handler.retry.maxAgeMs).toBe(webhookRetryMaxAgeMs);
++    expect(handler.retry.backoffMs(1)).toBe(10_000);
++    expect(handler.retry.backoffMs(2)).toBe(20_000);
++    expect(handler.retry.backoffMs(3)).toBe(40_000);
++    expect(handler.retry.backoffMs(12)).toBe(webhookRetryMaxMs);
+   });
+ 
+   it('parses valid webhook payloads while preserving custom keys and rejecting invalid payloads', () => {
+@@ -97,7 +127,7 @@ describe('webhook job handler', () => {
+     expect(() => parseWebhookJobPayload(JSON.stringify({ event: 'Unknown.Event' }))).toThrow();
+   });
+ 
+-  it('reads fresh hook config and signing key at execution time and sends rawPayload', async () => {
++  it('reads fresh hook config and signing key at execution time and sends rawPayload with disableRetries', async () => {
+     const hook = createHookRecord();
+     findHookForDelivery.mockResolvedValueOnce(hook);
+     sendWebhookRequest.mockResolvedValueOnce({
+@@ -107,7 +137,7 @@ describe('webhook job handler', () => {
+ 
+     const expectedBody: unknown = JSON.parse(rawPayload);
+     const handler = createWebhookJobHandler({ findHookForDelivery });
+-    const result = await handler.handle(createClaimedJob());
++    const result = await handler.handle(createClaimedJob({ attempts: 2 }));
+ 
+     expect(findHookForDelivery).toHaveBeenCalledWith('tenant-1', 'hook-1');
+     expect(sendWebhookRequest).toHaveBeenCalledWith({
+@@ -115,6 +145,7 @@ describe('webhook job handler', () => {
+       body: rawPayload,
+       signingKey: hook.signingKey,
+       signal: expect.any(AbortSignal) as AbortSignal,
++      disableRetries: true,
+     });
+     expect(result.status).toBe('done');
+     expect(result.meta?.log?.key).toBe(`TriggerHook.${InteractionHookEvent.PostSignIn}`);
+@@ -122,50 +153,153 @@ describe('webhook job handler', () => {
+       key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
+       result: LogResult.Success,
+       hookId: 'hook-1',
++      attempts: 2,
+       hookRequest: { body: expectedBody },
+       response: { statusCode: 200, body: { ok: true } },
+     });
+   });
+ 
+-  it('records HTTP error responses in settlement log metadata and returns fail', async () => {
+-    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
+-    const httpError = new HTTPError(
+-      new Response('{"message":"upstream error"}', { status: 502 }),
+-      new Request('https://example.com/hook', { method: 'POST' }),
+-
+-      {} as NormalizedOptions
+-    );
+-    sendWebhookRequest.mockRejectedValueOnce(httpError);
++  it.each([408, 429, 500, 502, 503, 504])(
++    'classifies HTTP %s as retryable and records attempts in log metadata',
++    async (status) => {
++      findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++      sendWebhookRequest.mockRejectedValueOnce(
++        createHttpError(status, { body: '{"message":"upstream error"}' })
++      );
++
++      const handler = createWebhookJobHandler({ findHookForDelivery });
++      const result = await handler.handle(createClaimedJob({ attempts: 3 }));
++
++      expect(result.status).toBe('retry');
++      expect(result.meta?.log?.key).toBe(`TriggerHook.${InteractionHookEvent.PostSignIn}`);
++      expect(result.meta?.log?.payload).toMatchObject({
++        result: LogResult.Error,
++        hookId: 'hook-1',
++        attempts: 3,
++        response: { statusCode: status, body: { message: 'upstream error' } },
++      });
++      expect(result.meta?.log?.payload.error).toContain(String(status));
++    }
++  );
++
++  it.each([400, 401, 403, 404, 410, 422])(
++    'classifies HTTP %s as terminal failure and records attempts in log metadata',
++    async (status) => {
++      findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++      sendWebhookRequest.mockRejectedValueOnce(
++        createHttpError(status, { body: '{"message":"client error"}' })
++      );
++
++      const handler = createWebhookJobHandler({ findHookForDelivery });
++      const result = await handler.handle(createClaimedJob({ attempts: 1 }));
++
++      expect(result.status).toBe('fail');
++      expect(result.meta?.log?.payload).toMatchObject({
++        result: LogResult.Error,
++        hookId: 'hook-1',
++        attempts: 1,
++        response: { statusCode: status, body: { message: 'client error' } },
++      });
++    }
++  );
+ 
++  it('retries network and timeout errors', async () => {
+     const handler = createWebhookJobHandler({ findHookForDelivery });
+-    const result = await handler.handle(createClaimedJob());
+ 
+-    expect(result.status).toBe('fail');
+-    expect(result.meta?.log?.key).toBe(`TriggerHook.${InteractionHookEvent.PostSignIn}`);
+-    expect(result.meta?.log?.payload).toMatchObject({
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    sendWebhookRequest.mockRejectedValueOnce(
++      new TypeError('fetch failed', {
++        cause: { code: 'ECONNREFUSED' },
++      })
++    );
++    const networkResult = await handler.handle(createClaimedJob({ attempts: 1 }));
++    expect(networkResult.status).toBe('retry');
++    expect(networkResult.meta?.log?.payload).toMatchObject({
+       result: LogResult.Error,
+       hookId: 'hook-1',
+-      response: { statusCode: 502, body: { message: 'upstream error' } },
++      attempts: 1,
+     });
+-    expect(result.meta?.log?.payload.error).toContain('502');
++    expect(networkResult.meta?.log?.payload).not.toHaveProperty('response');
++
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    sendWebhookRequest.mockRejectedValueOnce(
++      new TimeoutError(new Request('https://example.com/hook'))
++    );
++    const timeoutResult = await handler.handle(createClaimedJob({ attempts: 2 }));
++    expect(timeoutResult.status).toBe('retry');
++    expect(timeoutResult.meta?.log?.payload.attempts).toBe(2);
+   });
+ 
+-  it('records network or invalid-URL errors without response metadata and returns fail', async () => {
++  it('fails terminally without response metadata on invalid-URL errors', async () => {
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++
+     findHookForDelivery.mockResolvedValueOnce(createHookRecord());
+     sendWebhookRequest.mockRejectedValueOnce(new TypeError('Failed to parse URL from bad-url'));
+ 
+-    const handler = createWebhookJobHandler({ findHookForDelivery });
+     const result = await handler.handle(createClaimedJob());
+ 
+     expect(result.status).toBe('fail');
+     expect(result.meta?.log?.payload).toMatchObject({
+       result: LogResult.Error,
+       hookId: 'hook-1',
++      attempts: 1,
+     });
+     expect(result.meta?.log?.payload.error).toContain('Failed to parse URL from bad-url');
+     expect(result.meta?.log?.payload).not.toHaveProperty('response');
++
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    sendWebhookRequest.mockRejectedValueOnce(
++      new TypeError('Invalid URL', {
++        cause: { code: 'ERR_INVALID_URL' },
++      })
++    );
++    const causeResult = await handler.handle(createClaimedJob());
++    expect(causeResult.status).toBe('fail');
+   });
+ 
++  it.each([429, 503, 408])(
++    'honors Retry-After header on HTTP %s between the backoff schedule and 4 hours',
++    async (status) => {
++      const handler = createWebhookJobHandler({ findHookForDelivery });
++
++      findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++      sendWebhookRequest.mockRejectedValueOnce(
++        createHttpError(status, { headers: { 'retry-after': '120' } })
++      );
++      await expect(handler.handle(createClaimedJob())).resolves.toMatchObject({
++        status: 'retry',
++        retryAfterMs: 120_000,
++      });
++
++      findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++      sendWebhookRequest.mockRejectedValueOnce(
++        createHttpError(status, { headers: { 'retry-after': '86400' } })
++      );
++      await expect(handler.handle(createClaimedJob())).resolves.toMatchObject({
++        status: 'retry',
++        retryAfterMs: webhookRetryMaxMs,
++      });
++
++      // A delay shorter than the backoff for this attempt (40 s on attempt 3) is raised to it.
++      findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++      sendWebhookRequest.mockRejectedValueOnce(
++        createHttpError(status, { headers: { 'retry-after': '0' } })
++      );
++      await expect(handler.handle(createClaimedJob({ attempts: 3 }))).resolves.toMatchObject({
++        status: 'retry',
++        retryAfterMs: 40_000,
++      });
++
++      findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++      sendWebhookRequest.mockRejectedValueOnce(
++        createHttpError(status, { headers: { 'retry-after': 'not-a-delay' } })
++      );
++      const invalidHeaderResult = await handler.handle(createClaimedJob());
++      expect(invalidHeaderResult.status).toBe('retry');
++      expect(invalidHeaderResult).not.toHaveProperty('retryAfterMs');
++    }
++  );
++
+   it('drops pending deliveries without logging when the hook is deleted or disabled', async () => {
+     const handler = createWebhookJobHandler({ findHookForDelivery });
+ 
+@@ -200,4 +334,72 @@ describe('webhook job handler', () => {
+     const sentRequest = sendWebhookRequest.mock.calls[0]?.[0] as { signal?: AbortSignal };
+     expect(sentRequest.signal?.aborted).toBe(true);
+   });
++
++  it('settles as delivered when a 2xx response body cannot be read', async () => {
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    sendWebhookRequest.mockResolvedValueOnce({
++      status: 200,
++      text: async () => {
++        throw new Error('socket hang up');
++      },
++    });
++
++    const handler = createWebhookJobHandler({ findHookForDelivery });
++    const result = await handler.handle(createClaimedJob());
++
++    expect(result.status).toBe('done');
++    expect(result.meta?.log?.payload).toMatchObject({
++      result: LogResult.Success,
++      hookId: 'hook-1',
++      attempts: 1,
++      response: { statusCode: 200 },
++    });
++    expect(result.meta?.log?.payload).not.toHaveProperty('error');
++  });
++
++  it('exhausts and invokes onExhausted at the 24-hour cutoff', async () => {
++    const now = Date.now();
++    findHookForDelivery.mockResolvedValueOnce(createHookRecord());
++    sendWebhookRequest.mockRejectedValueOnce(createHttpError(503));
++
++    const settle = jest.fn<
++      ReturnType<JobQueueQueries<CoreJobSettlementMeta>['settle']>,
++      Parameters<JobQueueQueries<CoreJobSettlementMeta>['settle']>
++    >(async () => 'settled');
++    const onExhausted = jest.fn();
++    const queries: JobQueueQueries<CoreJobSettlementMeta> = {
++      claimDue: jest
++        .fn()
++        .mockResolvedValueOnce([
++          {
++            tenantId: 'tenant-1',
++            id: 'delivery-1',
++            type: webhookJobType,
++            groupKey: 'hook-1',
++            dedupeKey: 'delivery-1',
++            payload: rawPayload,
++            attempts: 12,
++            nextAttemptAt: now + webhookJobLeaseMs,
++            claimedBy: 'worker-1',
++            createdAt: now - webhookRetryMaxAgeMs,
++          },
++        ])
++        .mockResolvedValue([]),
++      settle,
++    };
++
++    const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries, { pollIntervalMs: 5000 });
++    worker.register(createWebhookJobHandler({ findHookForDelivery }, { onExhausted }));
++    worker.start();
++
++    await new Promise((resolve) => {
++      setTimeout(resolve, 30);
++    });
++    await worker.stop();
++
++    expect(settle).toHaveBeenCalledTimes(1);
++    expect(settle.mock.calls[0]?.[0].resolution.status).toBe('exhausted');
++    expect(settle.mock.calls[0]?.[0].meta?.log?.payload.nextAttemptAt).toBeUndefined();
++    expect(onExhausted).toHaveBeenCalledTimes(1);
++  });
+ });
+diff --git a/packages/core/src/job-queue/webhook-handler.timeout.test.ts b/packages/core/src/job-queue/webhook-handler.timeout.test.ts
+index 58d76b73c9308ecea9bbc6fe19f3fc21a1a63213..f7e3be19dfa1b3801ffa5234eab901d66a68df70 100644
+--- a/packages/core/src/job-queue/webhook-handler.timeout.test.ts
++++ b/packages/core/src/job-queue/webhook-handler.timeout.test.ts
+@@ -154,7 +154,7 @@ describe('webhook job handler delivery deadline', () => {
+     jest.clearAllMocks();
+   });
+ 
+-  it('aborts and fails when 200 headers arrive immediately but body stalls', async () => {
++  it('settles as delivered when 200 headers arrive immediately but body stalls', async () => {
+     await withHttpServer(
+       (_request, response) => {
+         response.writeHead(200, { 'content-type': 'text/plain' });
+@@ -167,19 +167,20 @@ describe('webhook job handler delivery deadline', () => {
+         );
+         const result = await handler.handle(createClaimedJob());
+ 
+-        expect(result.status).toBe('fail');
++        expect(result.status).toBe('done');
+         expect(result.meta?.log?.payload).toMatchObject({
+-          result: LogResult.Error,
++          result: LogResult.Success,
+           hookId: 'hook-1',
++          attempts: 1,
++          response: { statusCode: 200 },
+         });
+-        expect(result.meta?.log?.payload.error).toContain('Webhook delivery timed out after 150ms');
+-        expect(result.meta?.log?.payload).not.toHaveProperty('response');
++        expect(result.meta?.log?.payload).not.toHaveProperty('error');
+         await expect(waitForClosedConnections(1)).resolves.toBeGreaterThanOrEqual(1);
+       }
+     );
+   });
+ 
+-  it('aborts and fails when 200 response continuously trickles bytes', async () => {
++  it('settles as delivered when 200 response continuously trickles bytes', async () => {
+     await withHttpServer(
+       (_request, response, _attempt, trackTimer) => {
+         response.writeHead(200, { 'content-type': 'text/plain' });
+@@ -200,15 +201,19 @@ describe('webhook job handler delivery deadline', () => {
+         );
+         const result = await handler.handle(createClaimedJob());
+ 
+-        expect(result.status).toBe('fail');
+-        expect(result.meta?.log?.payload.error).toContain('Webhook delivery timed out after 150ms');
+-        expect(result.meta?.log?.payload).not.toHaveProperty('response');
++        expect(result.status).toBe('done');
++        expect(result.meta?.log?.payload).toMatchObject({
++          result: LogResult.Success,
++          attempts: 1,
++          response: { statusCode: 200 },
++        });
++        expect(result.meta?.log?.payload).not.toHaveProperty('error');
+         await expect(waitForClosedConnections(1)).resolves.toBeGreaterThanOrEqual(1);
+       }
+     );
+   });
+ 
+-  it('aborts stalled error body read on HTTPError without hanging', async () => {
++  it('aborts stalled error body read on HTTPError without hanging and marks it retryable', async () => {
+     await withHttpServer(
+       (_request, response) => {
+         response.writeHead(500, { 'content-type': 'text/plain' });
+@@ -221,10 +226,11 @@ describe('webhook job handler delivery deadline', () => {
+         );
+         const result = await handler.handle(createClaimedJob());
+ 
+-        expect(result.status).toBe('fail');
++        expect(result.status).toBe('retry');
+         expect(result.meta?.log?.payload).toMatchObject({
+           result: LogResult.Error,
+           hookId: 'hook-1',
++          attempts: 1,
+         });
+         expect(result.meta?.log?.payload.error).toContain('500');
+         expect(result.meta?.log?.payload).not.toHaveProperty('response');
+@@ -233,15 +239,15 @@ describe('webhook job handler delivery deadline', () => {
+     );
+   });
+ 
+-  it('aborts slow 500 retry sequences at the overall deliveryTimeoutMs', async () => {
++  it('aborts slow response headers at deliveryTimeoutMs and returns retry', async () => {
+     await withHttpServer(
+       (_request, response, _attempt, trackTimer) => {
+         const timer = setTimeout(() => {
+           if (!response.destroyed) {
+             response.writeHead(500);
+-            response.end('retry later');
++            response.end('too late');
+           }
+-        }, 150);
++        }, 500);
+         trackTimer(timer);
+         response.on('close', () => {
+           clearTimeout(timer);
+@@ -250,17 +256,45 @@ describe('webhook job handler delivery deadline', () => {
+       async ({ endpoint, getAttempts, waitForClosedConnections }) => {
+         const handler = createWebhookJobHandler(
+           { findHookForDelivery: async () => createHook(endpoint, 3) },
+-          { deliveryTimeoutMs: 350 }
++          { deliveryTimeoutMs: 200 }
+         );
+         const result = await handler.handle(createClaimedJob());
+ 
+-        expect(getAttempts()).toBeLessThan(4);
+-        expect(result.status).toBe('fail');
+-        expect(result.meta?.log?.payload.error).toContain('Webhook delivery timed out after 350ms');
++        expect(getAttempts()).toBe(1);
++        expect(result.status).toBe('retry');
++        expect(result.meta?.log?.payload).toMatchObject({
++          result: LogResult.Error,
++          attempts: 1,
++        });
++        expect(result.meta?.log?.payload.error).toContain('Webhook delivery timed out after 200ms');
+         expect(result.meta?.log?.payload).not.toHaveProperty('response');
+-        await expect(waitForClosedConnections(getAttempts())).resolves.toBeGreaterThanOrEqual(
+-          getAttempts()
+-        );
++        await expect(waitForClosedConnections(1)).resolves.toBeGreaterThanOrEqual(1);
++      }
++    );
++  });
++
++  it('sends a single HTTP attempt ignoring hook retries and preserves Retry-After on 503', async () => {
++    await withHttpServer(
++      (_request, response) => {
++        response.writeHead(503, { 'Retry-After': '120', 'content-type': 'text/plain' });
++        response.end('maintenance');
++      },
++      async ({ endpoint, getAttempts }) => {
++        const handler = createWebhookJobHandler({
++          findHookForDelivery: async () => createHook(endpoint, 3),
++        });
++        const result = await handler.handle(createClaimedJob());
++
++        expect(getAttempts()).toBe(1);
++        expect(result).toMatchObject({
++          status: 'retry',
++          retryAfterMs: 120_000,
++        });
++        expect(result.meta?.log?.payload).toMatchObject({
++          result: LogResult.Error,
++          attempts: 1,
++          response: { statusCode: 503, body: 'maintenance' },
++        });
+       }
+     );
+   });
+diff --git a/packages/core/src/job-queue/webhook-handler.ts b/packages/core/src/job-queue/webhook-handler.ts
+index 23316972ff46a37ebc1b64494dbfef227dd05d6d..17b4402009e5c07b4439d46f1faf998b19aebb0a 100644
+--- a/packages/core/src/job-queue/webhook-handler.ts
++++ b/packages/core/src/job-queue/webhook-handler.ts
+@@ -1,21 +1,31 @@
+ import { createExponentialBackoff, defineJobHandler } from '@logto/job-queue';
+ import { hookEventGuard, LogResult, type HookEvent } from '@logto/schemas';
+ import { ConsoleLog, normalizeError } from '@logto/shared';
+-import { conditional, trySafe } from '@silverhand/essentials';
++import { conditional, type Nullable, trySafe } from '@silverhand/essentials';
+ import chalk from 'chalk';
+ import { HTTPError } from 'ky';
+ import { z } from 'zod';
+ 
+ import { parseResponse, sendWebhookRequest } from '#src/libraries/hook/utils.js';
+ import { LogEntry } from '#src/middleware/koa-audit-log.js';
+-import { type CoreJobSettlementMeta, type createJobQueueQueries } from '#src/queries/job-queue.js';
++import {
++  type CoreJobSettlementMeta,
++  type ExpiredJobRow,
++  type JobLogUpsert,
++  type createJobQueueQueries,
++} from '#src/queries/job-queue.js';
++import { isRecord } from '#src/utils/type.js';
+ 
+ export const webhookJobType = 'webhook';
+ export const webhookJobLeaseMs = 60_000;
+-/** Total wall-clock budget for headers, in-call retries, and body read, well below `webhookJobLeaseMs`. */
+-export const webhookDeliveryTimeoutMs = 45_000;
++/** Wall-clock budget for a single delivery attempt, headers and body read, well below `webhookJobLeaseMs`. */
++export const webhookDeliveryTimeoutMs = 20_000;
+ export const webhookPerTenantConcurrency = 20;
+ export const webhookPerHookConcurrency = 5;
++const webhookRetryBaseMs = 10_000;
++export const webhookRetryMaxMs = 4 * 60 * 60 * 1000;
++export const webhookRetryMaxAgeMs = 24 * 60 * 60 * 1000;
++export const webhookCircuitBreakerFailureThreshold = 5;
+ 
+ const consoleLog = new ConsoleLog(chalk.magenta('webhook-job'));
+ 
+@@ -37,8 +47,100 @@ export const parseWebhookJobPayload = (raw: string): WebhookJobPayload => {
+   return { event: body.event, body };
+ };
+ 
++const isRetryableWebhookStatus = (status: number): boolean =>
++  status === 408 || status === 429 || (status >= 500 && status <= 599);
++
++const getErrorCode = (value: unknown): string | undefined =>
++  isRecord(value) && typeof value.code === 'string' ? value.code : undefined;
++
++const isInvalidUrlError = (error: unknown): boolean => {
++  if (getErrorCode(error) === 'ERR_INVALID_URL') {
++    return true;
++  }
++
++  if (error instanceof Error && getErrorCode(error.cause) === 'ERR_INVALID_URL') {
++    return true;
++  }
++
++  return error instanceof TypeError && error.message.startsWith('Failed to parse URL');
++};
++
++/** Classify delivery errors into queued retries vs. permanent failures. */
++const isRetryableWebhookError = (error: unknown): boolean => {
++  if (error instanceof HTTPError) {
++    return isRetryableWebhookStatus(error.response.status);
++  }
++
++  return !isInvalidUrlError(error);
++};
++
++/**
++ * Parse an HTTP `Retry-After` header (non-negative integer seconds or HTTP-date) into a
++ * non-negative delay in milliseconds, capped at {@link webhookRetryMaxMs}.
++ */
++export const parseRetryAfterMs = (
++  headerValue?: Nullable<string>,
++  now = Date.now()
++): number | undefined => {
++  if (!headerValue) {
++    return undefined;
++  }
++
++  const trimmed = headerValue.trim();
++
++  if (!trimmed) {
++    return undefined;
++  }
++
++  if (/^\d+$/.test(trimmed)) {
++    return Math.min(Number(trimmed) * 1000, webhookRetryMaxMs);
++  }
++
++  // Guard against V8 accepting non-standard numeric strings such as `-5` or `1.5` in `Date.parse`.
++  if (!/[a-z]/i.test(trimmed)) {
++    return undefined;
++  }
++
++  const parsedAt = Date.parse(trimmed);
++
++  if (!Number.isFinite(parsedAt)) {
++    return undefined;
++  }
++
++  return Math.min(Math.max(0, parsedAt - now), webhookRetryMaxMs);
++};
++
++/**
++ * Build the fallback permanently-failed audit log for a queued webhook row that expired while
++ * waiting behind an open circuit breaker without having completed a prior attempt.
++ */
++export const buildExpiredWebhookLog = (row: ExpiredJobRow): JobLogUpsert | undefined => {
++  if (row.type !== webhookJobType) {
++    return undefined;
++  }
++
++  const parsed = trySafe(() => parseWebhookJobPayload(row.payload));
++
++  if (!parsed) {
++    return undefined;
++  }
++
++  const logEntry = new LogEntry(`TriggerHook.${parsed.event}`);
++  logEntry.append({
++    hookId: row.groupKey,
++    attempts: row.attempts,
++    hookRequest: { body: parsed.body },
++    result: LogResult.Error,
++    error: 'Webhook delivery retry window expired while circuit breaker was open.',
++  });
++
++  return { key: logEntry.key, payload: logEntry.payload };
++};
++
+ type CreateWebhookJobHandlerOptions = {
+   deliveryTimeoutMs?: number;
++  backoffMs?: (attempt: number) => number;
++  onExhausted?: () => void;
+ };
+ 
+ /**
+@@ -46,13 +148,17 @@ type CreateWebhookJobHandlerOptions = {
+  *
+  * Reads hook configuration and signing key at execution time via explicit-tenant queries on
+  * `EnvSet.sharedPool` so secrets never sit in `jobs.payload` and disabled/deleted hooks stop
+- * pending deliveries. M1 keeps the existing in-call 5xx retry behavior and settles in one attempt.
++ * pending deliveries. Applies a 24-hour exponential retry policy (`10 s` up to `4 h`), honors
++ * `Retry-After` up to `4 h`, and enables a 5-failure per-hook circuit breaker.
+  */
+ export const createWebhookJobHandler = (
+   queries: Pick<ReturnType<typeof createJobQueueQueries>, 'findHookForDelivery'>,
+   options?: CreateWebhookJobHandlerOptions
+ ) => {
+-  const { deliveryTimeoutMs = webhookDeliveryTimeoutMs } = options ?? {};
++  const {
++    deliveryTimeoutMs = webhookDeliveryTimeoutMs,
++    backoffMs = createExponentialBackoff({ baseMs: webhookRetryBaseMs, maxMs: webhookRetryMaxMs }),
++  } = options ?? {};
+ 
+   return defineJobHandler<WebhookJobPayload, CoreJobSettlementMeta>({
+     type: webhookJobType,
+@@ -62,15 +168,16 @@ export const createWebhookJobHandler = (
+       perTenantConcurrency: webhookPerTenantConcurrency,
+       perGroupConcurrency: webhookPerHookConcurrency,
+     },
++    circuitBreaker: {
++      failureThreshold: webhookCircuitBreakerFailureThreshold,
++    },
+     retry: {
+-      backoffMs: createExponentialBackoff({
+-        baseMs: 10_000,
+-        maxMs: 4 * 60 * 60 * 1000,
+-      }),
++      backoffMs,
+       // Do not set `maxAttempts: 1` here: reclaimed rows (after lease expiry or shutdown hand-back)
+       // arrive with `attempts >= 2` and would be dropped before `handle()` runs.
+-      maxAgeMs: 24 * 60 * 60 * 1000,
++      maxAgeMs: webhookRetryMaxAgeMs,
+     },
++    ...conditional(options?.onExhausted && { onExhausted: options.onExhausted }),
+     handle: async (job) => {
+       if (!job.tenantId) {
+         consoleLog.error(`Webhook job ${job.id} is missing tenantId.`);
+@@ -86,7 +193,11 @@ export const createWebhookJobHandler = (
+       consoleLog.info(`\tTriggering hook ${job.groupKey} due to ${job.payload.event} event`);
+ 
+       const logEntry = new LogEntry(`TriggerHook.${job.payload.event}`);
+-      logEntry.append({ hookId: job.groupKey, hookRequest: { body: job.payload.body } });
++      logEntry.append({
++        hookId: job.groupKey,
++        attempts: job.attempts,
++        hookRequest: { body: job.payload.body },
++      });
+ 
+       const abortController = new AbortController();
+       const deliveryTimer = setTimeout(() => {
+@@ -99,10 +210,15 @@ export const createWebhookJobHandler = (
+           body: job.rawPayload,
+           signingKey: hook.signingKey,
+           signal: abortController.signal,
++          disableRetries: true,
+         });
+ 
++        // A 2xx status means the receiver accepted the event, so a slow or broken body must not
++        // cause a resend.
+         logEntry.append({
+-          response: await parseResponse(response),
++          response: (await trySafe(parseResponse(response))) ?? {
++            statusCode: response.status,
++          },
+         });
+         consoleLog.info(`\tHook ${job.groupKey} succeeded`);
+ 
+@@ -120,9 +236,29 @@ export const createWebhookJobHandler = (
+         });
+         consoleLog.info(`\tHook ${job.groupKey} failed`);
+ 
++        const meta = { log: { key: logEntry.key, payload: logEntry.payload } };
++
++        if (isRetryableWebhookError(error)) {
++          const retryAfterMs =
++            error instanceof HTTPError
++              ? parseRetryAfterMs(error.response.headers.get('retry-after'))
++              : undefined;
++
++          return {
++            status: 'retry',
++            // The receiver may ask for a longer wait than the backoff schedule, never a shorter one.
++            ...conditional(
++              retryAfterMs !== undefined && {
++                retryAfterMs: Math.max(backoffMs(job.attempts), retryAfterMs),
++              }
++            ),
++            meta,
++          };
++        }
++
+         return {
+           status: 'fail',
+-          meta: { log: { key: logEntry.key, payload: logEntry.payload } },
++          meta,
+         };
+       } finally {
+         clearTimeout(deliveryTimer);
+diff --git a/packages/core/src/job-queue/webhook-handler.utils.test.ts b/packages/core/src/job-queue/webhook-handler.utils.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1d57bd0608973dff2f1531d866154db3fa37b06
+--- /dev/null
++++ b/packages/core/src/job-queue/webhook-handler.utils.test.ts
+@@ -0,0 +1,94 @@
++import { InteractionHookEvent, LogResult } from '@logto/schemas';
++
++import {
++  buildExpiredWebhookLog,
++  parseRetryAfterMs,
++  webhookJobType,
++  webhookRetryMaxMs,
++} from './webhook-handler.js';
++
++const rawPayload = JSON.stringify({
++  event: InteractionHookEvent.PostSignIn,
++  createdAt: '2026-11-20T00:00:00.000Z',
++  hookId: 'hook-1',
++  deliveryId: 'delivery-1',
++  userId: 'user-1',
++});
++
++describe('parseRetryAfterMs', () => {
++  it('parses non-negative integer delay-seconds and caps at 4 hours', () => {
++    expect(parseRetryAfterMs('0')).toBe(0);
++    expect(parseRetryAfterMs('10')).toBe(10_000);
++    expect(parseRetryAfterMs('  120  ')).toBe(120_000);
++    expect(parseRetryAfterMs('14400')).toBe(webhookRetryMaxMs);
++    expect(parseRetryAfterMs('86400')).toBe(webhookRetryMaxMs);
++    expect(parseRetryAfterMs('9'.repeat(400))).toBe(webhookRetryMaxMs);
++  });
++
++  it('parses HTTP-date values, clamps past dates to 0, and caps future dates at 4 hours', () => {
++    const now = Date.parse('2026-11-21T08:00:00.000Z');
++    expect(parseRetryAfterMs('Sat, 21 Nov 2026 08:02:00 GMT', now)).toBe(120_000);
++    expect(parseRetryAfterMs('Sat, 21 Nov 2026 20:00:00 GMT', now)).toBe(webhookRetryMaxMs);
++    expect(parseRetryAfterMs('Sat, 21 Nov 2026 07:55:00 GMT', now)).toBe(0);
++  });
++
++  it('returns undefined for empty or invalid Retry-After values', () => {
++    expect(parseRetryAfterMs()).toBeUndefined();
++    expect(parseRetryAfterMs(null)).toBeUndefined();
++    expect(parseRetryAfterMs('')).toBeUndefined();
++    expect(parseRetryAfterMs('   ')).toBeUndefined();
++    expect(parseRetryAfterMs('-5')).toBeUndefined();
++    expect(parseRetryAfterMs('1.5')).toBeUndefined();
++    expect(parseRetryAfterMs('abc')).toBeUndefined();
++    expect(parseRetryAfterMs('120s')).toBeUndefined();
++  });
++});
++
++describe('buildExpiredWebhookLog', () => {
++  it('builds a permanent failure log for valid webhook rows', () => {
++    const built = buildExpiredWebhookLog({
++      tenantId: 'tenant-1',
++      id: 'delivery-1',
++      type: webhookJobType,
++      groupKey: 'hook-1',
++      payload: rawPayload,
++      attempts: 0,
++    });
++
++    expect(built).toEqual({
++      key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++      payload: {
++        key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++        result: LogResult.Error,
++        hookId: 'hook-1',
++        attempts: 0,
++        hookRequest: { body: JSON.parse(rawPayload) as unknown },
++        error: 'Webhook delivery retry window expired while circuit breaker was open.',
++      },
++    });
++  });
++
++  it('returns undefined for non-webhook types or invalid payloads', () => {
++    expect(
++      buildExpiredWebhookLog({
++        tenantId: 'tenant-1',
++        id: 'other-1',
++        type: 'other',
++        groupKey: 'hook-1',
++        payload: rawPayload,
++        attempts: 0,
++      })
++    ).toBeUndefined();
++
++    expect(
++      buildExpiredWebhookLog({
++        tenantId: 'tenant-1',
++        id: 'bad-1',
++        type: webhookJobType,
++        groupKey: 'hook-1',
++        payload: 'not-json',
++        attempts: 1,
++      })
++    ).toBeUndefined();
++  });
++});
+diff --git a/packages/core/src/libraries/hook/utils.test.ts b/packages/core/src/libraries/hook/utils.test.ts
+index a52977a443087f342a55aff16bfc708203a78690..11fc73e0432ff49bca1b71d4335312a16c1833a2 100644
+--- a/packages/core/src/libraries/hook/utils.test.ts
++++ b/packages/core/src/libraries/hook/utils.test.ts
+@@ -181,6 +181,25 @@ describe('sendWebhookRequest', () => {
+       signal,
+     });
+   });
++
++  it('disables in-call retries and omits ky hooks when disableRetries is true', async () => {
++    await sendWebhookRequest({
++      hookConfig: {
++        url: 'https://logto.gg',
++        retries: 3,
++      },
++      body: '{"ok":true}',
++      signingKey: 'mockSigningKey',
++      disableRetries: true,
++    });
++
++    const requestOptions = post.mock.lastCall?.[1];
++    expect(requestOptions).toMatchObject({
++      retry: 0,
++      timeout: 10_000,
++    });
++    expect(requestOptions).not.toHaveProperty('hooks');
++  });
+ });
+ 
+ describe('truncateMembershipDelta', () => {
+diff --git a/packages/core/src/libraries/hook/utils.ts b/packages/core/src/libraries/hook/utils.ts
+index bcf87abcae96a56b46b61ce98a05aacbadc9ac3a..4e7ad6f2db54c8ae337b9514de55457c0e18c920 100644
+--- a/packages/core/src/libraries/hook/utils.ts
++++ b/packages/core/src/libraries/hook/utils.ts
+@@ -30,6 +30,8 @@ type SendWebhookRequest = {
+   hookConfig: HookConfig;
+   signingKey: string;
+   signal?: AbortSignal;
++  /** Disable in-call HTTP retries and preserve `Retry-After` headers for queue-managed retries. */
++  disableRetries?: boolean;
+ } & ({ payload: HookEventPayload; body?: never } | { body: string; payload?: never });
+ 
+ const rangeInclusive = (start: number, end: number) =>
+@@ -112,19 +114,25 @@ export const sendWebhookRequest = async (request: SendWebhookRequest) => {
+       ? async (input, init) => ssrfProtectedFetch(input, { ...init, signal })
+       : ssrfProtectedFetch,
+     ...conditional(signal && { signal }),
+-    // Public webhook delivery contract: retry POST requests on HTTP 5xx only.
+-    // 408 and 429 are intentionally excluded so receivers cannot control this short retry window.
+-    retry: {
+-      limit: retries ?? webhookRetryLimit,
+-      methods: ['post'],
+-      statusCodes: webhookRetryStatusCodes,
+-      // `afterStatusCodes: []` is ignored on ky 1.2.3; see dropRetryAfterHeader.
+-    },
+     timeout: webhookRequestTimeoutMs,
+-    hooks: {
+-      afterResponse: [dropRetryAfterHeader],
+-      beforeRetry: [abortRetryOnNonHttpError],
+-    },
++    ...(request.disableRetries
++      ? {
++          retry: 0,
++        }
++      : {
++          // Public webhook delivery contract: retry POST requests on HTTP 5xx only.
++          // 408 and 429 are intentionally excluded so receivers cannot control this short retry window.
++          retry: {
++            limit: retries ?? webhookRetryLimit,
++            methods: ['post'],
++            statusCodes: webhookRetryStatusCodes,
++            // `afterStatusCodes: []` is ignored on ky 1.2.3; see dropRetryAfterHeader.
++          },
++          hooks: {
++            afterResponse: [dropRetryAfterHeader],
++            beforeRetry: [abortRetryOnNonHttpError],
++          },
++        }),
+   });
+ };
+ 
+diff --git a/packages/core/src/queries/job-queue-park.ts b/packages/core/src/queries/job-queue-park.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..27dee32347be561f1369100eb55745f9fb0cf530
+--- /dev/null
++++ b/packages/core/src/queries/job-queue-park.ts
+@@ -0,0 +1,174 @@
++import { type ParkDueGroupInput } from '@logto/job-queue';
++import { type Job, type LogContextPayload, type LogKey } from '@logto/schemas';
++import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++
++export type JobLogUpsert = {
++  key: LogKey;
++  payload: LogContextPayload;
++};
++
++export type ExpiredJobRow = Pick<
++  Job,
++  'id' | 'tenantId' | 'type' | 'groupKey' | 'payload' | 'attempts'
++>;
++
++export type CreateJobQueueQueriesOptions = {
++  /**
++   * Build the fallback log entry written when `parkDueGroup` bulk-expires a waiting row that
++   * has no `logs` row yet. Existing `logs` rows keep their previous payload and only have
++   * `nextAttemptAt` cleared.
++   */
++  buildExpiredLog?: (row: ExpiredJobRow) => JobLogUpsert | undefined;
++  /** Invoked after `parkDueGroup` commits a non-zero number of bulk-expired rows. */
++  onBulkExpired?: (count: number) => void;
++};
++
++const toTimestamp = (epochMs: number) => sql`to_timestamp(${epochMs}::double precision / 1000)`;
++
++/**
++ * Create the `parkDueGroup` adapter query: bulk-expires the group's rows older than `minCreatedAt`
++ * (keeping `logs` consistent and writing fallback failure logs for unattempted rows), then parks
++ * the rest to `nextAttemptAt`. Both steps cover due rows and waiting rows due before
++ * `nextAttemptAt`, such as the failed probe that was just handed back, and never touch a live
++ * lease. Rows are locked in `id` order and rows locked by another transaction are skipped, so a
++ * park neither waits on nor deadlocks with a concurrent claim, settlement, or park.
++ */
++export const createParkDueGroup =
++  (pool: CommonQueryMethods, options?: CreateJobQueueQueriesOptions) =>
++  async ({
++    tenantId,
++    type,
++    groupKey,
++    nextAttemptAt,
++    minCreatedAt,
++  }: ParkDueGroupInput): Promise<number> => {
++    if (!tenantId) {
++      return 0;
++    }
++
++    const isParkable = sql`
++      tenant_id = ${tenantId}
++      and type = ${type}
++      and group_key = ${groupKey}
++      and (
++        next_attempt_at <= now()
++        or (claimed_by is null and next_attempt_at < ${toTimestamp(nextAttemptAt)})
++      )
++    `;
++
++    const { parkedCount, expiredCount } = await pool.transaction(async (connection) => {
++      const expired =
++        minCreatedAt > 0
++          ? await connection.any<ExpiredJobRow>(sql`
++              with targets as (
++                select id
++                from jobs
++                where ${isParkable}
++                  and created_at <= ${toTimestamp(minCreatedAt)}
++                order by id asc
++                for update skip locked
++              )
++              delete from jobs
++              using targets
++              where jobs.id = targets.id
++              returning jobs.id, jobs.tenant_id, jobs.type, jobs.group_key, jobs.payload,
++                jobs.attempts
++            `)
++          : [];
++
++      if (expired.length > 0) {
++        const expiredWithLogs = expired.map((row) => ({
++          row,
++          log: options?.buildExpiredLog?.(row),
++        }));
++        const withFallback = expiredWithLogs.filter(
++          (item): item is { row: ExpiredJobRow; log: JobLogUpsert } => item.log !== undefined
++        );
++        const withoutFallback = expiredWithLogs
++          .filter((item) => item.log === undefined)
++          .map(({ row }) => row);
++
++        if (withFallback.length > 0) {
++          await connection.query(sql`
++            insert into logs (tenant_id, id, key, payload)
++            select v.tenant_id, v.id, v.key, v.payload
++            from unnest(
++              ${sql.array(
++                withFallback.map(({ row }) => row.tenantId),
++                'varchar'
++              )},
++              ${sql.array(
++                withFallback.map(({ row }) => row.id),
++                'varchar'
++              )},
++              ${sql.array(
++                withFallback.map(({ log }) => log.key),
++                'varchar'
++              )},
++              ${sql.array(
++                withFallback.map(({ log }) => JSON.stringify(log.payload)),
++                'jsonb'
++              )}
++            ) as v(tenant_id, id, key, payload)
++            on conflict (id) do update
++              set payload = logs.payload - 'nextAttemptAt'
++              where logs.tenant_id = excluded.tenant_id
++                and logs.payload ? 'nextAttemptAt'
++          `);
++        }
++
++        if (withoutFallback.length > 0) {
++          await connection.query(sql`
++            update logs
++            set payload = payload - 'nextAttemptAt'
++            where tenant_id = ${tenantId}
++              and id = any(${sql.array(
++                withoutFallback.map(({ id }) => id),
++                'varchar'
++              )})
++              and payload ? 'nextAttemptAt'
++          `);
++        }
++      }
++
++      const { count } = await connection.one<{ count: number }>(sql`
++        with targets as (
++          select id
++          from jobs
++          where ${isParkable}
++          order by id asc
++          for update skip locked
++        ),
++        parked as (
++          update jobs
++          set claimed_by = null,
++              next_attempt_at = ${toTimestamp(nextAttemptAt)}
++          from targets
++          where jobs.id = targets.id
++          returning jobs.id, jobs.tenant_id
++        ),
++        updated_logs as (
++          update logs
++          set payload = jsonb_set(
++            payload,
++            '{nextAttemptAt}',
++            to_jsonb(${Math.trunc(nextAttemptAt)}::int8),
++            true
++          )
++          from parked
++          where logs.id = parked.id
++            and logs.tenant_id = parked.tenant_id
++            and logs.payload ? 'nextAttemptAt'
++        )
++        select count(*)::int4 as count from parked
++      `);
++
++      return { parkedCount: count, expiredCount: expired.length };
++    });
++
++    if (expiredCount > 0) {
++      options?.onBulkExpired?.(expiredCount);
++    }
++
++    return parkedCount;
++  };
+diff --git a/packages/core/src/queries/job-queue.database.test.ts b/packages/core/src/queries/job-queue.database.test.ts
+index 3ca760e25ec780a0145b5f606d42efadda87c86f..56d28bd3eab3778513c03b9dcd88490996bc954b 100644
+--- a/packages/core/src/queries/job-queue.database.test.ts
++++ b/packages/core/src/queries/job-queue.database.test.ts
+@@ -26,11 +26,17 @@ import {
+ import Sinon from 'sinon';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+-import { createWebhookJobHandler, webhookJobType } from '#src/job-queue/webhook-handler.js';
++import {
++  buildExpiredWebhookLog,
++  createWebhookJobHandler,
++  webhookJobType,
++} from '#src/job-queue/webhook-handler.js';
+ 
+ import { createJobQueueQueries, type CoreJobSettlementMeta } from './job-queue.js';
+ import { createJobQueries } from './jobs.js';
+ 
++const { jest } = import.meta;
++
+ const databaseUrl = process.env.JOB_QUEUE_TEST_DB_URL;
+ const describeWithDatabase = databaseUrl ? describe : describe.skip;
+ 
+@@ -100,6 +106,74 @@ const logMeta = (
+   },
+ });
+ 
++const waitUntil = async (predicate: () => Promise<boolean> | boolean, timeoutMs = 10_000) => {
++  const deadline = Date.now() + timeoutMs;
++  while (Date.now() < deadline) {
++    // eslint-disable-next-line no-await-in-loop -- polling condition in integration test
++    if (await predicate()) {
++      return;
++    }
++    // eslint-disable-next-line no-await-in-loop
++    await new Promise((resolve) => {
++      setTimeout(resolve, 25);
++    });
++  }
++  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
++};
++
++const withHttpFixture = async (
++  handler: (request: IncomingMessage, response: ServerResponse) => void,
++  run: (baseUrl: string) => Promise<void>
++) => {
++  Sinon.stub(EnvSet, 'values').value({
++    ...EnvSet.values,
++    isSsrfProtectionEnabled: false,
++  });
++
++  const sockets = new Set<IncomingMessage['socket']>();
++  const server: Server = createServer((request, response) => {
++    sockets.add(request.socket);
++    request.socket.once('close', () => {
++      sockets.delete(request.socket);
++    });
++    handler(request, response);
++  });
++
++  await new Promise<void>((resolve) => {
++    server.listen(0, '127.0.0.1', resolve);
++  });
++  const { port } = server.address() as AddressInfo;
++
++  try {
++    await run(`http://127.0.0.1:${port}`);
++  } finally {
++    for (const socket of sockets) {
++      socket.destroy();
++    }
++    await new Promise<void>((resolve) => {
++      server.close(() => {
++        resolve();
++      });
++    });
++    Sinon.restore();
++  }
++};
++
++const enqueueWebhook = async (pool: DatabasePool, tenantId: string, id: string, hookId: string) =>
++  runAsTenant(pool, tenantId, async (connection) =>
++    createJobQueries(connection).enqueueJob({
++      id,
++      type: webhookJobType,
++      groupKey: hookId,
++      dedupeKey: id,
++      payload: JSON.stringify({
++        event: InteractionHookEvent.PostSignIn,
++        hookId,
++        deliveryId: id,
++      }),
++    })
++  );
++
+ describeWithDatabase('job queue queries on Postgres', () => {
+   /* eslint-disable @silverhand/fp/no-let -- pool handle assigned in beforeAll */
+   let pool: DatabasePool;
+@@ -785,6 +859,257 @@ describeWithDatabase('job queue queries on Postgres', () => {
+         payload: { result: LogResult.Success, owner: 'admin' },
+       });
+     });
++
++    it('clears pending nextAttemptAt on existing logs when terminal settle omits meta', async () => {
++      await seed([{ id: 'jq-log-clear', tenantId: defaultTenantId, groupKey: 'jq-hook-clr' }]);
++      const [first] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(first, new Error('Expected claimed job'));
++
++      const nextAttemptAt = Date.now() + 10_000;
++      await expect(
++        queries().settle({
++          job: first,
++          workerId: 'worker-1',
++          resolution: { status: 'retry', delayMs: 10_000, nextAttemptAt },
++          meta: logMeta('jq-hook-clr', LogResult.Error, { attempts: 1 }),
++        })
++      ).resolves.toBe('settled');
++
++      await expect(findLog('jq-log-clear')).resolves.toMatchObject({
++        payload: { result: LogResult.Error, attempts: 1, nextAttemptAt },
++      });
++
++      await expireLease('jq-log-clear');
++      const [second] = await queries().claimDue(claimInput({ workerId: 'worker-2' }));
++      assert(second, new Error('Expected reclaimed job'));
++
++      await expect(
++        queries().settle({
++          job: second,
++          workerId: 'worker-2',
++          resolution: { status: 'done' },
++        })
++      ).resolves.toBe('settled');
++
++      await expect(findJob('jq-log-clear')).resolves.toBeNull();
++      const log = await findLog('jq-log-clear');
++      expect(log?.payload).toMatchObject({ result: LogResult.Error, attempts: 1 });
++      expect(log?.payload).not.toHaveProperty('nextAttemptAt');
++    });
++  });
++
++  describe('parkDueGroup()', () => {
++    it('parks due rows, expired leases, and rows waiting until before the park time while leaving live leases, later rows, and other groups untouched', async () => {
++      await seed([
++        { id: 'jq-park-due', groupKey: 'jq-hook-park', dueIn: -10 },
++        {
++          id: 'jq-park-expired',
++          groupKey: 'jq-hook-park',
++          dueIn: -5,
++          claimedBy: 'dead-worker',
++          attempts: 1,
++        },
++        // A failed probe handed back with its own short backoff.
++        { id: 'jq-park-backoff', groupKey: 'jq-hook-park', dueIn: 10, attempts: 1 },
++        // A lease ending before the park time is still live.
++        {
++          id: 'jq-park-live',
++          groupKey: 'jq-hook-park',
++          dueIn: 30,
++          claimedBy: 'live-worker',
++          attempts: 1,
++        },
++        { id: 'jq-park-future', groupKey: 'jq-hook-park', dueIn: 120 },
++        { id: 'jq-park-other-hook', groupKey: 'jq-hook-other', dueIn: -10 },
++        {
++          id: 'jq-park-other-tenant',
++          tenantId: adminTenantId,
++          groupKey: 'jq-hook-park',
++          dueIn: -10,
++        },
++      ]);
++
++      const parkedIds = ['jq-park-due', 'jq-park-expired', 'jq-park-backoff'];
++      const previousNextAttemptAt = Date.now() - 5000;
++      for (const id of parkedIds) {
++        // eslint-disable-next-line no-await-in-loop -- seed matching log rows sequentially
++        await pool.query(sql`
++          insert into logs (tenant_id, id, key, payload)
++          values (
++            ${defaultTenantId},
++            ${id},
++            'TriggerHook.PostSignIn',
++            ${JSON.stringify({
++              key: 'TriggerHook.PostSignIn',
++              result: LogResult.Error,
++              hookId: 'jq-hook-park',
++              attempts: 1,
++              nextAttemptAt: previousNextAttemptAt,
++            })}::jsonb
++          )
++        `);
++      }
++
++      const parkedAt = Date.now() + 45_000;
++      await expect(
++        queries().parkDueGroup({
++          tenantId: defaultTenantId,
++          type: jobType,
++          groupKey: 'jq-hook-park',
++          nextAttemptAt: parkedAt,
++          minCreatedAt: 0,
++        })
++      ).resolves.toBe(3);
++
++      for (const id of parkedIds) {
++        // eslint-disable-next-line no-await-in-loop -- verify parked rows and updated logs
++        const job = await findJob(id);
++        expect(job).toMatchObject({ claimedBy: null });
++        expect(Math.abs(job!.nextAttemptAt - parkedAt)).toBeLessThan(10);
++
++        // eslint-disable-next-line no-await-in-loop
++        await expect(findLog(id)).resolves.toMatchObject({
++          payload: { nextAttemptAt: Math.trunc(parkedAt) },
++        });
++      }
++
++      await expect(findJob('jq-park-live')).resolves.toMatchObject({
++        claimedBy: 'live-worker',
++        attempts: 1,
++      });
++      expect((await findJob('jq-park-live'))!.nextAttemptAt).toBeLessThan(parkedAt);
++      expect((await findJob('jq-park-future'))!.nextAttemptAt).toBeGreaterThan(parkedAt);
++      expect((await findJob('jq-park-other-hook'))!.nextAttemptAt).toBeLessThanOrEqual(Date.now());
++      expect((await findJob('jq-park-other-tenant'))!.nextAttemptAt).toBeLessThanOrEqual(
++        Date.now()
++      );
++    });
++
++    it('skips rows locked by another transaction instead of waiting for them', async () => {
++      await seed([
++        { id: 'jq-park-locked', groupKey: 'jq-hook-lock', dueIn: -10 },
++        { id: 'jq-park-free', groupKey: 'jq-hook-lock', dueIn: -10 },
++      ]);
++
++      const parkedAt = Date.now() + 45_000;
++      await pool.transaction(async (transaction) => {
++        await transaction.query(sql`select 1 from jobs where id = 'jq-park-locked' for update`);
++        await expect(
++          queries().parkDueGroup({
++            tenantId: defaultTenantId,
++            type: jobType,
++            groupKey: 'jq-hook-lock',
++            nextAttemptAt: parkedAt,
++            minCreatedAt: Date.now() - 24 * 60 * 60 * 1000,
++          })
++        ).resolves.toBe(1);
++      });
++
++      expect((await findJob('jq-park-locked'))!.nextAttemptAt).toBeLessThanOrEqual(Date.now());
++      expect(Math.abs((await findJob('jq-park-free'))!.nextAttemptAt - parkedAt)).toBeLessThan(10);
++    });
++
++    it('bulk-expires older due rows with fallback or cleared logs without cross-tenant overwrites', async () => {
++      const makePayload = (deliveryId: string) =>
++        JSON.stringify({
++          event: InteractionHookEvent.PostSignIn,
++          hookId: 'jq-hook-exp',
++          deliveryId,
++        });
++
++      await pool.query(sql`
++        insert into jobs (
++          tenant_id, id, type, group_key, payload, attempts, next_attempt_at, created_at
++        )
++        values
++          (${defaultTenantId}, 'jq-exp-unattempted', ${webhookJobType}, 'jq-hook-exp',
++            ${makePayload('jq-exp-unattempted')}, 0, now() - interval '10 seconds',
++            now() - interval '25 hours'),
++          (${defaultTenantId}, 'jq-exp-attempted', ${webhookJobType}, 'jq-hook-exp',
++            ${makePayload('jq-exp-attempted')}, 2, now() - interval '10 seconds',
++            now() - interval '25 hours'),
++          (${defaultTenantId}, 'jq-exp-foreign', ${webhookJobType}, 'jq-hook-exp',
++            ${makePayload('jq-exp-foreign')}, 0, now() - interval '10 seconds',
++            now() - interval '25 hours'),
++          (${defaultTenantId}, 'jq-exp-waiting', ${webhookJobType}, 'jq-hook-exp',
++            ${makePayload('jq-exp-waiting')}, 1, now() + interval '10 seconds',
++            now() - interval '25 hours'),
++          (${defaultTenantId}, 'jq-exp-fresh', ${webhookJobType}, 'jq-hook-exp',
++            ${makePayload('jq-exp-fresh')}, 0, now() - interval '10 seconds',
++            now() - interval '1 hour')
++      `);
++
++      await pool.query(sql`
++        insert into logs (tenant_id, id, key, payload)
++        values
++          (${defaultTenantId}, 'jq-exp-attempted', 'TriggerHook.PostSignIn', ${JSON.stringify({
++            key: 'TriggerHook.PostSignIn',
++            result: LogResult.Error,
++            hookId: 'jq-hook-exp',
++            attempts: 2,
++            response: { statusCode: 503, body: 'unavailable' },
++            nextAttemptAt: Date.now() - 5000,
++          })}::jsonb),
++          (${adminTenantId}, 'jq-exp-foreign', 'TriggerHook.PostSignIn', ${JSON.stringify({
++            key: 'TriggerHook.PostSignIn',
++            result: LogResult.Success,
++            owner: 'admin',
++          })}::jsonb)
++      `);
++
++      const onBulkExpired = jest.fn();
++      const parkedAt = Date.now() + 60_000;
++      const customQueries = createJobQueueQueries(pool, {
++        buildExpiredLog: buildExpiredWebhookLog,
++        onBulkExpired,
++      });
++
++      await expect(
++        customQueries.parkDueGroup({
++          tenantId: defaultTenantId,
++          type: webhookJobType,
++          groupKey: 'jq-hook-exp',
++          nextAttemptAt: parkedAt,
++          minCreatedAt: Date.now() - 24 * 60 * 60 * 1000,
++        })
++      ).resolves.toBe(1);
++
++      expect(onBulkExpired).toHaveBeenCalledWith(4);
++      await expect(findJob('jq-exp-waiting')).resolves.toBeNull();
++      await expect(findJob('jq-exp-unattempted')).resolves.toBeNull();
++      await expect(findJob('jq-exp-attempted')).resolves.toBeNull();
++      await expect(findJob('jq-exp-foreign')).resolves.toBeNull();
++
++      const freshJob = await findJob('jq-exp-fresh');
++      expect(freshJob).toMatchObject({ claimedBy: null });
++      expect(Math.abs(freshJob!.nextAttemptAt - parkedAt)).toBeLessThan(10);
++
++      const fallbackLog = await findLog('jq-exp-unattempted');
++      expect(fallbackLog).toMatchObject({
++        tenantId: defaultTenantId,
++        key: `TriggerHook.${InteractionHookEvent.PostSignIn}`,
++        payloadHookId: 'jq-hook-exp',
++        payload: {
++          result: LogResult.Error,
++          attempts: 0,
++          hookRequest: { body: { deliveryId: 'jq-exp-unattempted' } },
++        },
++      });
++      expect(fallbackLog?.payload).not.toHaveProperty('nextAttemptAt');
++
++      const attemptedLog = await findLog('jq-exp-attempted');
++      expect(attemptedLog?.payload).toMatchObject({
++        result: LogResult.Error,
++        attempts: 2,
++        response: { statusCode: 503, body: 'unavailable' },
++      });
++      expect(attemptedLog?.payload).not.toHaveProperty('nextAttemptAt');
++
++      await expect(findLog('jq-exp-foreign')).resolves.toMatchObject({
++        tenantId: adminTenantId,
++        payload: { result: LogResult.Success, owner: 'admin' },
++      });
++    });
+   });
+ 
+   describe('shutdown hand-back and multi-worker delivery', () => {
+@@ -931,5 +1256,347 @@ describeWithDatabase('job queue queries on Postgres', () => {
+       }
+     }, 15_000);
+   });
++
++  describe('end-to-end queued webhook retries, circuit breaker, and fairness', () => {
++    it('updates a single log entry in place across a 503 retry and 200 success with attempts = 2', async () => {
++      const state = { hits: 0 };
++
++      await withHttpFixture(
++        (_request, response) => {
++          // eslint-disable-next-line @silverhand/fp/no-mutation -- track per-request attempt count
++          state.hits += 1;
++          if (state.hits === 1) {
++            response.writeHead(503, { 'content-type': 'text/plain' });
++            response.end('try again');
++            return;
++          }
++          response.writeHead(200, { 'content-type': 'application/json' });
++          response.end('{"ok":true}');
++        },
++        async (baseUrl) => {
++          const hookId = 'jq-retry-hook';
++          const deliveryId = 'jq-retry-delivery';
++          await seedHook({ id: hookId, url: `${baseUrl}/hook` });
++          await enqueueWebhook(pool, defaultTenantId, deliveryId, hookId);
++
++          const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries(), {
++            pollIntervalMs: 30,
++          });
++          worker.register(
++            createWebhookJobHandler(queries(), {
++              backoffMs: () => 150,
++            })
++          );
++          worker.start();
++
++          try {
++            await waitUntil(async () => {
++              const log = await findLog(deliveryId);
++              return log?.payload.attempts === 1;
++            });
++            const firstLog = await findLog(deliveryId);
++            expect(firstLog?.payload).toMatchObject({
++              result: LogResult.Error,
++              attempts: 1,
++              response: { statusCode: 503, body: 'try again' },
++            });
++            expect(typeof firstLog?.payload.nextAttemptAt).toBe('number');
++
++            await waitUntil(async () => (await findJob(deliveryId)) === null);
++            const finalLog = await findLog(deliveryId);
++            expect(finalLog?.createdAt).toBe(firstLog?.createdAt);
++            expect(finalLog?.payload).toMatchObject({
++              result: LogResult.Success,
++              attempts: 2,
++              response: { statusCode: 200, body: { ok: true } },
++            });
++            expect(finalLog?.payload).not.toHaveProperty('nextAttemptAt');
++            expect(state.hits).toBe(2);
++          } finally {
++            await worker.stop();
++          }
++        }
++      );
++    }, 15_000);
++
++    it('exhausts at the 24-hour cutoff, clears nextAttemptAt, and calls onExhausted', async () => {
++      await withHttpFixture(
++        (_request, response) => {
++          response.writeHead(503);
++          response.end('still down');
++        },
++        async (baseUrl) => {
++          const hookId = 'jq-cutoff-hook';
++          const deliveryId = 'jq-cutoff-delivery';
++          await seedHook({ id: hookId, url: `${baseUrl}/hook` });
++          await pool.query(sql`
++            insert into jobs (tenant_id, id, type, group_key, dedupe_key, payload, created_at)
++            values (
++              ${defaultTenantId},
++              ${deliveryId},
++              ${webhookJobType},
++              ${hookId},
++              ${deliveryId},
++              ${JSON.stringify({
++                event: InteractionHookEvent.PostSignIn,
++                hookId,
++                deliveryId,
++              })},
++              now() - interval '24 hours'
++            )
++          `);
++
++          const onExhausted = jest.fn();
++          const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries(), {
++            pollIntervalMs: 30,
++          });
++          worker.register(createWebhookJobHandler(queries(), { onExhausted }));
++          worker.start();
++
++          try {
++            await waitUntil(async () => (await findJob(deliveryId)) === null);
++            expect(onExhausted).toHaveBeenCalledTimes(1);
++
++            const log = await findLog(deliveryId);
++            expect(log?.payload).toMatchObject({
++              result: LogResult.Error,
++              attempts: 1,
++              response: { statusCode: 503, body: 'still down' },
++            });
++            expect(log?.payload).not.toHaveProperty('nextAttemptAt');
++          } finally {
++            await worker.stop();
++          }
++        }
++      );
++    }, 15_000);
++
++    it('keeps slow hooks from delaying healthy hooks', async () => {
++      const slowResponses: ServerResponse[] = [];
++      const order: string[] = [];
++
++      await withHttpFixture(
++        (request, response) => {
++          if (request.url === '/slow') {
++            // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collect held responses for cleanup
++            slowResponses.push(response);
++            return;
++          }
++          // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- record delivery completion order
++          order.push('healthy');
++          response.writeHead(200);
++          response.end('ok');
++        },
++        async (baseUrl) => {
++          await seedHook({ id: 'jq-slow-hook', url: `${baseUrl}/slow` });
++          await seedHook({ id: 'jq-fast-hook', url: `${baseUrl}/healthy` });
++
++          for (const index of Array.from({ length: 10 }, (_, item) => item)) {
++            // eslint-disable-next-line no-await-in-loop -- preserve older due order
++            await pool.query(sql`
++              insert into jobs (
++                tenant_id, id, type, group_key, dedupe_key, payload, next_attempt_at
++              )
++              values (
++                ${defaultTenantId},
++                ${`jq-slow-${index}`},
++                ${webhookJobType},
++                'jq-slow-hook',
++                ${`jq-slow-${index}`},
++                ${JSON.stringify({
++                  event: InteractionHookEvent.PostSignIn,
++                  hookId: 'jq-slow-hook',
++                  deliveryId: `jq-slow-${index}`,
++                })},
++                now() - interval '10 seconds'
++              )
++            `);
++          }
++
++          await enqueueWebhook(pool, defaultTenantId, 'jq-fast-delivery', 'jq-fast-hook');
++
++          const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries(), {
++            pollIntervalMs: 30,
++          });
++          worker.register(createWebhookJobHandler(queries()));
++          worker.start();
++
++          try {
++            await waitUntil(async () => (await findJob('jq-fast-delivery')) === null);
++            expect(order).toEqual(['healthy']);
++            expect(slowResponses.length).toBeLessThanOrEqual(5);
++          } finally {
++            for (const response of slowResponses) {
++              response.writeHead(200);
++              response.end('done');
++            }
++            await worker.stop();
++          }
++        }
++      );
++    }, 15_000);
++
++    it('opens a circuit breaker after 5 dead-hook failures without delaying healthy hooks and recovers on probe success', async () => {
++      const state = { deadHealthy: false, deadAttempts: 0 };
++      const customQueries = createJobQueueQueries(pool, {
++        buildExpiredLog: buildExpiredWebhookLog,
++      });
++
++      await withHttpFixture(
++        (request, response) => {
++          if (request.url === '/dead') {
++            // eslint-disable-next-line @silverhand/fp/no-mutation -- track dead-hook HTTP attempts
++            state.deadAttempts += 1;
++            if (!state.deadHealthy) {
++              response.writeHead(500);
++              response.end('down');
++              return;
++            }
++          }
++          response.writeHead(200);
++          response.end('ok');
++        },
++        async (baseUrl) => {
++          await seedHook({ id: 'jq-dead-hook', url: `${baseUrl}/dead` });
++          await seedHook({ id: 'jq-live-hook', url: `${baseUrl}/live` });
++
++          for (const index of Array.from({ length: 8 }, (_, item) => item)) {
++            // eslint-disable-next-line no-await-in-loop -- preserve older due order
++            await pool.query(sql`
++              insert into jobs (
++                tenant_id, id, type, group_key, dedupe_key, payload, next_attempt_at
++              )
++              values (
++                ${defaultTenantId},
++                ${`jq-dead-${index}`},
++                ${webhookJobType},
++                'jq-dead-hook',
++                ${`jq-dead-${index}`},
++                ${JSON.stringify({
++                  event: InteractionHookEvent.PostSignIn,
++                  hookId: 'jq-dead-hook',
++                  deliveryId: `jq-dead-${index}`,
++                })},
++                now() - interval '10 seconds'
++              )
++            `);
++          }
++
++          await enqueueWebhook(pool, defaultTenantId, 'jq-live-delivery', 'jq-live-hook');
++
++          const worker = new JobQueueWorker<CoreJobSettlementMeta>(customQueries, {
++            pollIntervalMs: 30,
++          });
++          worker.register(
++            createWebhookJobHandler(customQueries, {
++              backoffMs: () => 250,
++            })
++          );
++          worker.start();
++
++          try {
++            await waitUntil(async () => (await findJob('jq-live-delivery')) === null);
++            await expect(findLog('jq-live-delivery')).resolves.toMatchObject({
++              payload: { result: LogResult.Success, attempts: 1 },
++            });
++
++            await waitUntil(() => worker.openCircuitCount === 1);
++            expect(state.deadAttempts).toBeGreaterThanOrEqual(5);
++
++            // Recover the dead endpoint and verify a probe closes the circuit and drains parked rows.
++            // eslint-disable-next-line @silverhand/fp/no-mutation -- toggle mock endpoint health
++            state.deadHealthy = true;
++            await waitUntil(async () => {
++              const remaining = await pool.oneFirst<number>(
++                sql`select count(*)::int4 from jobs where group_key = 'jq-dead-hook'`
++              );
++              return remaining === 0;
++            });
++
++            expect(worker.openCircuitCount).toBe(0);
++          } finally {
++            await worker.stop();
++          }
++        }
++      );
++    }, 15_000);
++
++    it('prevents one tenant backlog from delaying another tenant', async () => {
++      const backlogResponses: ServerResponse[] = [];
++      const order: string[] = [];
++
++      await withHttpFixture(
++        (request, response) => {
++          if (request.url === '/tenant-a') {
++            // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- collect held responses for cleanup
++            backlogResponses.push(response);
++            return;
++          }
++          // eslint-disable-next-line @silverhand/fp/no-mutating-methods -- record delivery completion order
++          order.push('tenant-b');
++          response.writeHead(200);
++          response.end('ok');
++        },
++        async (baseUrl) => {
++          for (const hookIndex of Array.from({ length: 5 }, (_, item) => item)) {
++            // eslint-disable-next-line no-await-in-loop -- seed multiple hooks to saturate per-tenant cap (20)
++            await seedHook({
++              id: `jq-ta-hook-${hookIndex}`,
++              tenantId: defaultTenantId,
++              url: `${baseUrl}/tenant-a`,
++            });
++          }
++          await seedHook({
++            id: 'jq-tb-hook',
++            tenantId: adminTenantId,
++            url: `${baseUrl}/tenant-b`,
++          });
++
++          for (const index of Array.from({ length: 25 }, (_, item) => item)) {
++            const hookId = `jq-ta-hook-${index % 5}`;
++            // eslint-disable-next-line no-await-in-loop -- preserve older due order across groups
++            await pool.query(sql`
++              insert into jobs (
++                tenant_id, id, type, group_key, dedupe_key, payload, next_attempt_at
++              )
++              values (
++                ${defaultTenantId},
++                ${`jq-ta-${index}`},
++                ${webhookJobType},
++                ${hookId},
++                ${`jq-ta-${index}`},
++                ${JSON.stringify({
++                  event: InteractionHookEvent.PostSignIn,
++                  hookId,
++                  deliveryId: `jq-ta-${index}`,
++                })},
++                now() - interval '20 seconds'
++              )
++            `);
++          }
++
++          await enqueueWebhook(pool, adminTenantId, 'jq-tb-delivery', 'jq-tb-hook');
++
++          const worker = new JobQueueWorker<CoreJobSettlementMeta>(queries(), {
++            pollIntervalMs: 30,
++          });
++          worker.register(createWebhookJobHandler(queries()));
++          worker.start();
++
++          try {
++            await waitUntil(async () => (await findJob('jq-tb-delivery')) === null);
++            expect(order).toEqual(['tenant-b']);
++            expect(backlogResponses.length).toBeLessThanOrEqual(20);
++          } finally {
++            for (const response of backlogResponses) {
++              response.writeHead(200);
++              response.end('done');
++            }
++            await worker.stop();
++          }
++        }
++      );
++    }, 15_000);
++  });
+ });
+ /* eslint-enable max-lines */
+diff --git a/packages/core/src/queries/job-queue.ts b/packages/core/src/queries/job-queue.ts
+index 3c444b6ef1dc804a385b8780c8d857f6ef4f7e00..5e66149d52f883115fb4cc625c0fdcbc9b119e3b 100644
+--- a/packages/core/src/queries/job-queue.ts
++++ b/packages/core/src/queries/job-queue.ts
+@@ -6,18 +6,19 @@ import {
+   type SettleJobInput,
+   type SettleOutcome,
+ } from '@logto/job-queue';
+-import { type Hook, type Job, type LogContextPayload, type LogKey } from '@logto/schemas';
++import { type Hook, type Job } from '@logto/schemas';
+ import { type Nullable } from '@silverhand/essentials';
+ import { InvalidInputError, sql, type CommonQueryMethods } from '@silverhand/slonik';
+ 
+-type JobLogUpsert = {
+-  key: LogKey;
+-  payload: LogContextPayload;
+-};
++import {
++  type CreateJobQueueQueriesOptions,
++  type JobLogUpsert,
++  createParkDueGroup,
++} from './job-queue-park.js';
+ 
+-export type CoreJobSettlementMeta = {
+-  log?: JobLogUpsert;
+-};
++export type { ExpiredJobRow, JobLogUpsert } from './job-queue-park.js';
++
++export type CoreJobSettlementMeta = { log?: JobLogUpsert };
+ 
+ export type WebhookDeliveryHook = Pick<Hook, 'id' | 'config' | 'signingKey' | 'enabled'>;
+ 
+@@ -54,9 +55,13 @@ const fenceClaimedJob = (job: ClaimedJobRow, workerId: string) => sql`
+  * transaction is held while a handler runs.
+  */
+ export const createJobQueueQueries = (
+-  pool: CommonQueryMethods
++  pool: CommonQueryMethods,
++  options?: CreateJobQueueQueriesOptions
+ ): Required<
+-  Pick<JobQueueQueries<CoreJobSettlementMeta>, 'claimDue' | 'settle' | 'releaseClaimed'>
++  Pick<
++    JobQueueQueries<CoreJobSettlementMeta>,
++    'claimDue' | 'settle' | 'parkDueGroup' | 'releaseClaimed'
++  >
+ > & {
+   getGauges: () => Promise<JobQueueGauges>;
+   findHookForDelivery: (tenantId: string, hookId: string) => Promise<Nullable<WebhookDeliveryHook>>;
+@@ -232,8 +237,10 @@ export const createJobQueueQueries = (
+   /**
+    * Delete the row when the job ends, or hand it back with its next due time on retry. Returns
+    * `stale` when the lease was lost, so a slow worker never touches a reclaimed row. When `meta.log`
+-   * is provided, upsert the corresponding `logs` row in the same fenced CTE. A log Postgres rejects
+-   * is dropped rather than left to block the settlement, or the lease would redeliver forever.
++   * is provided, upsert the corresponding `logs` row in the same fenced CTE; otherwise terminal
++   * settlements clear any pending `nextAttemptAt` on an existing `logs` row inside the fence. A log
++   * Postgres rejects is dropped rather than left to block the settlement, or the lease would
++   * redeliver forever.
+    */
+   const settle = async ({
+     job,
+@@ -241,27 +248,6 @@ export const createJobQueueQueries = (
+     resolution,
+     meta,
+   }: SettleJobInput<CoreJobSettlementMeta>): Promise<SettleOutcome> => {
+-    if (!meta?.log) {
+-      const { rowCount } =
+-        resolution.status === 'retry'
+-          ? await pool.query(sql`
+-              update jobs
+-              set claimed_by = null, next_attempt_at = ${toTimestamp(resolution.nextAttemptAt)}
+-              where ${fenceClaimedJob(job, workerId)}
+-            `)
+-          : await pool.query(sql`
+-              delete from jobs
+-              where ${fenceClaimedJob(job, workerId)}
+-            `);
+-
+-      return rowCount > 0 ? 'settled' : 'stale';
+-    }
+-
+-    const logPayload =
+-      resolution.status === 'retry'
+-        ? { ...meta.log.payload, nextAttemptAt: resolution.nextAttemptAt }
+-        : meta.log.payload;
+-
+     const settledCte =
+       resolution.status === 'retry'
+         ? sql`
+@@ -276,11 +262,35 @@ export const createJobQueueQueries = (
+             returning tenant_id
+           `;
+ 
++    if (!meta?.log) {
++      if (resolution.status === 'retry') {
++        const { rowCount } = await pool.query(settledCte);
++        return rowCount > 0 ? 'settled' : 'stale';
++      }
++
++      const { count } = await pool.one<{ count: number }>(sql`
++        with settled as (${settledCte}),
++        cleared_logs as (
++          update logs
++          set payload = payload - 'nextAttemptAt'
++          from settled
++          where logs.id = ${job.id}
++            and logs.tenant_id = settled.tenant_id
++            and logs.payload ? 'nextAttemptAt'
++        )
++        select count(*)::int4 as count from settled
++      `);
++      return count > 0 ? 'settled' : 'stale';
++    }
++
++    const logPayload =
++      resolution.status === 'retry'
++        ? { ...meta.log.payload, nextAttemptAt: resolution.nextAttemptAt }
++        : meta.log.payload;
++
+     try {
+       const { count } = await pool.one<{ count: number }>(sql`
+-        with settled as (
+-          ${settledCte}
+-        ),
++        with settled as (${settledCte}),
+         logged as (
+           insert into logs (tenant_id, id, key, payload)
+           select tenant_id, ${job.id}, ${meta.log.key}, ${JSON.stringify(logPayload)}::jsonb
+@@ -303,6 +313,8 @@ export const createJobQueueQueries = (
+     }
+   };
+ 
++  const parkDueGroup = createParkDueGroup(pool, options);
++
+   /** Hand claimed rows back as due now in one statement, such as when the worker shuts down. */
+   const releaseClaimed = async ({ workerId, jobs }: ReleaseClaimedInput): Promise<number> => {
+     if (jobs.length === 0) {
+@@ -346,5 +358,5 @@ export const createJobQueueQueries = (
+       from jobs
+     `);
+ 
+-  return { claimDue, settle, releaseClaimed, getGauges, findHookForDelivery };
++  return { claimDue, settle, parkDueGroup, releaseClaimed, getGauges, findHookForDelivery };
+ };
+diff --git a/packages/integration-tests/src/tests/api/hook/hook.retry.test.ts b/packages/integration-tests/src/tests/api/hook/hook.retry.test.ts
+index 17b8238b861fc3b52bb1dfae4ca9e3f0b2bb8ba3..8f44b08c93eff2da64a385f7937d49f82d9b4d7a 100644
+--- a/packages/integration-tests/src/tests/api/hook/hook.retry.test.ts
++++ b/packages/integration-tests/src/tests/api/hook/hook.retry.test.ts
+@@ -1,9 +1,12 @@
+ /* eslint-disable @silverhand/fp/no-mutation -- mock webhook fixture state is updated per request */
+-import { LogResult } from '@logto/schemas';
++import { LogResult, type LogResponse } from '@logto/schemas';
+ 
++import { authedAdminApi } from '#src/api/api.js';
+ import { getWebhookRecentLogs } from '#src/api/logs.js';
+ import { createRole, deleteRole } from '#src/api/role.js';
++import { isDevFeaturesEnabled } from '#src/constants.js';
+ import { WebHookApiTest } from '#src/helpers/hook.js';
++import { devFeatureDisabledTest, devFeatureTest, waitFor } from '#src/utils.js';
+ 
+ import WebhookMockServer from './WebhookMockServer.js';
+ import { assertHookLogResult } from './utils.js';
+@@ -11,11 +14,37 @@ import { assertHookLogResult } from './utils.js';
+ const retryPort = 9980;
+ const hookName = 'webhookRetryHook';
+ const hookEvent = 'Role.Created';
+-
+-const state = {
++const fourHoursMs = 4 * 60 * 60 * 1000;
++
++const state: {
++  requestCount: number;
++  statusCode: number;
++  succeedOnAttempt: number;
++  retryAfter: string | undefined;
++} = {
+   requestCount: 0,
+   statusCode: 200,
+   succeedOnAttempt: Number.POSITIVE_INFINITY,
++  retryAfter: undefined,
++};
++
++const pollHookLog = async (
++  hookId: string,
++  predicate: (log: LogResponse | undefined) => boolean,
++  retriesLeft = 150
++): Promise<LogResponse | undefined> => {
++  const logs = await getWebhookRecentLogs(
++    hookId,
++    new URLSearchParams({ logKey: `TriggerHook.${hookEvent}`, page_size: '10' })
++  );
++  const latest = logs[0];
++
++  if (predicate(latest) || retriesLeft <= 1) {
++    return latest;
++  }
++
++  await waitFor(100);
++  return pollHookLog(hookId, predicate, retriesLeft - 1);
+ };
+ 
+ describe('webhook delivery retries', () => {
+@@ -26,6 +55,9 @@ describe('webhook delivery retries', () => {
+     const status = state.requestCount >= state.succeedOnAttempt ? 200 : state.statusCode;
+ 
+     if (status >= 400) {
++      if (state.retryAfter !== undefined) {
++        response.setHeader('Retry-After', state.retryAfter);
++      }
+       response.statusCode = status;
+       response.end();
+     }
+@@ -70,6 +102,7 @@ describe('webhook delivery retries', () => {
+     state.requestCount = 0;
+     state.statusCode = 200;
+     state.succeedOnAttempt = Number.POSITIVE_INFINITY;
++    state.retryAfter = undefined;
+ 
+     await webHookApi.create({
+       name: hookName,
+@@ -82,41 +115,128 @@ describe('webhook delivery retries', () => {
+     await webHookApi.cleanUp();
+   });
+ 
+-  it('retries POST 500 responses three times and records a single error log', async () => {
+-    state.statusCode = 500;
++  devFeatureDisabledTest.it(
++    'retries POST 500 responses three times and records a single error log',
++    async () => {
++      state.statusCode = 500;
+ 
+-    const { logs } = await triggerRoleCreated({
+-      description: 'webhook-retry-500',
+-      expectedLog: { errorMessage: '500' },
+-    });
++      const { logs } = await triggerRoleCreated({
++        description: 'webhook-retry-500',
++        expectedLog: { errorMessage: '500' },
++      });
+ 
+-    expect(state.requestCount).toBe(4);
+-    expect(logs).toHaveLength(1);
+-    expect(logs[0]?.payload.result).toBe(LogResult.Error);
+-  });
++      expect(state.requestCount).toBe(4);
++      expect(logs).toHaveLength(1);
++      expect(logs[0]?.payload.result).toBe(LogResult.Error);
++    }
++  );
+ 
+-  it('stops retrying after a successful attempt and records a single success log', async () => {
+-    state.statusCode = 500;
+-    state.succeedOnAttempt = 3;
++  devFeatureDisabledTest.it(
++    'stops retrying after a successful attempt and records a single success log',
++    async () => {
++      state.statusCode = 500;
++      state.succeedOnAttempt = 3;
+ 
+-    const { logs } = await triggerRoleCreated({
+-      description: 'webhook-retry-eventual-success',
+-      expectedLog: { hookPayload: { event: hookEvent } },
+-    });
++      const { logs } = await triggerRoleCreated({
++        description: 'webhook-retry-eventual-success',
++        expectedLog: { hookPayload: { event: hookEvent } },
++      });
+ 
+-    expect(state.requestCount).toBe(3);
+-    expect(logs).toHaveLength(1);
+-  });
++      expect(state.requestCount).toBe(3);
++      expect(logs).toHaveLength(1);
++    }
++  );
+ 
+   it('does not retry 4xx responses', async () => {
+     state.statusCode = 400;
+ 
+-    await triggerRoleCreated({
++    const { logs } = await triggerRoleCreated({
+       description: 'webhook-retry-4xx',
+       expectedLog: { errorMessage: '400' },
+     });
+ 
+     expect(state.requestCount).toBe(1);
++    if (isDevFeaturesEnabled) {
++      expect(logs[0]?.payload.attempts).toBe(1);
++      expect(logs[0]?.payload.nextAttemptAt).toBeUndefined();
++    }
++  });
++
++  devFeatureTest.it(
++    'retries 503 and updates the single log entry in place to success with attempts = 2',
++    async () => {
++      state.statusCode = 503;
++      state.retryAfter = '0';
++      state.succeedOnAttempt = 2;
++
++      const hook = webHookApi.hooks.get(hookName)!;
++      const role = await createRole({ description: 'webhook-queued-retry-503' });
++
++      try {
++        const settledLog = await pollHookLog(
++          hook.id,
++          (log) => log?.payload.result === LogResult.Success
++        );
++        expect(settledLog?.payload.result).toBe(LogResult.Success);
++        expect(settledLog?.payload.attempts).toBe(2);
++        expect(settledLog?.payload.nextAttemptAt).toBeUndefined();
++
++        const logs = await getWebhookRecentLogs(
++          hook.id,
++          new URLSearchParams({ logKey: `TriggerHook.${hookEvent}`, page_size: '10' })
++        );
++        expect(logs).toHaveLength(1);
++        expect(state.requestCount).toBe(2);
++      } finally {
++        await deleteRole(role.id);
++      }
++    }
++  );
++
++  devFeatureTest.it(
++    'schedules a queued retry on 500 without in-call retries and ignores deprecated retries config',
++    async () => {
++      state.statusCode = 500;
++      const hook = webHookApi.hooks.get(hookName)!;
++      await authedAdminApi.patch(`hooks/${hook.id}`, {
++        json: { config: { url: webhookServer.endpoint, retries: 3 } },
++      });
++
++      const startedAt = Date.now();
++      const { logs } = await triggerRoleCreated({
++        description: 'webhook-queued-retry-500',
++        expectedLog: { errorMessage: '500' },
++      });
++
++      expect(state.requestCount).toBe(1);
++      expect(logs).toHaveLength(1);
++      expect(logs[0]?.payload.result).toBe(LogResult.Error);
++      expect(logs[0]?.payload.attempts).toBe(1);
++      const nextAttemptAt = logs[0]?.payload.nextAttemptAt;
++      expect(typeof nextAttemptAt).toBe('number');
++      expect(nextAttemptAt).toBeGreaterThan(startedAt + 5000);
++      expect(nextAttemptAt).toBeLessThanOrEqual(startedAt + 30_000);
++    }
++  );
++
++  devFeatureTest.it('retries 429 and caps Retry-After at 4 hours', async () => {
++    state.statusCode = 429;
++    state.retryAfter = '86400';
++
++    const startedAt = Date.now();
++    const { logs } = await triggerRoleCreated({
++      description: 'webhook-queued-retry-429',
++      expectedLog: { errorMessage: '429' },
++    });
++
++    expect(state.requestCount).toBe(1);
++    expect(logs).toHaveLength(1);
++    expect(logs[0]?.payload.result).toBe(LogResult.Error);
++    expect(logs[0]?.payload.attempts).toBe(1);
++    const nextAttemptAt = logs[0]?.payload.nextAttemptAt;
++    expect(typeof nextAttemptAt).toBe('number');
++    expect(nextAttemptAt).toBeGreaterThanOrEqual(startedAt + fourHoursMs - 5000);
++    expect(nextAttemptAt).toBeLessThanOrEqual(startedAt + fourHoursMs + 30_000);
+   });
+ });
+ 
+diff --git a/packages/job-queue/src/circuit-breaker.test.ts b/packages/job-queue/src/circuit-breaker.test.ts
+index 0071db0380bcd0648396ff0fd79fd696beae0ecc..6e189ec7aa3e96d9cacf0a252ef4a338be2ef20e 100644
+--- a/packages/job-queue/src/circuit-breaker.test.ts
++++ b/packages/job-queue/src/circuit-breaker.test.ts
+@@ -112,6 +112,30 @@ describe('GroupCircuitBreakerTracker', () => {
+     expect(tracker.getGroupConstraint(group, 31_500)).toBe('closed');
+   });
+ 
++  it('treats retryAfterMs as a minimum on top of the probe backoff step', () => {
++    const tracker = new GroupCircuitBreakerTracker();
++    const fail = (id: string, now: number, retryAfterMs: number) =>
++      tracker.recordFailure({
++        job: makeJob(id),
++        threshold: 1,
++        backoffMs,
++        maxAgeMs,
++        retryAfterMs,
++        now,
++      });
++
++    // Opening: a zero delay cannot shorten step 1 (10 s).
++    expect(fail('job_1', 1000, 0)).toEqual({ shouldPark: true, nextAttemptAt: 11_000 });
++
++    // Probe failure: a short delay cannot shorten step 2 (20 s).
++    expect(tracker.tryAcquireProbe(makeJob('probe_1'), 11_000)).toBe('probe');
++    expect(fail('probe_1', 11_000, 1000)).toEqual({ shouldPark: true, nextAttemptAt: 31_000 });
++
++    // A delay longer than step 3 (40 s) still pushes the next probe out.
++    expect(tracker.tryAcquireProbe(makeJob('probe_2'), 31_000)).toBe('probe');
++    expect(fail('probe_2', 31_000, 300_000)).toEqual({ shouldPark: true, nextAttemptAt: 331_000 });
++  });
++
+   it('unblocks probe slot via releaseProbe and prunes stale idle circuits past maxAgeMs', () => {
+     const tracker = new GroupCircuitBreakerTracker();
+ 
+diff --git a/packages/job-queue/src/circuit-breaker.ts b/packages/job-queue/src/circuit-breaker.ts
+index b2d057ba43abf8de3489865cbe7596c683e112d7..e013d66a13024a4ec90e3b74214825cf7d15556b 100644
+--- a/packages/job-queue/src/circuit-breaker.ts
++++ b/packages/job-queue/src/circuit-breaker.ts
+@@ -188,7 +188,7 @@ export class GroupCircuitBreakerTracker {
+     const consecutiveFailures = (current?.consecutiveFailures ?? 0) + 1;
+ 
+     if (consecutiveFailures >= threshold) {
+-      const nextAttemptAt = now + Math.max(0, retryAfterMs ?? backoffMs(1));
++      const nextAttemptAt = now + Math.max(0, backoffMs(1), retryAfterMs ?? 0);
+       this.entries.set(key, {
+         tenantId: job.tenantId,
+         type: job.type,
+@@ -236,7 +236,7 @@ export class GroupCircuitBreakerTracker {
+   }): RecordCircuitFailureResult {
+     if (current.probeJobId === jobId) {
+       const nextStep = current.step + 1;
+-      const nextAttemptAt = now + Math.max(0, retryAfterMs ?? backoffMs(nextStep));
++      const nextAttemptAt = now + Math.max(0, backoffMs(nextStep), retryAfterMs ?? 0);
+       this.entries.set(key, {
+         ...current,
+         consecutiveFailures: current.consecutiveFailures + 1,
+diff --git a/packages/job-queue/src/execute-job.test.ts b/packages/job-queue/src/execute-job.test.ts
+index 1389c2d3f1101925d6956d23cb4938fe140fb1bd..323d89b71fe7089938f1e64fc7060412a993ae42 100644
+--- a/packages/job-queue/src/execute-job.test.ts
++++ b/packages/job-queue/src/execute-job.test.ts
+@@ -76,6 +76,72 @@ describe('JobQueueWorker settlement edge cases', () => {
+     await worker.stop();
+   });
+ 
++  it('does not count permanent failures toward the circuit breaker', async () => {
++    const rows = ['fail_1', 'fail_2', 'fail_3'].map((id) => buildRow({ id, attempts: 1 }));
++    const parkDueGroup = vi.fn<NonNullable<JobQueueQueries['parkDueGroup']>>(async () => 0);
++    const worker = new JobQueueWorker({
++      claimDue: vi
++        .fn<JobQueueQueries['claimDue']>()
++        .mockResolvedValueOnce(rows)
++        .mockResolvedValue([]),
++      settle: vi.fn<JobQueueQueries['settle']>(async () => 'settled'),
++      parkDueGroup,
++    });
++    worker.register<string>({
++      type: 'webhook',
++      parsePayload: (raw) => raw,
++      leaseMs: 60_000,
++      retry,
++      circuitBreaker: { failureThreshold: 2 },
++      handle: async () => ({ status: 'fail' }),
++    });
++
++    worker.start();
++    await vi.advanceTimersByTimeAsync(0);
++
++    expect(worker.openCircuitCount).toBe(0);
++    expect(parkDueGroup).not.toHaveBeenCalled();
++
++    await worker.stop();
++  });
++
++  it('expires rows whose retry window ends before the parked attempt time', async () => {
++    const maxAgeMs = 24 * 60 * 60 * 1000;
++    const now = 2 * maxAgeMs;
++    vi.setSystemTime(now);
++
++    const parkDueGroup = vi.fn<NonNullable<JobQueueQueries['parkDueGroup']>>(async () => 0);
++    const worker = new JobQueueWorker({
++      claimDue: vi
++        .fn<JobQueueQueries['claimDue']>()
++        .mockResolvedValueOnce([buildRow({ attempts: 1, createdAt: now - 1000 })])
++        .mockResolvedValue([]),
++      settle: vi.fn<JobQueueQueries['settle']>(async () => 'settled'),
++      parkDueGroup,
++    });
++    worker.register<string>({
++      type: 'webhook',
++      parsePayload: (raw) => raw,
++      leaseMs: 60_000,
++      retry: { backoffMs: retry.backoffMs, maxAgeMs },
++      circuitBreaker: { failureThreshold: 1 },
++      handle: async () => ({ status: 'retry' }),
++    });
++
++    worker.start();
++    await vi.advanceTimersByTimeAsync(0);
++
++    expect(parkDueGroup).toHaveBeenCalledExactlyOnceWith({
++      tenantId: 't1',
++      type: 'webhook',
++      groupKey: 'hook_1',
++      nextAttemptAt: now + 10_000,
++      minCreatedAt: now + 10_000 - maxAgeMs,
++    });
++
++    await worker.stop();
++  });
++
+   it('skips circuit-breaker and exhaustion updates when settle fails', async () => {
+     const row = buildRow({ id: 'job_settle_error', attempts: 3 });
+     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+diff --git a/packages/job-queue/src/execute-job.ts b/packages/job-queue/src/execute-job.ts
+index ce975549ef4598fb449fb8eba8ca4c49c3033ce7..65893853e2627a6be209af877ef74a6e1032017f 100644
+--- a/packages/job-queue/src/execute-job.ts
++++ b/packages/job-queue/src/execute-job.ts
+@@ -174,6 +174,8 @@ const updateCircuitBreakerAfterSettle = async <SettlementMeta>({
+   if (
+     outcome.parseFailed === true ||
+     outcome.attemptBudgetExceeded === true ||
++    // A permanent failure says nothing about whether the group can take more work.
++    outcome.resolution.status === 'fail' ||
+     !handler.circuitBreaker
+   ) {
+     return false;
+@@ -196,7 +198,7 @@ const updateCircuitBreakerAfterSettle = async <SettlementMeta>({
+     const { parkDueGroup } = queries;
+     const minCreatedAt =
+       handler.retry.maxAgeMs !== undefined && Number.isFinite(handler.retry.maxAgeMs)
+-        ? Math.max(0, now - handler.retry.maxAgeMs)
++        ? Math.max(0, nextAttemptAt - handler.retry.maxAgeMs)
+         : 0;
+ 
+     await trySafe(
+diff --git a/packages/job-queue/src/types.ts b/packages/job-queue/src/types.ts
+index ae825f436effddcdc9b93e59561b3b9ab9caa6fc..264a743959172fc7b2622f9d31e501798d810bec 100644
+--- a/packages/job-queue/src/types.ts
++++ b/packages/job-queue/src/types.ts
+@@ -202,8 +202,9 @@ export type ParkDueGroupInput = {
+   groupKey: string;
+   nextAttemptAt: number;
+   /**
+-   * Earliest creation timestamp still in the retry window, or `0` if there is no cutoff. Mark
+-   * older waiting rows as permanently failed instead of parking them. Do not touch live leases.
++   * Earliest creation timestamp whose retry window still covers `nextAttemptAt`, or `0` if there
++   * is no cutoff. Mark older waiting rows as permanently failed instead of parking them past
++   * their window. Do not touch live leases.
+    * The adapter is responsible for any logs or metrics because bulk expiry skips `onExhausted`.
+    */
+   minCreatedAt: number;

@@ -1,0 +1,1715 @@
+diff --git a/packages/core/src/middleware/koa-auth/authentication-context.test.ts b/packages/core/src/middleware/koa-auth/authentication-context.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..603d028c9ab27c8bb6c91df8a2e63a811474d8b6
+--- /dev/null
++++ b/packages/core/src/middleware/koa-auth/authentication-context.test.ts
+@@ -0,0 +1,87 @@
++import { LogtoAcr } from '@logto/schemas';
++
++import {
++  buildInsufficientUserAuthenticationChallenge,
++  escapeQuotedString,
++  isAuthenticationContextFresh,
++  maximumAuthenticationAgeInSeconds,
++  satisfiesAuthenticationContextPolicy,
++} from './authentication-context.js';
++
++const now = 1_800_000_000_000;
++const nowInSeconds = now / 1000;
++
++const buildExtra = (overrides: Record<string, unknown> = {}) => ({
++  acr: LogtoAcr.FirstFactor,
++  auth_time: nowInSeconds,
++  ...overrides,
++});
++
++describe('isAuthenticationContextFresh()', () => {
++  it.each([
++    ['a just-completed authentication', 0],
++    ['an authentication at the end of the window', maximumAuthenticationAgeInSeconds],
++  ])('should accept %s', (_, ageInSeconds) => {
++    expect(isAuthenticationContextFresh(nowInSeconds - ageInSeconds, now)).toBe(true);
++  });
++
++  it('should reject an authentication one second past the window', () => {
++    expect(
++      isAuthenticationContextFresh(nowInSeconds - maximumAuthenticationAgeInSeconds - 1, now)
++    ).toBe(false);
++  });
++
++  it('should reject a timestamp in the future', () => {
++    expect(isAuthenticationContextFresh(nowInSeconds + 1, now)).toBe(false);
++  });
++});
++
++describe('satisfiesAuthenticationContextPolicy()', () => {
++  it('should accept a fresh first-factor context', () => {
++    expect(satisfiesAuthenticationContextPolicy(buildExtra(), now)).toBe(true);
++  });
++
++  it('should accept a fresh MFA context, which satisfies the first-factor class', () => {
++    expect(satisfiesAuthenticationContextPolicy(buildExtra({ acr: LogtoAcr.Mfa }), now)).toBe(true);
++  });
++
++  it('should accept a context that carries unrelated claims, such as token exchange extras', () => {
++    expect(
++      satisfiesAuthenticationContextPolicy(
++        { ...buildExtra(), amr: ['pwd'], organization_id: 'organization' },
++        now
++      )
++    ).toBe(true);
++  });
++
++  it.each([
++    ['a stale authentication', buildExtra({ auth_time: nowInSeconds - 601 })],
++    ['a missing `acr`', { auth_time: nowInSeconds }],
++    ['a missing `auth_time`', { acr: LogtoAcr.FirstFactor }],
++    ['an `acr` that is not a string', buildExtra({ acr: [LogtoAcr.FirstFactor] })],
++    ['an `acr` that is not a Logto ACR', buildExtra({ acr: 'urn:example:acr:1fa' })],
++    ['a non-integer `auth_time`', buildExtra({ auth_time: nowInSeconds - 0.5 })],
++    ['a string `auth_time`', buildExtra({ auth_time: `${nowInSeconds}` })],
++    ['a future `auth_time`', buildExtra({ auth_time: nowInSeconds + 1 })],
++    ['no extra at all', undefined],
++    ['an empty extra', {}],
++  ])('should reject %s', (_, extra) => {
++    expect(satisfiesAuthenticationContextPolicy(extra, now)).toBe(false);
++  });
++});
++
++describe('escapeQuotedString()', () => {
++  it('should escape backslashes and double quotes, and leave other characters alone', () => {
++    expect(escapeQuotedString('a\\b"c d')).toBe('a\\\\b\\"c d');
++  });
++});
++
++describe('buildInsufficientUserAuthenticationChallenge()', () => {
++  it('should build the RFC 9470 challenge that asks for the Account API policy', () => {
++    expect(buildInsufficientUserAuthenticationChallenge()).toBe(
++      'Bearer error="insufficient_user_authentication", ' +
++        'error_description="Recent user authentication is required", ' +
++        'acr_values="urn:logto:acr:1fa", max_age="600"'
++    );
++  });
++});
+diff --git a/packages/core/src/middleware/koa-auth/authentication-context.ts b/packages/core/src/middleware/koa-auth/authentication-context.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0208417902eab7dddd69dbdeac841b5ad9c13a3
+--- /dev/null
++++ b/packages/core/src/middleware/koa-auth/authentication-context.ts
+@@ -0,0 +1,75 @@
++/**
++ * @file The Account API's authentication-context policy: the OIDC authentication context an access
++ * token must carry for a sensitive Account API operation to count as identity-verified, and the
++ * RFC 9470 challenge that asks a first-party client for one when the context is missing or stale.
++ *
++ * @see {@link https://www.rfc-editor.org/rfc/rfc9470.html | RFC 9470 OAuth 2.0 Step Up Authentication Challenge Protocol}
++ */
++import { LogtoAcr, acrSatisfies } from '@logto/schemas';
++import { z } from 'zod';
++
++/**
++ * The authentication context token claims, as `getExtraTokenClaimsForAuthenticationContext` writes
++ * them to an opaque access token's `extra` (and as the equivalent JWT access-token claims). Parsed
++ * strictly: a claim of the wrong type, a missing `acr`, or a fractional `auth_time` fails the
++ * policy instead of being coerced.
++ */
++const authenticationContextGuard = z.object({
++  acr: z.string(),
++  auth_time: z.number().int(),
++});
++
++/** The class a caller must reach to operate on its own account. `mfa` satisfies `1fa`. */
++const requiredAcr = LogtoAcr.FirstFactor;
++
++/** How old the end user's last authentication may be, in seconds. */
++export const maximumAuthenticationAgeInSeconds = 600;
++
++/**
++ * Whether the last user authentication is recent enough. `authTime` is in seconds, as OpenID
++ * Connect Core defines `auth_time`; token issuance time (`iat`) never substitutes for it, since a
++ * refreshed token carries the original authentication event.
++ */
++export const isAuthenticationContextFresh = (authTime: number, now = Date.now()) => {
++  const ageInSeconds = now / 1000 - authTime;
++
++  // A timestamp in the future is not a recent authentication either.
++  return ageInSeconds >= 0 && ageInSeconds <= maximumAuthenticationAgeInSeconds;
++};
++
++/**
++ * Whether the token's authentication context satisfies the Account API policy. The caller's
++ * application is checked separately: no context, however strong, lets a third-party application
++ * operate on the account here.
++ */
++export const satisfiesAuthenticationContextPolicy = (extra: unknown, now = Date.now()) => {
++  const result = authenticationContextGuard.safeParse(extra);
++
++  return (
++    result.success &&
++    acrSatisfies(result.data.acr, requiredAcr) &&
++    isAuthenticationContextFresh(result.data.auth_time, now)
++  );
++};
++
++/** Escape a value that is embedded in an HTTP `quoted-string`, per RFC 9110. */
++export const escapeQuotedString = (value: string) =>
++  value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
++
++/**
++ * Build the RFC 9470 `WWW-Authenticate` challenge for a sensitive request that lacks recent user
++ * authentication, so a client can retry through a step-up instead of the legacy verification
++ * record. The JSON body of the error response is unchanged.
++ */
++export const buildInsufficientUserAuthenticationChallenge = () => {
++  const parameters: Array<[string, string]> = [
++    ['error', 'insufficient_user_authentication'],
++    ['error_description', 'Recent user authentication is required'],
++    ['acr_values', requiredAcr],
++    ['max_age', maximumAuthenticationAgeInSeconds.toString()],
++  ];
++
++  return `Bearer ${parameters
++    .map(([key, value]) => `${key}="${escapeQuotedString(value)}"`)
++    .join(', ')}`;
++};
+diff --git a/packages/core/src/middleware/koa-auth/koa-oidc-auth.authentication-context.test.ts b/packages/core/src/middleware/koa-auth/koa-oidc-auth.authentication-context.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcc016cc50843ddcd2213953eee252f0e71f1215
+--- /dev/null
++++ b/packages/core/src/middleware/koa-auth/koa-oidc-auth.authentication-context.test.ts
+@@ -0,0 +1,208 @@
++import { AdditionalIdentifier, LogtoAcr, VerificationType, type Application } from '@logto/schemas';
++import { pickDefault } from '@logto/shared/esm';
++import type { Context } from 'koa';
++import type { IRouterParamContext } from 'koa-router';
++import { Provider } from 'oidc-provider';
++import Sinon from 'sinon';
++
++import { mockApplication } from '#src/__mocks__/index.js';
++import { EnvSet } from '#src/env-set/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import type Queries from '#src/tenants/Queries.js';
++import { type Partial2 } from '#src/test-utils/tenant.js';
++import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
++
++import { MockTenant } from '../../test-utils/tenant.js';
++
++import { verificationRecordIdHeader } from './constants.js';
++import type { WithAuthContext } from './index.js';
++
++const { jest } = import.meta;
++
++const provider = new Provider('https://logto.test');
++
++const mockAccessToken = {
++  accountId: 'fooUser',
++  clientId: 'fooClient',
++  scopes: new Set(['openid']),
++};
++
++const nowInSeconds = () => Math.floor(Date.now() / 1000);
++
++const koaOidcAuth = await pickDefault(import('./koa-oidc-auth.js'));
++
++const baseCtx = createContextWithRouteParameters();
++
++const ctx: WithAuthContext<Context & IRouterParamContext> = {
++  ...baseCtx,
++  auth: {
++    type: 'user',
++    id: '',
++    scopes: new Set(),
++  },
++};
++
++const next = jest.fn();
++
++/**
++ * A tenant whose application lookup resolves the access token's client, so the OIDC branch can
++ * tell a first-party application from a third-party one.
++ */
++const createTenantWithApplication = (
++  application: Partial<Application> | undefined,
++  verificationRecordsData?: Record<string, unknown>
++) =>
++  new MockTenant(provider, {
++    applications: {
++      findApplicationById: jest.fn(async () => {
++        if (!application) {
++          throw new RequestError({ code: 'entity.not_exists_with_id', status: 404 });
++        }
++
++        return { ...mockApplication, ...application };
++      }),
++    },
++    ...(verificationRecordsData && {
++      verificationRecords: {
++        findActiveVerificationRecordById: jest.fn(async (id: string) => ({
++          id,
++          userId: mockAccessToken.accountId,
++          data: verificationRecordsData,
++          expiresAt: Date.now() + 60_000,
++        })),
++      },
++    }),
++  } as unknown as Partial2<Queries>);
++
++/** A token whose client is the given first-party or third-party application. */
++const buildAccessToken = (extra: unknown, clientId = mockAccessToken.clientId) => ({
++  ...mockAccessToken,
++  clientId,
++  extra,
++});
++
++const runMiddleware = async (
++  tenant: MockTenant,
++  accessToken: unknown,
++  verificationRecordId?: string
++) => {
++  ctx.request = {
++    ...baseCtx.request,
++    headers: {
++      authorization: 'Bearer access_token',
++      ...(verificationRecordId && { [verificationRecordIdHeader]: verificationRecordId }),
++    },
++  };
++  Sinon.stub(provider.AccessToken, 'find').resolves(accessToken);
++  await koaOidcAuth(tenant)(ctx, next);
++
++  return ctx.auth;
++};
++
++describe('koaOidcAuth middleware with an OIDC authentication context', () => {
++  const originalIsDevFeaturesEnabled = EnvSet.values.isDevFeaturesEnabled;
++
++  beforeEach(() => {
++    ctx.auth = {
++      type: 'user',
++      id: '',
++      scopes: new Set(),
++    };
++    ctx.request = baseCtx.request;
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', true);
++  });
++
++  afterEach(() => {
++    Sinon.restore();
++  });
++
++  afterAll(() => {
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', originalIsDevFeaturesEnabled);
++  });
++
++  it.each([LogtoAcr.FirstFactor, LogtoAcr.Mfa])(
++    'should set identityVerified for a first-party token with a fresh %s context',
++    async (acr) => {
++      const auth = await runMiddleware(
++        createTenantWithApplication({ isThirdParty: false }),
++        buildAccessToken({ acr, auth_time: nowInSeconds() })
++      );
++
++      expect(auth).toMatchObject({ identityVerified: true, isFirstPartyClient: true });
++    }
++  );
++
++  it.each([
++    ['a stale authentication', { acr: LogtoAcr.FirstFactor, auth_time: nowInSeconds() - 601 }],
++    ['a future authentication', { acr: LogtoAcr.FirstFactor, auth_time: nowInSeconds() + 3600 }],
++    ['a missing `acr`', { auth_time: nowInSeconds() }],
++    ['a malformed `acr`', { acr: 1, auth_time: nowInSeconds() }],
++    ['a non-Logto `acr`', { acr: 'urn:example:acr:1fa', auth_time: nowInSeconds() }],
++    ['a fractional `auth_time`', { acr: LogtoAcr.FirstFactor, auth_time: nowInSeconds() - 0.5 }],
++    ['no authentication context', { some: 'claim' }],
++    ['no extra at all', undefined],
++  ])('should not set identityVerified with %s', async (_, extra) => {
++    const auth = await runMiddleware(
++      createTenantWithApplication({ isThirdParty: false }),
++      buildAccessToken(extra)
++    );
++
++    expect(auth).toMatchObject({ identityVerified: false });
++  });
++
++  it.each([
++    ['a third-party application', { isThirdParty: true }],
++    ['an application that cannot be resolved', undefined],
++  ])('should not set identityVerified for %s, even with a fresh MFA context', async (_, app) => {
++    const auth = await runMiddleware(
++      createTenantWithApplication(app),
++      buildAccessToken({ acr: LogtoAcr.Mfa, auth_time: nowInSeconds() })
++    );
++
++    expect(auth).toMatchObject({ identityVerified: false, isFirstPartyClient: false });
++  });
++
++  it('should not set identityVerified for a CIMD client with a fresh MFA context', async () => {
++    const auth = await runMiddleware(
++      createTenantWithApplication({ isThirdParty: false }),
++      buildAccessToken(
++        { acr: LogtoAcr.Mfa, auth_time: nowInSeconds() },
++        'https://client.example.com/metadata.json'
++      )
++    );
++
++    expect(auth).toMatchObject({ identityVerified: false, isFirstPartyClient: false });
++  });
++
++  it('should keep the legacy verification record path working', async () => {
++    const auth = await runMiddleware(
++      createTenantWithApplication(
++        { isThirdParty: false },
++        {
++          type: VerificationType.Password,
++          identifier: {
++            type: AdditionalIdentifier.UserId,
++            value: mockAccessToken.accountId,
++          },
++          verified: true,
++        }
++      ),
++      buildAccessToken({ some: 'claim' }),
++      'verification-record-id'
++    );
++
++    expect(auth).toMatchObject({ identityVerified: true });
++  });
++
++  it('should not set identityVerified when dev features are disabled', async () => {
++    Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++
++    const auth = await runMiddleware(
++      createTenantWithApplication({ isThirdParty: false }),
++      buildAccessToken({ acr: LogtoAcr.Mfa, auth_time: nowInSeconds() })
++    );
++
++    expect(auth).toMatchObject({ identityVerified: false });
++    expect(auth.isFirstPartyClient).toBeUndefined();
++  });
++});
+diff --git a/packages/core/src/middleware/koa-auth/koa-oidc-auth.test.ts b/packages/core/src/middleware/koa-auth/koa-oidc-auth.test.ts
+index 2e85b85dcd6a0c6d58506e919c95977b60759ecc..d0c658bb196337dd1269d4155ac6dd9cef6ee49f 100644
+--- a/packages/core/src/middleware/koa-auth/koa-oidc-auth.test.ts
++++ b/packages/core/src/middleware/koa-auth/koa-oidc-auth.test.ts
+@@ -102,6 +102,8 @@ describe('koaOidcAuth middleware', () => {
+       identityVerified: false,
+       clientId: mockAccessToken.clientId,
+       sessionUid: undefined,
++      // The tenant cannot resolve `fooClient`, and the third-party check fails closed.
++      isFirstPartyClient: false,
+     });
+   });
+ 
+@@ -124,6 +126,8 @@ describe('koaOidcAuth middleware', () => {
+       identityVerified: false,
+       clientId: mockAccessToken.clientId,
+       sessionUid: 'fooSessionUid',
++      // The tenant cannot resolve `fooClient`, and the third-party check fails closed.
++      isFirstPartyClient: false,
+     });
+   });
+ 
+diff --git a/packages/core/src/middleware/koa-auth/koa-oidc-auth.ts b/packages/core/src/middleware/koa-auth/koa-oidc-auth.ts
+index c341d52a81ffb99d4c550f1cb8c6dbf31fa89e10..609887b25bf3cae145242c97b1fc339bd9868e5e 100644
+--- a/packages/core/src/middleware/koa-auth/koa-oidc-auth.ts
++++ b/packages/core/src/middleware/koa-auth/koa-oidc-auth.ts
+@@ -3,6 +3,7 @@ import { VerificationType } from '@logto/schemas';
+ import type { MiddlewareType } from 'koa';
+ import type { IRouterParamContext } from 'koa-router';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import {
+   verificationRecordDataGuard,
+@@ -12,8 +13,10 @@ import {
+ import type Libraries from '#src/tenants/Libraries.js';
+ import type Queries from '#src/tenants/Queries.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
++import { isFirstPartyClient } from '#src/utils/assert-first-party-client.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
++import { satisfiesAuthenticationContextPolicy } from './authentication-context.js';
+ import { verificationRecordIdHeader } from './constants.js';
+ import { type WithAuthContext } from './types.js';
+ import { extractBearerTokenFromHeaders } from './utils.js';
+@@ -70,6 +73,33 @@ const getVerificationRecordResultById = async ({
+   return isUserPermissionVerificationRecord(instance);
+ };
+ 
++/**
++ * Evaluate the OIDC authentication-context branch of `identityVerified`: the access token must
++ * carry a Logto authentication context that satisfies the Account API policy, and must have been
++ * issued to a first-party application.
++ *
++ * The caller's application is resolved here as well, even when the token's own context is already
++ * insufficient: it decides whether the RFC 9470 challenge that the sensitive routes answer with
++ * can help. The sensitive routes still call `assertFirstPartyClient`, which resolves the
++ * application independently.
++ */
++const getOidcIdentityVerification = async ({
++  extra,
++  queries,
++  clientId,
++}: {
++  extra: unknown;
++  queries: Queries;
++  clientId?: string;
++}): Promise<{ identityVerified: boolean; isFirstPartyClient: boolean }> => {
++  // The policy check reads only the token's own claims; the application check always runs, since
++  // the challenge decision needs to know whether the caller is first-party.
++  const satisfiesPolicy = satisfiesAuthenticationContextPolicy(extra);
++  const isFirstParty = await isFirstPartyClient(queries, clientId);
++
++  return { identityVerified: satisfiesPolicy && isFirstParty, isFirstPartyClient: isFirstParty };
++};
++
+ /**
+  * Auth middleware for OIDC opaque token
+  */
+@@ -91,7 +121,7 @@ export default function koaOidcAuth<StateT, ContextT extends IRouterParamContext
+     assertThat(scopes.has('openid'), new RequestError({ code: 'auth.forbidden', status: 403 }));
+ 
+     const verificationRecordId = request.headers[verificationRecordIdHeader];
+-    const identityVerified =
++    const legacyIdentityVerified =
+       typeof verificationRecordId === 'string'
+         ? await getVerificationRecordResultById({
+             id: verificationRecordId,
+@@ -101,13 +131,26 @@ export default function koaOidcAuth<StateT, ContextT extends IRouterParamContext
+           })
+         : false;
+ 
++    // OIDC step-up authentication: a token minted by a recent qualifying authentication lets a
++    // first-party application operate on the account without a separate verification record.
++    const oidcVerification = EnvSet.values.isDevFeaturesEnabled
++      ? await getOidcIdentityVerification({
++          extra: accessToken.extra,
++          queries: tenant.queries,
++          clientId,
++        })
++      : undefined;
++
++    const oidcIdentityVerified = oidcVerification?.identityVerified ?? false;
++
+     ctx.auth = {
+       type: 'user',
+       id: accountId,
+       scopes,
+       clientId,
+-      identityVerified,
++      identityVerified: oidcIdentityVerified || legacyIdentityVerified,
+       sessionUid,
++      isFirstPartyClient: oidcVerification?.isFirstPartyClient,
+     };
+ 
+     return next();
+diff --git a/packages/core/src/middleware/koa-auth/types.ts b/packages/core/src/middleware/koa-auth/types.ts
+index 59966bf9bc9fd716a653f100a807f8960d713b19..e3d282144565b644e06594d1d5badd6597b70ca3 100644
+--- a/packages/core/src/middleware/koa-auth/types.ts
++++ b/packages/core/src/middleware/koa-auth/types.ts
+@@ -4,7 +4,11 @@ type Auth = {
+   type: 'user' | 'app';
+   id: string;
+   scopes: Set<string>;
+-  /** If the request is verified by a verification record, this will be set to `true`. */
++  /**
++   * Whether the request carries recent user authentication: either a valid `logto-verification-id`
++   * verification record, or an OIDC authentication context on the access token that satisfies the
++   * Account API policy. Read it through `assertIdentityVerified` on sensitive routes.
++   */
+   identityVerified?: boolean;
+   /** Client ID of the OIDC access token */
+   clientId?: string;
+@@ -13,6 +17,13 @@ type Auth = {
+    * interactive (session-backed) flow. Absent for client-credentials tokens.
+    */
+   sessionUid?: string;
++  /**
++   * Whether the access token was issued to a first-party application, set with
++   * {@link Auth.identityVerified} by `koaOidcAuth`; `undefined` when it did not evaluate the OIDC
++   * authentication context (OIDC step-up authentication is off). A third-party caller never gains
++   * identity verification from its token, and cannot act on an authentication challenge either.
++   */
++  isFirstPartyClient?: boolean;
+   /** Set by `koaReadOnlyAccess` for a read-only Management API request. */
+   isReadOnly?: boolean;
+ };
+diff --git a/packages/core/src/routes/account/index.openapi.json b/packages/core/src/routes/account/index.openapi.json
+index 48e2043a0d9a282316b64c4db0048102094558b0..effac205e1b8f8337aecb382e2c3db260b6e3645 100644
+--- a/packages/core/src/routes/account/index.openapi.json
++++ b/packages/core/src/routes/account/index.openapi.json
+@@ -74,7 +74,7 @@
+             "description": "The request body is invalid."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid."
++            "description": "Permission denied, recent user authentication is required to change the username."
+           },
+           "422": {
+             "description": "The username is already in use."
+@@ -163,7 +163,7 @@
+             "description": "The password was updated successfully."
+           },
+           "401": {
+-            "description": "Permission denied, verification is required or the verification record is invalid."
++            "description": "Permission denied, recent user authentication is required, unless the user has no security verification method and is setting a first password."
+           }
+         }
+       }
+@@ -194,7 +194,7 @@
+             "description": "The request body is invalid."
+           },
+           "401": {
+-            "description": "Permission denied, identity verification is required or insufficient scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           }
+         }
+       }
+@@ -258,7 +258,7 @@
+             "description": "The request body is invalid."
+           },
+           "401": {
+-            "description": "Permission denied due to insufficient scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           }
+         }
+       }
+@@ -293,6 +293,9 @@
+           },
+           "403": {
+             "description": "Permission denied, the application is a third-party application. The Account API only accepts mutations from first-party applications."
++          },
++          "401": {
++            "description": "Permission denied, recent user authentication is required."
+           }
+         }
+       },
+@@ -308,7 +311,7 @@
+             "description": "The request would remove the user's last identifier."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid."
++            "description": "Permission denied, recent user authentication is required."
+           }
+         }
+       }
+@@ -343,6 +346,9 @@
+           },
+           "403": {
+             "description": "Permission denied, the application is a third-party application. The Account API only accepts mutations from first-party applications."
++          },
++          "401": {
++            "description": "Permission denied, recent user authentication is required."
+           }
+         }
+       },
+@@ -358,7 +364,7 @@
+             "description": "The request would remove the user's last identifier."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid."
++            "description": "Permission denied, recent user authentication is required."
+           }
+         }
+       }
+@@ -389,7 +395,7 @@
+             "description": "The request body is invalid or the social identity field is not editable."
+           },
+           "401": {
+-            "description": "Permission denied, identity verification is required or insufficient scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           },
+           "422": {
+             "description": "The new verification record is invalid or the identity is already in use."
+@@ -421,7 +427,7 @@
+             "description": "The request body is invalid or the social identity field is not editable."
+           },
+           "401": {
+-            "description": "Permission denied, identity verification is required or insufficient scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           },
+           "422": {
+             "description": "The new verification record is invalid or the identity is already in use."
+@@ -442,7 +448,7 @@
+             "description": "The request would remove the user's last identifier."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid."
++            "description": "Permission denied, recent user authentication is required."
+           },
+           "404": {
+             "description": "The identity does not exist."
+@@ -530,6 +536,11 @@
+               }
+             }
+           }
++        },
++        "responses": {
++          "401": {
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
++          }
+         }
+       }
+     },
+@@ -562,7 +573,7 @@
+             "description": "The provided secret or TOTP code is invalid."
+           },
+           "401": {
+-            "description": "Permission denied, identity verification is required or insufficient scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           }
+         }
+       }
+@@ -601,7 +612,7 @@
+             "description": "The backup codes were retrieved successfully."
+           },
+           "401": {
+-            "description": "Unauthorized or identity verification required."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           },
+           "403": {
+             "description": "Permission denied, the application is a third-party application. Account API operations that require recent authentication only accept first-party applications."
+@@ -633,6 +644,9 @@
+         "responses": {
+           "200": {
+             "description": "The MFA verification name was updated successfully."
++          },
++          "401": {
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           }
+         }
+       }
+@@ -645,6 +659,9 @@
+         "responses": {
+           "204": {
+             "description": "The MFA verification was deleted successfully."
++          },
++          "401": {
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `identities` scope."
+           }
+         }
+       }
+@@ -708,7 +725,7 @@
+             "description": "Return a list of non-expired sessions of the user. At most one entry has `isCurrent: true` per request."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the session does not have the required scope to access session details."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `sessions` scope to access session details."
+           },
+           "403": {
+             "description": "Permission denied, the application is a third-party application. Account API operations that require recent authentication only accept first-party applications."
+@@ -733,7 +750,7 @@
+             "description": "Return a list of active application grants of the user."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the session does not have the required scope to access grant details."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `sessions` scope to access grant details."
+           },
+           "403": {
+             "description": "Permission denied, the application is a third-party application. Account API operations that require recent authentication only accept first-party applications."
+@@ -757,7 +774,7 @@
+             "description": "The grant does not exist."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the session does not have the required scope to revoke grants."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `sessions` scope to revoke grants."
+           }
+         }
+       }
+@@ -785,7 +802,7 @@
+             "description": "The session does not exist."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the session does not have the required scope to revoke sessions."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `sessions` scope to revoke sessions."
+           }
+         }
+       }
+@@ -800,7 +817,7 @@
+             "description": "A list of the signed-in user's active trusted devices."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the access token does not include the trusted-devices scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `trusted-devices` scope."
+           },
+           "403": {
+             "description": "Permission denied, the application is a third-party application. Account API operations that require recent authentication only accept first-party applications."
+@@ -821,7 +838,7 @@
+             "description": "The field is not editable."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the access token does not include the trusted-devices scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `trusted-devices` scope."
+           },
+           "403": {
+             "description": "The request was made by a third-party application."
+@@ -879,7 +896,7 @@
+             "description": "The request body is invalid, the personal access token field is not editable in the account center, or the expiration time is not in the future or more than 365 days from now."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the access token does not include the personal-access-tokens scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `personal-access-tokens` scope to create a personal access token."
+           },
+           "403": {
+             "description": "The request was made by a third-party application."
+@@ -918,7 +935,7 @@
+             "description": "The request body is invalid, or the personal access token field is not editable in the account center."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the access token does not include the personal-access-tokens scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `personal-access-tokens` scope to rename a personal access token."
+           },
+           "403": {
+             "description": "The request was made by a third-party application."
+@@ -959,7 +976,7 @@
+             "description": "The request body is invalid, or the personal access token field is not editable in the account center."
+           },
+           "401": {
+-            "description": "Permission denied, the verification record is invalid or the access token does not include the personal-access-tokens scope."
++            "description": "Permission denied, recent user authentication is required or the access token does not include the `personal-access-tokens` scope to delete a personal access token."
+           },
+           "403": {
+             "description": "The request was made by a third-party application."
+diff --git a/packages/core/src/routes/account/trusted-device.test.ts b/packages/core/src/routes/account/trusted-device.test.ts
+index f866ed91c4ecae0c78b5fc8fb82f9be5de020090..1bd16d6ff149964920f3fcf2b921bfda479a91d6 100644
+--- a/packages/core/src/routes/account/trusted-device.test.ts
++++ b/packages/core/src/routes/account/trusted-device.test.ts
+@@ -3,6 +3,7 @@ import { AccountCenterControlValue, type TrustedDevice } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
+ 
+ import { createMockTrustedDevice, mockUser } from '#src/__mocks__/index.js';
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import koaErrorHandler from '#src/middleware/koa-error-handler.js';
+ import koaI18next from '#src/middleware/koa-i18next.js';
+@@ -58,11 +59,13 @@ const buildRequester = ({
+   identityVerified = true,
+   scopes = new Set([UserScope.TrustedDevices]),
+   clientId,
++  isFirstPartyClient,
+ }: {
+   field?: AccountCenterControlValue;
+   identityVerified?: boolean;
+   scopes?: Set<string>;
+   clientId?: string;
++  isFirstPartyClient?: boolean;
+ } = {}) => {
+   return createRequester({
+     middlewares: [koaI18next(), koaErrorHandler()],
+@@ -75,6 +78,7 @@ const buildRequester = ({
+             identityVerified,
+             scopes,
+             clientId,
++            isFirstPartyClient,
+           };
+           ctx.accountCenter = {
+             enabled: true,
+@@ -243,4 +247,61 @@ describe('account trusted device routes', () => {
+     expect(response.status).toBe(404);
+     expect(clearCredential).not.toHaveBeenCalled();
+   });
++
++  describe('reauthentication challenge', () => {
++    const originalIsDevFeaturesEnabled = EnvSet.values.isDevFeaturesEnabled;
++
++    afterEach(() => {
++      Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', originalIsDevFeaturesEnabled);
++    });
++
++    it('asks a first-party caller that needs recent authentication to step up', async () => {
++      const response = await buildRequester({
++        identityVerified: false,
++        isFirstPartyClient: true,
++      }).get('/my-account/trusted-devices');
++
++      expect(response.status).toBe(401);
++      expect(response.body).toHaveProperty('code', 'verification_record.permission_denied');
++      expect(response.headers['www-authenticate']).toBe(
++        'Bearer error="insufficient_user_authentication", ' +
++          'error_description="Recent user authentication is required", ' +
++          'acr_values="urn:logto:acr:1fa", max_age="600"'
++      );
++    });
++
++    it.each([
++      ['a third-party caller, which cannot step up', { isFirstPartyClient: false }],
++      ['a caller whose application was not resolved', {}],
++    ])('does not challenge %s', async (_, options) => {
++      const response = await buildRequester({
++        ...options,
++        identityVerified: false,
++      }).get('/my-account/trusted-devices');
++
++      expect(response.status).toBe(401);
++      expect(response.headers['www-authenticate']).toBeUndefined();
++    });
++
++    it('does not challenge a caller that already carries recent authentication', async () => {
++      const response = await buildRequester({ isFirstPartyClient: true }).get(
++        '/my-account/trusted-devices'
++      );
++
++      expect(response.status).toBe(200);
++      expect(response.headers['www-authenticate']).toBeUndefined();
++    });
++
++    it('does not challenge when OIDC step-up authentication is off', async () => {
++      Reflect.set(EnvSet.values, 'isDevFeaturesEnabled', false);
++
++      const response = await buildRequester({
++        identityVerified: false,
++        isFirstPartyClient: true,
++      }).get('/my-account/trusted-devices');
++
++      expect(response.status).toBe(401);
++      expect(response.headers['www-authenticate']).toBeUndefined();
++    });
++  });
+ });
+diff --git a/packages/core/src/routes/account/utils/identity-verification.ts b/packages/core/src/routes/account/utils/identity-verification.ts
+index 3617de73e09f6f308afdc91e2983ba67b4caf7f1..b54974855795fc8ae555f2c20c4c03fa80c4edf9 100644
+--- a/packages/core/src/routes/account/utils/identity-verification.ts
++++ b/packages/core/src/routes/account/utils/identity-verification.ts
+@@ -1,7 +1,9 @@
+ import type { User } from '@logto/schemas';
+ import type { ExtendableContext } from 'koa';
+ 
++import { EnvSet } from '#src/env-set/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { buildInsufficientUserAuthenticationChallenge } from '#src/middleware/koa-auth/authentication-context.js';
+ import type { WithAuthContext } from '#src/middleware/koa-auth/types.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+@@ -11,11 +13,23 @@ import { hasSecurityVerificationMethod } from './has-security-verification-metho
+ type IdentityVerificationContext = WithAuthContext & ExtendableContext;
+ 
+ /**
+- * Assert that the request carries recent user authentication, as `koaOidcAuth` recorded it: a valid
+- * `logto-verification-id` verification record. Throws a 401 `verification_record.permission_denied`
+- * error otherwise.
++ * Assert that the request carries recent user authentication, as `koaOidcAuth` recorded it: a
++ * qualifying OIDC authentication context on the access token, or a valid `logto-verification-id`
++ * verification record. Throws a 401 `verification_record.permission_denied` error otherwise.
++ *
++ * A first-party caller also gets the RFC 9470 challenge with the error: a third-party application
++ * can neither reach a step-up for this user nor gain Account API permissions, so it must not be
++ * sent through a reauthentication it cannot complete.
+  */
+ export const assertIdentityVerified = (ctx: IdentityVerificationContext) => {
++  if (
++    EnvSet.values.isDevFeaturesEnabled &&
++    !ctx.auth.identityVerified &&
++    ctx.auth.isFirstPartyClient
++  ) {
++    ctx.set('WWW-Authenticate', buildInsufficientUserAuthenticationChallenge());
++  }
++
+   assertThat(
+     ctx.auth.identityVerified,
+     new RequestError({ code: 'verification_record.permission_denied', status: 401 })
+diff --git a/packages/core/src/utils/assert-first-party-client.ts b/packages/core/src/utils/assert-first-party-client.ts
+index fc457681666ddd34dbe7aae80d7dd3ba3cf81320..148d43806742125e68ec58f8a0532be04a4985e2 100644
+--- a/packages/core/src/utils/assert-first-party-client.ts
++++ b/packages/core/src/utils/assert-first-party-client.ts
+@@ -1,6 +1,15 @@
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { isThirdPartyApplication } from '#src/oidc/resource.js';
+ import type Queries from '#src/tenants/Queries.js';
++import assertThat from '#src/utils/assert-that.js';
++
++/**
++ * Whether the access token behind this request was issued to a first-party application. A request
++ * without a client ID has no application to resolve and is treated as first-party, the same way
++ * {@link assertFirstPartyClient} treats it.
++ */
++export const isFirstPartyClient = async (queries: Queries, clientId?: string) =>
++  clientId === undefined || !(await isThirdPartyApplication(queries, clientId));
+ 
+ /**
+  * Assert that the access token behind this request was issued to a first-party application.
+@@ -17,7 +26,8 @@ import type Queries from '#src/tenants/Queries.js';
+  * client identifier URL, which never names a registered application — is rejected here as well.
+  */
+ export const assertFirstPartyClient = async (queries: Queries, clientId?: string) => {
+-  if (clientId !== undefined && (await isThirdPartyApplication(queries, clientId))) {
+-    throw new RequestError({ code: 'auth.third_party_application_forbidden', status: 403 });
+-  }
++  assertThat(
++    await isFirstPartyClient(queries, clientId),
++    new RequestError({ code: 'auth.third_party_application_forbidden', status: 403 })
++  );
+ };
+diff --git a/packages/integration-tests/src/helpers/profile.ts b/packages/integration-tests/src/helpers/profile.ts
+index e16e1ff0cf402ed5c0e62b700a7bea929ce1eca4..8b6d0b9604fe120c4b012244e45e36efad4f863f 100644
+--- a/packages/integration-tests/src/helpers/profile.ts
++++ b/packages/integration-tests/src/helpers/profile.ts
+@@ -1,13 +1,21 @@
+ import { type LogtoConfig } from '@logto/node';
+ import { demoAppApplicationId, SignInIdentifier, type User } from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
+ import { conditional } from '@silverhand/essentials';
+ 
++import {
++  mockSocialConnectorConfig,
++  mockSocialConnectorId,
++  mockSocialConnectorTarget,
++} from '#src/__mocks__/connectors-mock.js';
++import { deleteUserIdentity, getUser, postUserIdentity } from '#src/api/admin-user.js';
++import { listConnectors, postConnector } from '#src/api/connector.js';
+ import { demoAppRedirectUri, logtoUrl } from '#src/constants.js';
+ import { generatePassword, generateUsername } from '#src/utils.js';
+ 
+ import { baseApi, authedAdminApi } from '../api/api.js';
+ 
+-import { initExperienceClient } from './client.js';
++import { initExperienceClient, processSession } from './client.js';
+ 
+ export const createDefaultTenantUserWithPassword = async ({
+   primaryEmail,
+@@ -80,3 +88,99 @@ export const signInAndGetUserApi = async (
+     },
+   });
+ };
++
++/** The redirect URI the mock social connector accepts for the identity link and the sign-in. */
++const mockSocialRedirectUri = 'http://localhost:3000';
++
++/**
++ * Ensure the mock social connector exists, so a social sign-in works in a test file that sets up
++ * no connector of its own.
++ */
++const findOrCreateMockSocialConnector = async () => {
++  const connectors = await listConnectors();
++  const existing = connectors.find(({ connectorId }) => connectorId === mockSocialConnectorId);
++
++  if (existing) {
++    return existing.id;
++  }
++
++  const { id } = await postConnector({
++    connectorId: mockSocialConnectorId,
++    config: mockSocialConnectorConfig,
++  });
++
++  return id;
++};
++
++/**
++ * Sign in through the mock social connector and return an API client carrying the resulting access
++ * token.
++ *
++ * A social sign-in records `amr=["fed"]` and no `acr`, so the token never satisfies the Account
++ * API's OIDC authentication context policy: sensitive routes keep answering with the legacy
++ * `verification_record.permission_denied` until the request presents a valid verification record.
++ * That is the token the negative cases of the legacy `logto-verification-id` path need, next to
++ * {@link signInAndGetUserApi}, whose fresh password sign-in carries a qualifying context.
++ *
++ * The mock social connector and the identity the sign-in needs are set up here, and the identity
++ * is removed again when the user did not have one, so the account is left as it was found and
++ * callers need no social connector of their own.
++ */
++export const signInWithSocialAndGetUserApi = async (
++  userId: string,
++  config?: Partial<LogtoConfig>
++) => {
++  const connectorId = await findOrCreateMockSocialConnector();
++  const { identities } = await getUser(userId);
++  const existingIdentity = identities[mockSocialConnectorTarget];
++  const socialUserId = existingIdentity?.userId ?? generateStandardId();
++
++  await postUserIdentity(userId, connectorId, {
++    code: 'fake_code',
++    userId: socialUserId,
++    redirectUri: mockSocialRedirectUri,
++  });
++
++  try {
++    const client = await initExperienceClient({
++      config: {
++        endpoint: logtoUrl,
++        appId: demoAppApplicationId,
++        ...config,
++      },
++      redirectUri: demoAppRedirectUri,
++    });
++    const state = 'state';
++    const { verificationId } = await client.getSocialAuthorizationUri(connectorId, {
++      redirectUri: mockSocialRedirectUri,
++      state,
++    });
++
++    await client.verifySocialAuthorization(connectorId, {
++      verificationId,
++      connectorData: {
++        state,
++        redirectUri: mockSocialRedirectUri,
++        code: 'fake_code',
++        userId: socialUserId,
++      },
++    });
++
++    await client.identifyUser({ verificationId });
++
++    const { redirectTo } = await client.submitInteraction();
++    await processSession(client, redirectTo);
++    const accessToken = await client.getAccessToken();
++
++    return baseApi.extend({
++      headers: {
++        Authorization: `Bearer ${accessToken}`,
++      },
++    });
++  } finally {
++    // A lingering identity for this target would collide with a caller linking its own.
++    if (!existingIdentity) {
++      await deleteUserIdentity(userId, mockSocialConnectorTarget);
++    }
++  }
++};
+diff --git a/packages/integration-tests/src/tests/api/account/email-and-phone.test.ts b/packages/integration-tests/src/tests/api/account/email-and-phone.test.ts
+index 1db8d1ecc405e869d8052f1f853e5e4a6f5626ce..0b8f12f8a67378219cf95c2a8d75fdf4f03f2f4d 100644
+--- a/packages/integration-tests/src/tests/api/account/email-and-phone.test.ts
++++ b/packages/integration-tests/src/tests/api/account/email-and-phone.test.ts
+@@ -24,6 +24,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { generateEmail, generatePhone, generateNationalPhoneNumber } from '#src/utils.js';
+@@ -131,8 +132,9 @@ describe('account (email and phone)', () => {
+     });
+ 
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Email],
+       });
+       const newEmail = generateEmail();
+@@ -296,8 +298,9 @@ describe('account (email and phone)', () => {
+     });
+ 
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Email],
+       });
+ 
+@@ -425,8 +428,9 @@ describe('account (email and phone)', () => {
+     });
+ 
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Phone],
+       });
+ 
+@@ -568,8 +572,9 @@ describe('account (email and phone)', () => {
+     });
+ 
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Phone],
+       });
+ 
+diff --git a/packages/integration-tests/src/tests/api/account/grants.test.ts b/packages/integration-tests/src/tests/api/account/grants.test.ts
+index 2ebb8379e94d6f8181da502dd3a3cfa10c41fcd2..f0f68666744b6a7eeaab20fd8065847bdb8e4dad 100644
+--- a/packages/integration-tests/src/tests/api/account/grants.test.ts
++++ b/packages/integration-tests/src/tests/api/account/grants.test.ts
+@@ -13,6 +13,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import {
+   assertRefreshTokenInvalidGrant,
+@@ -43,8 +44,9 @@ describe('account center grant management', () => {
+     });
+ 
+     it('should fail if identity is not verified', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Sessions],
+       });
+ 
+@@ -197,7 +199,13 @@ describe('account center grant management', () => {
+       const grant = grants.find((item) => item.payload.clientId === app.id);
+       assert(grant, new Error('Grant not found for application'));
+ 
+-      await expectRejects(revokeMyAccountGrant(api, grant.id, ''), {
++      // A social sign-in carries no `acr`: the empty verification record is the only proof, and it
++      // is not acceptable.
++      const noAuthenticationContextApi = await signInWithSocialAndGetUserApi(user.id, {
++        scopes: [UserScope.Sessions],
++      });
++
++      await expectRejects(revokeMyAccountGrant(noAuthenticationContextApi, grant.id, ''), {
+         code: 'verification_record.permission_denied',
+         status: 401,
+       });
+diff --git a/packages/integration-tests/src/tests/api/account/index.test.ts b/packages/integration-tests/src/tests/api/account/index.test.ts
+index 6bdd4c645c69c4315555686873939e3c299a0313..3a7756e7d7d562faf4b9ee66b5f5053d6f3f298a 100644
+--- a/packages/integration-tests/src/tests/api/account/index.test.ts
++++ b/packages/integration-tests/src/tests/api/account/index.test.ts
+@@ -13,6 +13,7 @@ import {
+   deleteDefaultTenantUser,
+   initClientAndSignInForDefaultTenant,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { generateEmail, generateUsername } from '#src/utils.js';
+@@ -177,8 +178,9 @@ describe('account', () => {
+     });
+ 
+     it('should fail to update username without identity verification', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password);
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id);
+ 
+       await expectRejects(updateUser(api, { username: generateUsername() }), {
+         code: 'verification_record.permission_denied',
+diff --git a/packages/integration-tests/src/tests/api/account/mfa-backup-codes.test.ts b/packages/integration-tests/src/tests/api/account/mfa-backup-codes.test.ts
+index fa9667cd5e32d20c51737d7905badbe3a007d027..64f074c8372ca750e675c8d6b2ff27a274edca2f 100644
+--- a/packages/integration-tests/src/tests/api/account/mfa-backup-codes.test.ts
++++ b/packages/integration-tests/src/tests/api/account/mfa-backup-codes.test.ts
+@@ -16,6 +16,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import {
+   enableAllPasswordSignInMethods,
+@@ -190,6 +191,12 @@ describe('my-account (mfa - Backup Codes)', () => {
+       const api = await signInAndGetUserApi(username, password, {
+         scopes: [UserScope.Profile, UserScope.Identities],
+       });
++      // Sign in before any MFA factor is bound: a bound factor makes the next sign-in require MFA
++      // verification, which this helper does not answer. A social sign-in carries no `acr`, so the
++      // token alone does not verify the identity either.
++      const noAuthenticationContextApi = await signInWithSocialAndGetUserApi(user.id, {
++        scopes: [UserScope.Profile, UserScope.Identities],
++      });
+       const { secret } = await generateTotpSecret(api);
+       const verificationRecordId = await createVerificationRecordByPassword(api, password);
+ 
+@@ -207,8 +214,8 @@ describe('my-account (mfa - Backup Codes)', () => {
+         codes,
+       });
+ 
+-      // Try to get backup codes without identity verification (no verification record ID)
+-      await expectRejects(getBackupCodes(api, ''), {
++      // Try to get backup codes without identity verification (no verification record ID).
++      await expectRejects(getBackupCodes(noAuthenticationContextApi, ''), {
+         code: 'verification_record.permission_denied',
+         status: 401,
+       });
+@@ -281,6 +288,12 @@ describe('my-account (mfa - Backup Codes)', () => {
+       const api = await signInAndGetUserApi(username, password, {
+         scopes: [UserScope.Profile, UserScope.Identities],
+       });
++      // Sign in before any MFA factor is bound: a bound factor makes the next sign-in require MFA
++      // verification, which this helper does not answer. A social sign-in carries no `acr`, so the
++      // token alone does not verify the identity either.
++      const noAuthenticationContextApi = await signInWithSocialAndGetUserApi(user.id, {
++        scopes: [UserScope.Profile, UserScope.Identities],
++      });
+       const { secret } = await generateTotpSecret(api);
+       const verificationRecordId = await createVerificationRecordByPassword(api, password);
+ 
+@@ -303,10 +316,13 @@ describe('my-account (mfa - Backup Codes)', () => {
+       const backupCodeVerification = mfaVerifications.find(
+         (verification) => verification.type === MfaFactor.BackupCode
+       )!;
+-      await expectRejects(deleteMfaVerification(api, backupCodeVerification.id, ''), {
+-        code: 'verification_record.permission_denied',
+-        status: 401,
+-      });
++      await expectRejects(
++        deleteMfaVerification(noAuthenticationContextApi, backupCodeVerification.id, ''),
++        {
++          code: 'verification_record.permission_denied',
++          status: 401,
++        }
++      );
+ 
+       await deleteDefaultTenantUser(user.id);
+     });
+diff --git a/packages/integration-tests/src/tests/api/account/mfa-settings.test.ts b/packages/integration-tests/src/tests/api/account/mfa-settings.test.ts
+index 4ee268ee15bc6a9d39926fc76e4e32f5fafdb88e..39aac478d9f993ff2b4182cddc7dc3db6396a4b9 100644
+--- a/packages/integration-tests/src/tests/api/account/mfa-settings.test.ts
++++ b/packages/integration-tests/src/tests/api/account/mfa-settings.test.ts
+@@ -14,6 +14,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ 
+@@ -134,8 +135,9 @@ describe('my-account (mfa-settings)', () => {
+     });
+ 
+     it('should throw error if identity is not verified', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Identities],
+       });
+ 
+@@ -257,8 +259,9 @@ describe('my-account (mfa-settings)', () => {
+     });
+ 
+     it('should throw error if identity is not verified', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Identities],
+       });
+ 
+diff --git a/packages/integration-tests/src/tests/api/account/oidc-authentication-context.test.ts b/packages/integration-tests/src/tests/api/account/oidc-authentication-context.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..47709345d7e322eb4b5701865e0d7637a114d84b
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/account/oidc-authentication-context.test.ts
+@@ -0,0 +1,101 @@
++import { UserScope } from '@logto/core-kit';
++import { type KyInstance } from 'ky';
++
++import { enableAllAccountCenterFields } from '#src/api/account-center.js';
++import { authedAdminApi } from '#src/api/api.js';
++import { getSessions, updateMyLogtoConfig } from '#src/api/my-account.js';
++import { createVerificationRecordByPassword } from '#src/api/verification-record.js';
++import {
++  createDefaultTenantUserWithPassword,
++  deleteDefaultTenantUser,
++  signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
++} from '#src/helpers/profile.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { devFeatureTest } from '#src/utils.js';
++
++/** Read the trusted devices, keeping the response so a `401` challenge can be inspected. */
++const getTrustedDevicesResponse = async (api: KyInstance) =>
++  api.get('api/my-account/trusted-devices', {
++    headers: { 'logto-verification-id': '' },
++    throwHttpErrors: false,
++  });
++
++describe('account API authentication context', () => {
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++    await enableAllAccountCenterFields(authedAdminApi);
++  });
++
++  devFeatureTest.it(
++    'accepts a fresh first-party sign-in without a verification record',
++    async () => {
++      const { user, username, password } = await createDefaultTenantUserWithPassword();
++      const api = await signInAndGetUserApi(username, password, {
++        scopes: [
++          UserScope.Profile,
++          UserScope.Identities,
++          UserScope.Sessions,
++          UserScope.TrustedDevices,
++        ],
++      });
++
++      try {
++        // A mutation that needs recent authentication.
++        await expect(updateMyLogtoConfig(api, { mfa: { skipped: true } })).resolves.toMatchObject({
++          mfa: { skipped: true },
++        });
++
++        // Reads that need it as well.
++        await expect(getSessions(api, '')).resolves.toBeDefined();
++        const response = await getTrustedDevicesResponse(api);
++        expect(response.status).toBe(200);
++      } finally {
++        await deleteDefaultTenantUser(user.id);
++      }
++    }
++  );
++
++  it('still accepts a verification record when the token carries no authentication context', async () => {
++    const { user, password } = await createDefaultTenantUserWithPassword();
++    // A social sign-in carries no `acr`, so the legacy verification record is the only proof.
++    const api = await signInWithSocialAndGetUserApi(user.id, {
++      scopes: [UserScope.Profile, UserScope.Identities],
++    });
++
++    try {
++      const verificationRecordId = await createVerificationRecordByPassword(api, password);
++      await expect(
++        updateMyLogtoConfig(api, { mfa: { skipped: true } }, verificationRecordId)
++      ).resolves.toMatchObject({ mfa: { skipped: true } });
++    } finally {
++      await deleteDefaultTenantUser(user.id);
++    }
++  });
++
++  devFeatureTest.it(
++    'answers a first-party caller without recent authentication with the RFC 9470 challenge',
++    async () => {
++      const { user } = await createDefaultTenantUserWithPassword();
++      const api = await signInWithSocialAndGetUserApi(user.id, {
++        scopes: [UserScope.Profile, UserScope.TrustedDevices],
++      });
++
++      try {
++        const response = await getTrustedDevicesResponse(api);
++
++        expect(response.status).toBe(401);
++        await expect(response.json()).resolves.toMatchObject({
++          code: 'verification_record.permission_denied',
++        });
++        expect(response.headers.get('WWW-Authenticate')).toBe(
++          'Bearer error="insufficient_user_authentication", ' +
++            'error_description="Recent user authentication is required", ' +
++            'acr_values="urn:logto:acr:1fa", max_age="600"'
++        );
++      } finally {
++        await deleteDefaultTenantUser(user.id);
++      }
++    }
++  );
++});
+diff --git a/packages/integration-tests/src/tests/api/account/password-update.test.ts b/packages/integration-tests/src/tests/api/account/password-update.test.ts
+index dfb9d0804db4393c2f358ec6b5f3c23fcc65f211..d3b9a38e4281a9e4e06894895793121d22d8b1ae 100644
+--- a/packages/integration-tests/src/tests/api/account/password-update.test.ts
++++ b/packages/integration-tests/src/tests/api/account/password-update.test.ts
+@@ -16,6 +16,7 @@ import {
+   deleteDefaultTenantUser,
+   initClientAndSignInForDefaultTenant,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { generateEmail, generatePassword } from '#src/utils.js';
+@@ -53,8 +54,9 @@ describe('account password update', () => {
+ 
+   describe('POST /my-account/password', () => {
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password);
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id);
+       const newPassword = generatePassword();
+ 
+       await expectRejects(updatePassword(api, 'invalid-verification-record-id', newPassword), {
+@@ -66,8 +68,9 @@ describe('account password update', () => {
+     });
+ 
+     it('should fail if verification record is missing for a user with password', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password);
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id);
+ 
+       await expectRejects(updatePassword(api, undefined, generatePassword()), {
+         code: 'verification_record.permission_denied',
+diff --git a/packages/integration-tests/src/tests/api/account/personal-access-token.test.ts b/packages/integration-tests/src/tests/api/account/personal-access-token.test.ts
+index 3bd49727940305f457e0c1b297fbaa42da48976f..a29b071a822af254953c4bf5bb360f893a96243a 100644
+--- a/packages/integration-tests/src/tests/api/account/personal-access-token.test.ts
++++ b/packages/integration-tests/src/tests/api/account/personal-access-token.test.ts
+@@ -18,6 +18,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   initClientAndSignInForDefaultTenant,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { devFeatureTest } from '#src/utils.js';
+@@ -142,8 +143,16 @@ devFeatureTest.describe('account personal access tokens', () => {
+   });
+ 
+   it('requires identity verification to create, rename, and delete tokens', async () => {
++    // A social sign-in carries no `acr`, so this token alone does not verify the identity.
++    const noAuthenticationContextApi = await signInWithSocialAndGetUserApi(owner.user.id, {
++      scopes: [UserScope.PersonalAccessTokens],
++    });
++
+     await expectRejects(
+-      createPersonalAccessToken(owner.api, { name: 'cli', expiresAt: expiresInDays(1) }),
++      createPersonalAccessToken(noAuthenticationContextApi, {
++        name: 'cli',
++        expiresAt: expiresInDays(1),
++      }),
+       { code: 'verification_record.permission_denied', status: 401 }
+     );
+ 
+@@ -153,11 +162,14 @@ devFeatureTest.describe('account personal access tokens', () => {
+       owner.verificationRecordId
+     );
+ 
+-    await expectRejects(renamePersonalAccessToken(owner.api, { currentName: 'cli', name: 'x' }), {
+-      code: 'verification_record.permission_denied',
+-      status: 401,
+-    });
+-    await expectRejects(deletePersonalAccessToken(owner.api, 'cli'), {
++    await expectRejects(
++      renamePersonalAccessToken(noAuthenticationContextApi, { currentName: 'cli', name: 'x' }),
++      {
++        code: 'verification_record.permission_denied',
++        status: 401,
++      }
++    );
++    await expectRejects(deletePersonalAccessToken(noAuthenticationContextApi, 'cli'), {
+       code: 'verification_record.permission_denied',
+       status: 401,
+     });
+diff --git a/packages/integration-tests/src/tests/api/account/session.test.ts b/packages/integration-tests/src/tests/api/account/session.test.ts
+index e6d062669cf5b645f65e0d6113bb47f49e9666ee..101c12112fd036edb5ef2841aa827694e4d242aa 100644
+--- a/packages/integration-tests/src/tests/api/account/session.test.ts
++++ b/packages/integration-tests/src/tests/api/account/session.test.ts
+@@ -12,6 +12,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import {
+   assertRefreshTokenInvalidGrant,
+@@ -43,8 +44,9 @@ describe('account center session management', () => {
+     });
+ 
+     it('should fail if identity is not verified', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password);
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id);
+ 
+       await expectRejects(getSessions(api, ''), {
+         code: 'verification_record.permission_denied',
+@@ -216,8 +218,9 @@ describe('account center session management', () => {
+     });
+ 
+     it('should fail if identity is not verified', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Sessions],
+       });
+ 
+diff --git a/packages/integration-tests/src/tests/api/account/social-without-verification.test.ts b/packages/integration-tests/src/tests/api/account/social-without-verification.test.ts
+index 66ffdedd3a9978aef681046a5811714bdca01427..39b705fbc1418e7022198473cbefef5c5005803a 100644
+--- a/packages/integration-tests/src/tests/api/account/social-without-verification.test.ts
++++ b/packages/integration-tests/src/tests/api/account/social-without-verification.test.ts
+@@ -30,6 +30,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ import { generateName, generateUsername } from '#src/utils.js';
+@@ -171,8 +172,9 @@ describe('my-account social identities without identity verification', () => {
+   });
+ 
+   it('should require identity verification when password is available', async () => {
+-    const { user, username, password } = await createDefaultTenantUserWithPassword();
+-    const api = await signInAndGetUserApi(username, password, {
++    const { user } = await createDefaultTenantUserWithPassword();
++    // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++    const api = await signInWithSocialAndGetUserApi(user.id, {
+       scopes: [UserScope.Profile, UserScope.Identities],
+     });
+     const socialConnectorId = connectorIdMap.get('social')!;
+@@ -254,8 +256,9 @@ describe('my-account social identities without identity verification', () => {
+   });
+ 
+   it('should require identity verification when replacing with password available', async () => {
+-    const { user, username, password } = await createDefaultTenantUserWithPassword();
+-    const api = await signInAndGetUserApi(username, password, {
++    const { user } = await createDefaultTenantUserWithPassword();
++    // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++    const api = await signInWithSocialAndGetUserApi(user.id, {
+       scopes: [UserScope.Profile, UserScope.Identities],
+     });
+     const socialConnectorId = connectorIdMap.get('social')!;
+@@ -303,8 +306,9 @@ describe('my-account social identities without identity verification', () => {
+   });
+ 
+   it('should require identity verification when deleting with password available', async () => {
+-    const { user, username, password } = await createDefaultTenantUserWithPassword();
+-    const api = await signInAndGetUserApi(username, password, {
++    const { user, password } = await createDefaultTenantUserWithPassword();
++    // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++    const api = await signInWithSocialAndGetUserApi(user.id, {
+       scopes: [UserScope.Profile, UserScope.Identities],
+     });
+     const socialConnectorId = connectorIdMap.get('social')!;
+diff --git a/packages/integration-tests/src/tests/api/account/social.delete-identity.test.ts b/packages/integration-tests/src/tests/api/account/social.delete-identity.test.ts
+index 9542baa38d7587b4665211d19ebaf94d0a87f13e..c1194050d0142ba22018a711ad9115041660fbde 100644
+--- a/packages/integration-tests/src/tests/api/account/social.delete-identity.test.ts
++++ b/packages/integration-tests/src/tests/api/account/social.delete-identity.test.ts
+@@ -22,6 +22,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ 
+@@ -71,8 +72,9 @@ describe('my-account (social delete identity)', () => {
+     });
+ 
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Identities],
+       });
+ 
+diff --git a/packages/integration-tests/src/tests/api/account/social.replace-identity.test.ts b/packages/integration-tests/src/tests/api/account/social.replace-identity.test.ts
+index 92ef41a2eb5197ab3d3b7fa9abbe428c02676744..6e2ea4f61f63b1e210adbf5a6fcd590c7743d8cf 100644
+--- a/packages/integration-tests/src/tests/api/account/social.replace-identity.test.ts
++++ b/packages/integration-tests/src/tests/api/account/social.replace-identity.test.ts
+@@ -25,6 +25,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ 
+@@ -78,8 +79,9 @@ describe('my-account (social replace identity)', () => {
+     });
+ 
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Identities],
+       });
+ 
+diff --git a/packages/integration-tests/src/tests/api/account/social.test.ts b/packages/integration-tests/src/tests/api/account/social.test.ts
+index bcf2d0b4c3b6aa25a39fd8a95413fe399f75cf7f..36d93757b5c99acf461a8e70fec180e27473fab9 100644
+--- a/packages/integration-tests/src/tests/api/account/social.test.ts
++++ b/packages/integration-tests/src/tests/api/account/social.test.ts
+@@ -31,6 +31,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   signInAndGetUserApi,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ 
+@@ -84,8 +85,9 @@ describe('my-account (social)', () => {
+     });
+ 
+     it('should fail if verification record is invalid', async () => {
+-      const { user, username, password } = await createDefaultTenantUserWithPassword();
+-      const api = await signInAndGetUserApi(username, password, {
++      const { user } = await createDefaultTenantUserWithPassword();
++      // A social sign-in carries no `acr`, so the token alone does not verify the identity.
++      const api = await signInWithSocialAndGetUserApi(user.id, {
+         scopes: [UserScope.Profile, UserScope.Identities],
+       });
+ 
+diff --git a/packages/integration-tests/src/tests/api/account/third-party-guard.test.ts b/packages/integration-tests/src/tests/api/account/third-party-guard.test.ts
+index efe2b5ecee91f7be9f020668a7ffd9b8d85a034e..2fa1d5cdace39d4ee77416e7d7eb41756f80e79f 100644
+--- a/packages/integration-tests/src/tests/api/account/third-party-guard.test.ts
++++ b/packages/integration-tests/src/tests/api/account/third-party-guard.test.ts
+@@ -134,4 +134,42 @@ describe('account API third-party guard', () => {
+       await Promise.all([deleteApplication(app.id), deleteDefaultTenantUser(user.id)]);
+     }
+   });
++
++  it('should answer a third-party application that lacks recent authentication without a challenge', async () => {
++    const { user, username, password } = await createDefaultTenantUserWithPassword();
++    const { app, api } = await buildAccountApi(true, username, password, [
++      UserScope.Profile,
++      UserScope.Identities,
++      UserScope.Sessions,
++      UserScope.TrustedDevices,
++    ]);
++
++    try {
++      // The password sign-in carries a fresh `acr`, so the token alone would verify the identity
++      // for a first-party client. A third-party application never gains that from its own token,
++      // and the routes keep answering the legacy error instead of the mutation-only 403.
++      await expectRejects(getSessions(api, ''), {
++        code: 'verification_record.permission_denied',
++        status: 401,
++      });
++      await expectRejects(getMyAccountGrants(api, ''), {
++        code: 'verification_record.permission_denied',
++        status: 401,
++      });
++
++      // Read the raw response: `getTrustedDevicesResponse` rejects a non-2xx status.
++      const response = await api.get('api/my-account/trusted-devices', {
++        headers: { 'logto-verification-id': '' },
++        throwHttpErrors: false,
++      });
++      expect(response.status).toBe(401);
++      await expect(response.json()).resolves.toMatchObject({
++        code: 'verification_record.permission_denied',
++      });
++      // Reauthentication cannot help a third-party caller, so no challenge is offered.
++      expect(response.headers.get('WWW-Authenticate')).toBeNull();
++    } finally {
++      await Promise.all([deleteApplication(app.id), deleteDefaultTenantUser(user.id)]);
++    }
++  });
+ });
+diff --git a/packages/integration-tests/src/tests/api/account/trusted-device.test.ts b/packages/integration-tests/src/tests/api/account/trusted-device.test.ts
+index a88ce91f1a82bf84edaa11caed9010d2eba9aa95..c2dd81cd41c839175249a4ab611b036280bdcc09 100644
+--- a/packages/integration-tests/src/tests/api/account/trusted-device.test.ts
++++ b/packages/integration-tests/src/tests/api/account/trusted-device.test.ts
+@@ -26,6 +26,7 @@ import {
+   createDefaultTenantUserWithPassword,
+   deleteDefaultTenantUser,
+   initClientAndSignInForDefaultTenant,
++  signInWithSocialAndGetUserApi,
+ } from '#src/helpers/profile.js';
+ import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
+ 
+@@ -240,7 +241,12 @@ describe('account trusted device management', () => {
+   });
+ 
+   it('requires identity verification and the trusted-devices scope', async () => {
+-    await expectRejects(getTrustedDevices(owner.api, ''), {
++    // A social sign-in carries no `acr`, so its token alone does not verify the identity.
++    const noAuthenticationContextApi = await signInWithSocialAndGetUserApi(owner.user.id, {
++      scopes: [UserScope.TrustedDevices, UserScope.Sessions],
++    });
++
++    await expectRejects(getTrustedDevices(noAuthenticationContextApi, ''), {
+       code: 'verification_record.permission_denied',
+       status: 401,
+     });

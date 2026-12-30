@@ -1,0 +1,1362 @@
+diff --git a/packages/core/src/routes/interaction/index.ts b/packages/core/src/routes/interaction/index.ts
+index f4b96845df01d36a60359e7f3a2fed75413c9592..63a7da2dab737d90ff7170055895769a829e35de 100644
+--- a/packages/core/src/routes/interaction/index.ts
++++ b/packages/core/src/routes/interaction/index.ts
+@@ -1,14 +1,26 @@
++import { Event } from '@logto/schemas';
+ import type { Provider } from 'oidc-provider';
+ 
++import RequestError from '#src/errors/RequestError/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
++import assertThat from '#src/utils/assert-that.js';
+ 
+ import type { AnonymousRouter } from '../types.js';
+ import koaInteractionBodyGuard from './middleware/koa-interaction-body-guard.js';
+ import koaSessionSignInExperienceGuard from './middleware/koa-session-sign-in-experience-guard.js';
+ import { sendPasscodePayloadGuard, getSocialAuthorizationUrlPayloadGuard } from './types/guard.js';
++import {
++  storeInteractionResult,
++  mergeIdentifiers,
++  getInteractionStorage,
++} from './utils/interaction.js';
+ import { sendPasscodeToIdentifier } from './utils/passcode-validation.js';
+ import { createSocialAuthorizationUrl } from './utils/social-verification.js';
+-import { identifierVerification } from './verifications/index.js';
++import {
++  identifierVerification,
++  profileVerification,
++  mandatoryUserProfileValidation,
++} from './verifications/index.js';
+ 
+ export const identifierPrefix = '/identifier';
+ export const verificationPrefix = '/verification';
+@@ -22,10 +34,29 @@ export default function interactionRoutes<T extends AnonymousRouter>(
+     koaInteractionBodyGuard(),
+     koaSessionSignInExperienceGuard(provider),
+     async (ctx, next) => {
++      const { event } = ctx.interactionPayload;
++
+       // Check interaction session
+       await provider.interactionDetails(ctx.req, ctx.res);
+ 
+-      const verifiedIdentifiers = await identifierVerification(ctx, provider);
++      const { error, verifiedIdentifiers } = await identifierVerification(ctx, provider);
++
++      // Assign identifiers ahead before throwing exceptions
++      await storeInteractionResult({ event, identifiers: verifiedIdentifiers }, ctx, provider);
++
++      if (error) {
++        throw error;
++      }
++
++      const profile = await profileVerification(ctx, verifiedIdentifiers);
++
++      await storeInteractionResult({ profile }, ctx, provider);
++
++      if (event !== Event.ForgotPassword) {
++        await mandatoryUserProfileValidation(ctx, verifiedIdentifiers, profile);
++      }
++
++      // TODO: SignIn Register & ResetPassword submit
+ 
+       ctx.status = 200;
+ 
+@@ -33,6 +64,56 @@ export default function interactionRoutes<T extends AnonymousRouter>(
+     }
+   );
+ 
++  router.patch(
++    identifierPrefix,
++    koaInteractionBodyGuard(),
++    koaSessionSignInExperienceGuard(provider),
++    async (ctx, next) => {
++      const { event } = ctx.interactionPayload;
++
++      const interactionStorage = await getInteractionStorage(ctx, provider);
++
++      // Forgot-password event session validation
++      if (event === Event.ForgotPassword) {
++        assertThat(
++          interactionStorage.event === Event.ForgotPassword,
++          new RequestError({ code: 'session.verification_session_not_found' })
++        );
++      }
++
++      const { error, verifiedIdentifiers } = await identifierVerification(ctx, provider);
++
++      const newIdentifiers = mergeIdentifiers({
++        oldIdentifiers: interactionStorage.identifiers,
++        newIdentifiers: verifiedIdentifiers,
++      });
++
++      // Assign identifiers ahead before throwing exceptions
++      if (verifiedIdentifiers && verifiedIdentifiers.length > 0) {
++        await storeInteractionResult({ event, identifiers: newIdentifiers }, ctx, provider);
++      }
++
++      if (error) {
++        throw error;
++      }
++
++      const profile = await profileVerification(ctx, newIdentifiers);
++
++      const newProfile = { ...interactionStorage.profile, ...profile };
++
++      if (profile) {
++        await storeInteractionResult({ profile: newProfile }, ctx, provider);
++      }
++
++      if (event !== Event.ForgotPassword) {
++        await mandatoryUserProfileValidation(ctx, newIdentifiers, newProfile);
++      }
++
++      // TODO: SignIn Register & ResetPassword submit
++      return next();
++    }
++  );
++
+   router.post(
+     `${verificationPrefix}/social/authorization-uri`,
+     koaGuard({ body: getSocialAuthorizationUrlPayloadGuard }),
+diff --git a/packages/core/src/routes/interaction/middleware/koa-interaction-body-guard.ts b/packages/core/src/routes/interaction/middleware/koa-interaction-body-guard.ts
+index cbcb603f91e092dfd2d8c3af89308da2f5ce4ab3..b93ae33f0501cac6980adaedb0ed0c00cf6740cf 100644
+--- a/packages/core/src/routes/interaction/middleware/koa-interaction-body-guard.ts
++++ b/packages/core/src/routes/interaction/middleware/koa-interaction-body-guard.ts
+@@ -3,8 +3,8 @@ import koaBody from 'koa-body';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+ 
+-import type { InteractionPayload } from '../types/guard.js';
+ import { interactionPayloadGuard } from '../types/guard.js';
++import type { InteractionPayload } from '../types/index.js';
+ 
+ export type WithGuardedIdentifierPayloadContext<ContextT> = ContextT & {
+   interactionPayload: InteractionPayload;
+diff --git a/packages/core/src/routes/interaction/middleware/koa-session-sign-in-experience-guard.ts b/packages/core/src/routes/interaction/middleware/koa-session-sign-in-experience-guard.ts
+index 59cbfba864cd822459f3c181c5da6eb939c881c0..fbcbd604f844db23b85a9609d7aa2c9238d87fb7 100644
+--- a/packages/core/src/routes/interaction/middleware/koa-session-sign-in-experience-guard.ts
++++ b/packages/core/src/routes/interaction/middleware/koa-session-sign-in-experience-guard.ts
+@@ -1,3 +1,4 @@
++import type { SignInExperience } from '@logto/schemas';
+ import { Event } from '@logto/schemas';
+ import type { MiddlewareType } from 'koa';
+ import type { IRouterParamContext } from 'koa-router';
+@@ -12,11 +13,17 @@ import {
+ } from '../utils/sign-in-experience-validation.js';
+ import type { WithGuardedIdentifierPayloadContext } from './koa-interaction-body-guard.js';
+ 
++export type WithSignInExperienceContext<ContextT> = ContextT & {
++  signInExperience: SignInExperience;
++};
++
+ export default function koaSessionSignInExperienceGuard<
+   StateT,
+   ContextT extends WithGuardedIdentifierPayloadContext<IRouterParamContext>,
+   ResponseBodyT
+->(provider: Provider): MiddlewareType<StateT, ContextT, ResponseBodyT> {
++>(
++  provider: Provider
++): MiddlewareType<StateT, WithSignInExperienceContext<ContextT>, ResponseBodyT> {
+   return async (ctx, next) => {
+     const interaction = await provider.interactionDetails(ctx.req, ctx.res);
+     const { event, identifier, profile } = ctx.interactionPayload;
+@@ -39,6 +46,8 @@ export default function koaSessionSignInExperienceGuard<
+       profileValidation(profile, signInExperience);
+     }
+ 
++    ctx.signInExperience = signInExperience;
++
+     return next();
+   };
+ }
+diff --git a/packages/core/src/routes/interaction/middleware/koa-session-sign-inexperience-guard.test.ts b/packages/core/src/routes/interaction/middleware/koa-session-sign-inexperience-guard.test.ts
+index 9f43505593827a097e36ada6afc839b1400b6479..119a163a1419535834745754045b9df4f3e033c2 100644
+--- a/packages/core/src/routes/interaction/middleware/koa-session-sign-inexperience-guard.test.ts
++++ b/packages/core/src/routes/interaction/middleware/koa-session-sign-inexperience-guard.test.ts
+@@ -39,6 +39,7 @@ describe('koaSessionSignInExperienceGuard', () => {
+         identifier: { username: 'username', password: 'password' },
+         profile: { email: 'email' },
+       }),
++      signInExperience: mockSignInExperience,
+     };
+ 
+     await koaSessionSignInExperienceGuard(new Provider(''))(ctx, next);
+diff --git a/packages/core/src/routes/interaction/types/guard.ts b/packages/core/src/routes/interaction/types/guard.ts
+index 43d8cf5fc17f22ccda1e09a0bca723ab5b679bc2..435d92699e29b0755a4cb8afa0b475814211e055 100644
+--- a/packages/core/src/routes/interaction/types/guard.ts
++++ b/packages/core/src/routes/interaction/types/guard.ts
+@@ -1,11 +1,4 @@
+ import { emailRegEx, phoneRegEx, validateRedirectUrl } from '@logto/core-kit';
+-import type {
+-  UsernamePasswordPayload,
+-  EmailPasswordPayload,
+-  EmailPasscodePayload,
+-  PhonePasswordPayload,
+-  PhonePasscodePayload,
+-} from '@logto/schemas';
+ import {
+   usernamePasswordPayloadGuard,
+   emailPasscodePayloadGuard,
+@@ -13,12 +6,14 @@ import {
+   socialConnectorPayloadGuard,
+   eventGuard,
+   profileGuard,
+-  identifierGuard,
++  identifierPayloadGuard,
+   Event,
+ } from '@logto/schemas';
+ import { z } from 'zod';
+ 
+-// Interaction Route Guard
++import { socialUserInfoGuard } from '#src/connectors/types.js';
++
++// Interaction Payload Guard
+ const forgotPasswordInteractionPayloadGuard = z.object({
+   event: z.literal(Event.ForgotPassword),
+   identifier: z.union([emailPasscodePayloadGuard, phonePasscodePayloadGuard]).optional(),
+@@ -33,7 +28,7 @@ const registerInteractionPayloadGuard = z.object({
+ 
+ const signInInteractionPayloadGuard = z.object({
+   event: z.literal(Event.SignIn),
+-  identifier: identifierGuard.optional(),
++  identifier: identifierPayloadGuard.optional(),
+   profile: profileGuard.optional(),
+ });
+ 
+@@ -43,16 +38,6 @@ export const interactionPayloadGuard = z.discriminatedUnion('event', [
+   forgotPasswordInteractionPayloadGuard,
+ ]);
+ 
+-export type InteractionPayload = z.infer<typeof interactionPayloadGuard>;
+-export type IdentifierPayload = z.infer<typeof identifierGuard>;
+-
+-export type PasswordIdentifierPayload =
+-  | UsernamePasswordPayload
+-  | EmailPasswordPayload
+-  | PhonePasswordPayload;
+-
+-export type PasscodeIdentifierPayload = EmailPasscodePayload | PhonePasscodePayload;
+-
+ // Passcode Send Route Payload Guard
+ export const sendPasscodePayloadGuard = z.union([
+   z.object({
+@@ -64,7 +49,6 @@ export const sendPasscodePayloadGuard = z.union([
+     phone: z.string().regex(phoneRegEx),
+   }),
+ ]);
+-export type SendPasscodePayload = z.infer<typeof sendPasscodePayloadGuard>;
+ 
+ // Social Authorization Uri Route Payload Guard
+ export const getSocialAuthorizationUrlPayloadGuard = z.object({
+@@ -72,8 +56,6 @@ export const getSocialAuthorizationUrlPayloadGuard = z.object({
+   state: z.string(),
+   redirectUri: z.string().refine((url) => validateRedirectUrl(url, 'web')),
+ });
+-export type SocialAuthorizationUrlPayload = z.infer<typeof getSocialAuthorizationUrlPayloadGuard>;
+-
+ // Register Profile Guard
+ const emailProfileGuard = emailPasscodePayloadGuard.pick({ email: true });
+ const phoneProfileGuard = phonePasscodePayloadGuard.pick({ phone: true });
+@@ -85,3 +67,38 @@ export const registerProfileSafeGuard = z.union([
+   phoneProfileGuard,
+   socialProfileGuard,
+ ]);
++
++// Identifier Guard
++export const accountIdIdentifierGuard = z.object({
++  key: z.literal('accountId'),
++  value: z.string(),
++});
++
++export const verifiedEmailIdentifierGuard = z.object({
++  key: z.literal('emailVerified'),
++  value: z.string(),
++});
++
++export const verifiedPhoneIdentifierGuard = z.object({
++  key: z.literal('phoneVerified'),
++  value: z.string(),
++});
++
++export const socialIdentifierGuard = z.object({
++  key: z.literal('social'),
++  connectorId: z.string(),
++  value: socialUserInfoGuard,
++});
++
++export const identifierGuard = z.discriminatedUnion('key', [
++  accountIdIdentifierGuard,
++  verifiedEmailIdentifierGuard,
++  verifiedPhoneIdentifierGuard,
++  socialIdentifierGuard,
++]);
++
++export const customInteractionResultGuard = z.object({
++  event: eventGuard,
++  profile: profileGuard.optional(),
++  identifiers: z.array(identifierGuard).optional(),
++});
+diff --git a/packages/core/src/routes/interaction/types/index.ts b/packages/core/src/routes/interaction/types/index.ts
+index 5087937bb9d06b6df8194304b92a352a9351b6bc..59d84291819c784bd2e87077abe8219bfdd08300 100644
+--- a/packages/core/src/routes/interaction/types/index.ts
++++ b/packages/core/src/routes/interaction/types/index.ts
+@@ -1,31 +1,55 @@
++import type {
++  UsernamePasswordPayload,
++  EmailPasswordPayload,
++  EmailPasscodePayload,
++  PhonePasswordPayload,
++  PhonePasscodePayload,
++} from '@logto/schemas';
+ import type { Context } from 'koa';
+ import type { IRouterParamContext } from 'koa-router';
++import type { z } from 'zod';
+ 
+ import type { SocialUserInfo } from '#src/connectors/types.js';
+ 
+ import type { WithGuardedIdentifierPayloadContext } from '../middleware/koa-interaction-body-guard.js';
++import type {
++  interactionPayloadGuard,
++  sendPasscodePayloadGuard,
++  getSocialAuthorizationUrlPayloadGuard,
++  accountIdIdentifierGuard,
++  verifiedEmailIdentifierGuard,
++  verifiedPhoneIdentifierGuard,
++  socialIdentifierGuard,
++  identifierGuard,
++  customInteractionResultGuard,
++} from './guard.js';
+ 
+-export type Identifier =
+-  | AccountIdIdentifier
+-  | VerifiedEmailIdentifier
+-  | VerifiedPhoneIdentifier
+-  | SocialIdentifier;
++// Payload Types
++export type InteractionPayload = z.infer<typeof interactionPayloadGuard>;
+ 
+-export type AccountIdIdentifier = { key: 'accountId'; value: string };
++export type PasswordIdentifierPayload =
++  | UsernamePasswordPayload
++  | EmailPasswordPayload
++  | PhonePasswordPayload;
+ 
+-export type VerifiedEmailIdentifier = { key: 'emailVerified'; value: string };
++export type PasscodeIdentifierPayload = EmailPasscodePayload | PhonePasscodePayload;
+ 
+-export type VerifiedPhoneIdentifier = { key: 'phoneVerified'; value: string };
++export type SendPasscodePayload = z.infer<typeof sendPasscodePayloadGuard>;
+ 
+-export type SocialIdentifier = { key: 'social'; connectorId: string; value: UseInfo };
++export type SocialAuthorizationUrlPayload = z.infer<typeof getSocialAuthorizationUrlPayloadGuard>;
+ 
+-type UseInfo = {
+-  email?: string;
+-  phone?: string;
+-  name?: string;
+-  avatar?: string;
+-  id: string;
+-};
++// Identifier Types
++export type AccountIdIdentifier = z.infer<typeof accountIdIdentifierGuard>;
++
++export type VerifiedEmailIdentifier = z.infer<typeof verifiedEmailIdentifierGuard>;
++
++export type VerifiedPhoneIdentifier = z.infer<typeof verifiedPhoneIdentifierGuard>;
++
++export type SocialIdentifier = z.infer<typeof socialIdentifierGuard>;
++
++export type Identifier = z.infer<typeof identifierGuard>;
++
++export type CustomInteractionResult = z.infer<typeof customInteractionResultGuard>;
+ 
+ export type InteractionContext = WithGuardedIdentifierPayloadContext<IRouterParamContext & Context>;
+ 
+diff --git a/packages/core/src/routes/interaction/utils/index.ts b/packages/core/src/routes/interaction/utils/index.ts
+index a12d4a188e92cda57e422fcddd87c22412ff84ff..4d529015ed4cafdec575879194f94ebe4040b318 100644
+--- a/packages/core/src/routes/interaction/utils/index.ts
++++ b/packages/core/src/routes/interaction/utils/index.ts
+@@ -1,10 +1,6 @@
+-import type { Profile, SocialConnectorPayload, User } from '@logto/schemas';
++import type { Profile, SocialConnectorPayload, User, IdentifierPayload } from '@logto/schemas';
+ 
+-import type {
+-  PasscodeIdentifierPayload,
+-  IdentifierPayload,
+-  PasswordIdentifierPayload,
+-} from '../types/guard.js';
++import type { PasscodeIdentifierPayload, PasswordIdentifierPayload } from '../types/index.js';
+ 
+ export const isPasswordIdentifier = (
+   identifier: IdentifierPayload
+diff --git a/packages/core/src/routes/interaction/utils/interaction.test.ts b/packages/core/src/routes/interaction/utils/interaction.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..274f97d97cda7cb3b43116cdfb49b6daa024f69b
+--- /dev/null
++++ b/packages/core/src/routes/interaction/utils/interaction.test.ts
+@@ -0,0 +1,45 @@
++import type { Identifier } from '../types/index.js';
++import { mergeIdentifiers } from './interaction.js';
++
++describe('interaction utils', () => {
++  const usernameIdentifier: Identifier = { key: 'accountId', value: 'foo' };
++  const emailIdentifier: Identifier = { key: 'emailVerified', value: 'foo@logto.io' };
++  const phoneIdentifier: Identifier = { key: 'phoneVerified', value: '12346' };
++
++  it('mergeIdentifiers', () => {
++    expect(mergeIdentifiers({})).toEqual(undefined);
++    expect(mergeIdentifiers({ oldIdentifiers: [usernameIdentifier] })).toEqual([
++      usernameIdentifier,
++    ]);
++    expect(mergeIdentifiers({ newIdentifiers: [usernameIdentifier] })).toEqual([
++      usernameIdentifier,
++    ]);
++    expect(
++      mergeIdentifiers({
++        oldIdentifiers: [usernameIdentifier],
++        newIdentifiers: [usernameIdentifier],
++      })
++    ).toEqual([usernameIdentifier]);
++
++    expect(
++      mergeIdentifiers({
++        oldIdentifiers: [emailIdentifier],
++        newIdentifiers: [usernameIdentifier],
++      })
++    ).toEqual([emailIdentifier, usernameIdentifier]);
++
++    expect(
++      mergeIdentifiers({
++        oldIdentifiers: [emailIdentifier, phoneIdentifier],
++        newIdentifiers: [phoneIdentifier, usernameIdentifier],
++      })
++    ).toEqual([emailIdentifier, phoneIdentifier, usernameIdentifier]);
++
++    expect(
++      mergeIdentifiers({
++        oldIdentifiers: [emailIdentifier, phoneIdentifier],
++        newIdentifiers: [usernameIdentifier],
++      })
++    ).toEqual([emailIdentifier, phoneIdentifier, usernameIdentifier]);
++  });
++});
+diff --git a/packages/core/src/routes/interaction/utils/interaction.ts b/packages/core/src/routes/interaction/utils/interaction.ts
+index 0e65117f59458787d427e6ade042b303b2a91636..fd555c8a976ee36b51adf4a1c434bfc00f82d9a6 100644
+--- a/packages/core/src/routes/interaction/utils/interaction.ts
++++ b/packages/core/src/routes/interaction/utils/interaction.ts
+@@ -2,12 +2,61 @@ import type { Event } from '@logto/schemas';
+ import type { Context } from 'koa';
+ import type { Provider } from 'oidc-provider';
+ 
+-import type { Identifier } from '../types/index.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import assertThat from '#src/utils/assert-that.js';
+ 
+-export const assignIdentifierVerificationResult = async (
+-  payload: { event: Event; identifiers: Identifier[] },
++import { customInteractionResultGuard } from '../types/guard.js';
++import type { Identifier, CustomInteractionResult } from '../types/index.js';
++
++// Unique identifier type is required
++export const mergeIdentifiers = (pairs: {
++  newIdentifiers?: Identifier[];
++  oldIdentifiers?: Identifier[];
++}) => {
++  const { newIdentifiers, oldIdentifiers } = pairs;
++
++  if (!newIdentifiers) {
++    return oldIdentifiers;
++  }
++
++  if (!oldIdentifiers) {
++    return newIdentifiers;
++  }
++
++  const leftOvers = oldIdentifiers.filter((oldIdentifier) => {
++    return !newIdentifiers.some((newIdentifier) => newIdentifier.key === oldIdentifier.key);
++  });
++
++  return [...leftOvers, ...newIdentifiers];
++};
++
++export const storeInteractionResult = async (
++  payload: Omit<CustomInteractionResult, 'event'> & { event?: Event },
+   ctx: Context,
+   provider: Provider
+ ) => {
+-  await provider.interactionResult(ctx.req, ctx.res, payload, { mergeWithLastSubmission: true });
++  // The "mergeWithLastSubmission" will only merge current request's interaction results,
++  // manually merge with previous interaction results
++  // refer to: https://github.com/panva/node-oidc-provider/blob/c243bf6b6663c41ff3e75c09b95fb978eba87381/lib/actions/authorization/interactions.js#L106
++
++  const { result } = await provider.interactionDetails(ctx.req, ctx.res);
++
++  await provider.interactionResult(
++    ctx.req,
++    ctx.res,
++    { ...result, ...payload },
++    { mergeWithLastSubmission: true }
++  );
++};
++
++export const getInteractionStorage = async (ctx: Context, provider: Provider) => {
++  const result = await provider.interactionDetails(ctx.req, ctx.res);
++  const parseResult = customInteractionResultGuard.safeParse(result);
++
++  assertThat(
++    parseResult.success,
++    new RequestError({ code: 'session.verification_session_not_found' })
++  );
++
++  return parseResult.data;
+ };
+diff --git a/packages/core/src/routes/interaction/utils/passcode-validation.test.ts b/packages/core/src/routes/interaction/utils/passcode-validation.test.ts
+index 2d653956e2407c98ac8d4588e5de8f19cd37484d..e8c5d27f22e091f7c79cc729241b91127bd83d8d 100644
+--- a/packages/core/src/routes/interaction/utils/passcode-validation.test.ts
++++ b/packages/core/src/routes/interaction/utils/passcode-validation.test.ts
+@@ -2,7 +2,7 @@ import { PasscodeType, Event } from '@logto/schemas';
+ 
+ import { createPasscode, sendPasscode } from '#src/lib/passcode.js';
+ 
+-import type { SendPasscodePayload } from '../types/guard.js';
++import type { SendPasscodePayload } from '../types/index.js';
+ import { sendPasscodeToIdentifier } from './passcode-validation.js';
+ 
+ jest.mock('#src/lib/passcode.js', () => ({
+diff --git a/packages/core/src/routes/interaction/utils/passcode-validation.ts b/packages/core/src/routes/interaction/utils/passcode-validation.ts
+index ac473555d18474c987ecfb96b23c18aff8cfcc7b..66adc62f67814409b5ef4e2c0badce98632808ce 100644
+--- a/packages/core/src/routes/interaction/utils/passcode-validation.ts
++++ b/packages/core/src/routes/interaction/utils/passcode-validation.ts
+@@ -5,7 +5,7 @@ import { createPasscode, sendPasscode, verifyPasscode } from '#src/lib/passcode.
+ import type { LogContext } from '#src/middleware/koa-log.js';
+ import { getPasswordlessRelatedLogType } from '#src/routes/session/utils.js';
+ 
+-import type { SendPasscodePayload, PasscodeIdentifierPayload } from '../types/guard.js';
++import type { SendPasscodePayload, PasscodeIdentifierPayload } from '../types/index.js';
+ 
+ /**
+  * Refactor Needed:
+diff --git a/packages/core/src/routes/interaction/utils/sign-in-experience-validation.ts b/packages/core/src/routes/interaction/utils/sign-in-experience-validation.ts
+index 0685fbb5d2b8fb80ac4a7805a401948dee90fee3..47c285d2b0a7c7f1c645df34553efd83b0f8a090 100644
+--- a/packages/core/src/routes/interaction/utils/sign-in-experience-validation.ts
++++ b/packages/core/src/routes/interaction/utils/sign-in-experience-validation.ts
+@@ -1,11 +1,9 @@
+-import type { SignInExperience, Profile } from '@logto/schemas';
++import type { SignInExperience, Profile, IdentifierPayload } from '@logto/schemas';
+ import { SignUpIdentifier, SignInMode, SignInIdentifier, Event } from '@logto/schemas';
+ 
+ import RequestError from '#src/errors/RequestError/index.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+-import type { IdentifierPayload } from '../types/guard.js';
+-
+ const forbiddenEventError = new RequestError({ code: 'auth.forbidden', status: 403 });
+ 
+ const forbiddenIdentifierError = new RequestError({
+diff --git a/packages/core/src/routes/interaction/utils/social-verification.ts b/packages/core/src/routes/interaction/utils/social-verification.ts
+index de62ad33984199e0b287f0a1bed9e02f39475b8b..787b69c6085631dda3a37fe190d32e6fa46ef1ec 100644
+--- a/packages/core/src/routes/interaction/utils/social-verification.ts
++++ b/packages/core/src/routes/interaction/utils/social-verification.ts
+@@ -7,7 +7,7 @@ import { getUserInfoByAuthCode } from '#src/lib/social.js';
+ import type { LogContext } from '#src/middleware/koa-log.js';
+ import assertThat from '#src/utils/assert-that.js';
+ 
+-import type { SocialAuthorizationUrlPayload } from '../types/guard.js';
++import type { SocialAuthorizationUrlPayload } from '../types/index.js';
+ 
+ export const createSocialAuthorizationUrl = async (payload: SocialAuthorizationUrlPayload) => {
+   const { connectorId, state, redirectUri } = payload;
+diff --git a/packages/core/src/routes/interaction/verifications/identifier-verification.test.ts b/packages/core/src/routes/interaction/verifications/identifier-verification.test.ts
+index db4e8cfc08fd5c073c2c62c72d05c2f7ce75ae7b..fa8af649904be46d9138acc80a1368653094cb82 100644
+--- a/packages/core/src/routes/interaction/verifications/identifier-verification.test.ts
++++ b/packages/core/src/routes/interaction/verifications/identifier-verification.test.ts
+@@ -1,11 +1,12 @@
+ import { Event } from '@logto/schemas';
+ import { Provider } from 'oidc-provider';
+ 
++import RequestError from '#src/errors/RequestError/index.js';
+ import { verifyUserPassword } from '#src/lib/user.js';
+ import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
+ 
+ import findUserByIdentifier from '../utils/find-user-by-identifier.js';
+-import { assignIdentifierVerificationResult } from '../utils/interaction.js';
++import { storeInteractionResult } from '../utils/interaction.js';
+ import { verifyIdentifierByPasscode } from '../utils/passcode-validation.js';
+ import identifierVerification from './identifier-verification.js';
+ 
+@@ -16,7 +17,7 @@ jest.mock('#src/lib/user.js', () => ({
+ jest.mock('../utils/find-user-by-identifier.js', () => jest.fn());
+ 
+ jest.mock('../utils/interaction.js', () => ({
+-  assignIdentifierVerificationResult: jest.fn(),
++  storeInteractionResult: jest.fn(),
+ }));
+ 
+ jest.mock('../utils/passcode-validation.js', () => ({
+@@ -43,6 +44,7 @@ describe('identifier verification', () => {
+ 
+   it('username password user not found', async () => {
+     findUserByIdentifierMock.mockResolvedValueOnce(null);
++
+     const identifier = {
+       username: 'username',
+       password: 'password',
+@@ -77,7 +79,9 @@ describe('identifier verification', () => {
+       }),
+     };
+ 
+-    await expect(identifierVerification(ctx, new Provider(''))).rejects.toThrow();
++    await expect(identifierVerification(ctx, new Provider(''))).resolves.toEqual({
++      error: new RequestError({ code: 'user.suspended', status: 401 }),
++    });
+     expect(findUserByIdentifier).toBeCalledWith({ username: 'username' });
+     expect(verifyUserPassword).toBeCalledWith({ id: 'foo' }, 'password');
+   });
+@@ -102,7 +106,7 @@ describe('identifier verification', () => {
+     const result = await identifierVerification(ctx, new Provider(''));
+     expect(findUserByIdentifier).toBeCalledWith({ email: 'email' });
+     expect(verifyUserPassword).toBeCalledWith({ id: 'foo' }, 'password');
+-    expect(result).toEqual([{ key: 'accountId', value: 'foo' }]);
++    expect(result).toEqual({ verifiedIdentifiers: [{ key: 'accountId', value: 'foo' }] });
+   });
+ 
+   it('phone password', async () => {
+@@ -125,7 +129,7 @@ describe('identifier verification', () => {
+     const result = await identifierVerification(ctx, new Provider(''));
+     expect(findUserByIdentifier).toBeCalledWith({ phone: 'phone' });
+     expect(verifyUserPassword).toBeCalledWith({ id: 'foo' }, 'password');
+-    expect(result).toEqual([{ key: 'accountId', value: 'foo' }]);
++    expect(result).toEqual({ verifiedIdentifiers: [{ key: 'accountId', value: 'foo' }] });
+   });
+ 
+   it('email passcode with no profile', async () => {
+@@ -148,10 +152,12 @@ describe('identifier verification', () => {
+     );
+     expect(findUserByIdentifier).toBeCalledWith(identifier);
+ 
+-    expect(result).toEqual([
+-      { key: 'accountId', value: 'foo' },
+-      { key: 'emailVerified', value: 'email' },
+-    ]);
++    expect(result).toEqual({
++      verifiedIdentifiers: [
++        { key: 'accountId', value: 'foo' },
++        { key: 'emailVerified', value: 'email' },
++      ],
++    });
+   });
+ 
+   it('email passcode with no profile and no user should throw and assign interaction', async () => {
+@@ -160,6 +166,7 @@ describe('identifier verification', () => {
+ 
+     const ctx = {
+       ...baseCtx,
++      method: 'put',
+       interactionPayload: Object.freeze({
+         event: Event.SignIn,
+         identifier,
+@@ -168,21 +175,19 @@ describe('identifier verification', () => {
+ 
+     const provider = new Provider('');
+ 
+-    await expect(identifierVerification(ctx, provider)).rejects.toThrow();
++    const result = await identifierVerification(ctx, provider);
++
+     expect(verifyIdentifierByPasscodeMock).toBeCalledWith(
+       { ...identifier, event: Event.SignIn },
+       'jti',
+       log
+     );
+     expect(findUserByIdentifier).toBeCalledWith(identifier);
+-    expect(assignIdentifierVerificationResult).toBeCalledWith(
+-      {
+-        event: Event.SignIn,
+-        identifiers: [{ key: 'emailVerified', value: 'email' }],
+-      },
+-      ctx,
+-      provider
+-    );
++
++    expect(result).toEqual({
++      error: new RequestError({ code: 'user.user_not_exist', status: 404 }),
++      verifiedIdentifiers: [{ key: 'emailVerified', value: 'email' }],
++    });
+   });
+ 
+   it('forgot password email passcode with no profile and no user should throw', async () => {
+@@ -199,14 +204,16 @@ describe('identifier verification', () => {
+ 
+     const provider = new Provider('');
+ 
+-    await expect(identifierVerification(ctx, provider)).rejects.toThrow();
++    await expect(identifierVerification(ctx, provider)).resolves.toEqual({
++      error: new RequestError({ code: 'user.user_not_exist', status: 404 }),
++    });
+     expect(verifyIdentifierByPasscodeMock).toBeCalledWith(
+       { ...identifier, event: Event.ForgotPassword },
+       'jti',
+       log
+     );
+     expect(findUserByIdentifier).toBeCalledWith(identifier);
+-    expect(assignIdentifierVerificationResult).not.toBeCalled();
++    expect(storeInteractionResult).not.toBeCalled();
+   });
+ 
+   it('email passcode with profile', async () => {
+@@ -231,7 +238,7 @@ describe('identifier verification', () => {
+     );
+     expect(findUserByIdentifierMock).not.toBeCalled();
+ 
+-    expect(result).toEqual([{ key: 'emailVerified', value: 'email' }]);
++    expect(result).toEqual({ verifiedIdentifiers: [{ key: 'emailVerified', value: 'email' }] });
+   });
+ 
+   it('phone passcode with no profile', async () => {
+@@ -254,10 +261,12 @@ describe('identifier verification', () => {
+     );
+     expect(findUserByIdentifier).toBeCalledWith(identifier);
+ 
+-    expect(result).toEqual([
+-      { key: 'accountId', value: 'foo' },
+-      { key: 'phoneVerified', value: 'phone' },
+-    ]);
++    expect(result).toEqual({
++      verifiedIdentifiers: [
++        { key: 'accountId', value: 'foo' },
++        { key: 'phoneVerified', value: 'phone' },
++      ],
++    });
+   });
+ 
+   it('phone passcode with profile', async () => {
+@@ -282,6 +291,6 @@ describe('identifier verification', () => {
+     );
+     expect(findUserByIdentifierMock).not.toBeCalled();
+ 
+-    expect(result).toEqual([{ key: 'phoneVerified', value: 'phone' }]);
++    expect(result).toEqual({ verifiedIdentifiers: [{ key: 'phoneVerified', value: 'phone' }] });
+   });
+ });
+diff --git a/packages/core/src/routes/interaction/verifications/identifier-verification.ts b/packages/core/src/routes/interaction/verifications/identifier-verification.ts
+index f4f7d166098c9fa6235cb68ff0b3064a0c6eb707..7ac4d925565380f6d0670aafdd99e366f6adfe94 100644
+--- a/packages/core/src/routes/interaction/verifications/identifier-verification.ts
++++ b/packages/core/src/routes/interaction/verifications/identifier-verification.ts
+@@ -5,36 +5,47 @@ import type { Provider } from 'oidc-provider';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { findSocialRelatedUser } from '#src/lib/social.js';
+ import { verifyUserPassword } from '#src/lib/user.js';
+-import assertThat from '#src/utils/assert-that.js';
+ import { maskUserInfo } from '#src/utils/format.js';
+ 
+-import type { PasswordIdentifierPayload, PasscodeIdentifierPayload } from '../types/guard.js';
+-import type { InteractionContext, Identifier, SocialIdentifier } from '../types/index.js';
++import type {
++  PasswordIdentifierPayload,
++  PasscodeIdentifierPayload,
++  InteractionContext,
++  Identifier,
++  SocialIdentifier,
++} from '../types/index.js';
+ import findUserByIdentifier from '../utils/find-user-by-identifier.js';
+ import { isPasscodeIdentifier, isPasswordIdentifier, isProfileIdentifier } from '../utils/index.js';
+-import { assignIdentifierVerificationResult } from '../utils/interaction.js';
+ import { verifyIdentifierByPasscode } from '../utils/passcode-validation.js';
+ import { verifySocialIdentity } from '../utils/social-verification.js';
+ 
++type ReturnResult = {
++  error?: RequestError;
++  verifiedIdentifiers?: Identifier[];
++};
++
+ const passwordIdentifierVerification = async (
+   identifier: PasswordIdentifierPayload
+-): Promise<Identifier[]> => {
++): Promise<ReturnResult> => {
+   // TODO: Log
+   const { password, ...identity } = identifier;
+   const user = await findUserByIdentifier(identity);
+   const verifiedUser = await verifyUserPassword(user, password);
+ 
+   const { isSuspended, id } = verifiedUser;
+-  assertThat(!isSuspended, new RequestError({ code: 'user.suspended', status: 401 }));
+ 
+-  return [{ key: 'accountId', value: id }];
++  if (isSuspended) {
++    return { error: new RequestError({ code: 'user.suspended', status: 401 }) };
++  }
++
++  return { verifiedIdentifiers: [{ key: 'accountId', value: id }] };
+ };
+ 
+ const passcodeIdentifierVerification = async (
+   payload: { event: Event; identifier: PasscodeIdentifierPayload; profile?: Profile },
+   ctx: InteractionContext,
+   provider: Provider
+-): Promise<Identifier[]> => {
++): Promise<ReturnResult> => {
+   const { identifier, event, profile } = payload;
+   const { jti } = await provider.interactionDetails(ctx.req, ctx.res);
+ 
+@@ -47,36 +58,37 @@ const passcodeIdentifierVerification = async (
+ 
+   // Return the verified identity directly if it is for new profile identity verification
+   if (isProfileIdentifier(identifier, profile)) {
+-    return [verifiedPasscodeIdentifier];
++    return { verifiedIdentifiers: [verifiedPasscodeIdentifier] };
+   }
+ 
+   const user = await findUserByIdentifier(identifier);
+ 
+   if (!user) {
+-    // Throw verification result and assign verified identifiers
+-    if (event !== Event.ForgotPassword) {
+-      await assignIdentifierVerificationResult(
+-        { event, identifiers: [verifiedPasscodeIdentifier] },
+-        ctx,
+-        provider
+-      );
+-    }
+-
+-    throw new RequestError({ code: 'user.user_not_exist', status: 404 });
++    return {
++      error: new RequestError({ code: 'user.user_not_exist', status: 404 }),
++      verifiedIdentifiers:
++        event === Event.ForgotPassword ? undefined : [verifiedPasscodeIdentifier],
++    };
+   }
+ 
+   const { id, isSuspended } = user;
+-  assertThat(!isSuspended, new RequestError({ code: 'user.suspended', status: 401 }));
+ 
+-  return [{ key: 'accountId', value: id }, verifiedPasscodeIdentifier];
++  if (isSuspended) {
++    return {
++      error: new RequestError({ code: 'user.suspended', status: 401 }),
++    };
++  }
++
++  return {
++    verifiedIdentifiers: [{ key: 'accountId', value: id }, verifiedPasscodeIdentifier],
++  };
+ };
+ 
+ const socialIdentifierVerification = async (
+-  payload: { event: Event; identifier: SocialConnectorPayload; profile?: Profile },
+-  ctx: InteractionContext,
+-  provider: Provider
+-): Promise<Identifier[]> => {
+-  const { event, identifier, profile } = payload;
++  payload: { identifier: SocialConnectorPayload; profile?: Profile },
++  ctx: InteractionContext
++): Promise<ReturnResult> => {
++  const { identifier, profile } = payload;
+   const userInfo = await verifySocialIdentity(identifier, ctx.log);
+ 
+   const { connectorId } = identifier;
+@@ -84,47 +96,48 @@ const socialIdentifierVerification = async (
+ 
+   // Return the verified identity directly if it is for new profile identity verification
+   if (isProfileIdentifier(identifier, profile)) {
+-    return [socialIdentifier];
++    return { verifiedIdentifiers: [socialIdentifier] };
+   }
+ 
+   const user = await findUserByIdentifier({ connectorId, userInfo });
+ 
+   if (!user) {
+-    // Throw verification result and assign verified identifiers
+-    await assignIdentifierVerificationResult(
+-      { event, identifiers: [socialIdentifier] },
+-      ctx,
+-      provider
+-    );
+-
+     const relatedInfo = await findSocialRelatedUser(userInfo);
+ 
+-    throw new RequestError(
+-      {
+-        code: 'user.identity_not_exists',
+-        status: 422,
+-      },
+-      relatedInfo && { relatedUser: maskUserInfo(relatedInfo[0]) }
+-    );
++    return {
++      error: new RequestError(
++        {
++          code: 'user.identity_not_exists',
++          status: 422,
++        },
++        relatedInfo && { relatedUser: maskUserInfo(relatedInfo[0]) }
++      ),
++      verifiedIdentifiers: [socialIdentifier],
++    };
+   }
+ 
+   const { id, isSuspended } = user;
+-  assertThat(!isSuspended, new RequestError({ code: 'user.suspended', status: 401 }));
+ 
+-  return [
+-    { key: 'accountId', value: id },
+-    { key: 'social', connectorId, value: userInfo },
+-  ];
++  if (isSuspended) {
++    return { error: new RequestError({ code: 'user.suspended', status: 401 }) };
++  }
++
++  return {
++    verifiedIdentifiers: [
++      { key: 'accountId', value: id },
++      { key: 'social', connectorId, value: userInfo },
++    ],
++  };
+ };
+ 
+ export default async function identifierVerification(
+   ctx: InteractionContext,
+   provider: Provider
+-): Promise<Identifier[]> {
++): Promise<ReturnResult> {
+   const { identifier, event, profile } = ctx.interactionPayload;
+ 
+   if (!identifier) {
+-    return [];
++    return {};
+   }
+ 
+   if (isPasswordIdentifier(identifier)) {
+@@ -136,5 +149,5 @@ export default async function identifierVerification(
+   }
+ 
+   // Social Identifier
+-  return socialIdentifierVerification({ event, identifier, profile }, ctx, provider);
++  return socialIdentifierVerification({ identifier, profile }, ctx);
+ }
+diff --git a/packages/core/src/routes/interaction/verifications/index.ts b/packages/core/src/routes/interaction/verifications/index.ts
+index ff1c414cbb95c9ea825480681af511e7695d67b4..a8208a4197b103264303629cd0538c0dd0be6afb 100644
+--- a/packages/core/src/routes/interaction/verifications/index.ts
++++ b/packages/core/src/routes/interaction/verifications/index.ts
+@@ -1 +1,3 @@
+ export { default as identifierVerification } from './identifier-verification.js';
++export { default as profileVerification } from './profile-verification.js';
++export { default as mandatoryUserProfileValidation } from './mandatory-user-profile-validation.js';
+diff --git a/packages/core/src/routes/interaction/verifications/mandatory-user-profile-validation.test.ts b/packages/core/src/routes/interaction/verifications/mandatory-user-profile-validation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9f6721255d22f7fd487d98adb8857944249bb62
+--- /dev/null
++++ b/packages/core/src/routes/interaction/verifications/mandatory-user-profile-validation.test.ts
+@@ -0,0 +1,161 @@
++import { MissingProfile, SignUpIdentifier } from '@logto/schemas';
++
++import { mockSignInExperience } from '#src/__mocks__/sign-in-experience.js';
++import RequestError from '#src/errors/RequestError/index.js';
++import { findUserById } from '#src/queries/user.js';
++import { createContextWithRouteParameters } from '#src/utils/test-utils.js';
++
++import type { Identifier } from '../types/index.js';
++import { isUserPasswordSet } from '../utils/index.js';
++import mandatoryUserProfileValidation from './mandatory-user-profile-validation.js';
++
++jest.mock('#src/queries/user.js', () => ({
++  findUserById: jest.fn(),
++}));
++
++jest.mock('../utils/index.js', () => ({
++  isUserPasswordSet: jest.fn(),
++}));
++
++describe('mandatoryUserProfileValidation', () => {
++  const baseCtx = createContextWithRouteParameters();
++  const identifiers: Identifier[] = [{ key: 'accountId', value: 'foo' }];
++
++  it('username and password missing but required', async () => {
++    const ctx = {
++      ...baseCtx,
++      signInExperience: mockSignInExperience,
++    };
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { email: 'email' })
++    ).rejects.toMatchError(
++      new RequestError(
++        { code: 'user.missing_profile', status: 422 },
++        { missingProfile: [MissingProfile.password, MissingProfile.username] }
++      )
++    );
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, {
++        username: 'username',
++        password: 'password',
++      })
++    ).resolves.not.toThrow();
++  });
++
++  it('user account has username and password', async () => {
++    (findUserById as jest.Mock).mockResolvedValueOnce({
++      username: 'foo',
++    });
++    (isUserPasswordSet as jest.Mock).mockResolvedValueOnce(true);
++
++    const ctx = {
++      ...baseCtx,
++      signInExperience: mockSignInExperience,
++    };
++
++    await expect(mandatoryUserProfileValidation(ctx, identifiers, {})).resolves.not.toThrow();
++  });
++
++  it('email missing but required', async () => {
++    const ctx = {
++      ...baseCtx,
++      signInExperience: {
++        ...mockSignInExperience,
++        signUp: { identifier: SignUpIdentifier.Email, password: false, verify: true },
++      },
++    };
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { username: 'username' })
++    ).rejects.toMatchError(
++      new RequestError(
++        { code: 'user.missing_profile', status: 422 },
++        { missingProfile: [MissingProfile.email] }
++      )
++    );
++  });
++
++  it('user account has email', async () => {
++    (findUserById as jest.Mock).mockResolvedValueOnce({
++      primaryEmail: 'email',
++    });
++
++    const ctx = {
++      ...baseCtx,
++      signInExperience: {
++        ...mockSignInExperience,
++        signUp: { identifier: SignUpIdentifier.Email, password: false, verify: true },
++      },
++    };
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { username: 'username' })
++    ).resolves.not.toThrow();
++  });
++
++  it('phone missing but required', async () => {
++    const ctx = {
++      ...baseCtx,
++      signInExperience: {
++        ...mockSignInExperience,
++        signUp: { identifier: SignUpIdentifier.Sms, password: false, verify: true },
++      },
++    };
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { username: 'username' })
++    ).rejects.toMatchError(
++      new RequestError(
++        { code: 'user.missing_profile', status: 422 },
++        { missingProfile: [MissingProfile.phone] }
++      )
++    );
++  });
++
++  it('user account has phone', async () => {
++    (findUserById as jest.Mock).mockResolvedValueOnce({
++      primaryPhone: 'phone',
++    });
++
++    const ctx = {
++      ...baseCtx,
++      signInExperience: {
++        ...mockSignInExperience,
++        signUp: { identifier: SignUpIdentifier.Sms, password: false, verify: true },
++      },
++    };
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { username: 'username' })
++    ).resolves.not.toThrow();
++  });
++
++  it('email or Phone required', async () => {
++    const ctx = {
++      ...baseCtx,
++      signInExperience: {
++        ...mockSignInExperience,
++        signUp: { identifier: SignUpIdentifier.EmailOrSms, password: false, verify: true },
++      },
++    };
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { username: 'username' })
++    ).rejects.toMatchError(
++      new RequestError(
++        { code: 'user.missing_profile', status: 422 },
++        { missingProfile: [MissingProfile.emailOrPhone] }
++      )
++    );
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { email: 'email' })
++    ).resolves.not.toThrow();
++
++    await expect(
++      mandatoryUserProfileValidation(ctx, identifiers, { phone: 'phone' })
++    ).resolves.not.toThrow();
++  });
++});
+diff --git a/packages/core/src/routes/interaction/verifications/mandatory-user-profile-validation.ts b/packages/core/src/routes/interaction/verifications/mandatory-user-profile-validation.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ac897ee3cc6b720cbcb83d24b68df4c109a6910
+--- /dev/null
++++ b/packages/core/src/routes/interaction/verifications/mandatory-user-profile-validation.ts
+@@ -0,0 +1,81 @@
++import type { Profile } from '@logto/schemas';
++import { MissingProfile, SignUpIdentifier } from '@logto/schemas';
++import type { Context } from 'koa';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { findUserById } from '#src/queries/user.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import type { WithSignInExperienceContext } from '../middleware/koa-session-sign-in-experience-guard.js';
++import type { Identifier, AccountIdIdentifier } from '../types/index.js';
++import { isUserPasswordSet } from '../utils/index.js';
++
++const findUserByIdentifiers = async (identifiers: Identifier[]) => {
++  const accountIdentifier = identifiers.find(
++    (identifier): identifier is AccountIdIdentifier => identifier.key === 'accountId'
++  );
++
++  if (!accountIdentifier) {
++    return null;
++  }
++
++  return findUserById(accountIdentifier.value);
++};
++
++// eslint-disable-next-line complexity
++export default async function mandatoryUserProfileValidation(
++  ctx: WithSignInExperienceContext<Context>,
++  identifiers: Identifier[] = [],
++  profile?: Profile
++) {
++  const {
++    signInExperience: { signUp },
++  } = ctx;
++  const user = await findUserByIdentifiers(identifiers);
++  const missingProfile = new Set<MissingProfile>();
++
++  if (signUp.password && !((user && isUserPasswordSet(user)) ?? profile?.password)) {
++    missingProfile.add(MissingProfile.password);
++  }
++
++  switch (signUp.identifier) {
++    case SignUpIdentifier.Username: {
++      if (!user?.username && !profile?.username) {
++        missingProfile.add(MissingProfile.username);
++      }
++      break;
++    }
++
++    case SignUpIdentifier.Email: {
++      if (!user?.primaryEmail && !profile?.email) {
++        missingProfile.add(MissingProfile.email);
++      }
++      break;
++    }
++
++    case SignUpIdentifier.Sms: {
++      if (!user?.primaryPhone && !profile?.phone) {
++        missingProfile.add(MissingProfile.phone);
++      }
++      break;
++    }
++
++    case SignUpIdentifier.EmailOrSms: {
++      if (!user?.primaryPhone && !user?.primaryEmail && !profile?.phone && !profile?.email) {
++        missingProfile.add(MissingProfile.emailOrPhone);
++      }
++      break;
++    }
++
++    default:
++      break;
++  }
++
++  assertThat(
++    missingProfile.size === 0,
++    new RequestError(
++      { code: 'user.missing_profile', status: 422 },
++      { missingProfile: Array.from(missingProfile) }
++    )
++  );
++}
+diff --git a/packages/core/src/routes/interaction/verifications/profile-verification.ts b/packages/core/src/routes/interaction/verifications/profile-verification.ts
+index 06c078f7daa52cb45bb71fec092aaed3b4dede66..3c5f6d6a65f41b2c8f8b7b366940d539311d131c 100644
+--- a/packages/core/src/routes/interaction/verifications/profile-verification.ts
++++ b/packages/core/src/routes/interaction/verifications/profile-verification.ts
+@@ -176,8 +176,8 @@ const profileExistValidation = async (
+ 
+ export default async function profileVerification(
+   ctx: InteractionContext,
+-  identifiers: Identifier[]
+-) {
++  identifiers: Identifier[] = []
++): Promise<Profile | undefined> {
+   const { profile, event } = ctx.interactionPayload;
+ 
+   if (!profile) {
+@@ -193,7 +193,7 @@ export default async function profileVerification(
+     await profileExistValidation(profile, user);
+     await profileRegisteredValidation(profile, identifiers);
+ 
+-    return;
++    return profile;
+   }
+ 
+   if (event === Event.Register) {
+@@ -206,14 +206,17 @@ export default async function profileVerification(
+ 
+     await profileRegisteredValidation(profile, identifiers);
+ 
+-    return;
++    return profile;
+   }
+ 
+   // ForgotPassword
+   const { password } = profile;
+   const { passwordEncrypted: oldPasswordEncrypted } = await findUserByIdentifier(identifiers);
++
+   assertThat(
+     !oldPasswordEncrypted || !(await argon2Verify({ password, hash: oldPasswordEncrypted })),
+     new RequestError({ code: 'user.same_password', status: 422 })
+   );
++
++  return profile;
+ }
+diff --git a/packages/phrases/src/locales/de/errors.ts b/packages/phrases/src/locales/de/errors.ts
+index 6dbb259ad5a4d811bb0051a82742f91cb21f9c4b..bcd6bd116962c23ce8a68c50492d904d836532bb 100644
+--- a/packages/phrases/src/locales/de/errors.ts
++++ b/packages/phrases/src/locales/de/errors.ts
+@@ -57,6 +57,7 @@ const errors = {
+     require_email_or_sms: 'You need to add an email address or phone number before signing-in.', // UNTRANSLATED
+     suspended: 'This account is suspended.', // UNTRANSLATED
+     user_not_exist: 'User with {{ identity }} has not been registered yet', // UNTRANSLATED,
++    missing_profile: 'You need to provide additional info before signing-in.', // UNTRANSLATED
+   },
+   password: {
+     unsupported_encryption_method: 'Die Verschlüsselungsmethode {{name}} wird nicht unterstützt.',
+diff --git a/packages/phrases/src/locales/en/errors.ts b/packages/phrases/src/locales/en/errors.ts
+index aec933babdd2bba052e807a3c13875000a9eecab..0dd04b266ef41dd81261738e1cdac040d84ad0e1 100644
+--- a/packages/phrases/src/locales/en/errors.ts
++++ b/packages/phrases/src/locales/en/errors.ts
+@@ -57,6 +57,7 @@ const errors = {
+     require_email_or_sms: 'You need to add an email address or phone number before signing-in.',
+     suspended: 'This account is suspended.',
+     user_not_exist: 'User with {{ identity }} has not been registered yet',
++    missing_profile: 'You need to provide additional info before signing-in.',
+   },
+   password: {
+     unsupported_encryption_method: 'The encryption method {{name}} is not supported.',
+diff --git a/packages/phrases/src/locales/fr/errors.ts b/packages/phrases/src/locales/fr/errors.ts
+index 6e105b7b7d1faff78e33d4772509013be53f8669..ab6bd6eeb6adc1834a8d5224281d335ff765d18c 100644
+--- a/packages/phrases/src/locales/fr/errors.ts
++++ b/packages/phrases/src/locales/fr/errors.ts
+@@ -58,6 +58,7 @@ const errors = {
+     require_email_or_sms: 'You need to add an email address or phone number before signing-in.', // UNTRANSLATED
+     suspended: 'This account is suspended.', // UNTRANSLATED
+     user_not_exist: 'User with {{ identity }} has not been registered yet', // UNTRANSLATED,
++    missing_profile: 'You need to provide additional info before signing-in.', // UNTRANSLATED
+   },
+   password: {
+     unsupported_encryption_method: "La méthode de cryptage {{name}} n'est pas prise en charge.",
+diff --git a/packages/phrases/src/locales/ko/errors.ts b/packages/phrases/src/locales/ko/errors.ts
+index fb6d8dd148634cf2dcab5a02db7a61d3dd889c48..67b4c21f8214e802b241c940f1ff77e7ae367c7f 100644
+--- a/packages/phrases/src/locales/ko/errors.ts
++++ b/packages/phrases/src/locales/ko/errors.ts
+@@ -56,6 +56,7 @@ const errors = {
+     require_email_or_sms: 'You need to add an email address or phone number before signing-in.', // UNTRANSLATED
+     suspended: 'This account is suspended.', // UNTRANSLATED
+     user_not_exist: 'User with {{ identity }} has not been registered yet', // UNTRANSLATED,
++    missing_profile: 'You need to provide additional info before signing-in.', // UNTRANSLATED
+   },
+   password: {
+     unsupported_encryption_method: '{{name}} 암호화 방법을 지원하지 않아요.',
+diff --git a/packages/phrases/src/locales/pt-pt/errors.ts b/packages/phrases/src/locales/pt-pt/errors.ts
+index a4aaf439c5ceb1aca07cfde9345a45b18b91a771..b1ea0d7bde5e08fc7a4a87948e6e433fda69c532 100644
+--- a/packages/phrases/src/locales/pt-pt/errors.ts
++++ b/packages/phrases/src/locales/pt-pt/errors.ts
+@@ -56,6 +56,7 @@ const errors = {
+     require_email_or_sms: 'You need to add an email address or phone number before signing-in.', // UNTRANSLATED
+     suspended: 'This account is suspended.', // UNTRANSLATED
+     user_not_exist: 'User with {{ identity }} has not been registered yet', // UNTRANSLATED,
++    missing_profile: 'You need to provide additional info before signing-in.', // UNTRANSLATED
+   },
+   password: {
+     unsupported_encryption_method: 'O método de enncriptação {{name}} não é suportado.',
+diff --git a/packages/phrases/src/locales/tr-tr/errors.ts b/packages/phrases/src/locales/tr-tr/errors.ts
+index c162ae879fd358eac2db6c1d160960525dda3508..0912454b3eb96c99dcdd6f635f4bfb3215ad3b02 100644
+--- a/packages/phrases/src/locales/tr-tr/errors.ts
++++ b/packages/phrases/src/locales/tr-tr/errors.ts
+@@ -57,6 +57,7 @@ const errors = {
+     require_email_or_sms: 'You need to add an email address or phone number before signing-in.', // UNTRANSLATED
+     suspended: 'This account is suspended.', // UNTRANSLATED
+     user_not_exist: 'User with {{ identity }} has not been registered yet', // UNTRANSLATED,
++    missing_profile: 'You need to provide additional info before signing-in.', // UNTRANSLATED
+   },
+   password: {
+     unsupported_encryption_method: '{{name}} şifreleme metodu desteklenmiyor.',
+diff --git a/packages/phrases/src/locales/zh-cn/errors.ts b/packages/phrases/src/locales/zh-cn/errors.ts
+index 3526d2f0440b758acf85d98f283f1ca5581753e7..2b8ecf4d306f6ed62ecd14869bf7cb6faceb1d9e 100644
+--- a/packages/phrases/src/locales/zh-cn/errors.ts
++++ b/packages/phrases/src/locales/zh-cn/errors.ts
+@@ -56,6 +56,7 @@ const errors = {
+     require_email_or_sms: '请绑定邮箱地址或手机号码',
+     suspended: '账号已被禁用',
+     user_not_exist: 'User with {{ identity }} has not been registered yet', // UNTRANSLATED,
++    missing_profile: 'You need to provide additional info before signing-in.', // UNTRANSLATED
+   },
+   password: {
+     unsupported_encryption_method: '不支持的加密方法 {{name}}',
+diff --git a/packages/schemas/src/types/interactions.ts b/packages/schemas/src/types/interactions.ts
+index 6dcc8f54ca4bd33599edde2041efaa1f5d784de9..5e950a5450075343268a3744266f0d57fb71c104 100644
+--- a/packages/schemas/src/types/interactions.ts
++++ b/packages/schemas/src/types/interactions.ts
+@@ -52,7 +52,7 @@ export enum Event {
+ 
+ export const eventGuard = z.nativeEnum(Event);
+ 
+-export const identifierGuard = z.union([
++export const identifierPayloadGuard = z.union([
+   usernamePasswordPayloadGuard,
+   emailPasswordPayloadGuard,
+   phonePasswordPayloadGuard,
+@@ -61,6 +61,14 @@ export const identifierGuard = z.union([
+   socialConnectorPayloadGuard,
+ ]);
+ 
++export type IdentifierPayload =
++  | UsernamePasswordPayload
++  | EmailPasswordPayload
++  | PhonePasswordPayload
++  | EmailPasscodePayload
++  | PhonePasscodePayload
++  | SocialConnectorPayload;
++
+ export const profileGuard = z.object({
+   username: z.string().regex(usernameRegEx).optional(),
+   email: z.string().regex(emailRegEx).optional(),
+@@ -70,3 +78,11 @@ export const profileGuard = z.object({
+ });
+ 
+ export type Profile = z.infer<typeof profileGuard>;
++
++export enum MissingProfile {
++  username = 'username',
++  email = 'email',
++  phone = 'phone',
++  password = 'password',
++  emailOrPhone = 'emailOrPhone',
++}

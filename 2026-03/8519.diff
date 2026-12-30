@@ -1,0 +1,386 @@
+diff --git a/packages/core/src/routes/interaction/consent/index.ts b/packages/core/src/routes/interaction/consent/index.ts
+index c005ff90f3277cb2933802143eb32541e630789f..459613b5653056009f6f89c21b98eb25294c1126 100644
+--- a/packages/core/src/routes/interaction/consent/index.ts
++++ b/packages/core/src/routes/interaction/consent/index.ts
+@@ -1,5 +1,6 @@
+ import { UserScope } from '@logto/core-kit';
+ import {
++  ApplicationType,
+   applicationSignInExperienceGuard,
+   buildBuiltInApplicationDataForTenant,
+   type ConsentInfoResponse,
+@@ -217,22 +218,28 @@ export default function consentRoutes<T extends IRouterParamContext>(
+         new InvalidClient('client must be available')
+       );
+ 
+-      assertThat(
+-        redirectUri && typeof redirectUri === 'string',
+-        new InvalidRedirectUri('redirect_uri must be available')
+-      );
+-
+       const { accountId } = session;
+ 
+       const application = isBuiltInApplicationId(clientId)
+         ? buildBuiltInApplicationDataForTenant('', clientId)
+         : await queries.applications.findApplicationById(clientId);
+ 
++      const isDeviceFlowApplication =
++        application.type === ApplicationType.Native &&
++        Boolean(application.customClientMetadata.isDeviceFlow);
++
+       const applicationSignInExperience =
+         await queries.applicationSignInExperiences.safeFindSignInExperienceByApplicationId(
+           clientId
+         );
+ 
++      if (!isDeviceFlowApplication) {
++        assertThat(
++          redirectUri && typeof redirectUri === 'string',
++          new InvalidRedirectUri('redirect_uri must be available')
++        );
++      }
++
+       const userInfo = await queries.users.findUserById(accountId);
+ 
+       const { missingOIDCScope, missingResourceScopes: allMissingResourceScopes = {} } =
+@@ -286,7 +293,8 @@ export default function consentRoutes<T extends IRouterParamContext>(
+           (scope) => scope !== 'openid' && scope !== 'offline_access'
+         ),
+         missingResourceScopes,
+-        redirectUri,
++        // Device flow consent does not require a redirect_uri.
++        redirectUri: typeof redirectUri === 'string' ? redirectUri : undefined,
+       } satisfies ConsentInfoResponse;
+ 
+       return next();
+diff --git a/packages/experience/src/pages/Consent/index.tsx b/packages/experience/src/pages/Consent/index.tsx
+index f284caedb9647c9eb84d38d47682164c8575bfce..885165c62509fd31f5616ae8e74c876c2581c780 100644
+--- a/packages/experience/src/pages/Consent/index.tsx
++++ b/packages/experience/src/pages/Consent/index.tsx
+@@ -80,6 +80,10 @@ const Consent = () => {
+ 
+   const applicationName = displayName ?? name;
+   const showTerms = Boolean(termsOfUseUrl ?? privacyPolicyUrl);
++  const { redirectUri } = consentData;
++  const redirectUriOrigin = consentData.redirectUri
++    ? getRedirectUriOrigin(consentData.redirectUri)
++    : undefined;
+ 
+   return (
+     <LandingPageLayout
+@@ -110,21 +114,23 @@ const Consent = () => {
+         />
+       )}
+       <div className={styles.footerButton}>
+-        <Button
+-          title="action.cancel"
+-          type="secondary"
+-          onClick={() => {
+-            window.location.replace(consentData.redirectUri);
+-          }}
+-        />
++        {redirectUri && (
++          <Button
++            title="action.cancel"
++            type="secondary"
++            onClick={() => {
++              window.location.replace(redirectUri);
++            }}
++          />
++        )}
+         <Button title="action.authorize" isLoading={isConsentLoading} onClick={consentHandler} />
+       </div>
+-      {!showTerms && (
++      {!showTerms && redirectUriOrigin && (
+         <div className={styles.redirectUri}>
+-          {t('description.redirect_to', { name: getRedirectUriOrigin(consentData.redirectUri) })}
++          {t('description.redirect_to', { name: redirectUriOrigin })}
+         </div>
+       )}
+-      {showTerms && (
++      {showTerms && redirectUriOrigin && (
+         <div className={styles.terms}>
+           <Trans
+             components={{
+@@ -139,7 +145,26 @@ const Consent = () => {
+           >
+             {t('description.authorize_agreement_with_redirect', {
+               name,
+-              uri: getRedirectUriOrigin(consentData.redirectUri),
++              uri: redirectUriOrigin,
++            })}
++          </Trans>
++        </div>
++      )}
++      {showTerms && !redirectUriOrigin && (
++        <div className={styles.terms}>
++          <Trans
++            components={{
++              link: (
++                <TermsLinks
++                  inline
++                  termsOfUseUrl={termsOfUseUrl ?? ''}
++                  privacyPolicyUrl={privacyPolicyUrl ?? ''}
++                />
++              ),
++            }}
++          >
++            {t('description.authorize_agreement', {
++              name,
+             })}
+           </Trans>
+         </div>
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/device-flow.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/device-flow.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..40553eb741de7f4e05939e3a0ca8ce3577616573
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/interaction/consent/device-flow.test.ts
+@@ -0,0 +1,234 @@
++import { UserScope } from '@logto/core-kit';
++import {
++  ApplicationType,
++  InteractionEvent,
++  SignInIdentifier,
++  deviceFlowXsrfCookieKey,
++  oidcRoutes,
++} from '@logto/schemas';
++import ky, { type Options } from 'ky';
++
++import { deleteUser } from '#src/api/admin-user.js';
++import { baseApi, oidcApi } from '#src/api/api.js';
++import { assignUserConsentScopes } from '#src/api/application-user-consent-scope.js';
++import { createApplication, deleteApplication } from '#src/api/application.js';
++import { getConsentInfo } from '#src/api/interaction.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { generateNewUser } from '#src/helpers/user.js';
++import { devFeatureTest } from '#src/utils.js';
++
++type DeviceAuthorizationResponse = {
++  device_code: string;
++  user_code: string;
++  verification_uri: string;
++  verification_uri_complete: string;
++  expires_in: number;
++};
++
++type PasswordVerificationResponse = {
++  verificationId: string;
++};
++
++type SubmitInteractionResponse = {
++  redirectTo: string;
++};
++
++const upsertCookie = (cookieJar: string[], setCookie: string) => {
++  const cookieName = setCookie.split('=')[0];
++
++  if (!cookieName) {
++    return cookieJar;
++  }
++
++  return [...cookieJar.filter((cookie) => !cookie.startsWith(`${cookieName}=`)), setCookie];
++};
++
++const mergeCookies = (cookieJar: string[], response: Response) => {
++  return response.headers
++    .getSetCookie()
++    .reduce((cookies, setCookie) => upsertCookie(cookies, setCookie), cookieJar);
++};
++
++const getCookieHeader = (cookieJar: string[]) => cookieJar.join('; ');
++
++const getCookieValue = (cookieJar: string[], cookieName: string) =>
++  cookieJar
++    .map((cookie) => cookie.split(';')[0] ?? '')
++    .find((cookie) => cookie.startsWith(`${cookieName}=`))
++    ?.slice(cookieName.length + 1);
++
++const request = async (url: string, init: Options = {}, cookieJar: string[] = []) => {
++  const requestOptions = {
++    ...init,
++    headers: {
++      ...(cookieJar.length > 0 ? { cookie: getCookieHeader(cookieJar) } : {}),
++      ...init.headers,
++    },
++    redirect: 'manual',
++    throwHttpErrors: false,
++  } satisfies Options;
++
++  const response = await (url.startsWith('http://') || url.startsWith('https://')
++    ? ky(url, requestOptions)
++    : baseApi(url.replace(/^\//, ''), requestOptions));
++
++  return {
++    cookieJar: mergeCookies(cookieJar, response),
++    response,
++  };
++};
++
++const requestJson = async <T>(url: string, init: Options = {}, cookieJar: string[] = []) => {
++  const { response, cookieJar: nextCookieJar } = await request(url, init, cookieJar);
++
++  return {
++    cookieJar: nextCookieJar,
++    data: await response.json<T>(),
++    response,
++  };
++};
++
++const followRedirects = async (
++  url: string,
++  cookieJar: string[] = [],
++  attempts = 10
++): Promise<{ cookieJar: string[]; response: Response }> => {
++  if (attempts <= 0) {
++    throw new Error('Too many redirects while preparing the device flow consent test');
++  }
++
++  const { response, cookieJar: nextCookieJar } = await request(url, {}, cookieJar);
++  const location = response.headers.get('location');
++
++  if (!location || response.status < 300 || response.status >= 400) {
++    return { cookieJar: nextCookieJar, response };
++  }
++
++  return followRedirects(location, nextCookieJar, attempts - 1);
++};
++
++devFeatureTest.describe('consent api for device flow', () => {
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++  });
++
++  it('should allow third-party device flow consent without redirect_uri', async () => {
++    const application = await createApplication(
++      `device-flow-third-party-consent-${Date.now()}`,
++      ApplicationType.Native,
++      {
++        isThirdParty: true,
++        customClientMetadata: { isDeviceFlow: true },
++      }
++    );
++
++    await assignUserConsentScopes(application.id, {
++      userScopes: [UserScope.Profile],
++    });
++
++    const { userProfile, user } = await generateNewUser({ username: true, password: true });
++
++    try {
++      const deviceAuthorization = await oidcApi
++        .post('device/auth', {
++          body: new URLSearchParams({
++            client_id: application.id,
++            scope: 'openid profile',
++          }),
++        })
++        .json<DeviceAuthorizationResponse>();
++
++      const { cookieJar: verificationCookieJar } = await followRedirects(
++        deviceAuthorization.verification_uri
++      );
++      const deviceFlowXsrf = getCookieValue(verificationCookieJar, String(deviceFlowXsrfCookieKey));
++
++      expect(deviceFlowXsrf).toBeTruthy();
++
++      const { response: startSignInResponse, cookieJar: signInCookieJar } = await request(
++        oidcRoutes.codeVerification,
++        {
++          body: new URLSearchParams({
++            confirm: 'yes',
++            user_code: deviceAuthorization.user_code,
++            xsrf: deviceFlowXsrf ?? '',
++          }),
++          method: 'POST',
++        },
++        verificationCookieJar
++      );
++
++      expect(startSignInResponse.status).toBe(303);
++      expect(startSignInResponse.headers.get('location')).toBe(`/sign-in?app_id=${application.id}`);
++
++      const { cookieJar: interactionCookieJar } = await request(
++        '/api/experience',
++        {
++          json: {
++            interactionEvent: InteractionEvent.SignIn,
++          },
++          method: 'PUT',
++        },
++        signInCookieJar
++      );
++
++      const {
++        cookieJar: passwordCookieJar,
++        data: { verificationId },
++      } = await requestJson<PasswordVerificationResponse>(
++        '/api/experience/verification/password',
++        {
++          json: {
++            identifier: {
++              type: SignInIdentifier.Username,
++              value: userProfile.username,
++            },
++            password: userProfile.password,
++          },
++          method: 'POST',
++        },
++        interactionCookieJar
++      );
++
++      const { cookieJar: identifiedCookieJar } = await request(
++        '/api/experience/identification',
++        {
++          json: { verificationId },
++          method: 'POST',
++        },
++        passwordCookieJar
++      );
++
++      const {
++        cookieJar: submitCookieJar,
++        data: { redirectTo },
++      } = await requestJson<SubmitInteractionResponse>(
++        '/api/experience/submit',
++        {
++          method: 'POST',
++        },
++        identifiedCookieJar
++      );
++
++      const { response: consentRedirectResponse, cookieJar: consentCookieJar } = await request(
++        redirectTo,
++        {},
++        submitCookieJar
++      );
++
++      expect(consentRedirectResponse.status).toBe(303);
++      expect(consentRedirectResponse.headers.get('location')).toBe(
++        `/consent?app_id=${application.id}`
++      );
++
++      const consentInfo = await getConsentInfo(getCookieHeader(consentCookieJar));
++
++      expect(consentInfo.application.id).toBe(application.id);
++      expect(consentInfo.user.id).toBe(user.id);
++      expect(consentInfo.missingOIDCScope).toEqual([UserScope.Profile]);
++      expect(consentInfo.redirectUri).toBeUndefined();
++    } finally {
++      await Promise.all([deleteApplication(application.id), deleteUser(user.id)]);
++    }
++  });
++});
+diff --git a/packages/schemas/src/types/consent.ts b/packages/schemas/src/types/consent.ts
+index a3eca479f01c508e99294ca52a32dcba2691bbe4..e5f1c6699260213b580d572a33500b21ad790d05 100644
+--- a/packages/schemas/src/types/consent.ts
++++ b/packages/schemas/src/types/consent.ts
+@@ -69,7 +69,8 @@ export const consentInfoResponseGuard = z.object({
+   organizations: publicOrganizationGuard.array().optional(),
+   missingOIDCScope: z.string().array().optional(),
+   missingResourceScopes: missingResourceScopesGuard.array().optional(),
+-  redirectUri: z.string(),
++  // Device flow consent does not require a redirect_uri.
++  redirectUri: z.string().optional(),
+ });
+ 
+ export type ConsentInfoResponse = z.infer<typeof consentInfoResponseGuard>;

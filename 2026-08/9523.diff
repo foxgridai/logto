@@ -1,0 +1,402 @@
+diff --git a/packages/core/src/routes/interaction/consent/index.ts b/packages/core/src/routes/interaction/consent/index.ts
+index 9dd9159c97838ade77c9064ed87f087dcf7b12e1..b773592f19097988c2b8e2cb16a6782ff875dcb2 100644
+--- a/packages/core/src/routes/interaction/consent/index.ts
++++ b/packages/core/src/routes/interaction/consent/index.ts
+@@ -1,4 +1,3 @@
+-import { UserScope } from '@logto/core-kit';
+ import {
+   ApplicationType,
+   applicationSignInExperienceGuard,
+@@ -26,6 +25,7 @@ import assertThat from '#src/utils/assert-that.js';
+ 
+ import { interactionPrefix } from '../const.js';
+ 
++import { getConsentOrganizations, getOrganizationResourceScopes } from './organizations.js';
+ import {
+   buildResourceScopesToReject,
+   filterAndParseMissingResourceScopes,
+@@ -252,7 +252,7 @@ export default function consentRoutes<T extends IRouterParamContext>(
+ 
+       const {
+         session,
+-        params: { client_id: clientId, redirect_uri: redirectUri },
++        params: { client_id: clientId, redirect_uri: redirectUri, scope: requestedScope },
+         prompt,
+       } = interactionDetails;
+ 
+@@ -368,31 +368,31 @@ export default function consentRoutes<T extends IRouterParamContext>(
+         applicationId: clientId,
+       });
+ 
+-      // Find the organizations if the application is requesting the organizations scope.
+-      const organizations = missingOIDCScope?.includes(UserScope.Organizations)
+-        ? await queries.organizations.relations.users.getOrganizationsByUserId(accountId)
+-        : [];
+-
+-      const organizationsWithMissingResourceScopes = await Promise.all(
+-        organizations.map(async ({ name, id }) => {
+-          const missingResourceScopes = await filterAndParseMissingResourceScopes({
+-            resourceScopes: allMissingResourceScopes,
+-            envSet,
+-            queries,
+-            libraries,
+-            userId: accountId,
+-            organizationId: id,
+-            applicationId: clientId,
+-          });
++      const organizations = await getConsentOrganizations({
++        envSet,
++        queries,
++        libraries,
++        cimd,
++        userId: accountId,
++        applicationId: clientId,
++        requestedScope,
++        missingOIDCScope,
++        allMissingResourceScopes,
++      });
+ 
+-          return { name, id, missingResourceScopes };
+-        })
+-      );
++      const organizationResourceScopes = await getOrganizationResourceScopes({
++        queries,
++        cimd,
++        organizations,
++        allMissingResourceScopes,
++        userMissingResourceScopes: missingResourceScopes,
++      });
+ 
+       ctx.body = {
+         application,
+         user: publicUserInfoGuard.parse(userInfo),
+-        organizations: organizationsWithMissingResourceScopes,
++        organizations,
++        organizationResourceScopes,
+         // Filter out the OIDC scopes that are not needed for the consent page.
+         missingOIDCScope: missingOIDCScope?.filter(
+           (scope) => scope !== 'openid' && scope !== 'offline_access'
+diff --git a/packages/core/src/routes/interaction/consent/organizations.ts b/packages/core/src/routes/interaction/consent/organizations.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f187539569e8cec28075e189643934828e42661b
+--- /dev/null
++++ b/packages/core/src/routes/interaction/consent/organizations.ts
+@@ -0,0 +1,167 @@
++import { ReservedResource, UserScope } from '@logto/core-kit';
++import { type MissingResourceScopes, Organizations, type PublicOrganization } from '@logto/schemas';
++
++import { type EnvSet } from '#src/env-set/index.js';
++import type Libraries from '#src/tenants/Libraries.js';
++import type Queries from '#src/tenants/Queries.js';
++
++import { filterAndParseMissingResourceScopes, parseMissingResourceScopesInfo } from './utils.js';
++
++type GetConsentOrganizationsOptions = {
++  envSet: EnvSet;
++  queries: Queries;
++  libraries: Libraries;
++  cimd: boolean;
++  userId: string;
++  applicationId: string;
++  /**
++   * The `scope` parameter of the authorization request. Provider-owned interaction params are
++   * untyped, so the value arrives as `unknown`; a non-string reads as "requested nothing",
++   * matching how `revalidateConsentClient` treats the same parameter.
++   */
++  requestedScope: unknown;
++  missingOIDCScope?: string[];
++  /**
++   * The requested scope ceiling from the prompt details, already bounded at authorization time
++   * by the user's roles across all of their organizations.
++   */
++  allMissingResourceScopes: Record<string, string[]>;
++};
++
++/**
++ * Build the organization roster of the consent page.
++ *
++ * A registered third-party consent records an application-wide ceiling plus a roster, so the
++ * roster carries no per-organization scope detail: the effective access of each organization is
++ * re-bounded by the user's role there at token issuance.
++ */
++export const getConsentOrganizations = async ({
++  envSet,
++  queries,
++  libraries,
++  cimd,
++  userId,
++  applicationId,
++  requestedScope,
++  missingOIDCScope,
++  allMissingResourceScopes,
++}: GetConsentOrganizationsOptions): Promise<PublicOrganization[]> => {
++  /**
++   * CIMD consent is grant-scoped per authorization (one grant carries one organization), so no
++   * cross-grant roster applies. It keeps the pre-roster behavior verbatim: the missing-scope
++   * gate and a per-organization scope breakdown.
++   */
++  if (cimd) {
++    if (!missingOIDCScope?.includes(UserScope.Organizations)) {
++      return [];
++    }
++
++    const organizations =
++      await queries.organizations.relations.users.getOrganizationsByUserId(userId);
++
++    return Promise.all(
++      organizations.map(async ({ name, id }) => ({
++        name,
++        id,
++        missingResourceScopes: await filterAndParseMissingResourceScopes({
++          resourceScopes: allMissingResourceScopes,
++          envSet,
++          queries,
++          libraries,
++          userId,
++          organizationId: id,
++          applicationId,
++        }),
++      }))
++    );
++  }
++
++  /**
++   * The roster is gated on the requested `organizations` scope, not on its missing state: after
++   * the first grant the scope is never missing again, yet a later consent round (e.g. a
++   * `prompt=consent` re-authorization) must still offer the organizations that are not consented
++   * yet. Missing scopes are computed from the requested set, so this check subsumes the legacy
++   * missing-state gate. The consent prompt trigger itself is untouched, which keeps the resume
++   * flow single-pass.
++   */
++  const requestedScopes = typeof requestedScope === 'string' ? requestedScope.split(' ') : [];
++
++  if (!requestedScopes.includes(UserScope.Organizations)) {
++    return [];
++  }
++
++  const organizations =
++    await queries.organizations.relations.users.getOrganizationsByUserId(userId);
++
++  if (organizations.length === 0) {
++    return [];
++  }
++
++  const [, consentedOrganizations] =
++    await queries.applications.userConsentOrganizations.getEntities(Organizations, {
++      applicationId,
++      userId,
++    });
++  const consentedOrganizationIds = new Set(consentedOrganizations.map(({ id }) => id));
++
++  return organizations.map(({ name, id }) => ({
++    name,
++    id,
++    isConsented: consentedOrganizationIds.has(id),
++  }));
++};
++
++type GetOrganizationResourceScopesOptions = {
++  queries: Queries;
++  cimd: boolean;
++  /** The roster the consent page will render. */
++  organizations: PublicOrganization[];
++  /** The requested scope ceiling from the prompt details. */
++  allMissingResourceScopes: Record<string, string[]>;
++  /** The user-level scope card of the consent page, which the organization-facing part excludes. */
++  userMissingResourceScopes: MissingResourceScopes[];
++};
++
++/**
++ * The organization-facing part of the requested scope ceiling, or `undefined` when this consent
++ * response carries none: the card renders once above the organization roster, so it only
++ * accompanies a non-empty registered third-party roster — CIMD organizations carry their own
++ * scope breakdown instead.
++ *
++ * The reserved organization resource always belongs here, as the user-level card filters it out
++ * of its own display. API resource scopes can be reachable both directly and through
++ * organization roles, so they are deduplicated against what the user-level card already lists,
++ * and groups left with no scopes are dropped.
++ */
++export const getOrganizationResourceScopes = async ({
++  queries,
++  cimd,
++  organizations,
++  allMissingResourceScopes,
++  userMissingResourceScopes,
++}: GetOrganizationResourceScopesOptions): Promise<MissingResourceScopes[] | undefined> => {
++  if (cimd || organizations.length === 0) {
++    return;
++  }
++
++  const requestedResourceScopes = await parseMissingResourceScopesInfo(
++    queries,
++    allMissingResourceScopes
++  );
++
++  return requestedResourceScopes
++    .map(({ resource, scopes }) => {
++      if (resource.id === ReservedResource.Organization) {
++        return { resource, scopes };
++      }
++
++      const userCardScopes =
++        userMissingResourceScopes.find(({ resource: { id } }) => id === resource.id)?.scopes ?? [];
++
++      return {
++        resource,
++        scopes: scopes.filter((scope) => !userCardScopes.some(({ id }) => id === scope.id)),
++      };
++    })
++    .filter(({ scopes }) => scopes.length > 0);
++};
+diff --git a/packages/core/src/routes/interaction/consent/utils.ts b/packages/core/src/routes/interaction/consent/utils.ts
+index 760afa3eac5e3d76bf5295ef971abeefc3c4425e..038b50270bf16fc983b702d1f02380e9efb1a4b9 100644
+--- a/packages/core/src/routes/interaction/consent/utils.ts
++++ b/packages/core/src/routes/interaction/consent/utils.ts
+@@ -20,7 +20,7 @@ const { InvalidClient, InvalidRedirectUri, InvalidScope, InvalidTarget } = error
+ /**
+  * Parse the missing resource scopes info with details. We need to display the resource name and scope details on the consent page.
+  */
+-const parseMissingResourceScopesInfo = async (
++export const parseMissingResourceScopesInfo = async (
+   queries: Queries,
+   missingResourceScopes?: Record<string, string[]>
+ ): Promise<MissingResourceScopes[]> => {
+diff --git a/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts b/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts
+index 881045fef2733717663dba375976007be7c11451..ce1836b11d8d5f65ed2efbbfbbb5619ca4541187 100644
+--- a/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts
++++ b/packages/integration-tests/src/tests/api/interaction/consent/happy-path.test.ts
+@@ -1,4 +1,5 @@
+ import { ReservedResource, UserScope } from '@logto/core-kit';
++import { Prompt } from '@logto/node';
+ import { type Application, ApplicationType, SignInIdentifier } from '@logto/schemas';
+ import { assert } from '@silverhand/essentials';
+ 
+@@ -191,8 +192,18 @@ describe('consent api', () => {
+       const result = await client.send(getConsentInfo);
+ 
+       expect(result.missingResourceScopes).toHaveLength(0);
+-      // Only scope1, scope2 is removed
+-      expect(result.organizations?.[0]?.missingResourceScopes).toHaveLength(1);
++      /**
++       * The roster of a registered third-party application carries no per-organization scope
++       * detail; the requested ceiling is shown once above it instead.
++       */
++      expect(result.organizations?.[0]?.missingResourceScopes).toBeUndefined();
++      expect(result.organizations?.[0]?.isConsented).toBe(false);
++      // Only scope1, scope2 is not in the application's consent configuration
++      expect(result.organizationResourceScopes).toHaveLength(1);
++      expect(result.organizationResourceScopes?.[0]?.resource.indicator).toBe(resource.indicator);
++      expect(result.organizationResourceScopes?.[0]?.scopes.map(({ name }) => name)).toEqual([
++        scope.name,
++      ]);
+ 
+       await deleteResource(resource.id);
+       await deleteUser(user.id);
+@@ -231,8 +242,17 @@ describe('consent api', () => {
+       const result = await client.send(getConsentInfo);
+ 
+       expect(result.missingResourceScopes).toHaveLength(0);
+-      // No missing resource scopes, because the scope is only assigned to resourceScopes
+-      expect(result.organizations?.[0]?.missingResourceScopes).toHaveLength(0);
++      expect(result.organizations?.[0]?.missingResourceScopes).toBeUndefined();
++      /**
++       * The user reaches the scope through an organization role only, so it lands in the
++       * organization-facing part of the ceiling: the user-level card lists nothing to deduplicate
++       * it against.
++       */
++      expect(result.organizationResourceScopes).toHaveLength(1);
++      expect(result.organizationResourceScopes?.[0]?.resource.indicator).toBe(resource.indicator);
++      expect(result.organizationResourceScopes?.[0]?.scopes.map(({ name }) => name)).toEqual([
++        scope.name,
++      ]);
+ 
+       await deleteResource(resource.id);
+       await deleteUser(user.id);
+@@ -407,6 +427,57 @@ describe('consent api', () => {
+         deleteUser(user.id),
+       ]);
+     });
++
++    it('offer the organizations that are not consented yet on a later consent round', async () => {
++      const application = applications.get(thirdPartyApplicationName);
++      assert(application, new Error('application.not_found'));
++
++      const organizationApi = new OrganizationApiTest();
++      const organization = await organizationApi.create({ name: 'test_org_5' });
++      const organization2 = await organizationApi.create({ name: 'test_org_6' });
++      const { userProfile, user } = await generateNewUser({ username: true, password: true });
++      await organizationApi.addUsers(organization.id, [user.id]);
++      await organizationApi.addUsers(organization2.id, [user.id]);
++
++      await assignUserConsentScopes(application.id, {
++        userScopes: [UserScope.Organizations],
++      });
++
++      const client = await initClientAndSignIn(application, userProfile, {
++        scopes: [UserScope.Organizations, UserScope.Profile],
++      });
++
++      const { redirectTo } = await client.submitInteraction();
++
++      await client.processSession(redirectTo, false);
++      const { redirectTo: consentRedirectTo } = await client.send(consent, {
++        organizationIds: [organization.id],
++      });
++      await client.manualConsent(consentRedirectTo);
++
++      const reconsentResponse = await client.startAuthorization(
++        redirectUri,
++        { prompt: Prompt.Consent },
++        client.interactionCookie
++      );
++
++      expect(reconsentResponse.status).toBe(303);
++      expect(reconsentResponse.headers.get('location')).toBe(`/consent?app_id=${application.id}`);
++      client.mergeRawCookies(reconsentResponse.headers.getSetCookie());
++
++      const result = await client.send(getConsentInfo);
++
++      // The scope is granted by now, yet the roster still offers what is left to consent
++      expect(result.missingOIDCScope ?? []).not.toContain(UserScope.Organizations);
++      expect(result.organizations).toEqual(
++        expect.arrayContaining([
++          expect.objectContaining({ id: organization.id, isConsented: true }),
++          expect.objectContaining({ id: organization2.id, isConsented: false }),
++        ])
++      );
++
++      await Promise.all([organizationApi.cleanUp(), deleteUser(user.id)]);
++    });
+   });
+ 
+   afterAll(async () => {
+diff --git a/packages/schemas/src/types/consent.ts b/packages/schemas/src/types/consent.ts
+index dcbdaeecd572e17811f38d183a68529b8edcb064..b164e2fd4f8e63a391511c3bf4695444f99a5ea1 100644
+--- a/packages/schemas/src/types/consent.ts
++++ b/packages/schemas/src/types/consent.ts
+@@ -68,6 +68,11 @@ export const publicOrganizationGuard = Organizations.guard
+   })
+   .extend({
+     missingResourceScopes: missingResourceScopesGuard.array().optional(),
++    /**
++     * Whether the user has already consented this organization to the application. Consented
++     * organizations render pre-selected and locked, so a later consent round can only add.
++     */
++    isConsented: z.boolean().optional(),
+   });
+ 
+ export type PublicOrganization = z.infer<typeof publicOrganizationGuard>;
+@@ -76,6 +81,12 @@ export const consentInfoResponseGuard = z.object({
+   application: publicApplicationGuard.merge(applicationSignInExperienceGuard.partial()),
+   user: publicUserInfoGuard,
+   organizations: publicOrganizationGuard.array().optional(),
++  /**
++   * The organization-facing part of the requested scope ceiling, shown once above the
++   * organization roster. Effective access per organization is still bounded by the user's role
++   * there at token issuance.
++   */
++  organizationResourceScopes: missingResourceScopesGuard.array().optional(),
+   missingOIDCScope: z.string().array().optional(),
+   missingResourceScopes: missingResourceScopesGuard.array().optional(),
+   // Device flow consent does not require a redirect_uri.

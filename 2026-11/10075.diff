@@ -1,0 +1,1205 @@
+diff --git a/.changeset/log-lookup-key-columns.md b/.changeset/log-lookup-key-columns.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..80878ece2935c5a9dfe778b3a053d6257c46c47a
+--- /dev/null
++++ b/.changeset/log-lookup-key-columns.md
+@@ -0,0 +1,10 @@
++---
++"@logto/core": patch
++"@logto/schemas": patch
++---
++
++make audit log filtering by user or application, and webhook recent logs and execution stats, use indexes so they stay fast for tenants with many logs
++
++Core queries each tenant's data as that tenant's database role under row-level security, where expressions such as `payload->>'userId'` can never be index conditions. These `logs` lookups now compare the trigger-kept `payload_user_id`, `payload_application_id` and `payload_hook_id` columns instead.
++
++Upgrade note: the database alteration counts `logs` rows whose lookup columns are still empty, fills them in batches of 1,000, and fails if any fillable rows remain. It reads the whole `logs` table, so on large tables it can take a while and generates write-ahead log when rows need filling. It is safe to rerun if interrupted. Rows with a `userId` over 128 characters, a `hookId` over 21 characters or an `applicationId` over 2,600 bytes are skipped and counted in the output, and none of these lookups match them.
+diff --git a/.changeset/user-lookup-lower-columns.md b/.changeset/user-lookup-lower-columns.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..985d8721a8089206197a338bcfb10e9f249f0c01
+--- /dev/null
++++ b/.changeset/user-lookup-lower-columns.md
+@@ -0,0 +1,10 @@
++---
++"@logto/core": patch
++"@logto/schemas": patch
++---
++
++make email and username sign-in lookups, uniqueness checks and the username case-conflict report use indexes so they stay fast for tenants with many users
++
++Core queries each tenant's data as that tenant's database role under row-level security, where expressions such as `lower(primary_email)` can never be index conditions. These `users` lookups now compare the trigger-kept `primary_email_lower` and `username_lower` columns instead.
++
++Upgrade note: the database alteration counts users whose lower-cased email or username column is missing or out of date, fills them in batches of 1,000, and fails if any remain, so no user is left unable to sign in by email or username. Filling a user also updates its `updated_at`. It reads the whole `users` table, so on large tables it can take a while. It is safe to rerun if interrupted. Users whose lower-cased email or username is longer than 384 characters are skipped and counted in the output.
+diff --git a/.scripts/compare-database.js b/.scripts/compare-database.js
+index e4e80f99a1956e9596e76f7906b370ba4c6e34eb..c81a4c4096c9ba9532f55bac030667ae674d81b0 100644
+--- a/.scripts/compare-database.js
++++ b/.scripts/compare-database.js
+@@ -277,10 +277,7 @@ const queryDatabaseData = async (database, manifests) => {
+         'secret',
+         'db_user',
+         'db_user_password',
+-        'add_on_sku_id',
+-        // Trigger-kept copies: rows seeded before the alteration stay null until the users backfill runs; remove once it lands.
+-        'primary_email_lower',
+-        'username_lower'
++        'add_on_sku_id'
+       );
+ 
+       return [table_name, data.sort(buildSortByKeys(Object.keys(data[0] ?? {})))];
+diff --git a/packages/core/src/queries/log.test.ts b/packages/core/src/queries/log.test.ts
+index 0f23f2de74d3c8e67574b6cd6b54c8a4550d3e1e..3b84c45799747c4d766c538589e320d94a1369c9 100644
+--- a/packages/core/src/queries/log.test.ts
++++ b/packages/core/src/queries/log.test.ts
+@@ -1,3 +1,4 @@
++import { interaction, token } from '@logto/schemas';
+ import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
+ 
+ import type { QueryType } from '#src/utils/test-utils.js';
+@@ -10,7 +11,101 @@ const pool = createMockPool({
+ });
+ 
+ const { createLogQueries } = await import('./log.js');
+-const { deleteLogsInRange } = createLogQueries(pool);
++const { countLogs, findLogs, deleteLogsInRange, getHookExecutionStatsByHookId } =
++  createLogQueries(pool);
++
++beforeEach(() => {
++  mockQuery.mockReset();
++});
++
++describe('findLogs()', () => {
++  it('filters the payload keys by their columns', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('"payload_user_id"=$1');
++      expect(statement).toContain('"payload_application_id"=$2');
++      expect(statement).toContain('"payload_hook_id"=$3');
++      expect(statement).not.toContain('->>');
++      expect(values).toEqual(['user-1', 'application-1', 'hook-1', 20, 0]);
++
++      return createMockQueryResult([]);
++    });
++
++    await findLogs(20, 0, {
++      payload: { userId: 'user-1', applicationId: 'application-1', hookId: 'hook-1' },
++    });
++    expect(mockQuery).toHaveBeenCalledTimes(1);
++  });
++
++  it('keeps the key prefix filter next to the column', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('("key" like $1 or "key" like $2)');
++      expect(statement).toContain('"payload_user_id"=$3');
++      expect(values).toEqual(['ExchangeTokenBy%', 'Interaction%', 'user-1', 20, 0]);
++
++      return createMockQueryResult([]);
++    });
++
++    await findLogs(20, 0, {
++      payload: { userId: 'user-1' },
++      includeKeyPrefix: [token.Type.ExchangeTokenBy, interaction.prefix],
++    });
++    expect(mockQuery).toHaveBeenCalledTimes(1);
++  });
++
++  it('skips payload keys without a value', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      expect(String(query)).not.toContain('where');
++      expect(values).toEqual([20, 0]);
++
++      return createMockQueryResult([]);
++    });
++
++    await findLogs(20, 0, { payload: { userId: undefined, applicationId: '' } });
++    expect(mockQuery).toHaveBeenCalledTimes(1);
++  });
++});
++
++describe('countLogs()', () => {
++  it('caps the count filtered by a column', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('"payload_hook_id"=$1');
++      expect(statement).toContain('limit $2');
++      expect(values).toEqual(['hook-1', 10_001]);
++
++      return createMockQueryResult([{ count: '10001' }]);
++    });
++
++    await expect(countLogs({ payload: { hookId: 'hook-1' } }, { capped: true })).resolves.toEqual({
++      count: 10_001,
++      isCapped: true,
++    });
++  });
++});
++
++describe('getHookExecutionStatsByHookId()', () => {
++  it('filters by the hook id column', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).toContain('"payload_hook_id" = $2');
++      expect(statement).not.toContain(`->>'hookId'`);
++      expect(values).toEqual([expect.any(Number), 'hook-1']);
++
++      return createMockQueryResult([{ requestCount: 1, successCount: 1 }]);
++    });
++
++    await expect(getHookExecutionStatsByHookId('hook-1')).resolves.toEqual({
++      requestCount: 1,
++      successCount: 1,
++    });
++  });
++});
+ 
+ describe('deleteLogsInRange()', () => {
+   beforeEach(() => {
+diff --git a/packages/core/src/queries/log.ts b/packages/core/src/queries/log.ts
+index 24bdfa98fdccc0e7683f6370de3fbda5ba27335b..59287b707847b5aa709affb1abc02141c952ac1f 100644
+--- a/packages/core/src/queries/log.ts
++++ b/packages/core/src/queries/log.ts
+@@ -5,7 +5,7 @@ import {
+   type Log,
+   type WebhookLogPrefix,
+ } from '@logto/schemas';
+-import { conditional, conditionalArray } from '@silverhand/essentials';
++import { conditional } from '@silverhand/essentials';
+ import { sql } from '@silverhand/slonik';
+ import type { CommonQueryMethods } from '@silverhand/slonik';
+ import { subDays } from 'date-fns';
+@@ -58,12 +58,12 @@ const buildLogConditionSql = (logCondition: LogCondition) =>
+         keyPrefixFilter,
+         (keyPrefixFilter) => sql`(${sql.join(keyPrefixFilter, sql` or `)})`
+       ),
+-      ...conditionalArray(
+-        payload &&
+-          Object.entries(payload).map(([key, value]) =>
+-            value ? sql`${fields.payload}->>${key}=${value}` : sql``
+-          )
++      conditionalSql(payload?.userId, (userId) => sql`${fields.payloadUserId}=${userId}`),
++      conditionalSql(
++        payload?.applicationId,
++        (applicationId) => sql`${fields.payloadApplicationId}=${applicationId}`
+       ),
++      conditionalSql(payload?.hookId, (hookId) => sql`${fields.payloadHookId}=${hookId}`),
+       conditionalSql(logKey, (logKey) => sql`${fields.key}=${logKey}`),
+       // Use `!== undefined` (not `conditionalSql`) so a legitimate `start_time=0`
+       // or `end_time=0` window still applies — `conditionalSql` treats `0` as
+@@ -200,7 +200,7 @@ export const createLogQueries = (pool: CommonQueryMethods) => {
+       count(case when ${fields.payload}->>'result' = 'Success' then 1 end) as success_count
+       from ${table}
+       where ${fields.createdAt} > to_timestamp(${startTimeExclusive}::double precision / 1000)
+-      and ${fields.payload}->>'hookId' = ${hookId}
++      and ${fields.payloadHookId} = ${hookId}
+     `);
+   };
+ 
+diff --git a/packages/core/src/queries/user.test.ts b/packages/core/src/queries/user.test.ts
+index 1638bbcdd907d21ce8f021ae000c4b353012e984..27cbe88468a4dfcfa63fe180521b28eb215587e1 100644
+--- a/packages/core/src/queries/user.test.ts
++++ b/packages/core/src/queries/user.test.ts
+@@ -68,7 +68,7 @@ describe('user query', () => {
+     const expectSql = sql`
+       select ${sql.join(Object.values(fields), sql`,`)}
+       from ${table}
+-      where lower(${fields.username})=lower($1)
++      where ${fields.usernameLower}=lower($1)
+     `;
+ 
+     mockQuery.mockImplementationOnce(async (sql, values) => {
+@@ -85,7 +85,7 @@ describe('user query', () => {
+     const expectSql = sql`
+       select ${sql.join(Object.values(fields), sql`,`)}
+       from ${table}
+-      where lower(${fields.primaryEmail})=lower($1)
++      where ${fields.primaryEmailLower}=lower($1)
+     `;
+ 
+     mockQuery.mockImplementationOnce(async (sql, values) => {
+@@ -231,7 +231,7 @@ describe('user query', () => {
+       SELECT EXISTS(
+         select ${fields.id}
+         from ${table}
+-        where lower(${fields.username})=lower($1)
++        where ${fields.usernameLower}=lower($1)
+       )
+     `;
+ 
+@@ -269,7 +269,7 @@ describe('user query', () => {
+       SELECT EXISTS(
+         select ${fields.primaryEmail}
+         from ${table}
+-        where lower(${fields.primaryEmail})=lower($1)
++        where ${fields.primaryEmailLower}=lower($1)
+       )
+     `;
+ 
+diff --git a/packages/core/src/queries/user.ts b/packages/core/src/queries/user.ts
+index b1f3bae1bcb6c63b095675569cbaaadf632e4fb5..b89acbe2f48849471c6155b12a855f5764b062cb 100644
+--- a/packages/core/src/queries/user.ts
++++ b/packages/core/src/queries/user.ts
+@@ -82,7 +82,7 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+       ${
+         caseSensitive
+           ? sql`where ${fields.username}=${username}`
+-          : sql`where lower(${fields.username})=lower(${username})`
++          : sql`where ${fields.usernameLower}=lower(${username})`
+       }
+     `);
+ 
+@@ -90,7 +90,7 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     pool.maybeOne<User>(sql`
+       select ${sql.join(Object.values(fields), sql`,`)}
+       from ${table}
+-      where lower(${fields.primaryEmail})=lower(${email})
++      where ${fields.primaryEmailLower}=lower(${email})
+     `);
+ 
+   /**
+@@ -191,7 +191,7 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+       ${
+         caseSensitive
+           ? sql`where ${fields.username}=${username}`
+-          : sql`where lower(${fields.username})=lower(${username})`
++          : sql`where ${fields.usernameLower}=lower(${username})`
+       }
+       ${conditionalSql(excludeUserId, (id) => sql`and ${fields.id}<>${id}`)}
+     `);
+@@ -203,11 +203,11 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+    */
+   const findUsernameCaseConflicts = async (limit: number) =>
+     pool.any<{ usernameLower: string; userIds: string[] }>(sql`
+-      select lower(${fields.username}) as "usernameLower",
++      select ${fields.usernameLower} as "usernameLower",
+              array_agg(${fields.id}) as "userIds"
+       from ${table}
+-      where ${fields.username} is not null
+-      group by lower(${fields.username})
++      where ${fields.usernameLower} is not null
++      group by ${fields.usernameLower}
+       having count(*) > 1
+       order by min(${fields.createdAt})
+       limit ${limit}
+@@ -219,8 +219,8 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+       select count(*)::int from (
+         select 1
+         from ${table}
+-        where ${fields.username} is not null
+-        group by lower(${fields.username})
++        where ${fields.usernameLower} is not null
++        group by ${fields.usernameLower}
+         having count(*) > 1
+       ) as conflicts
+     `);
+@@ -236,7 +236,7 @@ export const createUserQueries = (pool: CommonQueryMethods) => {
+     pool.exists(sql`
+       select ${fields.primaryEmail}
+       from ${table}
+-      where lower(${fields.primaryEmail})=lower(${email})
++      where ${fields.primaryEmailLower}=lower(${email})
+       ${conditionalSql(excludeUserId, (id) => sql`and ${fields.id}<>${id}`)}
+     `);
+ 
+diff --git a/packages/core/src/queries/user.username-case-conflicts.test.ts b/packages/core/src/queries/user.username-case-conflicts.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..893cc230ad5e468f63fdb3fa3ad2c003d09a5289
+--- /dev/null
++++ b/packages/core/src/queries/user.username-case-conflicts.test.ts
+@@ -0,0 +1,62 @@
++import { Users } from '@logto/schemas';
++import { createMockPool, createMockQueryResult, sql } from '@silverhand/slonik';
++
++import { convertToIdentifiers } from '#src/utils/sql.js';
++import type { QueryType } from '#src/utils/test-utils.js';
++import { expectSqlAssert } from '#src/utils/test-utils.js';
++
++const { jest } = import.meta;
++
++const mockQuery: jest.MockedFunction<QueryType> = jest.fn();
++const pool = createMockPool({
++  query: async (sql, values) => mockQuery(sql, values),
++});
++const { createUserQueries } = await import('./user.js');
++const { findUsernameCaseConflicts, countUsernameCaseConflicts } = createUserQueries(pool);
++const { table, fields } = convertToIdentifiers(Users);
++
++describe('username case conflicts', () => {
++  it('findUsernameCaseConflicts', async () => {
++    const expectSql = sql`
++      select ${fields.usernameLower} as "usernameLower",
++             array_agg(${fields.id}) as "userIds"
++      from ${table}
++      where ${fields.usernameLower} is not null
++      group by ${fields.usernameLower}
++      having count(*) > 1
++      order by min(${fields.createdAt})
++      limit $1
++    `;
++    const conflict = { usernameLower: 'alice', userIds: ['id-1', 'id-2'] };
++
++    mockQuery.mockImplementationOnce(async (sql, values) => {
++      expectSqlAssert(sql, expectSql.sql);
++      expect(values).toEqual([10]);
++
++      return createMockQueryResult([conflict]);
++    });
++
++    await expect(findUsernameCaseConflicts(10)).resolves.toEqual([conflict]);
++  });
++
++  it('countUsernameCaseConflicts', async () => {
++    const expectSql = sql`
++      select count(*)::int from (
++        select 1
++        from ${table}
++        where ${fields.usernameLower} is not null
++        group by ${fields.usernameLower}
++        having count(*) > 1
++      ) as conflicts
++    `;
++
++    mockQuery.mockImplementationOnce(async (sql, values) => {
++      expectSqlAssert(sql, expectSql.sql);
++      expect(values).toEqual([]);
++
++      return createMockQueryResult([{ count: 2 }]);
++    });
++
++    await expect(countUsernameCaseConflicts()).resolves.toEqual(2);
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/audit-logs/payload-filters.test.ts b/packages/integration-tests/src/tests/api/audit-logs/payload-filters.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..39b0ab168c7015e07377720cf1de4c8edc0000e8
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/audit-logs/payload-filters.test.ts
+@@ -0,0 +1,99 @@
++import {
++  type Hook,
++  type HookResponse,
++  type LogResponse,
++  InteractionHookEvent,
++  LogKeyUnknown,
++  LogResult,
++  defaultTenantId,
++  hook,
++} from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++
++import { authedAdminApi } from '#src/api/api.js';
++import { getAuditLogs, getAuditLogsResponse, getWebhookRecentLogs } from '#src/api/logs.js';
++import { getHookCreationPayload } from '#src/helpers/hook.js';
++
++describe('log payload filters', () => {
++  const userId = generateStandardId();
++  const applicationId = generateStandardId();
++  const userLogId = generateStandardId();
++  const applicationLogId = generateStandardId();
++  const hookLogId = generateStandardId();
++  const otherHookLogId = generateStandardId();
++  const hookLogKey = `${hook.Type.TriggerHook}.${InteractionHookEvent.PostRegister}`;
++
++  /* eslint-disable @silverhand/fp/no-let -- Jest lifecycle initializes the pool and the hook */
++  let pool: DatabasePool;
++  let createdHook: Hook;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  const insertLog = async (id: string, key: string, payload: Record<string, string>) =>
++    pool.query(sql`
++      insert into logs (tenant_id, id, key, payload)
++      values (${defaultTenantId}, ${id}, ${key}, ${sql.jsonb({
++        key,
++        result: LogResult.Success,
++        ...payload,
++      })})
++    `);
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation -- Jest lifecycle initializes the pool and the hook */
++    pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    createdHook = await authedAdminApi
++      .post('hooks', { json: getHookCreationPayload(InteractionHookEvent.PostRegister) })
++      .json<Hook>();
++    /* eslint-enable @silverhand/fp/no-mutation */
++
++    // The user and application rows each carry the other's key with a value that matches nothing.
++    await insertLog(userLogId, LogKeyUnknown, { userId, applicationId: generateStandardId() });
++    await insertLog(applicationLogId, LogKeyUnknown, {
++      userId: generateStandardId(),
++      applicationId,
++    });
++    await insertLog(hookLogId, hookLogKey, { hookId: createdHook.id });
++    await insertLog(otherHookLogId, hookLogKey, { hookId: generateStandardId() });
++  });
++
++  afterAll(async () => {
++    await pool.query(sql`
++      delete from logs
++      where id in (${userLogId}, ${applicationLogId}, ${hookLogId}, ${otherHookLogId})
++    `);
++    await pool.end();
++    await authedAdminApi.delete(`hooks/${createdHook.id}`);
++  });
++
++  it('filters audit logs by user id', async () => {
++    const response = await getAuditLogsResponse(new URLSearchParams({ userId }));
++    const logs = await response.json<LogResponse[]>();
++
++    expect(logs.map(({ id }) => id)).toEqual([userLogId]);
++    expect(response.headers.get('total-number')).toBe('1');
++  });
++
++  it('filters audit logs by application id', async () => {
++    const logs = await getAuditLogs(new URLSearchParams({ applicationId }));
++
++    expect(logs.map(({ id }) => id)).toEqual([applicationLogId]);
++  });
++
++  it('returns only the recent logs of the hook', async () => {
++    const logs = await getWebhookRecentLogs(createdHook.id);
++
++    expect(logs.map(({ id }) => id)).toEqual([hookLogId]);
++  });
++
++  it('counts the hook executions by hook id', async () => {
++    const { executionStats } = await authedAdminApi
++      .get(`hooks/${createdHook.id}?includeExecutionStats=true`)
++      .json<HookResponse>();
++
++    expect(executionStats).toEqual({ requestCount: 1, successCount: 1 });
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/experience-api/sign-in-interaction/password.test.ts b/packages/integration-tests/src/tests/api/experience-api/sign-in-interaction/password.test.ts
+index ed1e02444831c4338bacc1c43fb791d6d342a830..1c35eca7210c20bcad963b99bfef79421e17e779 100644
+--- a/packages/integration-tests/src/tests/api/experience-api/sign-in-interaction/password.test.ts
++++ b/packages/integration-tests/src/tests/api/experience-api/sign-in-interaction/password.test.ts
+@@ -12,7 +12,7 @@ import {
+   successfullySendVerificationCode,
+   successfullyVerifyVerificationCode,
+ } from '#src/helpers/experience/verification-code.js';
+-import { expectRejects } from '#src/helpers/index.js';
++import { createUserByAdmin, expectRejects } from '#src/helpers/index.js';
+ import {
+   disablePasswordExpiration,
+   enableAllPasswordSignInMethods,
+@@ -55,6 +55,21 @@ describe('sign-in with password verification happy path', () => {
+     }
+   );
+ 
++  // Only ASCII letters change case, so the match does not depend on the database locale.
++  it('should sign-in with a non-ASCII email in another letter case', async () => {
++    const local = `Ünïcode.${crypto.randomUUID()}`;
++    const password = generatePassword();
++    const user = await createUserByAdmin({ primaryEmail: `${local}@Example.com`, password });
++    const upperAscii = local.replaceAll(/[a-z]/g, (letter) => letter.toUpperCase());
++
++    await signInWithPassword({
++      identifier: { type: SignInIdentifier.Email, value: `${upperAscii}@EXAMPLE.COM` },
++      password,
++    });
++
++    await deleteUser(user.id);
++  });
++
+   it('sign-in with username and password and fulfill the email', async () => {
+     await enableAllVerificationCodeSignInMethods({
+       identifiers: [SignInIdentifier.Email],
+diff --git a/packages/integration-tests/src/tests/api/query-plan/logs.test.ts b/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
+index d129d91d09afc2f6c9fa6fc934b95070538c4e59..6ba16e5fdaf182ff6dff55fc428e011a9b72b335 100644
+--- a/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
++++ b/packages/integration-tests/src/tests/api/query-plan/logs.test.ts
+@@ -55,7 +55,7 @@ describe('logs query plans under the tenant role', () => {
+     await pool.end();
+   });
+ 
+-  // The shape `findLogs` runs once it filters on the column: one key, newest first.
++  // Mirrors `findLogs` with one payload filter: newest first.
+   it.each([
+     ['user', 'payload_user_id', 'query-plan-seed-user-1'],
+     ['application', 'payload_application_id', 'query-plan-seed-app-1'],
+@@ -90,7 +90,7 @@ describe('logs query plans under the tenant role', () => {
+   });
+ 
+   it('seeks the webhook execution stats by hook id and time', async () => {
+-    // The shape `getHookExecutionStatsByHookId` runs once it filters on the column.
++    // Mirrors the query in `getHookExecutionStatsByHookId`.
+     const startTimeExclusive = Date.now() - 24 * 60 * 60 * 1000;
+     const plan = await explain(sql`
+       select count(*) as request_count,
+diff --git a/packages/integration-tests/src/tests/api/query-plan/users.test.ts b/packages/integration-tests/src/tests/api/query-plan/users.test.ts
+index ab485811d3597f5d22512ac254bbf0b6aa9038b5..35dd5f4cc9a6cdfb8eab2dfd8eef4a21cfdaf348 100644
+--- a/packages/integration-tests/src/tests/api/query-plan/users.test.ts
++++ b/packages/integration-tests/src/tests/api/query-plan/users.test.ts
+@@ -40,8 +40,8 @@ describe('users query plans under the tenant role', () => {
+     await pool.end();
+   });
+ 
+-  // The shapes the email and case-insensitive username lookups run once they read the columns;
+-  // `lower()` on the parameter side has no column, so it does not stop the seek.
++  // Mirrors `hasUserWithEmail` and the case-insensitive `hasUser` with an excluded user; `lower()`
++  // on the parameter side has no column, so it does not stop the seek.
+   it.each([
+     ['email', 'primary_email_lower', 'qp.user.1@example.com'],
+     ['username', 'username_lower', 'QP_User_1'],
+diff --git a/packages/schemas/alterations/next-1795403636-backfill-logs-keys.ts b/packages/schemas/alterations/next-1795403636-backfill-logs-keys.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a31bb60185e0277e43f4448d321d42f3be947b0b
+--- /dev/null
++++ b/packages/schemas/alterations/next-1795403636-backfill-logs-keys.ts
+@@ -0,0 +1,19 @@
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++import { withoutStatementTimeout } from './utils/1792569975-statement-timeout.js';
++import { backfillLogsKeys } from './utils/1795403636-backfill-logs-keys.js';
++
++/** Fill the `payload_*` key columns of `logs` rows written before their trigger existed. */
++const alteration: AlterationScript = {
++  beforeUp: async (pool) => {
++    await withoutStatementTimeout(pool, backfillLogsKeys);
++  },
++  up: async () => {
++    /** Batches commit one by one, so the fill cannot run in this transaction. */
++  },
++  down: async () => {
++    /** Filled columns match the trigger's output, so there is nothing to revert. */
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1795421620-backfill-users-lower-keys.ts b/packages/schemas/alterations/next-1795421620-backfill-users-lower-keys.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d422feee7a36504b986dcb23df1f8a963098dc80
+--- /dev/null
++++ b/packages/schemas/alterations/next-1795421620-backfill-users-lower-keys.ts
+@@ -0,0 +1,19 @@
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++import { withoutStatementTimeout } from './utils/1792569975-statement-timeout.js';
++import { backfillUsersLowerKeys } from './utils/1795421620-backfill-users-lower-keys.js';
++
++/** Fill `primary_email_lower` and `username_lower` of users written before their trigger existed. */
++const alteration: AlterationScript = {
++  beforeUp: async (pool) => {
++    await withoutStatementTimeout(pool, backfillUsersLowerKeys);
++  },
++  up: async () => {
++    /** Batches commit one by one, so the fill cannot run in this transaction. */
++  },
++  down: async () => {
++    /** Filled columns match the trigger's output, so there is nothing to revert. */
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.test.ts b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc324a3ac32231ee6263a67085e5149bf79de9f6
+--- /dev/null
++++ b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.test.ts
+@@ -0,0 +1,163 @@
++import { setTimeout as sleep } from 'node:timers/promises';
++
++import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { backfillLogsKeys } from './1795403636-backfill-logs-keys.js';
++
++vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn() }));
++
++type Count = { tenantId: string; needed: number; overLong: number };
++type Batch = { lastBatchId: string | null; scanned: number; filled: number };
++
++const createPool = ({ counts, batches }: { counts: Count[][]; batches: Batch[] }) => {
++  const countResults = counts.values();
++  const batchResults = batches.values();
++  const query = vi.fn(async (statement: string, _values: readonly unknown[]) => {
++    if (statement.includes('group by tenant_id')) {
++      return createMockQueryResult(countResults.next().value ?? []);
++    }
++
++    const { value: batch } = batchResults.next();
++
++    if (!batch) {
++      throw new Error('The walk asked for more batches than the fixture has.');
++    }
++
++    return createMockQueryResult([batch]);
++  });
++  const statements = (marker: string) =>
++    query.mock.calls.filter(([statement]) => statement.includes(marker));
++
++  return {
++    pool: createMockPool({ query }),
++    countStatements: () => statements('group by tenant_id').map(([statement]) => statement),
++    fillStatements: () => statements('for no key update').map(([statement]) => statement),
++    fillCursors: () => statements('for no key update').map(([, values]) => values[0]),
++  };
++};
++
++describe('backfillLogsKeys()', () => {
++  beforeEach(() => {
++    vi.spyOn(console, 'log').mockImplementation(vi.fn());
++    vi.mocked(sleep).mockClear();
++  });
++
++  afterEach(() => {
++    vi.restoreAllMocks();
++  });
++
++  it('writes nothing when every row is filled', async () => {
++    const { pool, countStatements, fillCursors } = createPool({ counts: [[]], batches: [] });
++
++    await backfillLogsKeys(pool);
++
++    expect(countStatements()).toHaveLength(1);
++    expect(fillCursors()).toEqual([]);
++  });
++
++  it('only reports over-long rows when nothing else needs a fill', async () => {
++    const warn = vi.spyOn(console, 'warn').mockImplementation(vi.fn());
++    const { pool, fillCursors } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 0, overLong: 2 }]],
++      batches: [],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual([]);
++    expect(warn).toHaveBeenCalledWith(expect.stringContaining('tenant-a: 2'));
++  });
++
++  // Two rows fit; one has a `userId` over 128 characters and one an `applicationId` over 2600 bytes.
++  it('fills the rows that fit and reports the over-long ones', async () => {
++    const warn = vi.spyOn(console, 'warn').mockImplementation(vi.fn());
++    const { pool, fillCursors } = createPool({
++      counts: [
++        [{ tenantId: 'tenant-a', needed: 2, overLong: 2 }],
++        [{ tenantId: 'tenant-a', needed: 0, overLong: 2 }],
++      ],
++      batches: [{ lastBatchId: 'id-4', scanned: 4, filled: 2 }],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual(['']);
++    expect(warn).toHaveBeenCalledWith(expect.stringContaining('tenant-a: 2'));
++  });
++
++  it('fills a row only when every key fits, whatever its log key', async () => {
++    const { pool, countStatements, fillStatements } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1, overLong: 0 }], []],
++      batches: [{ lastBatchId: 'id-1', scanned: 1, filled: 1 }],
++    });
++
++    await backfillLogsKeys(pool);
++
++    for (const statement of [...countStatements(), ...fillStatements()]) {
++      expect(statement).toContain('payload_user_id is null');
++      expect(statement).toContain(`payload->>'userId' is not null`);
++      expect(statement).toContain(`coalesce(length(payload->>'userId'), 0) <= 128`);
++      expect(statement).toContain(`coalesce(length(payload->>'hookId'), 0) <= 21`);
++      expect(statement).toContain(`coalesce(octet_length(payload->>'applicationId'), 0) <= 2600`);
++      expect(statement.replace('for no key update', '')).not.toMatch(/\bkey\b/);
++    }
++
++    expect(countStatements()[0]).toContain('filter (where not (');
++  });
++
++  it('walks the table in keyset batches', async () => {
++    const { pool, fillCursors } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1500, overLong: 0 }], []],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 1000 },
++        { lastBatchId: 'id-1500', scanned: 500, filled: 500 },
++      ],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual(['', 'id-1000']);
++  });
++
++  it('pauses only after a batch that wrote rows', async () => {
++    const { pool } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1, overLong: 0 }], []],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 0 },
++        { lastBatchId: 'id-2000', scanned: 1000, filled: 1 },
++        { lastBatchId: null, scanned: 0, filled: 0 },
++      ],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(sleep).toHaveBeenCalledTimes(1);
++  });
++
++  it('stops at an empty batch', async () => {
++    const { pool, fillCursors } = createPool({
++      counts: [[{ tenantId: 'tenant-a', needed: 1, overLong: 0 }], []],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 1000 },
++        { lastBatchId: null, scanned: 0, filled: 0 },
++      ],
++    });
++
++    await backfillLogsKeys(pool);
++
++    expect(fillCursors()).toEqual(['', 'id-1000']);
++  });
++
++  it('throws when rows are still unfilled after the fill', async () => {
++    const { pool } = createPool({
++      counts: [
++        [{ tenantId: 'tenant-a', needed: 2, overLong: 0 }],
++        [{ tenantId: 'tenant-a', needed: 1, overLong: 0 }],
++      ],
++      batches: [{ lastBatchId: 'id-2', scanned: 2, filled: 1 }],
++    });
++
++    await expect(backfillLogsKeys(pool)).rejects.toThrow('tenant-a: 1');
++  });
++});
+diff --git a/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.ts b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..406cd84418027cb9850ef561f049da97c9fec903
+--- /dev/null
++++ b/packages/schemas/alterations/utils/1795403636-backfill-logs-keys.ts
+@@ -0,0 +1,142 @@
++import { setTimeout as sleep } from 'node:timers/promises';
++
++import { type CommonQueryMethods, sql } from '@silverhand/slonik';
++
++const batchSize = 1000;
++const batchDelayMs = 50;
++
++// The trigger fills the columns on insert, so a row it has seen with any key fails the null checks
++// before `payload`, which may be stored out of line, is read.
++const needsFill = sql`(
++  payload_user_id is null
++  and payload_application_id is null
++  and payload_hook_id is null
++  and (
++    payload->>'userId' is not null
++    or payload->>'applicationId' is not null
++    or payload->>'hookId' is not null
++  )
++)`;
++
++// The fill writes all three keys in one statement, so one that does not fit fails the whole batch:
++// `payload_user_id` is `varchar(128)`, `payload_hook_id` is `varchar(21)`, and a btree entry is
++// capped at 2704 bytes, which `payload_application_id` shares with `tenant_id` and `created_at` in
++// its index.
++const fits = sql`(
++  coalesce(length(payload->>'userId'), 0) <= 128
++  and coalesce(length(payload->>'hookId'), 0) <= 21
++  and coalesce(octet_length(payload->>'applicationId'), 0) <= 2600
++)`;
++
++type UnfilledCount = {
++  tenantId: string;
++  needed: number;
++  overLong: number;
++};
++
++/**
++ * Counts rows with a `payload` key but empty `payload_*` columns, split by whether they fit, in one
++ * scan of the table.
++ */
++const countUnfilled = async (connection: CommonQueryMethods) =>
++  connection.any<UnfilledCount>(sql`
++    select
++      tenant_id,
++      count(*) filter (where ${fits}) as needed,
++      count(*) filter (where not ${fits}) as over_long
++    from logs
++    where ${needsFill}
++    group by tenant_id
++  `);
++
++const fill = async (connection: CommonQueryMethods) => {
++  /* eslint-disable @silverhand/fp/no-let, @silverhand/fp/no-mutation -- keyset cursor and running total */
++  let lastId = '';
++  let filledCount = 0;
++
++  for (;;) {
++    // eslint-disable-next-line no-await-in-loop -- each batch starts after the previous one's last id
++    const { lastBatchId, scanned, filled } = await connection.one<{
++      lastBatchId: string | null;
++      scanned: number;
++      filled: number;
++    }>(sql`
++      with batch as (
++        select id from logs
++        where id > ${lastId}
++        order by id
++        limit ${batchSize}
++      ),
++      locked as (
++        select target.id from logs as target
++        join batch on batch.id = target.id
++        where ${needsFill}
++          and ${fits}
++        for no key update of target skip locked
++      ),
++      filled as (
++        update logs as target set
++          payload_user_id = target.payload->>'userId',
++          payload_application_id = target.payload->>'applicationId',
++          payload_hook_id = target.payload->>'hookId'
++        from locked
++        where target.id = locked.id
++        returning 1
++      )
++      select
++        (select max(id) from batch) as last_batch_id,
++        (select count(*) from batch) as scanned,
++        (select count(*) from filled) as filled
++    `);
++
++    filledCount += filled;
++
++    if (!lastBatchId || scanned < batchSize) {
++      break;
++    }
++
++    lastId = lastBatchId;
++
++    if (filled > 0) {
++      // eslint-disable-next-line no-await-in-loop -- pause after writes to spare live traffic
++      await sleep(batchDelayMs);
++    }
++  }
++  /* eslint-enable @silverhand/fp/no-let, @silverhand/fp/no-mutation */
++
++  console.log(`Filled ${filledCount} logs rows.`);
++};
++
++const formatCounts = (counts: readonly UnfilledCount[], key: 'needed' | 'overLong') =>
++  counts.map((count) => `${count.tenantId}: ${count[key]}`).join(', ');
++
++/**
++ * Fills the `payload_*` key columns of `logs` rows written before their trigger existed. Rows with
++ * a key too long for its column or index are reported and left unfilled.
++ *
++ * @throws If rows that fit their columns are still unfilled after the fill.
++ */
++export const backfillLogsKeys = async (connection: CommonQueryMethods) => {
++  const initialCounts = await countUnfilled(connection);
++  const hasPending = initialCounts.some(({ needed }) => needed > 0);
++
++  if (hasPending) {
++    await fill(connection);
++  }
++
++  const counts = hasPending ? await countUnfilled(connection) : initialCounts;
++  const overLong = counts.filter(({ overLong }) => overLong > 0);
++  const unfilled = counts.filter(({ needed }) => needed > 0);
++
++  if (overLong.length > 0) {
++    console.warn(
++      `logs rows with a payload key too long for its column or index were left unfilled and match no user, application or hook filter (tenant: rows): ${formatCounts(overLong, 'overLong')}`
++    );
++  }
++
++  if (unfilled.length > 0) {
++    throw new Error(
++      `logs rows still have unfilled payload_* columns (tenant: rows): ${formatCounts(unfilled, 'needed')}. Deploy again to retry.`
++    );
++  }
++};
+diff --git a/packages/schemas/alterations/utils/1795421620-backfill-users-lower-keys.test.ts b/packages/schemas/alterations/utils/1795421620-backfill-users-lower-keys.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3df87413658efd306e51492720623ff08da5ec9e
+--- /dev/null
++++ b/packages/schemas/alterations/utils/1795421620-backfill-users-lower-keys.test.ts
+@@ -0,0 +1,154 @@
++import { setTimeout as sleep } from 'node:timers/promises';
++
++import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { backfillUsersLowerKeys } from './1795421620-backfill-users-lower-keys.js';
++
++vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn() }));
++
++type Count = { needed: number; overLong: number };
++type Batch = { lastBatchId: string | null; scanned: number; filled: number };
++
++const createPool = ({ counts, batches }: { counts: Count[]; batches: Batch[] }) => {
++  const countResults = counts.values();
++  const batchResults = batches.values();
++  const query = vi.fn(async (statement: string, _values: readonly unknown[]) => {
++    if (statement.includes('as over_long')) {
++      const { value: count } = countResults.next();
++
++      if (!count) {
++        throw new Error('The backfill counted more often than the fixture has.');
++      }
++
++      return createMockQueryResult([count]);
++    }
++
++    const { value: batch } = batchResults.next();
++
++    if (!batch) {
++      throw new Error('The walk asked for more batches than the fixture has.');
++    }
++
++    return createMockQueryResult([batch]);
++  });
++  const statements = (marker: string) =>
++    query.mock.calls.filter(([statement]) => statement.includes(marker));
++
++  return {
++    pool: createMockPool({ query }),
++    countStatements: () => statements('as over_long').map(([statement]) => statement),
++    fillStatements: () => statements('for no key update').map(([statement]) => statement),
++    fillCursors: () => statements('for no key update').map(([, values]) => values[0]),
++  };
++};
++
++describe('backfillUsersLowerKeys()', () => {
++  beforeEach(() => {
++    vi.spyOn(console, 'log').mockImplementation(vi.fn());
++    vi.mocked(sleep).mockClear();
++  });
++
++  afterEach(() => {
++    vi.restoreAllMocks();
++  });
++
++  it('writes nothing when every user is filled', async () => {
++    const { pool, countStatements, fillCursors } = createPool({
++      counts: [{ needed: 0, overLong: 0 }],
++      batches: [],
++    });
++
++    await backfillUsersLowerKeys(pool);
++
++    expect(countStatements()).toHaveLength(1);
++    expect(fillCursors()).toEqual([]);
++  });
++
++  it('fills pending users and warns about over-long ones', async () => {
++    const warn = vi.spyOn(console, 'warn').mockImplementation(vi.fn());
++    const { pool, fillCursors } = createPool({
++      counts: [
++        { needed: 2, overLong: 1 },
++        { needed: 0, overLong: 1 },
++      ],
++      batches: [{ lastBatchId: 'id-3', scanned: 3, filled: 2 }],
++    });
++
++    await backfillUsersLowerKeys(pool);
++
++    expect(fillCursors()).toEqual(['']);
++    expect(warn).toHaveBeenCalledWith(expect.stringContaining('1 users have an email or username'));
++  });
++
++  it('matches drifted rows and skips only values that do not fit', async () => {
++    const { pool, countStatements, fillStatements } = createPool({
++      counts: [
++        { needed: 1, overLong: 0 },
++        { needed: 0, overLong: 0 },
++      ],
++      batches: [{ lastBatchId: 'id-1', scanned: 1, filled: 1 }],
++    });
++
++    await backfillUsersLowerKeys(pool);
++
++    for (const statement of [...countStatements(), ...fillStatements()]) {
++      expect(statement).toContain('primary_email_lower is distinct from lower(primary_email)');
++      expect(statement).toContain('username_lower is distinct from lower(username)');
++      expect(statement).toContain('coalesce(length(lower(primary_email)), 0) <= 384');
++      expect(statement).toContain('coalesce(length(lower(username)), 0) <= 384');
++    }
++
++    expect(fillStatements()[0]).toContain('skip locked');
++    expect(countStatements()[0]).toContain('filter (where not (');
++  });
++
++  it('walks the table in keyset batches', async () => {
++    const { pool, fillCursors } = createPool({
++      counts: [
++        { needed: 1500, overLong: 0 },
++        { needed: 0, overLong: 0 },
++      ],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 1000 },
++        { lastBatchId: 'id-1500', scanned: 500, filled: 500 },
++      ],
++    });
++
++    await backfillUsersLowerKeys(pool);
++
++    expect(fillCursors()).toEqual(['', 'id-1000']);
++  });
++
++  it('pauses only after a batch that wrote rows', async () => {
++    const { pool } = createPool({
++      counts: [
++        { needed: 1, overLong: 0 },
++        { needed: 0, overLong: 0 },
++      ],
++      batches: [
++        { lastBatchId: 'id-1000', scanned: 1000, filled: 0 },
++        { lastBatchId: 'id-2000', scanned: 1000, filled: 1 },
++        { lastBatchId: null, scanned: 0, filled: 0 },
++      ],
++    });
++
++    await backfillUsersLowerKeys(pool);
++
++    expect(sleep).toHaveBeenCalledTimes(1);
++  });
++
++  it('throws with the count and the drift query when users stay unfilled', async () => {
++    const { pool } = createPool({
++      counts: [
++        { needed: 2, overLong: 0 },
++        { needed: 1, overLong: 0 },
++      ],
++      batches: [{ lastBatchId: 'id-2', scanned: 2, filled: 1 }],
++    });
++
++    await expect(backfillUsersLowerKeys(pool)).rejects.toThrow(
++      /^1 users still .* select tenant_id, id from users where \( primary_email_lower is distinct from lower\(primary_email\) or username_lower is distinct from lower\(username\) \)$/
++    );
++  });
++});
+diff --git a/packages/schemas/alterations/utils/1795421620-backfill-users-lower-keys.ts b/packages/schemas/alterations/utils/1795421620-backfill-users-lower-keys.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..830c9a9cbc7b39ad82dd91ce953e595912089140
+--- /dev/null
++++ b/packages/schemas/alterations/utils/1795421620-backfill-users-lower-keys.ts
+@@ -0,0 +1,121 @@
++import { setTimeout as sleep } from 'node:timers/promises';
++
++import { type CommonQueryMethods, sql } from '@silverhand/slonik';
++
++const batchSize = 1000;
++const batchDelayMs = 50;
++
++// Catches unfilled and wrong rows alike. The columns are not unique, so case-variant duplicates
++// need no special handling.
++const needsFill = sql`(
++  primary_email_lower is distinct from lower(primary_email)
++  or username_lower is distinct from lower(username)
++)`;
++
++// Both columns are `varchar(384)`; one longer value would fail the whole batch statement.
++const fits = sql`(
++  coalesce(length(lower(primary_email)), 0) <= 384
++  and coalesce(length(lower(username)), 0) <= 384
++)`;
++
++type UnfilledCount = {
++  needed: number;
++  overLong: number;
++};
++
++/** Counts users whose lower-cased columns differ from their source, split by whether they fit. */
++const countUnfilled = async (connection: CommonQueryMethods) =>
++  connection.one<UnfilledCount>(sql`
++    select
++      count(*) filter (where ${fits}) as needed,
++      count(*) filter (where not ${fits}) as over_long
++    from users
++    where ${needsFill}
++  `);
++
++const fill = async (connection: CommonQueryMethods) => {
++  /* eslint-disable @silverhand/fp/no-let, @silverhand/fp/no-mutation -- keyset cursor and running total */
++  let lastId = '';
++  let filledCount = 0;
++
++  for (;;) {
++    // eslint-disable-next-line no-await-in-loop -- each batch starts after the previous one's last id
++    const { lastBatchId, scanned, filled } = await connection.one<{
++      lastBatchId: string | null;
++      scanned: number;
++      filled: number;
++    }>(sql`
++      with batch as (
++        select id from users
++        where id > ${lastId}
++        order by id
++        limit ${batchSize}
++      ),
++      locked as (
++        select target.id from users as target
++        join batch on batch.id = target.id
++        where ${needsFill}
++          and ${fits}
++        for no key update of target skip locked
++      ),
++      filled as (
++        update users as target set
++          primary_email_lower = lower(target.primary_email),
++          username_lower = lower(target.username)
++        from locked
++        where target.id = locked.id
++        returning 1
++      )
++      select
++        (select max(id) from batch) as last_batch_id,
++        (select count(*) from batch) as scanned,
++        (select count(*) from filled) as filled
++    `);
++
++    filledCount += filled;
++
++    if (!lastBatchId || scanned < batchSize) {
++      break;
++    }
++
++    lastId = lastBatchId;
++
++    if (filled > 0) {
++      // eslint-disable-next-line no-await-in-loop -- pause after writes to spare live traffic
++      await sleep(batchDelayMs);
++    }
++  }
++  /* eslint-enable @silverhand/fp/no-let, @silverhand/fp/no-mutation */
++
++  console.log(`Filled ${filledCount} users rows.`);
++};
++
++/**
++ * Fills `primary_email_lower` and `username_lower` of users written before their trigger existed.
++ * Users whose lower-cased value is longer than its column are reported and left unfilled.
++ *
++ * @throws If users that fit their columns still have a missing or wrong lower-cased value.
++ */
++export const backfillUsersLowerKeys = async (connection: CommonQueryMethods) => {
++  const initialCount = await countUnfilled(connection);
++  const hasPending = initialCount.needed > 0;
++
++  if (hasPending) {
++    await fill(connection);
++  }
++
++  const { needed, overLong } = hasPending ? await countUnfilled(connection) : initialCount;
++  const listQuery = `select tenant_id, id from users where ${needsFill.sql.replaceAll(/\s+/g, ' ').trim()}`;
++
++  if (overLong > 0) {
++    console.warn(
++      `${overLong} users have an email or username too long for its lower-cased column; they were left unfilled and cannot sign in by email or username. List them with: ${listQuery}`
++    );
++  }
++
++  if (needed > 0) {
++    throw new Error(
++      `${needed} users still have a missing or wrong primary_email_lower or username_lower and could not sign in by email or username. Deploy again to retry; if they remain, list them with: ${listQuery}`
++    );
++  }
++};

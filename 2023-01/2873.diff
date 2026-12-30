@@ -1,0 +1,541 @@
+diff --git a/packages/core/src/routes/interaction/consent.test.ts b/packages/core/src/routes/interaction/consent.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e11bf26e37a8d193f195f1929cdf4c8812154330
+--- /dev/null
++++ b/packages/core/src/routes/interaction/consent.test.ts
+@@ -0,0 +1,154 @@
++import type { User } from '@logto/schemas';
++import { createMockUtils } from '@logto/shared/esm';
++
++import { mockUser } from '#src/__mocks__/index.js';
++import { GrantMock } from '#src/test-utils/oidc-provider.js';
++import { createMockTenantWithInteraction } from '#src/test-utils/tenant.js';
++import { createRequester } from '#src/utils/test-utils.js';
++
++import { interactionPrefix } from './const.js';
++
++const { jest } = import.meta;
++const { mockEsmWithActual } = createMockUtils(jest);
++
++const grantSave = jest.fn(async () => 'finalGrantId');
++const grantAddOIDCScope = jest.fn();
++const grantAddResourceScope = jest.fn();
++
++class Grant extends GrantMock {
++  static async find(id: string) {
++    return id === 'exists' ? new Grant() : undefined;
++  }
++
++  constructor() {
++    super();
++    this.save = grantSave;
++    this.addOIDCScope = grantAddOIDCScope;
++    this.addResourceScope = grantAddResourceScope;
++  }
++}
++
++const { findUserById, updateUserById } = await mockEsmWithActual('#src/queries/user.js', () => ({
++  findUserById: jest.fn(async (): Promise<User> => mockUser),
++  updateUserById: jest.fn(async (..._args: unknown[]) => ({ id: 'id' })),
++}));
++
++const { assignInteractionResults } = await mockEsmWithActual('#src/libraries/session.js', () => ({
++  assignInteractionResults: jest.fn(),
++}));
++
++const { default: interactionRoutes } = await import('./index.js');
++
++describe('interaction -> consent', () => {
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  const baseInteractionDetails = {
++    session: { accountId: mockUser.id },
++    params: { client_id: 'clientId' },
++    prompt: { details: {} },
++  };
++
++  it('with empty details and reusing old grant', async () => {
++    const sessionRequest = createRequester({
++      anonymousRoutes: interactionRoutes,
++      tenantContext: createMockTenantWithInteraction(
++        jest.fn().mockResolvedValue(baseInteractionDetails),
++        Grant
++      ),
++    });
++
++    await sessionRequest.post(`${interactionPrefix}/consent`);
++    expect(grantSave).toHaveBeenCalled();
++    expect(assignInteractionResults).toBeCalledWith(
++      expect.anything(),
++      expect.anything(),
++      expect.objectContaining({
++        consent: { grantId: 'finalGrantId' },
++      }),
++      true
++    );
++  });
++
++  it('with empty details and creating new grant', async () => {
++    const sessionRequest = createRequester({
++      anonymousRoutes: interactionRoutes,
++      tenantContext: createMockTenantWithInteraction(
++        jest.fn().mockResolvedValue({
++          ...baseInteractionDetails,
++          grantId: 'exists',
++        }),
++        Grant
++      ),
++    });
++
++    await sessionRequest.post(`${interactionPrefix}/consent`);
++
++    expect(grantSave).toHaveBeenCalled();
++    expect(assignInteractionResults).toHaveBeenCalledWith(
++      expect.anything(),
++      expect.anything(),
++      expect.objectContaining({
++        consent: { grantId: 'finalGrantId' },
++      }),
++      expect.anything()
++    );
++  });
++
++  it('should save application id when the user first consented', async () => {
++    const sessionRequest = createRequester({
++      anonymousRoutes: interactionRoutes,
++      tenantContext: createMockTenantWithInteraction(
++        jest.fn().mockResolvedValue({
++          ...baseInteractionDetails,
++          prompt: {
++            name: 'consent',
++            details: {},
++            reasons: ['consent_prompt', 'native_client_prompt'],
++          },
++        }),
++        Grant
++      ),
++    });
++
++    findUserById.mockImplementationOnce(async () => ({ ...mockUser, applicationId: null }));
++
++    await sessionRequest.post(`${interactionPrefix}/consent`);
++    expect(updateUserById).toHaveBeenCalledWith(mockUser.id, { applicationId: 'clientId' });
++  });
++
++  it('missingOIDCScope and missingResourceScopes', async () => {
++    const sessionRequest = createRequester({
++      anonymousRoutes: interactionRoutes,
++      tenantContext: createMockTenantWithInteraction(
++        jest.fn().mockResolvedValue({
++          ...baseInteractionDetails,
++          prompt: {
++            details: {
++              missingOIDCScope: ['scope1', 'scope2'],
++              missingResourceScopes: {
++                resource1: ['scope1', 'scope2'],
++                resource2: ['scope3'],
++              },
++            },
++          },
++        }),
++        Grant
++      ),
++    });
++
++    await sessionRequest.post(`${interactionPrefix}/consent`);
++    expect(grantAddOIDCScope).toHaveBeenCalledWith('scope1 scope2');
++    expect(grantAddResourceScope).toHaveBeenCalledWith('resource1', 'scope1 scope2');
++    expect(grantAddResourceScope).toHaveBeenCalledWith('resource2', 'scope3');
++    expect(assignInteractionResults).toHaveBeenCalledWith(
++      expect.anything(),
++      expect.anything(),
++      expect.objectContaining({
++        consent: { grantId: 'finalGrantId' },
++      }),
++      expect.anything()
++    );
++  });
++});
+diff --git a/packages/core/src/routes/interaction/consent.ts b/packages/core/src/routes/interaction/consent.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..762afefb323a6afe8d08ebfe277d17421d54e922
+--- /dev/null
++++ b/packages/core/src/routes/interaction/consent.ts
+@@ -0,0 +1,73 @@
++import { adminConsoleApplicationId, UserRole } from '@logto/schemas';
++import { conditional } from '@silverhand/essentials';
++import type Router from 'koa-router';
++import type Provider from 'oidc-provider';
++import { z } from 'zod';
++
++import RequestError from '#src/errors/RequestError/index.js';
++import { assignInteractionResults, saveUserFirstConsentedAppId } from '#src/libraries/session.js';
++import { findUserById } from '#src/queries/user.js';
++import assertThat from '#src/utils/assert-that.js';
++
++import { interactionPrefix } from './const.js';
++import type { WithInteractionDetailsContext } from './middleware/koa-interaction-details.js';
++
++export default function consentRoutes<T>(
++  router: Router<unknown, WithInteractionDetailsContext<T>>,
++  provider: Provider
++) {
++  router.post(`${interactionPrefix}/consent`, async (ctx, next) => {
++    const { interactionDetails } = ctx;
++
++    const {
++      session,
++      grantId,
++      params: { client_id },
++      prompt,
++    } = interactionDetails;
++
++    assertThat(session, 'session.not_found');
++
++    const { accountId } = session;
++
++    // Temp solution before migrating to RBAC. Block non-admin user from consenting to admin console
++    if (String(client_id) === adminConsoleApplicationId) {
++      const { roleNames } = await findUserById(accountId);
++
++      assertThat(
++        roleNames.includes(UserRole.Admin),
++        new RequestError({ code: 'auth.forbidden', status: 401 })
++      );
++    }
++
++    const grant =
++      conditional(grantId && (await provider.Grant.find(grantId))) ??
++      new provider.Grant({ accountId, clientId: String(client_id) });
++
++    await saveUserFirstConsentedAppId(accountId, String(client_id));
++
++    // V2: fulfill missing claims / resources
++    const PromptDetailsBody = z.object({
++      missingOIDCScope: z.string().array().optional(),
++      missingResourceScopes: z.object({}).catchall(z.string().array()).optional(),
++    });
++    const { missingOIDCScope, missingResourceScopes } = PromptDetailsBody.parse(prompt.details);
++
++    if (missingOIDCScope) {
++      grant.addOIDCScope(missingOIDCScope.join(' '));
++    }
++
++    if (missingResourceScopes) {
++      for (const [indicator, scope] of Object.entries(missingResourceScopes)) {
++        grant.addResourceScope(indicator, scope.join(' '));
++      }
++    }
++
++    const finalGrantId = await grant.save();
++
++    // V2: configure consent
++    await assignInteractionResults(ctx, provider, { consent: { grantId: finalGrantId } }, true);
++
++    return next();
++  });
++}
+diff --git a/packages/core/src/routes/interaction/const.ts b/packages/core/src/routes/interaction/const.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..df73ea486525fb6ab4088ce8c613b338066d3460
+--- /dev/null
++++ b/packages/core/src/routes/interaction/const.ts
+@@ -0,0 +1,2 @@
++export const interactionPrefix = '/interaction';
++export const verificationPath = 'verification';
+diff --git a/packages/core/src/routes/interaction/index.test.ts b/packages/core/src/routes/interaction/index.test.ts
+index 9437c251fe2a1ec7fcf68f107d1f98194fa3f3cf..248851b736b7e8bee89b0b1f22c6f966026e0127 100644
+--- a/packages/core/src/routes/interaction/index.test.ts
++++ b/packages/core/src/routes/interaction/index.test.ts
+@@ -9,6 +9,8 @@ import { createMockLogContext } from '#src/test-utils/koa-audit-log.js';
+ import { createMockTenantWithInteraction } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
++import { verificationPath, interactionPrefix } from './const.js';
++
+ const { jest } = import.meta;
+ const { mockEsm, mockEsmDefault, mockEsmWithActual } = createMockUtils(jest);
+ 
+@@ -106,18 +108,15 @@ await mockEsmWithActual(
+   })
+ );
+ 
+-const {
+-  default: interactionRoutes,
+-  verificationPath,
+-  interactionPrefix,
+-} = await import('./index.js');
++const { default: interactionRoutes } = await import('./index.js');
+ 
+-describe('session -> interactionRoutes', () => {
++describe('interaction routes', () => {
+   const baseProviderMock = {
+     params: {},
+     jti: 'jti',
+     client_id: demoAppApplicationId,
+   };
++
+   const sessionRequest = createRequester({
+     anonymousRoutes: interactionRoutes,
+     tenantContext: createMockTenantWithInteraction(jest.fn().mockResolvedValue(baseProviderMock)),
+@@ -125,6 +124,10 @@ describe('session -> interactionRoutes', () => {
+ 
+   afterEach(() => {
+     jest.clearAllMocks();
++
++    getInteractionStorage.mockReturnValue({
++      event: InteractionEvent.SignIn,
++    });
+   });
+ 
+   describe('PUT /interaction', () => {
+@@ -153,6 +156,36 @@ describe('session -> interactionRoutes', () => {
+     });
+   });
+ 
++  describe('submit interaction', () => {
++    const path = `${interactionPrefix}/submit`;
++
++    afterAll(() => {
++      jest.clearAllMocks();
++    });
++
++    it('should call identifier and profile verification properly', async () => {
++      await sessionRequest.post(path).send();
++      expect(getInteractionStorage).toBeCalled();
++      expect(verifyIdentifier).toBeCalled();
++      expect(verifyProfile).toBeCalled();
++      expect(validateMandatoryUserProfile).toBeCalled();
++      expect(submitInteraction).toBeCalled();
++    });
++
++    it('should not call validateMandatoryUserProfile for forgot password request', async () => {
++      getInteractionStorage.mockReturnValue({
++        event: InteractionEvent.ForgotPassword,
++      });
++
++      await sessionRequest.post(path).send();
++      expect(getInteractionStorage).toBeCalled();
++      expect(verifyIdentifier).toBeCalled();
++      expect(verifyProfile).toBeCalled();
++      expect(validateMandatoryUserProfile).not.toBeCalled();
++      expect(submitInteraction).toBeCalled();
++    });
++  });
++
+   describe('PUT /interaction/event', () => {
+     const path = `${interactionPrefix}/event`;
+ 
+@@ -279,32 +312,6 @@ describe('session -> interactionRoutes', () => {
+     });
+   });
+ 
+-  describe('submit interaction', () => {
+-    const path = `${interactionPrefix}/submit`;
+-
+-    it('should call identifier and profile verification properly', async () => {
+-      await sessionRequest.post(path).send();
+-      expect(getInteractionStorage).toBeCalled();
+-      expect(verifyIdentifier).toBeCalled();
+-      expect(verifyProfile).toBeCalled();
+-      expect(validateMandatoryUserProfile).toBeCalled();
+-      expect(submitInteraction).toBeCalled();
+-    });
+-
+-    it('should not call validateMandatoryUserProfile for forgot password request', async () => {
+-      getInteractionStorage.mockReturnValue({
+-        event: InteractionEvent.ForgotPassword,
+-      });
+-
+-      await sessionRequest.post(path).send();
+-      expect(getInteractionStorage).toBeCalled();
+-      expect(verifyIdentifier).toBeCalled();
+-      expect(verifyProfile).toBeCalled();
+-      expect(validateMandatoryUserProfile).not.toBeCalled();
+-      expect(submitInteraction).toBeCalled();
+-    });
+-  });
+-
+   describe('POST /verification/social/authorization-uri', () => {
+     const path = `${interactionPrefix}/${verificationPath}/social-authorization-uri`;
+ 
+diff --git a/packages/core/src/routes/interaction/index.ts b/packages/core/src/routes/interaction/index.ts
+index 9269fa11f54dee0f603a808047abc95827f17c3d..0d4b8d0676adf104234c7f1ac1e71090fc1a8ffa 100644
+--- a/packages/core/src/routes/interaction/index.ts
++++ b/packages/core/src/routes/interaction/index.ts
+@@ -11,6 +11,8 @@ import assertThat from '#src/utils/assert-that.js';
+ 
+ import type { AnonymousRouter, RouterInitArgs } from '../types.js';
+ import submitInteraction from './actions/submit-interaction.js';
++import consentRoutes from './consent.js';
++import { interactionPrefix, verificationPath } from './const.js';
+ import koaInteractionDetails from './middleware/koa-interaction-details.js';
+ import type { WithInteractionDetailsContext } from './middleware/koa-interaction-details.js';
+ import koaInteractionHooks from './middleware/koa-interaction-hooks.js';
+@@ -38,10 +40,7 @@ import {
+   validateMandatoryUserProfile,
+ } from './verifications/index.js';
+ 
+-export const interactionPrefix = '/interaction';
+-export const verificationPath = 'verification';
+-
+-type RouterContext<T> = T extends Router<unknown, infer Context> ? Context : never;
++export type RouterContext<T> = T extends Router<unknown, infer Context> ? Context : never;
+ 
+ export default function interactionRoutes<T extends AnonymousRouter>(
+   ...[anonymousRouter, tenant]: RouterInitArgs<T>
+@@ -351,4 +350,6 @@ export default function interactionRoutes<T extends AnonymousRouter>(
+       return next();
+     }
+   );
++
++  consentRoutes(router, provider);
+ }
+diff --git a/packages/core/src/test-utils/oidc-provider.ts b/packages/core/src/test-utils/oidc-provider.ts
+index 05dc92ea2b2d289aab52686fcafbeebd6ac964e4..646d2ac272ec0710ff9af3bd5aa813bd39f174f9 100644
+--- a/packages/core/src/test-utils/oidc-provider.ts
++++ b/packages/core/src/test-utils/oidc-provider.ts
+@@ -1,8 +1,26 @@
+ import Provider from 'oidc-provider';
++import Sinon from 'sinon';
+ 
+ const { jest } = import.meta;
+ 
+-export const createMockProvider = (interactionDetails?: jest.Mock): Provider => {
++export abstract class GrantMock {
++  static find: (id: string) => Promise<GrantMock | undefined>;
++
++  save: () => Promise<string>;
++  addOIDCScope: (scope: string) => void;
++  addResourceScope: (resource: string, scope: string) => undefined;
++
++  constructor() {
++    this.save = jest.fn(async () => 'finalGrantId');
++    this.addOIDCScope = jest.fn();
++    this.addResourceScope = jest.fn();
++  }
++}
++
++export const createMockProvider = (
++  interactionDetails?: jest.Mock,
++  Grant?: typeof GrantMock
++): Provider => {
+   const originalWarn = console.warn;
+   const warn = jest.spyOn(console, 'warn').mockImplementation((...args) => {
+     // Disable while creating. Too many warnings.
+@@ -15,10 +33,15 @@ export const createMockProvider = (interactionDetails?: jest.Mock): Provider =>
+   const provider = new Provider('https://logto.test');
+ 
+   warn.mockRestore();
++
+   jest.spyOn(provider, 'interactionDetails').mockImplementation(
+     // @ts-expect-error for testing
+     interactionDetails ?? (async () => ({ params: {}, jti: 'jti', client_id: 'mockApplicationId' }))
+   );
+ 
++  if (Grant) {
++    Sinon.stub(provider, 'Grant').value(Grant);
++  }
++
+   return provider;
+ };
+diff --git a/packages/core/src/test-utils/tenant.ts b/packages/core/src/test-utils/tenant.ts
+index 8d2a6abd5f15d429875f78c1d61fe72afda0e37d..fcdef3e6c22acfeeac5853585156f70c26a3a2df 100644
+--- a/packages/core/src/test-utils/tenant.ts
++++ b/packages/core/src/test-utils/tenant.ts
+@@ -4,6 +4,7 @@ import Libraries from '#src/tenants/Libraries.js';
+ import Queries from '#src/tenants/Queries.js';
+ import type TenantContext from '#src/tenants/TenantContext.js';
+ 
++import type { GrantMock } from './oidc-provider.js';
+ import { createMockProvider } from './oidc-provider.js';
+ 
+ const { jest } = import.meta;
+@@ -58,5 +59,7 @@ export class MockTenant implements TenantContext {
+   }
+ }
+ 
+-export const createMockTenantWithInteraction = (interactionDetails?: jest.Mock) =>
+-  new MockTenant(createMockProvider(interactionDetails));
++export const createMockTenantWithInteraction = (
++  interactionDetails?: jest.Mock,
++  Grant?: typeof GrantMock
++) => new MockTenant(createMockProvider(interactionDetails, Grant));
+diff --git a/packages/integration-tests/src/api/interaction.ts b/packages/integration-tests/src/api/interaction.ts
+index aa0d038a464de962dfbf9d2afb24e3948f92d796..59e507e9bf98e6199565f1054851aced41ca03ac 100644
+--- a/packages/integration-tests/src/api/interaction.ts
++++ b/packages/integration-tests/src/api/interaction.ts
+@@ -94,3 +94,13 @@ export const createSocialAuthorizationUri = async (
+     json: payload,
+     followRedirect: false,
+   });
++
++export const consent = async (cookie: string) =>
++  api
++    .post('interaction/consent', {
++      headers: {
++        cookie,
++      },
++      followRedirect: false,
++    })
++    .json<RedirectResponse>();
+diff --git a/packages/integration-tests/src/api/session.ts b/packages/integration-tests/src/api/session.ts
+index 2b9f1db0d03d4366ce342b664c0f52d61d3f7031..637574665dbf29dd6a68e75011c82ae36d063a0c 100644
+--- a/packages/integration-tests/src/api/session.ts
++++ b/packages/integration-tests/src/api/session.ts
+@@ -52,16 +52,6 @@ export const signInWithPassword = async ({
+     })
+     .json<RedirectResponse>();
+ 
+-export const consent = async (interactionCookie: string) =>
+-  api
+-    .post('session/consent', {
+-      headers: {
+-        cookie: interactionCookie,
+-      },
+-      followRedirect: false,
+-    })
+-    .json<RedirectResponse>();
+-
+ export const sendRegisterUserWithEmailPasscode = (email: string, interactionCookie: string) =>
+   api.post('session/passwordless/email/send', {
+     headers: {
+diff --git a/packages/integration-tests/src/client/index.ts b/packages/integration-tests/src/client/index.ts
+index 6e7ef800070b8d83fea618af3a4becc7417439f3..92d2b7cf95b521e244306275858035692369e81f 100644
+--- a/packages/integration-tests/src/client/index.ts
++++ b/packages/integration-tests/src/client/index.ts
+@@ -5,8 +5,7 @@ import type { Nullable, Optional } from '@silverhand/essentials';
+ import { assert } from '@silverhand/essentials';
+ import { got } from 'got';
+ 
+-import { consent } from '#src/api/index.js';
+-import { submitInteraction } from '#src/api/interaction.js';
++import { consent, submitInteraction } from '#src/api/index.js';
+ import { demoAppRedirectUri, logtoUrl } from '#src/constants.js';
+ 
+ import { MemoryStorage } from './storage.js';
+diff --git a/packages/ui/src/apis/consent.ts b/packages/ui/src/apis/consent.ts
+index a1d5ddb880c93a0afe59b78d1d040fa4d164d258..0dbec795e9ca67735c06956a874bd529d3f9749b 100644
+--- a/packages/ui/src/apis/consent.ts
++++ b/packages/ui/src/apis/consent.ts
+@@ -5,5 +5,5 @@ export const consent = async () => {
+     redirectTo: string;
+   };
+ 
+-  return api.post('/api/session/consent').json<Response>();
++  return api.post('/api/interaction/consent').json<Response>();
+ };
+diff --git a/packages/ui/src/apis/index.test.ts b/packages/ui/src/apis/index.test.ts
+index e7a83e54d7eb6c9c67ce8d6515d0d7e5a408c1e8..863e6d4c5b34b470f735b0b8d04ffbee3a95597c 100644
+--- a/packages/ui/src/apis/index.test.ts
++++ b/packages/ui/src/apis/index.test.ts
+@@ -18,6 +18,6 @@ describe('api', () => {
+ 
+   it('consent', async () => {
+     await consent();
+-    expect(ky.post).toBeCalledWith('/api/session/consent');
++    expect(ky.post).toBeCalledWith('/api/interaction/consent');
+   });
+ });

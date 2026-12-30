@@ -1,0 +1,1354 @@
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index c9b7180aab1f10d516fc6f1be9c88cac5b1988b1..b7616ca6c6ff9d95a5b3b2af662bdb954d7f4bbd 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -113,8 +113,18 @@ jobs:
+         timeout-minutes: 20
+         run: pnpm exec playwright install --with-deps chromium
+ 
++      - name: Setup Postgres
++        uses: ikalnytskyi/action-setup-postgres@v6
++
++      - name: Setup job queue test database
++        run: pnpm cli db seed --test
++        env:
++          DB_URL: postgres://postgres:postgres@localhost:5432/job_queue_test
++
+       - name: Test
+         run: pnpm ci:test
++        env:
++          JOB_QUEUE_TEST_DB_URL: postgres://postgres:postgres@localhost:5432/job_queue_test
+ 
+       - name: Codecov core
+         uses: codecov/codecov-action@v4
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 754eb5f4d5bd1147d5a60d9d400bd27e51975eb8..3b795b8a6c4fa36f32677d40cce02c1cf826f13e 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -41,6 +41,7 @@
+     "@logto/demo-app": "workspace:*",
+     "@logto/device-demo-app": "workspace:*",
+     "@logto/experience": "workspace:*",
++    "@logto/job-queue": "workspace:^",
+     "@logto/js": "^5.1.0",
+     "@logto/language-kit": "workspace:^",
+     "@logto/phrases": "workspace:^",
+diff --git a/packages/core/src/app/init.ts b/packages/core/src/app/init.ts
+index a65115816fd768bc7d168a6edef3b9108692da1d..1703a892b46ef2bb5fc3d866ee97e174c9bf5c2c 100644
+--- a/packages/core/src/app/init.ts
++++ b/packages/core/src/app/init.ts
+@@ -1,4 +1,5 @@
+ import fs from 'node:fs/promises';
++import type http from 'node:http';
+ import http2 from 'node:http2';
+ import path from 'node:path';
+ 
+@@ -27,7 +28,25 @@ const logListening = (type: 'core' | 'admin' = 'core') => {
+ 
+ const serverTimeout = 120_000;
+ 
+-export default async function initApp(app: Koa): Promise<void> {
++const http2Sessions = new WeakMap<
++  http.Server | http2.Http2SecureServer,
++  Set<http2.ServerHttp2Session>
++>();
++
++/**
++ * Close the server's HTTP/2 sessions once their open streams finish, refusing new streams.
++ * `Http2SecureServer.close()` leaves established sessions open before Node.js 24.
++ */
++export const closeHttp2Sessions = (server: http.Server | http2.Http2SecureServer) => {
++  for (const session of http2Sessions.get(server) ?? []) {
++    session.close();
++  }
++};
++
++/** Start the core and admin servers, and return them so shutdown can close them. */
++export default async function initApp(
++  app: Koa
++): Promise<Array<http.Server | http2.Http2SecureServer>> {
+   app.use(async (ctx, next) => {
+     const requestId = nanoid(16);
+     const consoleLog = new ConsoleLog(chalk.blue(requestId));
+@@ -93,11 +112,21 @@ export default async function initApp(app: Koa): Promise<void> {
+   const { isHttpsEnabled, httpsCert, httpsKey, urlSet, adminUrlSet } = EnvSet.values;
+ 
+   if (isHttpsEnabled && httpsCert && httpsKey) {
+-    const createHttp2Server = async () =>
+-      http2.createSecureServer(
++    const createHttp2Server = async () => {
++      const server = http2.createSecureServer(
+         { cert: await fs.readFile(httpsCert), key: await fs.readFile(httpsKey), allowHTTP1: true },
+         app.callback()
+       );
++      const sessions = new Set<http2.ServerHttp2Session>();
++
++      server.on('session', (session) => {
++        sessions.add(session);
++        session.once('close', () => sessions.delete(session));
++      });
++      http2Sessions.set(server, sessions);
++
++      return server;
++    };
+ 
+     const coreServer = await createHttp2Server();
+     coreServer.listen(urlSet.port, () => {
+@@ -112,9 +141,11 @@ export default async function initApp(app: Koa): Promise<void> {
+         logListening('admin');
+       });
+       adminServer.setTimeout(serverTimeout);
++
++      return [coreServer, adminServer];
+     }
+ 
+-    return;
++    return [coreServer];
+   }
+ 
+   // Chrome doesn't allow insecure HTTP/2 servers, stick with HTTP for localhost.
+@@ -129,5 +160,9 @@ export default async function initApp(app: Koa): Promise<void> {
+       logListening('admin');
+     });
+     adminServer.setTimeout(serverTimeout);
++
++    return [coreServer, adminServer];
+   }
++
++  return [coreServer];
+ }
+diff --git a/packages/core/src/job-queue/index.test.ts b/packages/core/src/job-queue/index.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7832d4b34706c27efc0df86fd125e00a49e0156
+--- /dev/null
++++ b/packages/core/src/job-queue/index.test.ts
+@@ -0,0 +1,78 @@
++import { appInsights } from '@logto/app-insights/node';
++import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
++
++import { CoreJobQueue, jobQueueMetricNames } from './index.js';
++
++const { jest } = import.meta;
++
++const gauges = { depth: 7, oldestWaitingAgeMs: 1200 };
++
++describe('CoreJobQueue', () => {
++  const originalClient = appInsights.client;
++  const trackMetric = jest.fn();
++
++  afterEach(() => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- restore the shared client
++    appInsights.client = originalClient;
++    trackMetric.mockReset();
++  });
++
++  it('reports gauges and failed enqueues since the last report to Application Insights', async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- stub the shared client
++    appInsights.client = { trackMetric } as unknown as NonNullable<typeof appInsights.client>;
++    const queue = new CoreJobQueue();
++
++    await queue.enqueue(async () => {
++      throw new Error('insert failed');
++    });
++    await queue.enqueue(async () => {
++      throw new Error('insert failed');
++    });
++    await queue.enqueue(async () => 'inserted');
++    await queue.reportMetrics(async () => gauges);
++
++    expect(trackMetric.mock.calls.map(([metric]) => metric)).toEqual([
++      { name: jobQueueMetricNames.depth, value: 7 },
++      { name: jobQueueMetricNames.oldestWaitingAgeMs, value: 1200 },
++      { name: jobQueueMetricNames.failedEnqueues, value: 2 },
++    ]);
++
++    trackMetric.mockReset();
++    await queue.reportMetrics(async () => {
++      throw new Error('database unavailable');
++    });
++
++    expect(trackMetric.mock.calls.map(([metric]) => metric)).toEqual([
++      { name: jobQueueMetricNames.failedEnqueues, value: 0 },
++    ]);
++  });
++
++  it('stops the worker and waits for enqueues started before the servers closed', async () => {
++    const query = jest.fn(async () => createMockQueryResult([]));
++    const queue = new CoreJobQueue();
++    const worker = queue.start(createMockPool({ query }));
++    const stop = jest.spyOn(worker, 'stop');
++    const inserted = jest.fn();
++    const slowInsert = async (name: string) => {
++      await new Promise((resolve) => {
++        setTimeout(resolve, 50);
++      });
++      inserted(name);
++    };
++
++    void queue.enqueue(async () => slowInsert('before drain'));
++    const draining = queue.drain(
++      // A request still running while its server closes enqueues after the drain began.
++      (async () => {
++        await new Promise((resolve) => {
++          setTimeout(resolve, 10);
++        });
++        void queue.enqueue(async () => slowInsert('while closing'));
++      })()
++    );
++    await draining;
++
++    expect(inserted.mock.calls).toEqual([['before drain'], ['while closing']]);
++    expect(stop).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/packages/core/src/job-queue/index.ts b/packages/core/src/job-queue/index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..31183193e9fa250f46dbf91e0379d6f1682e3a2b
+--- /dev/null
++++ b/packages/core/src/job-queue/index.ts
+@@ -0,0 +1,135 @@
++import { appInsights } from '@logto/app-insights/node';
++import { JobQueueWorker } from '@logto/job-queue';
++import { ConsoleLog } from '@logto/shared';
++import { trySafe } from '@silverhand/essentials';
++import type { CommonQueryMethods } from '@silverhand/slonik';
++import chalk from 'chalk';
++
++import { createJobQueueQueries, type JobQueueGauges } from '#src/queries/job-queue.js';
++
++const jobQueueMetricsIntervalMs = 60_000;
++
++export const jobQueueMetricNames = Object.freeze({
++  depth: 'job_queue.depth',
++  oldestWaitingAgeMs: 'job_queue.oldest_waiting_age_ms',
++  failedEnqueues: 'job_queue.failed_enqueues',
++} as const);
++
++const consoleLog = new ConsoleLog(chalk.magenta('job-queue'));
++
++/**
++ * The process-wide job queue: one worker per Core instance over `EnvSet.sharedPool`, the
++ * enqueues still in flight, and the queue metrics.
++ */
++export class CoreJobQueue {
++  #worker?: JobQueueWorker;
++  #metricsTimer?: NodeJS.Timeout;
++  #failedEnqueues = 0;
++  readonly #pendingEnqueues = new Set<Promise<void>>();
++
++  get worker(): JobQueueWorker | undefined {
++    return this.#worker;
++  }
++
++  /** Start claiming due jobs and reporting metrics. Handlers registered later are picked up. */
++  start(pool: CommonQueryMethods): JobQueueWorker {
++    if (this.#worker) {
++      return this.#worker;
++    }
++
++    const queries = createJobQueueQueries(pool);
++    const worker = new JobQueueWorker(queries, { log: consoleLog });
++
++    this.#worker = worker;
++    worker.start();
++
++    this.#metricsTimer = setInterval(() => {
++      void this.reportMetrics(queries.getGauges);
++    }, jobQueueMetricsIntervalMs);
++    this.#metricsTimer.unref();
++
++    return worker;
++  }
++
++  /**
++   * Run a fire-and-forget insert into `jobs`. Shutdown waits for it before closing pools, and a
++   * failure is logged and counted instead of thrown. Wakes the local worker once the row exists.
++   */
++  async enqueue(insert: () => Promise<unknown>): Promise<void> {
++    const pending = (async () => {
++      try {
++        await insert();
++        this.#worker?.wake();
++      } catch (error: unknown) {
++        this.#failedEnqueues += 1;
++        consoleLog.error('Failed to enqueue job.');
++        consoleLog.error(error);
++      }
++    })();
++
++    this.#pendingEnqueues.add(pending);
++
++    try {
++      await pending;
++    } finally {
++      this.#pendingEnqueues.delete(pending);
++    }
++  }
++
++  /**
++   * Stop claiming and wait for in-flight jobs, then release what is still claimed. Enqueues are
++   * awaited once `serversClosed` settles, since requests still running can start new ones.
++   */
++  async drain(serversClosed?: Promise<unknown>): Promise<void> {
++    clearInterval(this.#metricsTimer);
++    await Promise.all([
++      this.#worker?.stop(),
++      (async () => {
++        await Promise.allSettled([serversClosed]);
++
++        while (this.#pendingEnqueues.size > 0) {
++          // eslint-disable-next-line no-await-in-loop -- an awaited enqueue can start another
++          await Promise.allSettled(this.#pendingEnqueues);
++        }
++      })(),
++    ]);
++  }
++
++  /** Hand rows still claimed by this worker back to the queue, such as after a drain timeout. */
++  async releaseClaimed(): Promise<void> {
++    await this.#worker?.releaseClaimed();
++  }
++
++  async reportMetrics(getGauges: () => Promise<JobQueueGauges>): Promise<void> {
++    const gauges = await trySafe(getGauges, (error) => {
++      consoleLog.error('Failed to read job queue gauges.');
++      consoleLog.error(error);
++    });
++
++    const failedEnqueues = this.#failedEnqueues;
++    this.#failedEnqueues = 0;
++
++    const metrics: Record<string, number> = {
++      ...(gauges && {
++        [jobQueueMetricNames.depth]: gauges.depth,
++        [jobQueueMetricNames.oldestWaitingAgeMs]: gauges.oldestWaitingAgeMs,
++      }),
++      [jobQueueMetricNames.failedEnqueues]: failedEnqueues,
++    };
++
++    const { client } = appInsights;
++
++    if (!client) {
++      consoleLog.info('Job queue metrics:', metrics);
++      return;
++    }
++
++    for (const [name, value] of Object.entries(metrics)) {
++      trySafe(() => {
++        client.trackMetric({ name, value });
++      });
++    }
++  }
++}
++
++export const jobQueue = new CoreJobQueue();
+diff --git a/packages/core/src/main.ts b/packages/core/src/main.ts
+index 69ec3d058d339691887997c9d72179a10422cafb..d489440ec90b72e8dd07b66bb43baa50ef4222c3 100644
+--- a/packages/core/src/main.ts
++++ b/packages/core/src/main.ts
+@@ -1,14 +1,16 @@
+ import { appInsights } from '@logto/app-insights/node';
++import { installGracefulShutdown, withTimeout } from '@logto/job-queue';
+ import { ConsoleLog } from '@logto/shared';
+ import { trySafe } from '@silverhand/essentials';
+ import chalk from 'chalk';
+ import Koa from 'koa';
+ 
+-import initApp from './app/init.js';
++import initApp, { closeHttp2Sessions } from './app/init.js';
+ import { redisCache } from './caches/index.js';
+ import { EnvSet } from './env-set/index.js';
+ import { checkPreconditions } from './env-set/preconditions.js';
+ import initI18n from './i18n/init.js';
++import { jobQueue } from './job-queue/index.js';
+ import SystemContext from './tenants/SystemContext.js';
+ import { tenantPool } from './tenants/index.js';
+ import { loadConnectorFactories } from './utils/connectors/index.js';
+@@ -16,54 +18,138 @@ import { shutdownPostHog } from './utils/posthog.js';
+ 
+ const consoleLog = new ConsoleLog(chalk.magenta('index'));
+ 
++/**
++ * Azure App Service sends `SIGKILL` 5 seconds after `SIGTERM`. Closing servers and draining
++ * in-flight jobs and enqueues, releasing jobs left claimed, and closing pools add up to 4.3 s.
++ */
++const shutdownDrainTimeoutMs = 3500;
++const shutdownReleaseTimeoutMs = 300;
++const shutdownCleanupTimeoutMs = 500;
++/** How often a closing server drops connections whose response finished after `close()`. */
++const idleConnectionSweepMs = 100;
++
+ if (await appInsights.setup('core')) {
+   consoleLog.info('Initialized ApplicationInsights');
+ }
+ 
+-try {
+-  const app = new Koa({
+-    proxy: EnvSet.values.trustProxyHeader,
+-  });
+-  const sharedAdminPool = await EnvSet.sharedPool;
+-
+-  await Promise.all([
+-    initI18n(),
+-    redisCache.connect(),
+-    loadConnectorFactories(),
+-    checkPreconditions(sharedAdminPool),
+-    SystemContext.shared.loadProviderConfigs(sharedAdminPool),
+-  ]);
+-
+-  /**
+-   * Catch unhandled promise rejections and log them to Application Insights.
+-   * The unhandled promise rejection was first observed in the `TenantPool.get()` method.
+-   *
+-   * In this method, if the `tenantId` is not found, `Tenant.create()` will throw an error.
+-   * We use a try-catch block to catch the error and throw it with logging.
+-   * However, if the `Tenant.create()` Promise is read from the cache, somehow the error is not caught.
+-   * The root cause of this error is still unknown. To avoid the app from crashing, we catch the error here.
+-   *
+-   * @see TenantPool.get
+-   */
+-  process.on('unhandledRejection', (error) => {
++const startCore = async () => {
++  try {
++    const app = new Koa({
++      proxy: EnvSet.values.trustProxyHeader,
++    });
++    const sharedAdminPool = await EnvSet.sharedPool;
++
++    await Promise.all([
++      initI18n(),
++      redisCache.connect(),
++      loadConnectorFactories(),
++      checkPreconditions(sharedAdminPool),
++      SystemContext.shared.loadProviderConfigs(sharedAdminPool),
++    ]);
++
++    /**
++     * Catch unhandled promise rejections and log them to Application Insights.
++     * The unhandled promise rejection was first observed in the `TenantPool.get()` method.
++     *
++     * In this method, if the `tenantId` is not found, `Tenant.create()` will throw an error.
++     * We use a try-catch block to catch the error and throw it with logging.
++     * However, if the `Tenant.create()` Promise is read from the cache, somehow the error is not caught.
++     * The root cause of this error is still unknown. To avoid the app from crashing, we catch the error here.
++     *
++     * @see TenantPool.get
++     */
++    process.on('unhandledRejection', (error) => {
++      consoleLog.error(error);
++      void appInsights.trackException(error);
++    });
++
++    const servers = await initApp(app);
++
++    // Durable job queue: the worker only runs with dev features on.
++    if (EnvSet.values.isDevFeaturesEnabled) {
++      jobQueue.start(sharedAdminPool);
++    }
++
++    return servers;
++  } catch (error: unknown) {
++    consoleLog.error('Error while initializing app:');
+     consoleLog.error(error);
+-    void appInsights.trackException(error);
+-  });
+ 
+-  await initApp(app);
+-} catch (error: unknown) {
+-  consoleLog.error('Error while initializing app:');
+-  consoleLog.error(error);
++    void Promise.all([
++      trySafe(tenantPool.endAll()),
++      trySafe(redisCache.disconnect()),
++      shutdownPostHog(),
++    ]);
+ 
+-  void Promise.all([
+-    trySafe(tenantPool.endAll()),
+-    trySafe(redisCache.disconnect()),
+-    shutdownPostHog(),
+-  ]);
+-}
++    return [];
++  }
++};
++
++const servers = await startCore();
+ 
+-// MARK: Integration test handling
+ if (EnvSet.values.isIntegrationTest) {
++  consoleLog.info(`pid=${process.pid}`);
++}
++
++/** Stop accepting connections and resolve once every open request has finished. */
++const closeServer = async (server: (typeof servers)[number]) =>
++  new Promise<void>((resolve) => {
++    // `close()` drops only connections idle at that moment; a keep-alive connection or HTTP/2
++    // session that connected or finished its response later would hold the server open.
++    const sweep = () => {
++      if ('closeIdleConnections' in server) {
++        server.closeIdleConnections();
++      }
++      closeHttp2Sessions(server);
++    };
++    const idleSweep = setInterval(sweep, idleConnectionSweepMs);
++
++    server.close(() => {
++      clearInterval(idleSweep);
++      resolve();
++    });
++    sweep();
++  });
++
++// Durable job queue: graceful shutdown replaces the integration-test-only exit once released.
++if (EnvSet.values.isDevFeaturesEnabled) {
++  // eslint-disable-next-line @silverhand/fp/no-let -- created once by the first shutdown step
++  let serversClosed: Promise<unknown> | undefined;
++  const closeServers = async () => {
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- `close` and `drain` share one close
++    serversClosed ??= Promise.all(servers.map(async (server) => closeServer(server)));
++    return serversClosed;
++  };
++
++  installGracefulShutdown({
++    // Requests still running can enqueue jobs, so enqueues drain after the servers close.
++    drain: async () => jobQueue.drain(closeServers()),
++    drainTimeoutMs: shutdownDrainTimeoutMs,
++    onDrainTimeout: async () =>
++      withTimeout(
++        jobQueue.releaseClaimed(),
++        shutdownReleaseTimeoutMs,
++        'Timed out releasing claimed jobs.'
++      ),
++    close: async () =>
++      withTimeout(closeServers(), shutdownDrainTimeoutMs, 'Timed out closing HTTP servers.'),
++    cleanup: async () =>
++      withTimeout(
++        Promise.all([
++          trySafe(tenantPool.endAll()),
++          trySafe(async () => {
++            const sharedPool = await EnvSet.sharedPool;
++            await sharedPool.end();
++          }),
++          trySafe(redisCache.disconnect()),
++          shutdownPostHog(),
++        ]),
++        shutdownCleanupTimeoutMs,
++        'Timed out closing database pools.'
++      ),
++    log: consoleLog,
++  });
++} else if (EnvSet.values.isIntegrationTest) {
+   // eslint-disable-next-line @silverhand/fp/no-let
+   let isExiting = false;
+ 
+@@ -80,7 +166,6 @@ if (EnvSet.values.isIntegrationTest) {
+     process.exit(0);
+   };
+ 
+-  consoleLog.info(`pid=${process.pid}`);
+   process.on('SIGINT', gracefullyExit);
+   process.on('SIGTERM', gracefullyExit);
+ }
+diff --git a/packages/core/src/queries/job-queue.database.test.ts b/packages/core/src/queries/job-queue.database.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dde440534db154f6c15b896848ec878cef300b77
+--- /dev/null
++++ b/packages/core/src/queries/job-queue.database.test.ts
+@@ -0,0 +1,465 @@
++/**
++ * Query tests for the `jobs` adapters against a seeded Postgres database (`logto db seed --test`).
++ * They run only when `JOB_QUEUE_TEST_DB_URL` points to such a database, and they delete every
++ * row in its `jobs` table.
++ */
++import { type ClaimDueInput, type ClaimedJobRow } from '@logto/job-queue';
++import { adminTenantId, defaultTenantId } from '@logto/schemas';
++import { assert, type Nullable } from '@silverhand/essentials';
++import {
++  createInterceptorsPreset,
++  createPool,
++  sql,
++  type CommonQueryMethods,
++  type DatabasePool,
++} from '@silverhand/slonik';
++
++import { createJobQueueQueries } from './job-queue.js';
++import { createJobQueries } from './jobs.js';
++
++const databaseUrl = process.env.JOB_QUEUE_TEST_DB_URL;
++const describeWithDatabase = databaseUrl ? describe : describe.skip;
++
++const jobType = 'test';
++
++type SeedJob = {
++  id: string;
++  tenantId?: string;
++  groupKey?: string;
++  /** Seconds relative to now; negative is in the past. */
++  dueIn?: number;
++  claimedBy?: string;
++  attempts?: number;
++};
++
++const claimInput = (input: Partial<ClaimDueInput> & Pick<ClaimDueInput, 'workerId'>) => ({
++  limit: 100,
++  types: [{ type: jobType, leaseMs: 60_000 }],
++  tenantRemainingSlots: [],
++  groupRemainingSlots: [],
++  ...input,
++});
++
++const ids = (rows: readonly ClaimedJobRow[]) =>
++  rows
++    .map(({ id }) => id)
++    .slice()
++    .sort();
++
++/** 25 due rows in one group, all older than a row due one second ago. */
++const backlog = (prefix: string, tenantId: string, groupKey: string): SeedJob[] =>
++  Array.from({ length: 25 }, (_, index) => ({
++    id: `${prefix}-${index}`,
++    tenantId,
++    groupKey,
++    dueIn: -100 + index,
++  }));
++
++const runAsTenant = async <T>(
++  pool: DatabasePool,
++  tenantId: string,
++  step: (connection: CommonQueryMethods) => Promise<T>
++) =>
++  pool.transaction(async (transaction) => {
++    const { dbUser } = await transaction.one<{ dbUser: Nullable<string> }>(
++      sql`select db_user from tenants where id = ${tenantId}`
++    );
++    assert(dbUser, new Error(`Tenant ${tenantId} has no database role`));
++    await transaction.query(sql`set local role ${sql.identifier([dbUser])}`);
++
++    return step(transaction);
++  });
++
++describeWithDatabase('job queue queries on Postgres', () => {
++  /* eslint-disable @silverhand/fp/no-let -- pool handle assigned in beforeAll */
++  let pool: DatabasePool;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  const queries = () => createJobQueueQueries(pool);
++
++  const seed = async (jobs: SeedJob[]) => {
++    for (const {
++      id,
++      tenantId = defaultTenantId,
++      groupKey = 'group',
++      dueIn = -1,
++      claimedBy,
++      attempts = 0,
++    } of jobs) {
++      // eslint-disable-next-line no-await-in-loop -- insertion order is part of the fixture
++      await pool.query(sql`
++        insert into jobs (tenant_id, id, type, group_key, attempts, claimed_by, next_attempt_at)
++        values (
++          ${tenantId}, ${id}, ${jobType}, ${groupKey}, ${attempts}, ${claimedBy ?? null},
++          now() + ${dueIn} * interval '1 second'
++        )
++      `);
++    }
++  };
++
++  const findJob = async (id: string) =>
++    pool.maybeOne<{ claimedBy: Nullable<string>; attempts: number; nextAttemptAt: number }>(
++      sql`select claimed_by, attempts, next_attempt_at from jobs where id = ${id}`
++    );
++
++  const enqueue = async (tenantId: string, id: string, dedupeKey: string) =>
++    runAsTenant(pool, tenantId, async (connection) =>
++      createJobQueries(connection).enqueueJob({
++        id,
++        type: jobType,
++        groupKey: 'hook',
++        dedupeKey,
++        payload: '{"b":1,"a":2}',
++      })
++    );
++
++  const expireLease = async (id: string) =>
++    pool.query(sql`update jobs set next_attempt_at = now() - interval '1 second' where id = ${id}`);
++
++  beforeAll(async () => {
++    assert(databaseUrl, new Error('JOB_QUEUE_TEST_DB_URL is required'));
++    // eslint-disable-next-line @silverhand/fp/no-mutation -- pool handle assigned in beforeAll
++    pool = await createPool(databaseUrl, { interceptors: createInterceptorsPreset() });
++  });
++
++  beforeEach(async () => {
++    await pool.query(sql`delete from jobs`);
++  });
++
++  afterAll(async () => {
++    await pool.query(sql`delete from jobs`);
++    await pool.end();
++  });
++
++  describe('claimDue()', () => {
++    it('claims due rows oldest first, leases them, and skips rows not yet due', async () => {
++      await seed([
++        { id: 'newer', dueIn: -10 },
++        { id: 'oldest', dueIn: -30 },
++        { id: 'older', dueIn: -20 },
++        { id: 'future', dueIn: 60 },
++      ]);
++
++      const rows = await queries().claimDue(claimInput({ workerId: 'worker-1', limit: 2 }));
++
++      expect(rows.map(({ id }) => id)).toEqual(['oldest', 'older']);
++      expect(rows.map(({ claimedBy, attempts }) => ({ claimedBy, attempts }))).toEqual([
++        { claimedBy: 'worker-1', attempts: 1 },
++        { claimedBy: 'worker-1', attempts: 1 },
++      ]);
++      const leaseEndsIn = rows[0]!.nextAttemptAt - Date.now();
++      expect(leaseEndsIn).toBeGreaterThan(50_000);
++      expect(leaseEndsIn).toBeLessThanOrEqual(61_000);
++      await expect(findJob('future')).resolves.toMatchObject({ claimedBy: null, attempts: 0 });
++    });
++
++    it('returns disjoint rows to concurrent workers', async () => {
++      await seed(
++        Array.from({ length: 40 }, (_, index) => ({
++          id: `job-${index}`,
++          groupKey: `group-${index % 7}`,
++        }))
++      );
++
++      const workers = Array.from({ length: 6 }, (_, index) => `worker-${index}`);
++      const batches = await Promise.all(
++        workers.map(async (workerId) => queries().claimDue(claimInput({ workerId, limit: 10 })))
++      );
++
++      const claimed = batches.flatMap((rows) => ids(rows));
++      expect(new Set(claimed).size).toBe(claimed.length);
++
++      for (const [index, rows] of batches.entries()) {
++        for (const { id } of rows) {
++          // eslint-disable-next-line no-await-in-loop -- reads back each claimed row
++          await expect(findJob(id)).resolves.toMatchObject({ claimedBy: workers[index] });
++        }
++      }
++
++      // Rows skipped under lock contention are still due, and a later claim takes all of them.
++      const rest = await queries().claimDue(claimInput({ workerId: 'worker-late' }));
++      expect(claimed.length + rest.length).toBe(40);
++    });
++
++    it('caps each group and each tenant within one batch', async () => {
++      await seed([
++        { id: 'a-1', groupKey: 'a', dueIn: -50 },
++        { id: 'a-2', groupKey: 'a', dueIn: -49 },
++        { id: 'a-3', groupKey: 'a', dueIn: -48 },
++        { id: 'a-4', groupKey: 'a', dueIn: -47 },
++        { id: 'b-1', groupKey: 'b', dueIn: -10 },
++        { id: 'c-1', groupKey: 'c', dueIn: -9 },
++        { id: 'd-1', groupKey: 'd', dueIn: -8 },
++        { id: 'admin-1', tenantId: adminTenantId, groupKey: 'a', dueIn: -5 },
++        { id: 'admin-2', tenantId: adminTenantId, groupKey: 'b', dueIn: -4 },
++      ]);
++
++      const rows = await queries().claimDue(
++        claimInput({
++          workerId: 'worker-1',
++          types: [
++            { type: jobType, leaseMs: 60_000, perGroupConcurrency: 2, perTenantConcurrency: 3 },
++          ],
++        })
++      );
++
++      // Default tenant: group `a` stops at 2 and the tenant at 3, oldest first.
++      expect(ids(rows)).toEqual(['a-1', 'a-2', 'admin-1', 'admin-2', 'b-1']);
++    });
++
++    it('applies slots already in flight across batches', async () => {
++      await seed([
++        { id: 'a-1', groupKey: 'a', dueIn: -50 },
++        { id: 'a-2', groupKey: 'a', dueIn: -49 },
++        { id: 'b-1', groupKey: 'b', dueIn: -40 },
++        { id: 'c-1', groupKey: 'c', dueIn: -30 },
++        { id: 'c-2', groupKey: 'c', dueIn: -29 },
++        { id: 'admin-1', tenantId: adminTenantId, groupKey: 'a', dueIn: -20 },
++        { id: 'admin-2', tenantId: adminTenantId, groupKey: 'a', dueIn: -19 },
++      ]);
++
++      const rows = await queries().claimDue(
++        claimInput({
++          workerId: 'worker-1',
++          types: [
++            { type: jobType, leaseMs: 60_000, perGroupConcurrency: 2, perTenantConcurrency: 3 },
++          ],
++          // Default tenant has 1 job in flight in `a`, so 2 tenant slots and 1 `a` slot remain.
++          tenantRemainingSlots: [{ tenantId: defaultTenantId, type: jobType, remainingSlots: 2 }],
++          groupRemainingSlots: [
++            { tenantId: defaultTenantId, type: jobType, groupKey: 'a', remainingSlots: 1 },
++            { tenantId: defaultTenantId, type: jobType, groupKey: 'b', remainingSlots: 0 },
++          ],
++        })
++      );
++
++      expect(ids(rows)).toEqual(['a-1', 'admin-1', 'admin-2', 'c-1']);
++    });
++
++    it('skips saturated tenants', async () => {
++      await seed([
++        { id: 'default-1' },
++        { id: 'admin-1', tenantId: adminTenantId, groupKey: 'other' },
++      ]);
++
++      const rows = await queries().claimDue(
++        claimInput({
++          workerId: 'worker-1',
++          tenantRemainingSlots: [{ tenantId: defaultTenantId, type: jobType, remainingSlots: 0 }],
++        })
++      );
++
++      expect(ids(rows)).toEqual(['admin-1']);
++    });
++
++    it('keeps backlogs of saturated groups and tenants out of the claim window', async () => {
++      await seed([
++        ...backlog('busy-group', defaultTenantId, 'busy'),
++        ...backlog('busy-tenant', adminTenantId, 'other'),
++        { id: 'fresh', groupKey: 'fresh', dueIn: -1 },
++      ]);
++
++      // One free slot considers 20 rows, fewer than either older backlog.
++      const rows = await queries().claimDue(
++        claimInput({
++          workerId: 'worker-1',
++          limit: 1,
++          tenantRemainingSlots: [{ tenantId: adminTenantId, type: jobType, remainingSlots: 0 }],
++          groupRemainingSlots: [
++            { tenantId: defaultTenantId, type: jobType, groupKey: 'busy', remainingSlots: 0 },
++          ],
++        })
++      );
++
++      expect(ids(rows)).toEqual(['fresh']);
++    });
++
++    it('reclaims a row whose lease expired but not one still leased', async () => {
++      await seed([
++        { id: 'expired', claimedBy: 'stalled', attempts: 1, dueIn: -1 },
++        { id: 'leased', claimedBy: 'busy', attempts: 1, dueIn: 30 },
++      ]);
++
++      const rows = await queries().claimDue(claimInput({ workerId: 'worker-2' }));
++
++      expect(rows).toEqual([
++        expect.objectContaining({ id: 'expired', claimedBy: 'worker-2', attempts: 2 }),
++      ]);
++      await expect(findJob('leased')).resolves.toMatchObject({ claimedBy: 'busy', attempts: 1 });
++    });
++  });
++
++  describe('settle()', () => {
++    it('rejects a stale writer once another worker reclaimed the row', async () => {
++      await seed([{ id: 'job' }]);
++      const [first] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(first, new Error('Expected a claimed row'));
++      await expireLease('job');
++      const [second] = await queries().claimDue(claimInput({ workerId: 'worker-2' }));
++      assert(second, new Error('Expected a reclaimed row'));
++
++      await expect(
++        queries().settle({ job: first, workerId: 'worker-1', resolution: { status: 'done' } })
++      ).resolves.toBe('stale');
++      await expect(findJob('job')).resolves.toMatchObject({ claimedBy: 'worker-2', attempts: 2 });
++
++      const nextAttemptAt = Date.now() + 10_000;
++      await expect(
++        queries().settle({
++          job: second,
++          workerId: 'worker-2',
++          resolution: { status: 'retry', delayMs: 10_000, nextAttemptAt },
++        })
++      ).resolves.toBe('settled');
++      const retried = await findJob('job');
++      expect(retried).toMatchObject({ claimedBy: null, attempts: 2 });
++      expect(Math.abs(retried!.nextAttemptAt - nextAttemptAt)).toBeLessThan(5);
++    });
++
++    it('rejects the same worker settling an earlier attempt', async () => {
++      await seed([{ id: 'job' }]);
++      const [first] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(first, new Error('Expected a claimed row'));
++      await expireLease('job');
++      await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++
++      await expect(
++        queries().settle({ job: first, workerId: 'worker-1', resolution: { status: 'done' } })
++      ).resolves.toBe('stale');
++      await expect(findJob('job')).resolves.toMatchObject({ attempts: 2 });
++    });
++
++    it('rejects a settlement naming another tenant', async () => {
++      await seed([{ id: 'job' }]);
++      const [job] = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      assert(job, new Error('Expected a claimed row'));
++
++      await expect(
++        queries().settle({
++          job: { ...job, tenantId: adminTenantId },
++          workerId: 'worker-1',
++          resolution: { status: 'fail' },
++        })
++      ).resolves.toBe('stale');
++      await expect(
++        queries().settle({ job, workerId: 'worker-1', resolution: { status: 'exhausted' } })
++      ).resolves.toBe('settled');
++      await expect(findJob('job')).resolves.toBeNull();
++    });
++  });
++
++  describe('releaseClaimed()', () => {
++    it('hands back only the rows this worker still holds, due now', async () => {
++      await seed([{ id: 'job-1' }, { id: 'job-2' }, { id: 'job-3', groupKey: 'other' }]);
++      const claimed = await queries().claimDue(
++        claimInput({ workerId: 'worker-1', types: [{ type: jobType, leaseMs: 600_000 }] })
++      );
++      expect(claimed).toHaveLength(3);
++      await expireLease('job-3');
++      await queries().claimDue(claimInput({ workerId: 'worker-2' }));
++
++      await expect(queries().releaseClaimed({ workerId: 'worker-1', jobs: claimed })).resolves.toBe(
++        2
++      );
++
++      for (const id of ['job-1', 'job-2']) {
++        // eslint-disable-next-line no-await-in-loop -- reads back each released row
++        const job = await findJob(id);
++        expect(job).toMatchObject({ claimedBy: null, attempts: 1 });
++        expect(job!.nextAttemptAt).toBeLessThanOrEqual(Date.now() + 1000);
++      }
++      await expect(findJob('job-3')).resolves.toMatchObject({ claimedBy: 'worker-2' });
++    });
++
++    it('leaves a row already handed back for retry at its retry time', async () => {
++      await seed([{ id: 'job' }]);
++      const claimed = await queries().claimDue(claimInput({ workerId: 'worker-1' }));
++      const nextAttemptAt = Date.now() + 60_000;
++      await queries().settle({
++        job: claimed[0]!,
++        workerId: 'worker-1',
++        resolution: { status: 'retry', delayMs: 60_000, nextAttemptAt },
++      });
++
++      await expect(queries().releaseClaimed({ workerId: 'worker-1', jobs: claimed })).resolves.toBe(
++        0
++      );
++      const job = await findJob('job');
++      expect(Math.abs(job!.nextAttemptAt - nextAttemptAt)).toBeLessThan(5);
++    });
++  });
++
++  describe('getGauges()', () => {
++    it('ages the row due longest, ignoring rows under a lease or a backoff', async () => {
++      await pool.query(sql`
++        insert into jobs (tenant_id, id, type, group_key, claimed_by, next_attempt_at, created_at)
++        values
++          (${defaultTenantId}, 'leased', ${jobType}, 'a', 'w', now() + interval '1 minute',
++            now() - interval '3 hours'),
++          (${defaultTenantId}, 'backoff', ${jobType}, 'a', null, now() + interval '1 hour',
++            now() - interval '2 hours'),
++          (${defaultTenantId}, 'expired', ${jobType}, 'a', 'w', now() - interval '10 minutes',
++            now() - interval '11 minutes'),
++          (${defaultTenantId}, 'waiting', ${jobType}, 'a', null, now() - interval '1 minute',
++            now() - interval '1 minute')
++      `);
++
++      const gauges = await queries().getGauges();
++
++      expect(gauges.depth).toBe(4);
++      expect(gauges.oldestWaitingAgeMs).toBeGreaterThanOrEqual(600_000);
++      expect(gauges.oldestWaitingAgeMs).toBeLessThan(660_000);
++    });
++
++    it('reports zero age when no row is due', async () => {
++      await expect(queries().getGauges()).resolves.toEqual({
++        depth: 0,
++        oldestWaitingAgeMs: 0,
++      });
++
++      await seed([{ id: 'later', dueIn: 3600 }]);
++
++      await expect(queries().getGauges()).resolves.toEqual({
++        depth: 1,
++        oldestWaitingAgeMs: 0,
++      });
++    });
++  });
++
++  describe('enqueueJob() under row-level security', () => {
++    it('sets the tenant from the role and shows each tenant only its own rows', async () => {
++      await enqueue(defaultTenantId, 'default-job', 'delivery-1');
++      await enqueue(adminTenantId, 'admin-job', 'delivery-1');
++
++      await expect(
++        pool.one(sql`select tenant_id, payload from jobs where id = 'default-job'`)
++      ).resolves.toEqual({ tenantId: defaultTenantId, payload: '{"b":1,"a":2}' });
++
++      for (const [tenantId, id] of [
++        [defaultTenantId, 'default-job'],
++        [adminTenantId, 'admin-job'],
++      ] as const) {
++        // eslint-disable-next-line no-await-in-loop -- one transaction per tenant role
++        const visible = await runAsTenant(pool, tenantId, async (connection) =>
++          connection.anyFirst<string>(sql`select id from jobs`)
++        );
++        expect(visible).toEqual([id]);
++      }
++
++      await expect(
++        runAsTenant(pool, adminTenantId, async (connection) =>
++          connection.query(sql`delete from jobs where id = 'default-job'`)
++        )
++      ).resolves.toMatchObject({ rowCount: 0 });
++    });
++
++    it('rejects a second active job with the same dedupe key until the first ends', async () => {
++      await enqueue(defaultTenantId, 'delivery', 'delivery-1');
++
++      await expect(enqueue(defaultTenantId, 'redelivery', 'delivery-1')).rejects.toThrow();
++
++      await pool.query(sql`delete from jobs where id = 'delivery'`);
++      await expect(enqueue(defaultTenantId, 'redelivery', 'delivery-1')).resolves.toBeUndefined();
++    });
++  });
++});
+diff --git a/packages/core/src/queries/job-queue.ts b/packages/core/src/queries/job-queue.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f5aa3ac95fb3959daa39fb243277bbe574d749e
+--- /dev/null
++++ b/packages/core/src/queries/job-queue.ts
+@@ -0,0 +1,266 @@
++import {
++  type ClaimDueInput,
++  type ClaimedJobRow,
++  type JobQueueQueries,
++  type ReleaseClaimedInput,
++  type SettleJobInput,
++  type SettleOutcome,
++} from '@logto/job-queue';
++import { type Job } from '@logto/schemas';
++import { sql, type CommonQueryMethods } from '@silverhand/slonik';
++
++export type JobQueueGauges = {
++  /** Rows in `jobs`, waiting or claimed. */
++  depth: number;
++  /**
++   * How long in milliseconds the longest-waiting due row has been due, counting expired leases
++   * and not rows still under a lease or backoff. `0` when no row is due.
++   */
++  oldestWaitingAgeMs: number;
++};
++
++/**
++ * How many of the oldest due rows a claim considers per free slot. Fairness caps apply only
++ * within this window, so a group's backlog older than the window can hold back newer groups
++ * until the group saturates, which takes it out of the window on the next claim.
++ */
++const claimWindowRowsPerSlot = 20;
++
++const toTimestamp = (epochMs: number) => sql`to_timestamp(${epochMs}::double precision / 1000)`;
++
++/** Only the claimed attempt of a row held by this worker may be settled or released. */
++const fenceClaimedJob = (job: ClaimedJobRow, workerId: string) => sql`
++  id = ${job.id}
++  and tenant_id = ${job.tenantId ?? null}
++  and claimed_by = ${workerId}
++  and attempts = ${job.attempts}
++`;
++
++/**
++ * Queue operations on the `jobs` table across all tenants. Run on `EnvSet.sharedPool`, which
++ * bypasses row-level security. Every statement is a single short query, so no connection or
++ * transaction is held while a handler runs.
++ */
++export const createJobQueueQueries = (
++  pool: CommonQueryMethods
++): Required<Pick<JobQueueQueries, 'claimDue' | 'settle' | 'releaseClaimed'>> & {
++  getGauges: () => Promise<JobQueueGauges>;
++} => {
++  /**
++   * Claim up to `limit` due rows, oldest first. Rows of saturated tenants and groups are skipped,
++   * and within the batch each `(tenant, type, group)` and `(tenant, type)` gets at most its
++   * remaining slots, so one backlog cannot take the whole batch. The caps apply to a window of
++   * the oldest due rows rather than all of them, which keeps a claim short under a large backlog.
++   * The outer `for update skip locked` re-checks `next_attempt_at` so a row another worker
++   * claimed meanwhile is not claimed twice.
++   */
++  const claimDue = async ({
++    workerId,
++    limit,
++    types,
++    tenantRemainingSlots,
++    groupRemainingSlots,
++  }: ClaimDueInput): Promise<readonly ClaimedJobRow[]> => {
++    if (types.length === 0 || limit <= 0) {
++      return [];
++    }
++
++    return pool.any<Job>(sql`
++      with type_configs as (
++        select * from unnest(
++          ${sql.array(
++            types.map(({ type }) => type),
++            'varchar'
++          )},
++          ${sql.array(
++            types.map(({ leaseMs }) => leaseMs),
++            'int8'
++          )},
++          ${sql.array(
++            types.map(({ perGroupConcurrency }) => perGroupConcurrency ?? null),
++            'int4'
++          )},
++          ${sql.array(
++            types.map(({ perTenantConcurrency }) => perTenantConcurrency ?? null),
++            'int4'
++          )}
++        ) as t(type, lease_ms, group_limit, tenant_limit)
++      ),
++      tenant_slots as (
++        select * from unnest(
++          ${sql.array(
++            tenantRemainingSlots.map(({ tenantId }) => tenantId),
++            'varchar'
++          )},
++          ${sql.array(
++            tenantRemainingSlots.map(({ type }) => type),
++            'varchar'
++          )},
++          ${sql.array(
++            tenantRemainingSlots.map(({ remainingSlots }) => remainingSlots),
++            'int4'
++          )}
++        ) as s(tenant_id, type, remaining_slots)
++      ),
++      group_slots as (
++        select * from unnest(
++          ${sql.array(
++            groupRemainingSlots.map(({ tenantId }) => tenantId ?? null),
++            'varchar'
++          )},
++          ${sql.array(
++            groupRemainingSlots.map(({ type }) => type),
++            'varchar'
++          )},
++          ${sql.array(
++            groupRemainingSlots.map(({ groupKey }) => groupKey),
++            'varchar'
++          )},
++          ${sql.array(
++            groupRemainingSlots.map(({ remainingSlots }) => remainingSlots),
++            'int4'
++          )}
++        ) as g(tenant_id, type, group_key, remaining_slots)
++      ),
++      due_window as (
++        select j.id, j.tenant_id, j.type, j.group_key, j.next_attempt_at
++        from jobs j
++        where j.next_attempt_at <= now()
++          and j.type = any(${sql.array(
++            types.map(({ type }) => type),
++            'varchar'
++          )})
++          and jsonb_build_array(j.tenant_id, j.type) <> all(${sql.array(
++            tenantRemainingSlots
++              .filter(({ remainingSlots }) => remainingSlots <= 0)
++              .map(({ tenantId, type }) => JSON.stringify([tenantId, type])),
++            'jsonb'
++          )})
++          and jsonb_build_array(j.tenant_id, j.type, j.group_key) <> all(${sql.array(
++            groupRemainingSlots
++              .filter(({ remainingSlots }) => remainingSlots <= 0)
++              .map(({ tenantId, type, groupKey }) =>
++                JSON.stringify([tenantId ?? null, type, groupKey])
++              ),
++            'jsonb'
++          )})
++        order by j.next_attempt_at asc
++        limit ${limit * claimWindowRowsPerSlot}
++      ),
++      candidates as (
++        select
++          j.id,
++          j.tenant_id,
++          j.type,
++          j.next_attempt_at,
++          tc.lease_ms,
++          coalesce(ts.remaining_slots, tc.tenant_limit) as remaining_tenant_slots,
++          coalesce(gs.remaining_slots, tc.group_limit) as remaining_group_slots,
++          row_number() over (
++            partition by j.tenant_id, j.type, j.group_key
++            order by j.next_attempt_at asc, j.id asc
++          ) as group_rn
++        from due_window j
++        join type_configs tc on tc.type = j.type
++        left join tenant_slots ts on ts.tenant_id = j.tenant_id and ts.type = j.type
++        left join group_slots gs
++          on gs.tenant_id = j.tenant_id and gs.type = j.type and gs.group_key = j.group_key
++      ),
++      group_capped as (
++        select
++          id,
++          next_attempt_at,
++          lease_ms,
++          remaining_tenant_slots,
++          row_number() over (
++            partition by tenant_id, type
++            order by next_attempt_at asc, id asc
++          ) as tenant_rn
++        from candidates
++        where remaining_group_slots is null or group_rn <= remaining_group_slots
++      ),
++      due as (
++        select j.id, gc.lease_ms
++        from jobs j
++        join group_capped gc on gc.id = j.id
++        where (gc.remaining_tenant_slots is null or gc.tenant_rn <= gc.remaining_tenant_slots)
++          and j.next_attempt_at <= now()
++        order by gc.next_attempt_at asc, gc.id asc
++        limit ${limit}
++        for update of j skip locked
++      )
++      update jobs j
++      set claimed_by = ${workerId},
++        attempts = j.attempts + 1,
++        next_attempt_at = now() + due.lease_ms * interval '1 millisecond'
++      from due
++      where j.id = due.id
++      returning j.*
++    `);
++  };
++
++  /**
++   * Delete the row when the job ends, or hand it back with its next due time on retry. Returns
++   * `stale` when the lease was lost, so a slow worker never touches a reclaimed row.
++   */
++  const settle = async ({ job, workerId, resolution }: SettleJobInput): Promise<SettleOutcome> => {
++    const { rowCount } =
++      resolution.status === 'retry'
++        ? await pool.query(sql`
++            update jobs
++            set claimed_by = null, next_attempt_at = ${toTimestamp(resolution.nextAttemptAt)}
++            where ${fenceClaimedJob(job, workerId)}
++          `)
++        : await pool.query(sql`
++            delete from jobs
++            where ${fenceClaimedJob(job, workerId)}
++          `);
++
++    return rowCount > 0 ? 'settled' : 'stale';
++  };
++
++  /** Hand claimed rows back as due now in one statement, such as when the worker shuts down. */
++  const releaseClaimed = async ({ workerId, jobs }: ReleaseClaimedInput): Promise<number> => {
++    if (jobs.length === 0) {
++      return 0;
++    }
++
++    const { rowCount } = await pool.query(sql`
++      update jobs
++      set claimed_by = null, next_attempt_at = now()
++      from unnest(
++        ${sql.array(
++          jobs.map(({ id }) => id),
++          'varchar'
++        )},
++        ${sql.array(
++          jobs.map(({ tenantId }) => tenantId ?? null),
++          'varchar'
++        )},
++        ${sql.array(
++          jobs.map(({ attempts }) => attempts),
++          'int2'
++        )}
++      ) as released(id, tenant_id, attempts)
++      where jobs.id = released.id
++        and jobs.tenant_id = released.tenant_id
++        and jobs.attempts = released.attempts
++        and jobs.claimed_by = ${workerId}
++    `);
++
++    return rowCount;
++  };
++
++  const getGauges = async () =>
++    pool.one<JobQueueGauges>(sql`
++      select
++        count(*)::int4 as depth,
++        greatest(
++          coalesce(floor(extract(epoch from now() - min(next_attempt_at)) * 1000), 0),
++          0
++        )::int8 as oldest_waiting_age_ms
++      from jobs
++    `);
++
++  return { claimDue, settle, releaseClaimed, getGauges };
++};
+diff --git a/packages/core/src/queries/jobs.ts b/packages/core/src/queries/jobs.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d60c1908ba012d6ee20469305075bcb9d9f1030d
+--- /dev/null
++++ b/packages/core/src/queries/jobs.ts
+@@ -0,0 +1,19 @@
++import { type CreateJob, Jobs } from '@logto/schemas';
++import type { CommonQueryMethods } from '@silverhand/slonik';
++
++import { buildInsertIntoWithPool } from '#src/database/insert-into.js';
++
++type EnqueueJobData = Pick<CreateJob, 'id' | 'type' | 'groupKey' | 'dedupeKey' | 'payload'>;
++
++/** Tenant-scoped `jobs` queries. Run on the tenant's restricted pool so row-level security applies. */
++export const createJobQueries = (pool: CommonQueryMethods) => {
++  const insertJob = buildInsertIntoWithPool(pool)(Jobs);
++
++  /**
++   * Insert a job that is due now. The database sets `tenant_id` from the tenant role. A
++   * `dedupeKey` that matches an active row of the same type fails with a unique violation.
++   */
++  const enqueueJob = async (data: EnqueueJobData) => insertJob(data);
++
++  return { enqueueJob };
++};
+diff --git a/packages/core/src/tenants/Queries.ts b/packages/core/src/tenants/Queries.ts
+index aa222cd1cb910a0913bda7bd3633d57f48afa5d7..4ec089fa3968dd08d7b748d9b3bb8600c770195a 100644
+--- a/packages/core/src/tenants/Queries.ts
++++ b/packages/core/src/tenants/Queries.ts
+@@ -14,6 +14,7 @@ import { createDailyActiveUsersQueries } from '#src/queries/daily-active-user.js
+ import { createDailyTokenUsageQueries } from '#src/queries/daily-token-usage.js';
+ import { createDomainsQueries } from '#src/queries/domains.js';
+ import { createHooksQueries } from '#src/queries/hooks.js';
++import { createJobQueries } from '#src/queries/jobs.js';
+ import { createLogQueries } from '#src/queries/log.js';
+ import { createLogtoConfigQueries } from '#src/queries/logto-config.js';
+ import { createOidcModelInstanceQueries } from '#src/queries/oidc-model-instance.js';
+@@ -73,6 +74,7 @@ export default class Queries {
+   applicationsRoles = createApplicationsRolesQueries(this.pool);
+   verificationStatuses = createVerificationStatusQueries(this.pool);
+   hooks = createHooksQueries(this.pool);
++  jobs = createJobQueries(this.pool);
+   oneTimeTokens = createOneTimeTokenQueries(this.pool);
+   domains = createDomainsQueries(this.pool);
+   dailyActiveUsers = createDailyActiveUsersQueries(this.pool);
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 69c51b75117b0311b9cee7d728c6a35b83cb0da2..9b10327da66751e3c7814087a74123fc907340fc 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -4180,6 +4180,9 @@ importers:
+       '@logto/experience':
+         specifier: workspace:*
+         version: link:../experience
++      '@logto/job-queue':
++        specifier: workspace:^
++        version: link:../job-queue
+       '@logto/js':
+         specifier: ^5.1.0
+         version: 5.1.0

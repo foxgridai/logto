@@ -1,0 +1,969 @@
+diff --git a/.changeset/quiet-logs-purge.md b/.changeset/quiet-logs-purge.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..db155b87715dc29d89b24ff14fec8b9aa99f0f3a
+--- /dev/null
++++ b/.changeset/quiet-logs-purge.md
+@@ -0,0 +1,8 @@
++---
++"@logto/core": minor
++"@logto/phrases": patch
++---
++
++delete log rows older than a given timestamp through the Management API
++
++`DELETE /api/logs` takes an `end_time` boundary, an optional `start_time` boundary, and a `limit`. Both boundaries are unix timestamps in milliseconds with the same inclusive semantics as `GET /api/logs`; `limit` defaults to 1000 and is capped at 10000. Each call deletes at most `limit` log rows, webhook delivery logs included, and reports `hasMore`, so operators can loop it to purge a large backlog while keeping every request bounded.
+diff --git a/packages/core/src/queries/log.test.ts b/packages/core/src/queries/log.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f23f2de74d3c8e67574b6cd6b54c8a4550d3e1e
+--- /dev/null
++++ b/packages/core/src/queries/log.test.ts
+@@ -0,0 +1,97 @@
++import { createMockPool, createMockQueryResult } from '@silverhand/slonik';
++
++import type { QueryType } from '#src/utils/test-utils.js';
++
++const { jest } = import.meta;
++
++const mockQuery: jest.MockedFunction<QueryType> = jest.fn();
++const pool = createMockPool({
++  query: async (sql, values) => mockQuery(sql, values),
++});
++
++const { createLogQueries } = await import('./log.js');
++const { deleteLogsInRange } = createLogQueries(pool);
++
++describe('deleteLogsInRange()', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    mockQuery.mockReset();
++  });
++
++  it('deletes by ctid within the window and returns the affected range', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      // Keep the delete a bounded Tid Scan instead of a semi-join that scans the whole table.
++      expect(statement).toContain('ctid = any(array(');
++      expect(statement).toContain('order by');
++      expect(statement).toContain('limit');
++
++      // The window must be the one `GET /logs` applies: inclusive lower bound, and an upper bound
++      // made inclusive at millisecond granularity.
++      expect(statement).toContain('"created_at" >= to_timestamp($1::double precision / 1000)');
++      expect(statement).toContain(
++        `"created_at" < to_timestamp($2::double precision / 1000) + interval '1 millisecond'`
++      );
++
++      // No key filter: the delete covers every log row in the window, webhook delivery logs
++      // included, which is what keeps the statement on the time index.
++      expect(statement).not.toContain('"key"');
++
++      // Tenant isolation is enforced by RLS; the statement must carry no tenant predicate.
++      expect(statement).not.toContain('tenant_id');
++
++      expect(values).toEqual([1000, 5000, 100]);
++
++      // Out-of-order fixtures: a first/last read instead of a min/max fold would be wrong.
++      return createMockQueryResult([{ createdAt: 3000 }, { createdAt: 1000 }]);
++    });
++
++    await expect(
++      deleteLogsInRange({ endTime: 5000, startTime: 1000, limit: 100 })
++    ).resolves.toEqual({
++      deletedCount: 2,
++      deletedRange: { oldest: 1000, newest: 3000 },
++    });
++  });
++
++  it('omits the lower bound when no start time is given', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      const statement = String(query);
++
++      expect(statement).not.toContain('>= to_timestamp');
++      expect(statement).toContain(
++        `"created_at" < to_timestamp($1::double precision / 1000) + interval '1 millisecond'`
++      );
++      expect(values).toEqual([5000, 10]);
++
++      return createMockQueryResult([{ createdAt: 2000 }]);
++    });
++
++    await expect(deleteLogsInRange({ endTime: 5000, limit: 10 })).resolves.toEqual({
++      deletedCount: 1,
++      deletedRange: { oldest: 2000, newest: 2000 },
++    });
++  });
++
++  it('applies a start time of `0` as a real bound', async () => {
++    mockQuery.mockImplementationOnce(async (query, values) => {
++      expect(String(query)).toContain('"created_at" >= to_timestamp($1::double precision / 1000)');
++      expect(values).toEqual([0, 5000, 10]);
++
++      return createMockQueryResult([]);
++    });
++
++    await expect(deleteLogsInRange({ endTime: 5000, startTime: 0, limit: 10 })).resolves.toEqual({
++      deletedCount: 0,
++    });
++  });
++
++  it('omits the range when nothing was deleted', async () => {
++    mockQuery.mockResolvedValueOnce(createMockQueryResult([]));
++
++    await expect(deleteLogsInRange({ endTime: 5000, limit: 10 })).resolves.toEqual({
++      deletedCount: 0,
++    });
++  });
++});
+diff --git a/packages/core/src/queries/log.ts b/packages/core/src/queries/log.ts
+index 3bc7527d2691b08084e0f568d2f1e5699a41daa0..24bdfa98fdccc0e7683f6370de3fbda5ba27335b 100644
+--- a/packages/core/src/queries/log.ts
++++ b/packages/core/src/queries/log.ts
+@@ -125,6 +125,74 @@ export const createLogQueries = (pool: CommonQueryMethods) => {
+ 
+   const findLogById = buildFindEntityByIdWithPool(pool)(Logs);
+ 
++  const deleteLogsInRange = async (condition: {
++    endTime: number;
++    startTime?: number;
++    limit: number;
++  }): Promise<{ deletedCount: number; deletedRange?: { oldest: number; newest: number } }> => {
++    const { endTime, startTime, limit } = condition;
++
++    // Reuse `buildLogConditionSql`, the same builder `GET /logs` uses, for the time bounds, so a
++    // window means exactly the same thing on both endpoints: an inclusive `start_time`, and an
++    // `end_time` made inclusive at millisecond granularity by the `+ interval '1 millisecond'`
++    // inside the builder. Hand-writing the bounds here would let the two endpoints drift apart by
++    // one millisecond.
++    //
++    // No key filter is passed on purpose: this deletes every log row in the window, including
++    // webhook delivery logs (`TriggerHook.*`), which share the table but are never returned by
++    // `GET /logs`. Filtering by key here would keep this statement off the index — `key` is not
++    // part of `logs__created_at_id`, so Postgres would have to scan a table-sized range to collect
++    // `limit` matching rows, and each batch of a purge loop would get more expensive than the last.
++    //
++    // Match on `ctid`, not `id`. `id in (select id ... limit n)` is planned as a semi-join whose
++    // outer side carries no qual, so Postgres scans the whole table and joins to the bounded set
++    // afterwards — a full seq scan that grows with the tenant. `ctid = any(array(select ...))`
++    // makes the inner select an InitPlan and the outer a Tid Scan, so the statement touches only
++    // the `limit` rows it deletes. `ctid` is stable for this table because logs are append-only; a
++    // row updated between the InitPlan and the scan would simply not be deleted.
++    // Tenant isolation is enforced by RLS through the tenant-scoped pool.
++    const rows = await pool.any<{ createdAt: number }>(sql`
++      delete from ${table}
++      where ctid = any(array(
++        select ctid
++        from ${table}
++        ${buildLogConditionSql({ startTime, endTime })}
++        order by ${fields.createdAt}, ${fields.id}
++        limit ${limit}
++      ))
++      returning ${fields.createdAt}
++    `);
++
++    // Nothing matched: report an empty batch and omit `deletedRange` entirely. Returning early is
++    // also what keeps the `±Infinity` seeds below from ever reaching the response, where
++    // `JSON.stringify` would render an infinite bound as `null`.
++    if (rows.length === 0) {
++      return { deletedCount: 0 };
++    }
++
++    // This repo's pools use slonik's default `createTypeParserPreset`, whose `timestamptz`
++    // parser is `Date.parse(value)`, so the column arrives as a unix-millisecond number.
++    const timestamps = rows.map(({ createdAt }) => createdAt);
++
++    // Fold instead of spreading into `Math.min` / `Math.max`: the spread is limited by the
++    // engine's maximum argument count, which `maxDeleteLimit` could exceed if it is raised.
++    //
++    // The seeds are the identity elements for min/max. `rows` is non-empty here (the empty case
++    // returned above), so both are always replaced by real timestamps before this is returned.
++    const deletedRange = timestamps.reduce(
++      (range, timestamp) => ({
++        oldest: Math.min(range.oldest, timestamp),
++        newest: Math.max(range.newest, timestamp),
++      }),
++      { oldest: Number.POSITIVE_INFINITY, newest: Number.NEGATIVE_INFINITY }
++    );
++
++    return {
++      deletedCount: timestamps.length,
++      deletedRange,
++    };
++  };
++
+   const getHookExecutionStatsByHookId = async (hookId: string) => {
+     const startTimeExclusive = subDays(new Date(), 1).getTime();
+     return pool.one<HookExecutionStats>(sql`
+@@ -142,6 +210,7 @@ export const createLogQueries = (pool: CommonQueryMethods) => {
+     countLogs,
+     findLogs,
+     findLogById,
++    deleteLogsInRange,
+     getHookExecutionStatsByHookId,
+   };
+ };
+diff --git a/packages/core/src/routes/log.openapi.json b/packages/core/src/routes/log.openapi.json
+index a6c85625b16d96407ad8b00b5b2ef239dfc08cc5..7f6c46ba24bad5698fcdfb34e749a6de2aa2aca3 100644
+--- a/packages/core/src/routes/log.openapi.json
++++ b/packages/core/src/routes/log.openapi.json
+@@ -64,6 +64,36 @@
+             }
+           }
+         }
++      },
++      "delete": {
++        "summary": "Delete logs",
++        "description": "Delete log rows in bounded batches.\n\n`start_time` / `end_time` carry the same inclusive semantics as `GET /api/logs`: a row is deleted when its `createdAt` falls in `[start_time, end_time]`, at millisecond granularity. Note that this operation removes **every** log row in that window, while `GET /api/logs` returns audit logs only.\n\nWebhook delivery logs (`TriggerHook.*`) share the `logs` table but are read through `GET /api/hooks/{id}/recent-logs` rather than by `GET /api/logs`, so `deletedCount` can exceed the number of rows an export returned. A window covering the last 24 hours also removes the deliveries counted by the execution stats on `GET /api/hooks`.\n\n`end_time` is required, so a bare `DELETE /api/logs` never means \"delete everything\". `end_time` must not be in the future and is rejected with `400` otherwise; a common cause is passing microseconds or nanoseconds instead of milliseconds, or a miscomputed timezone offset. Passing seconds instead yields a boundary in the past, which deletes nothing rather than deleting too much.\n\nThis operation is irreversible and reachable by any Management API token. Each call deletes at most `limit` rows in a single statement and reports `hasMore`. Keep both bounds fixed across calls and repeat while `hasMore` is `true`; recomputing a boundary between calls would skip rows. Run one cleanup at a time: a concurrent purge can make `hasMore` under-report.\n\n### Performance\n\n`DELETE` marks rows dead and leaves index cleanup to autovacuum, so writes are dominated by heap tuples and WAL. The statement is matched on `ctid`, so the outer side is a Tid Scan over exactly `limit` rows and the inner select reads those row ids from `logs__created_at_id`; expect the cost of a call to track `limit` rather than the size of the table. Measure with `EXPLAIN (ANALYZE, BUFFERS)` on your own data before running a large purge.\n\nFreed space is reused by later inserts but the table file does not shrink, so disk usage will not drop immediately after a purge.",
++        "parameters": [
++          {
++            "name": "end_time",
++            "in": "query",
++            "required": true,
++            "description": "Inclusive upper bound on `createdAt`, in unix milliseconds, with the same semantics as `GET /api/logs`. Only log rows with `createdAt <= end_time` are deleted. Returns `400` if the value is in the future."
++          },
++          {
++            "name": "start_time",
++            "in": "query",
++            "description": "Inclusive lower bound on `createdAt`, in unix milliseconds, with the same semantics as `GET /api/logs`. Only log rows with `createdAt >= start_time` are deleted. Omit to purge everything up to `end_time`. Returns `400` if it is after `end_time`."
++          },
++          {
++            "name": "limit",
++            "in": "query",
++            "description": "Maximum rows deleted by this call. Default `1000`, maximum `10000`. Returns `400` for values outside that range."
++          }
++        ],
++        "responses": {
++          "200": {
++            "description": "Summary of the rows deleted by this call. `deletedCount` is the number of log rows deleted, and `deletedRange` is an optional `{ oldest, newest }` object holding the unix-millisecond timestamps of the deleted rows; it is omitted when nothing was deleted. `hasMore` is `true` when `deletedCount` equals `limit`, meaning this batch was full rather than that more rows definitely exist, so the caller should repeat the request with the same bounds."
++          },
++          "400": {
++            "description": "Returned when `end_time` is missing, empty, negative, outside the safe integer range, in the future, or not a finite number; when `start_time` is malformed or after `end_time`; or when `limit` is outside `1..10000`."
++          }
++        }
+       }
+     },
+     "/api/logs/{id}": {
+diff --git a/packages/core/src/routes/log.test.ts b/packages/core/src/routes/log.test.ts
+index e37eacb803e337d394092186054c402274494ec5..af9dc021d0c8af4c85b3fd0cc64d65fcbc609055 100644
+--- a/packages/core/src/routes/log.test.ts
++++ b/packages/core/src/routes/log.test.ts
+@@ -11,6 +11,8 @@ import {
+ import type { Log, LogResponse } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
+ 
++import koaErrorHandler from '#src/middleware/koa-error-handler.js';
++import koaI18next from '#src/middleware/koa-i18next.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
+@@ -34,12 +36,15 @@ const logs = {
+   }),
+   findLogs: jest.fn().mockResolvedValue(mockLogs.map((log) => toRow(log))),
+   findLogById: jest.fn().mockResolvedValue(toRow(mockLog)),
++  deleteLogsInRange: jest.fn().mockResolvedValue({ deletedCount: 0 }),
+ };
+-const { countLogs, findLogs, findLogById } = logs;
++const { countLogs, findLogs, findLogById, deleteLogsInRange } = logs;
+ const logRoutes = await pickDefault(import('./log.js'));
+ 
+ describe('logRoutes', () => {
+   const logRequest = createRequester({
++    // The error handler and i18n middleware expose `RequestError` codes in the response body.
++    middlewares: [koaI18next(), koaErrorHandler()],
+     authedRoutes: logRoutes,
+     tenantContext: new MockTenant(undefined, { logs }),
+   });
+@@ -199,4 +204,137 @@ describe('logRoutes', () => {
+       expect(response.body).toEqual(mockLog);
+     });
+   });
++
++  describe('DELETE /logs', () => {
++    it('deletes within the window and returns the summary', async () => {
++      deleteLogsInRange.mockResolvedValueOnce({
++        deletedCount: 2,
++        deletedRange: { oldest: 1000, newest: 2000 },
++      });
++
++      const response = await logRequest.delete('/logs?end_time=5000&start_time=500&limit=10');
++
++      expect(response.status).toEqual(200);
++      expect(deleteLogsInRange).toHaveBeenCalledWith(
++        expect.objectContaining({ endTime: 5000, startTime: 500, limit: 10 })
++      );
++      expect(response.body).toEqual({
++        deletedCount: 2,
++        hasMore: false,
++        deletedRange: { oldest: 1000, newest: 2000 },
++      });
++    });
++
++    it('passes the window through without a key filter', async () => {
++      await logRequest.delete('/logs?end_time=5000');
++
++      const [condition] = deleteLogsInRange.mock.calls[0] as [Record<string, unknown>];
++
++      // Webhook delivery logs share the `logs` table and are intentionally in scope here: adding
++      // a key filter would keep the statement off the time index and make each batch of a purge
++      // loop more expensive than the last.
++      expect(condition).not.toHaveProperty('includeKeyPrefix');
++    });
++
++    it('defaults limit to 1000 and passes startTime as undefined when omitted', async () => {
++      const response = await logRequest.delete('/logs?end_time=5000');
++
++      expect(response.status).toEqual(200);
++      expect(deleteLogsInRange).toHaveBeenCalledWith(
++        expect.objectContaining({ endTime: 5000, startTime: undefined, limit: 1000 })
++      );
++    });
++
++    it.each([
++      ['minimum', '1', 1],
++      ['maximum', '10000', 10_000],
++    ])('accepts the %s limit of %s', async (_name, rawLimit, limit) => {
++      const response = await logRequest.delete(`/logs?end_time=5000&limit=${rawLimit}`);
++
++      expect(response.status).toEqual(200);
++      expect(deleteLogsInRange).toHaveBeenCalledWith(expect.objectContaining({ limit }));
++    });
++
++    it('accepts end_time=0 (the unix epoch) rather than treating it as absent', async () => {
++      const response = await logRequest.delete('/logs?end_time=0');
++
++      expect(response.status).toEqual(200);
++      expect(deleteLogsInRange).toHaveBeenCalledWith(expect.objectContaining({ endTime: 0 }));
++    });
++
++    it('accepts start_time=0 rather than dropping the lower bound', async () => {
++      const response = await logRequest.delete('/logs?end_time=5000&start_time=0');
++
++      expect(response.status).toEqual(200);
++      expect(deleteLogsInRange).toHaveBeenCalledWith(
++        expect.objectContaining({ endTime: 5000, startTime: 0 })
++      );
++    });
++
++    it('reports hasMore=true when the batch was full', async () => {
++      deleteLogsInRange.mockResolvedValueOnce({ deletedCount: 10 });
++
++      const response = await logRequest.delete('/logs?end_time=5000&limit=10');
++
++      expect(response.body).toEqual({ deletedCount: 10, hasMore: true });
++    });
++
++    it('omits deletedRange when nothing was deleted', async () => {
++      const response = await logRequest.delete('/logs?end_time=5000');
++
++      expect(response.status).toEqual(200);
++      expect(response.body).toEqual({ deletedCount: 0, hasMore: false });
++    });
++
++    it('returns 400 when end_time is missing', async () => {
++      const response = await logRequest.delete('/logs');
++
++      expect(response.status).toEqual(400);
++      expect(deleteLogsInRange).not.toHaveBeenCalled();
++    });
++
++    it('returns 400 when end_time is in the future', async () => {
++      const response = await logRequest.delete(`/logs?end_time=${Date.now() + 3_600_000}`);
++
++      expect(response.status).toEqual(400);
++      expect(response.body.code).toBe('log.cleanup_boundary_in_future');
++      expect(deleteLogsInRange).not.toHaveBeenCalled();
++    });
++
++    it('returns 400 when start_time is after end_time', async () => {
++      const inverted = await logRequest.delete('/logs?end_time=5000&start_time=6000');
++
++      expect(inverted.status).toEqual(400);
++      expect(inverted.body.code).toBe('log.invalid_time_window');
++      expect(deleteLogsInRange).not.toHaveBeenCalled();
++    });
++
++    it.each([
++      ['empty end_time', 'end_time='],
++      ['whitespace end_time', 'end_time=%20%20'],
++      ['empty start_time', 'end_time=5000&start_time='],
++      ['negative end_time', 'end_time=-1'],
++      ['end_time beyond the safe integer range', 'end_time=1e16'],
++      ['non-finite end_time', 'end_time=abc'],
++      ['non-finite start_time', 'end_time=5000&start_time=abc'],
++    ])('returns 400 for %s instead of coercing it', async (_name, queryString) => {
++      const response = await logRequest.delete(`/logs?${queryString}`);
++
++      expect(response.status).toEqual(400);
++      expect(response.body.code).toBe('guard.invalid_input');
++      expect(deleteLogsInRange).not.toHaveBeenCalled();
++    });
++
++    it.each([
++      ['zero', '0'],
++      ['above the cap', '10001'],
++      ['fractional', '1.5'],
++      ['not a number', 'abc'],
++    ])('returns 400 when limit is %s', async (_name, limit) => {
++      const response = await logRequest.delete(`/logs?end_time=5000&limit=${limit}`);
++
++      expect(response.status).toEqual(400);
++      expect(deleteLogsInRange).not.toHaveBeenCalled();
++    });
++  });
+ });
+diff --git a/packages/core/src/routes/log.ts b/packages/core/src/routes/log.ts
+index b145f36a31462de8becf73af53694ea77c4381ca..9a79c40472ca5bab28040fd547d411b08319e6d2 100644
+--- a/packages/core/src/routes/log.ts
++++ b/packages/core/src/routes/log.ts
+@@ -10,18 +10,77 @@ import {
+   type AuditLogPrefix,
+ } from '@logto/schemas';
+ import { yes } from '@silverhand/essentials';
+-import { object, string } from 'zod';
++import { boolean, number, object, string } from 'zod';
+ 
++import RequestError from '#src/errors/RequestError/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
+ import koaPagination from '#src/middleware/koa-pagination.js';
++import assertThat from '#src/utils/assert-that.js';
+ import { parseTimestampParam, validateTimeWindow } from '#src/utils/time-window.js';
+ 
+ import type { ManagementApiRouter, RouterInitArgs } from './types.js';
+ 
++// `limit` bounds how many rows one call deletes. Each call is a single
++// `delete ... where ctid = any(array(select ... limit N))` statement, so the bound is what keeps a
++// call short: it stays clear of the pool's `statement_timeout`, holds few row locks at a time, and
++// avoids producing a burst of dead tuples and WAL that would compete with normal request traffic.
++// 1000 is a safe default for both interactive and scripted callers; 10000 is the ceiling for
++// callers that would trade a longer call for fewer round trips.
++const defaultDeleteLimit = 1000;
++const maxDeleteLimit = 10_000;
++
++/**
++ * The audit log keys exposed by `GET /logs`.
++ *
++ * Webhook delivery logs (`TriggerHook.*`) share the `logs` table but are a separate surface, read
++ * through `GET /hooks/:id/recent-logs`, so they are excluded from this list. Note that
++ * `DELETE /logs` deliberately does *not* apply this list: it purges every log row in the window,
++ * webhook delivery logs included, which is what lets it use the time index and reclaim their
++ * space.
++ */
++const auditLogKeyPrefixes: AuditLogPrefix[] = [
++  token.Type.ExchangeTokenBy,
++  token.Type.RevokeToken,
++  token.Type.RevokeGrants,
++  interaction.prefix,
++  jwtCustomizer.prefix,
++  saml.prefix,
++  action.prefix,
++  trustedDevice.prefix,
++  LogKeyUnknown,
++];
++
++const invalidInput = (type: string) => new RequestError({ code: 'guard.invalid_input', type });
++
++/**
++ * Parse an optional unix-millisecond boundary, rejecting inputs that `Number()` would silently
++ * coerce into a valid-looking value.
++ *
++ * - `Number('')` and `Number('   ')` are both `0`, which would turn a bounded window into an
++ *   unbounded one (an empty `start_time` drops the lower bound entirely).
++ * - Values outside PostgreSQL's `timestamptz` range make `to_timestamp()` raise, which would
++ *   surface as a `500` instead of a `400`.
++ */
++const parseBound = (raw: string | undefined, type: string): number | undefined => {
++  if (raw === undefined) {
++    return undefined;
++  }
++
++  if (raw.trim() === '') {
++    throw invalidInput(type);
++  }
++
++  const value = parseTimestampParam(raw, type);
++
++  assertThat(value !== undefined && Number.isSafeInteger(value) && value >= 0, invalidInput(type));
++
++  return value;
++};
++
+ export default function logRoutes<T extends ManagementApiRouter>(
+   ...[router, { queries }]: RouterInitArgs<T>
+ ) {
+-  const { findLogById, countLogs, findLogs } = queries.logs;
++  const { findLogById, countLogs, findLogs, deleteLogsInRange } = queries.logs;
+ 
+   router.get(
+     '/logs',
+@@ -48,17 +107,7 @@ export default function logRoutes<T extends ManagementApiRouter>(
+       const endTime = parseTimestampParam(end_time, 'end_time');
+       validateTimeWindow(startTime, endTime);
+ 
+-      const includeKeyPrefix: AuditLogPrefix[] = [
+-        token.Type.ExchangeTokenBy,
+-        token.Type.RevokeToken,
+-        token.Type.RevokeGrants,
+-        interaction.prefix,
+-        jwtCustomizer.prefix,
+-        saml.prefix,
+-        action.prefix,
+-        trustedDevice.prefix,
+-        LogKeyUnknown,
+-      ];
++      const includeKeyPrefix = auditLogKeyPrefixes;
+ 
+       // TODO: @Gao refactor like user search
+       const [{ count, isCapped }, logs] = await Promise.all([
+@@ -107,4 +156,67 @@ export default function logRoutes<T extends ManagementApiRouter>(
+       return next();
+     }
+   );
++
++  router.delete(
++    '/logs',
++    koaGuard({
++      query: object({
++        end_time: string(),
++        start_time: string().optional(),
++        limit: string().optional(),
++      }),
++      response: object({
++        deletedCount: number(),
++        hasMore: boolean(),
++        deletedRange: object({ oldest: number(), newest: number() }).optional(),
++      }),
++      status: [200, 400],
++    }),
++    async (ctx, next) => {
++      const { query } = ctx.guard;
++
++      const endTime = parseBound(query.end_time, 'end_time');
++
++      // `end_time` is required by the guard, so `parseBound` only returns `undefined` when the
++      // parameter is absent; throw rather than falling back to a default window.
++      if (endTime === undefined) {
++        throw invalidInput('end_time');
++      }
++
++      const startTime = parseBound(query.start_time, 'start_time');
++
++      const limit = query.limit === undefined ? defaultDeleteLimit : Number(query.limit);
++      assertThat(
++        Number.isInteger(limit) && limit >= 1 && limit <= maxDeleteLimit,
++        invalidInput('limit')
++      );
++
++      // Same bound-ordering rule as `GET /logs`, reusing its error code so the two endpoints
++      // reject the same window for the same reason.
++      validateTimeWindow(startTime, endTime);
++
++      // A boundary in the future is almost always a unit mistake — microseconds or nanoseconds
++      // passed where milliseconds are expected — or a miscomputed timezone offset, and either
++      // would turn a bounded delete into an unbounded one. (Passing seconds yields a boundary in
++      // the past, which deletes nothing rather than too much.)
++      assertThat(
++        endTime <= Date.now(),
++        new RequestError({ code: 'log.cleanup_boundary_in_future', status: 400 })
++      );
++
++      const { deletedCount, deletedRange } = await deleteLogsInRange({
++        endTime,
++        startTime,
++        limit,
++      });
++
++      ctx.body = {
++        deletedCount,
++        hasMore: deletedCount === limit,
++        ...(deletedRange && { deletedRange }),
++      };
++
++      return next();
++    }
++  );
+ }
+diff --git a/packages/integration-tests/src/tests/api/audit-logs/cleanup.test.ts b/packages/integration-tests/src/tests/api/audit-logs/cleanup.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c407dec6aa90ef8c230274be657e45534dc56a98
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/audit-logs/cleanup.test.ts
+@@ -0,0 +1,163 @@
++import { defaultTenantId, hook, interaction, LogResult } from '@logto/schemas';
++import { generateStandardId } from '@logto/shared';
++import { assertEnv } from '@silverhand/essentials';
++import { createInterceptorsPreset, createPool, sql, type DatabasePool } from '@silverhand/slonik';
++
++import { authedAdminApi } from '#src/api/api.js';
++import { getAuditLogs } from '#src/api/logs.js';
++
++type CleanupResponse = {
++  deletedCount: number;
++  hasMore: boolean;
++  deletedRange?: { oldest: number; newest: number };
++};
++
++// Integration coverage for `DELETE /api/logs`.
++//
++// The rows are inserted directly with SQL rather than produced through the API, matching the
++// approach already used in this directory by `time-window.test.ts`, `log-payload-keys.test.ts`
++// and `trusted-device.test.ts`. Three reasons:
++//
++// 1. `created_at` is always `now()` for logs the application writes, while the boundary behaviour
++//    lives at sub-millisecond resolution: the fixture needs rows exactly on each bound, one
++//    millisecond outside, and half a millisecond inside.
++// 2. The Management API does not write audit logs at all — `koaAuditLog` is mounted on the
++//    experience router only — so driving this suite's API cannot produce the needed rows.
++// 3. The delete filters by time only, so borrowing rows produced by other tests would delete
++//    shared state and make this test depend on execution order.
++//
++// The window is deliberately far in the past where no other test writes rows, and unique log keys
++// keep this test's fixtures distinguishable. The assertions read back through the API (GET before
++// and after), so the seeded rows are never trusted blindly.
++describe('DELETE /logs cleanup', () => {
++  // 2020-09-13T12:26:40.000Z, one minute wide. Both bounds are inclusive, matching `GET /logs`.
++  const startTime = 1_600_000_000_000;
++  const endTime = startTime + 60_000;
++
++  const belowStartId = generateStandardId(); // Started one millisecond earlier: outside
++  const subMsBelowStartId = generateStandardId(); // Half a millisecond earlier: outside
++  const atStartId = generateStandardId(); // Exactly on the inclusive lower bound: inside
++  const insideId = generateStandardId(); // Well inside: inside
++  const atEndId = generateStandardId(); // Exactly on the inclusive upper bound: inside
++  const subMsAtEndId = generateStandardId(); // Half a millisecond later: still inside
++  const aboveEndId = generateStandardId(); // One millisecond later: outside
++
++  const seededRows = [
++    { id: belowStartId, createdAt: startTime - 1 },
++    { id: subMsBelowStartId, createdAt: startTime - 0.5 },
++    { id: atStartId, createdAt: startTime },
++    { id: insideId, createdAt: startTime + 1000 },
++    { id: atEndId, createdAt: endTime },
++    { id: subMsAtEndId, createdAt: endTime + 0.5 },
++    { id: aboveEndId, createdAt: endTime + 1 },
++  ];
++
++  // `subMsAtEndId` is the case that proves the upper bound is inclusive at millisecond
++  // granularity: it is stamped at `endTime + 0.5` ms and is displayed as `endTime`.
++  const deletedIds = [atStartId, insideId, atEndId, subMsAtEndId];
++  const survivingIds = [belowStartId, subMsBelowStartId, aboveEndId];
++
++  const logKey = `${interaction.prefix}.CleanupBoundary.${generateStandardId()}`;
++
++  // Webhook delivery logs share the `logs` table and are readable only through
++  // `GET /hooks/:id/recent-logs`, but this endpoint purges every log row in the window, so this
++  // one is expected to be deleted as well.
++  const webhookLogKey = `${hook.Type.TriggerHook}.SignIn`;
++  const webhookLogId = generateStandardId();
++
++  /* eslint-disable @silverhand/fp/no-let -- Jest lifecycle initializes the shared database pool */
++  let pool: DatabasePool;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    /* eslint-disable @silverhand/fp/no-mutation -- Jest lifecycle initializes the shared database pool */
++    pool = await createPool(assertEnv('DB_URL'), {
++      interceptors: createInterceptorsPreset(),
++    });
++    /* eslint-enable @silverhand/fp/no-mutation */
++
++    await pool.query(sql`
++      insert into logs (tenant_id, id, key, payload, created_at)
++      values ${sql.join(
++        seededRows.map(
++          ({ id, createdAt }) => sql`(
++            ${defaultTenantId},
++            ${id},
++            ${logKey},
++            ${sql.jsonb({ key: logKey, result: LogResult.Success })},
++            to_timestamp(${createdAt}::double precision / 1000)
++          )`
++        ),
++        sql`, `
++      )}
++    `);
++
++    await pool.query(sql`
++      insert into logs (tenant_id, id, key, payload, created_at)
++      values (
++        ${defaultTenantId},
++        ${webhookLogId},
++        ${webhookLogKey},
++        ${sql.jsonb({ key: webhookLogKey, result: LogResult.Success, hookId: 'probe-hook' })},
++        to_timestamp(${startTime + 1000}::double precision / 1000)
++      )
++    `);
++  });
++
++  afterAll(async () => {
++    await pool.query(sql`
++      delete from logs
++      where tenant_id = ${defaultTenantId} and key in (${logKey}, ${webhookLogKey})
++    `);
++    await pool.end();
++  });
++
++  it('deletes every log row inside the inclusive window', async () => {
++    // Read the seeded rows back through the public API first, so the test proves the list and
++    // delete endpoints agree on what exists, rather than only trusting the seeder.
++    const beforeDelete = await getAuditLogs(new URLSearchParams({ logKey }));
++    expect(
++      beforeDelete
++        .map(({ id }) => id)
++        .slice()
++        .sort()
++    ).toEqual(
++      seededRows
++        .map(({ id }) => id)
++        .slice()
++        .sort()
++    );
++
++    const response = await authedAdminApi.delete('logs', {
++      searchParams: { start_time: String(startTime), end_time: String(endTime) },
++    });
++    const body = await response.json<CleanupResponse>();
++
++    expect(response.status).toBe(200);
++    expect(body).toEqual({
++      // One more than the seeded audit rows: the webhook delivery row inside the window is
++      // deleted too, and it is not visible through `GET /logs`.
++      deletedCount: deletedIds.length + 1,
++      hasMore: false,
++      deletedRange: { oldest: startTime, newest: endTime },
++    });
++
++    // And read the survivors back through the API: only the rows outside the window remain.
++    const afterDelete = await getAuditLogs(new URLSearchParams({ logKey }));
++    expect(
++      afterDelete
++        .map(({ id }) => id)
++        .slice()
++        .sort()
++    ).toEqual(survivingIds.slice().sort());
++  });
++
++  it('deletes webhook delivery logs in the same window', async () => {
++    const remaining = await pool.any<{ id: string }>(sql`
++      select id from logs
++      where tenant_id = ${defaultTenantId} and id = ${webhookLogId}
++    `);
++
++    expect(remaining).toHaveLength(0);
++  });
++});
+diff --git a/packages/phrases/src/locales/ar/errors/log.ts b/packages/phrases/src/locales/ar/errors/log.ts
+index c7896f565f401d51e49a6547004adbdd5e3cf4d2..d56667739b266ee9fc1dd546b37babb34e8fd435 100644
+--- a/packages/phrases/src/locales/ar/errors/log.ts
++++ b/packages/phrases/src/locales/ar/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'نوع السجل غير صالح.',
+   invalid_time_window: 'يجب أن يكون `end_time` بعد `start_time`.',
++  cleanup_boundary_in_future: 'لا يمكن أن يكون `end_time` في المستقبل.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/de/errors/log.ts b/packages/phrases/src/locales/de/errors/log.ts
+index 65004856c89dd6c2b71e76900341fff1a200a9ca..6063e09ba38383aeb73a56ca926bec60e4c0d318 100644
+--- a/packages/phrases/src/locales/de/errors/log.ts
++++ b/packages/phrases/src/locales/de/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'Der Log Typ ist ungültig.',
+   invalid_time_window: '`end_time` muss nach `start_time` liegen.',
++  cleanup_boundary_in_future: '`end_time` darf nicht in der Zukunft liegen.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/en/errors/log.ts b/packages/phrases/src/locales/en/errors/log.ts
+index 587c3b7b03a09da38ece19d46b23ad20ad848d46..b341979d941f28eefa57a9677a70a7441ffadd7c 100644
+--- a/packages/phrases/src/locales/en/errors/log.ts
++++ b/packages/phrases/src/locales/en/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'The log type is invalid.',
+   invalid_time_window: '`end_time` must be after `start_time`.',
++  cleanup_boundary_in_future: '`end_time` must not be in the future.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/es/errors/log.ts b/packages/phrases/src/locales/es/errors/log.ts
+index 682f5d690fb6665469d008d94f2af4441f93e04f..24fb9f357e75d8eda3e8e6e4a215faf576747622 100644
+--- a/packages/phrases/src/locales/es/errors/log.ts
++++ b/packages/phrases/src/locales/es/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'El tipo de registro es inválido.',
+   invalid_time_window: '`end_time` debe ser posterior a `start_time`.',
++  cleanup_boundary_in_future: '`end_time` no puede estar en el futuro.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/fa-ir/errors/log.ts b/packages/phrases/src/locales/fa-ir/errors/log.ts
+index ca9aa644caeca6633a012dfefa852848d8b5f20a..47d551352766c02fdca8068ed999eed1f89a9610 100644
+--- a/packages/phrases/src/locales/fa-ir/errors/log.ts
++++ b/packages/phrases/src/locales/fa-ir/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'نوع گزارش نامعتبر است.',
+   invalid_time_window: '`end_time` باید بعد از `start_time` باشد.',
++  cleanup_boundary_in_future: '`end_time` نباید در آینده باشد.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/fr/errors/log.ts b/packages/phrases/src/locales/fr/errors/log.ts
+index 132f6b0f008fba3d829047010fccd2bb25627d2b..de84f0cd7f092e03bd4ef7024940fa43d270de6a 100644
+--- a/packages/phrases/src/locales/fr/errors/log.ts
++++ b/packages/phrases/src/locales/fr/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'Type de journalisation invalide.',
+   invalid_time_window: '`end_time` doit être postérieur à `start_time`.',
++  cleanup_boundary_in_future: '`end_time` ne doit pas être dans le futur.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/it/errors/log.ts b/packages/phrases/src/locales/it/errors/log.ts
+index ead889dd3787f7ebaa05f6bb98620e7fee35d57e..30ce2ae77940d24b88617e8381eb524d906dde3e 100644
+--- a/packages/phrases/src/locales/it/errors/log.ts
++++ b/packages/phrases/src/locales/it/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'Il tipo di registro non è valido.',
+   invalid_time_window: '`end_time` deve essere successivo a `start_time`.',
++  cleanup_boundary_in_future: '`end_time` non può essere nel futuro.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/ja/errors/log.ts b/packages/phrases/src/locales/ja/errors/log.ts
+index aebb83f5398e71e0f6625f154a76bff2560a4bff..6d93ff392795e7e61f678026f270cdcaa9dae8d8 100644
+--- a/packages/phrases/src/locales/ja/errors/log.ts
++++ b/packages/phrases/src/locales/ja/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'ログタイプが無効です。',
+   invalid_time_window: '`end_time` は `start_time` より後である必要があります。',
++  cleanup_boundary_in_future: '`end_time` に未来の時刻は指定できません。',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/ko/errors/log.ts b/packages/phrases/src/locales/ko/errors/log.ts
+index e6b4d2891df2e9057df827ba9a8d21d9abb548ee..2d2a07230330d64516ad0a10171c15993f6aa829 100644
+--- a/packages/phrases/src/locales/ko/errors/log.ts
++++ b/packages/phrases/src/locales/ko/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: '로그 종류가 유효하지 않아요.',
+   invalid_time_window: '`end_time`은 `start_time` 이후여야 해요.',
++  cleanup_boundary_in_future: '`end_time`에는 미래 시각을 지정할 수 없습니다.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/pl-pl/errors/log.ts b/packages/phrases/src/locales/pl-pl/errors/log.ts
+index 3dcee07399508286fd056ce162b1b4334dae1dfa..e10ddf9cb2a164489567eb41882e6436e8dd9700 100644
+--- a/packages/phrases/src/locales/pl-pl/errors/log.ts
++++ b/packages/phrases/src/locales/pl-pl/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'Typ dziennika jest nieprawidłowy.',
+   invalid_time_window: '`end_time` musi być późniejsze niż `start_time`.',
++  cleanup_boundary_in_future: '`end_time` nie może być w przyszłości.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/pt-br/errors/log.ts b/packages/phrases/src/locales/pt-br/errors/log.ts
+index f72d6e1cf0fa1fb63145a4e09ce5cb6632ff6030..04bd94327eee061852afa709768fe6f4e60d8c62 100644
+--- a/packages/phrases/src/locales/pt-br/errors/log.ts
++++ b/packages/phrases/src/locales/pt-br/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'O tipo de registro é inválido.',
+   invalid_time_window: '`end_time` deve ser posterior a `start_time`.',
++  cleanup_boundary_in_future: '`end_time` não pode estar no futuro.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/pt-pt/errors/log.ts b/packages/phrases/src/locales/pt-pt/errors/log.ts
+index f72d6e1cf0fa1fb63145a4e09ce5cb6632ff6030..04bd94327eee061852afa709768fe6f4e60d8c62 100644
+--- a/packages/phrases/src/locales/pt-pt/errors/log.ts
++++ b/packages/phrases/src/locales/pt-pt/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'O tipo de registro é inválido.',
+   invalid_time_window: '`end_time` deve ser posterior a `start_time`.',
++  cleanup_boundary_in_future: '`end_time` não pode estar no futuro.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/ru/errors/log.ts b/packages/phrases/src/locales/ru/errors/log.ts
+index 800b169d852d5dd502acfc9b8ab48f43d8d8a24b..3aecdc5879b2bbb7075e0f0d101c63393c2b8357 100644
+--- a/packages/phrases/src/locales/ru/errors/log.ts
++++ b/packages/phrases/src/locales/ru/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'Тип журнала недействительный.',
+   invalid_time_window: '`end_time` должно быть позже, чем `start_time`.',
++  cleanup_boundary_in_future: '`end_time` не может быть в будущем.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/th/errors/log.ts b/packages/phrases/src/locales/th/errors/log.ts
+index 1451d81bec02b16e31581d059323a4b9e5eb18a7..e2ef118c6952df9455d82e82e90f54c6281001b5 100644
+--- a/packages/phrases/src/locales/th/errors/log.ts
++++ b/packages/phrases/src/locales/th/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'ประเภทบันทึกไม่ถูกต้อง',
+   invalid_time_window: '`end_time` ต้องอยู่หลัง `start_time`',
++  cleanup_boundary_in_future: '`end_time` ต้องไม่อยู่ในอนาคต',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/tr-tr/errors/log.ts b/packages/phrases/src/locales/tr-tr/errors/log.ts
+index 9d460cf74c3c6f7891d028b02b52b00649d495d5..53fba299fec7365daf9d976186cb02df65a99576 100644
+--- a/packages/phrases/src/locales/tr-tr/errors/log.ts
++++ b/packages/phrases/src/locales/tr-tr/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: 'Geçersiz günlük türü.',
+   invalid_time_window: "`end_time`, `start_time`'dan sonra olmalıdır.",
++  cleanup_boundary_in_future: '`end_time` gelecekte bir zaman olamaz.',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/zh-cn/errors/log.ts b/packages/phrases/src/locales/zh-cn/errors/log.ts
+index 32794fbb58144b864927b19b4d19e0db11273fb3..0e15b9e495fccbe566c03df397a453def760d4e6 100644
+--- a/packages/phrases/src/locales/zh-cn/errors/log.ts
++++ b/packages/phrases/src/locales/zh-cn/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: '日志类型无效。',
+   invalid_time_window: '`end_time` 必须晚于 `start_time`。',
++  cleanup_boundary_in_future: '`end_time` 不能是未来的时间。',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/zh-hk/errors/log.ts b/packages/phrases/src/locales/zh-hk/errors/log.ts
+index c4cea06915eaf0954100a418fc521624a5b6b486..4a4b8d04517c7a47b6bfe80990f939cfce373990 100644
+--- a/packages/phrases/src/locales/zh-hk/errors/log.ts
++++ b/packages/phrases/src/locales/zh-hk/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: '日誌類型無效。',
+   invalid_time_window: '`end_time` 必須晚於 `start_time`。',
++  cleanup_boundary_in_future: '`end_time` 不能是未來的時間。',
+ };
+ 
+ export default Object.freeze(log);
+diff --git a/packages/phrases/src/locales/zh-tw/errors/log.ts b/packages/phrases/src/locales/zh-tw/errors/log.ts
+index c4cea06915eaf0954100a418fc521624a5b6b486..4a4b8d04517c7a47b6bfe80990f939cfce373990 100644
+--- a/packages/phrases/src/locales/zh-tw/errors/log.ts
++++ b/packages/phrases/src/locales/zh-tw/errors/log.ts
+@@ -1,6 +1,7 @@
+ const log = {
+   invalid_type: '日誌類型無效。',
+   invalid_time_window: '`end_time` 必須晚於 `start_time`。',
++  cleanup_boundary_in_future: '`end_time` 不能是未來的時間。',
+ };
+ 
+ export default Object.freeze(log);

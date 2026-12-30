@@ -1,0 +1,239 @@
+diff --git a/packages/core/src/oidc/fetch.test.ts b/packages/core/src/oidc/fetch.test.ts
+index 26c097f587e51b47e5d856fc11c5c2ccc600ab84..736726ca34b57aef02074a663b374a5f6cda3024 100644
+--- a/packages/core/src/oidc/fetch.test.ts
++++ b/packages/core/src/oidc/fetch.test.ts
+@@ -1,8 +1,21 @@
++import { createMockUtils } from '@logto/shared/esm';
+ import Sinon from 'sinon';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
++import { ssrfProtectedFetch } from '#src/utils/outbound-request.js';
+ 
+-import fetchWithoutSsrfDispatcher, { getProviderFetchConfig } from './fetch.js';
++const { jest } = import.meta;
++const { mockEsm } = createMockUtils(jest);
++
++const globalDispatcher = Symbol('global dispatcher');
++
++/** A Jest VM context has no `undici` global dispatcher, so the opt-out gets a stand-in. */
++mockEsm('#src/utils/outbound-request.js', () => ({
++  ssrfProtectedFetch,
++  getUndiciGlobalDispatcher: () => globalDispatcher,
++}));
++
++const { default: fetchWithoutSsrfDispatcher, getProviderFetchConfig } = await import('./fetch.js');
+ 
+ const dispatcher = Symbol('dispatcher');
+ const requestInit: RequestInit & { dispatcher?: unknown } = {
+@@ -10,17 +23,17 @@ const requestInit: RequestInit & { dispatcher?: unknown } = {
+   dispatcher,
+ };
+ 
++const stubValues = (values: Partial<typeof EnvSet.values>) => {
++  Sinon.stub(EnvSet, 'values').value({ ...EnvSet.values, ...values });
++};
++
+ describe('getProviderFetchConfig', () => {
+   afterEach(() => {
+     Sinon.restore();
+   });
+ 
+   it('should preserve the provider native fetch when SSRF protection is enabled', () => {
+-    Sinon.stub(EnvSet, 'values').value({
+-      ...EnvSet.values,
+-      isSsrfProtectionEnabled: true,
+-      ssrfAllowedAddresses: [],
+-    });
++    stubValues({ isSsrfProtectionEnabled: true, ssrfAllowedAddresses: [] });
+ 
+     expect(getProviderFetchConfig()).toBeUndefined();
+   });
+@@ -29,31 +42,32 @@ describe('getProviderFetchConfig', () => {
+    * The provider's built-in guard has no hook for the allowlist, so a listed address would stay
+    * unreachable on this path while being reachable through webhooks and SSO connectors.
+    */
+-  it('should override the provider fetch when an allowlist is configured', () => {
+-    Sinon.stub(EnvSet, 'values').value({
+-      ...EnvSet.values,
+-      isSsrfProtectionEnabled: true,
+-      ssrfAllowedAddresses: ['127.0.0.1'],
+-    });
+-
+-    expect(getProviderFetchConfig()).toHaveProperty('fetch');
+-  });
++  it('should override the provider fetch with the allowlisted one when an allowlist is configured', () => {
++    stubValues({ isSsrfProtectionEnabled: true, ssrfAllowedAddresses: ['127.0.0.1'] });
+ 
+-  it('should drop the SSRF-protecting dispatcher when protection is disabled', async () => {
+-    Sinon.stub(EnvSet, 'values').value({
+-      ...EnvSet.values,
+-      isSsrfProtectionEnabled: false,
+-      ssrfAllowedAddresses: [],
+-    });
+-    const fetchStub = Sinon.stub(globalThis, 'fetch').resolves(new Response());
+-    const config = getProviderFetchConfig();
+-
+-    expect(config).toHaveProperty('fetch', fetchWithoutSsrfDispatcher);
+-    await config?.fetch('https://rp.example.com/backchannel-logout', requestInit);
+-
+-    expect(fetchStub.calledOnce).toBe(true);
+-    const [, init] = fetchStub.firstCall.args;
+-    expect(init).toMatchObject({ method: 'POST' });
+-    expect(init).not.toHaveProperty('dispatcher');
++    expect(getProviderFetchConfig()?.fetch).toBe(ssrfProtectedFetch);
+   });
++
++  /** `fetch` takes `init.dispatcher` before a `Request` input's own, so the override must be explicit. */
++  it.each([
++    ['a URL string', 'https://rp.example.com/backchannel-logout'],
++    [
++      'a Request carrying the provider dispatcher',
++      new Request('https://rp.example.com/backchannel-logout', requestInit),
++    ],
++  ])(
++    'should send %s through the global dispatcher when protection is disabled',
++    async (_, input) => {
++      stubValues({ isSsrfProtectionEnabled: false, ssrfAllowedAddresses: [] });
++      const fetchStub = Sinon.stub(globalThis, 'fetch').resolves(new Response());
++      const config = getProviderFetchConfig();
++
++      expect(config).toHaveProperty('fetch', fetchWithoutSsrfDispatcher);
++      await config?.fetch(input, requestInit);
++
++      const [forwarded, init] = fetchStub.firstCall.args;
++      expect(forwarded).toBe(input);
++      expect(init).toMatchObject({ method: 'POST', dispatcher: globalDispatcher });
++    }
++  );
+ });
+diff --git a/packages/core/src/oidc/fetch.ts b/packages/core/src/oidc/fetch.ts
+index 4aeb932ef97c7197973a9ed844a53b0d32c3a583..a4d872cab18f405cb4817cf4e769e6a94a8a7cfd 100644
+--- a/packages/core/src/oidc/fetch.ts
++++ b/packages/core/src/oidc/fetch.ts
+@@ -1,36 +1,22 @@
+ import { cond } from '@silverhand/essentials';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+-import { ssrfProtectedFetch } from '#src/utils/outbound-request.js';
++import { getUndiciGlobalDispatcher, ssrfProtectedFetch } from '#src/utils/outbound-request.js';
+ 
+ /**
+- * The opt-out `fetch` implementation for the provider's outgoing requests (backchannel logout,
+- * client `jwks_uri`, `sector_identifier_uri`, ...).
++ * Self-hosted opt-out of the SSRF-protecting dispatcher oidc-provider injects since v9, for
++ * deployments that must reach trusted RPs on private networks. `fetch` resolves `init.dispatcher`
++ * before one carried by a `Request` input, so the global dispatcher has to be passed explicitly;
++ * where it is unavailable, the provider has none of its own either.
+  *
+- * Since v9, oidc-provider injects an SSRF-protecting undici dispatcher into these requests that
+- * destroys connections resolving to special-use addresses such as loopback and private ranges.
+- *
+- * Self-hosted deployments can explicitly disable that protection when they must reach trusted RPs
+- * on private networks. In that case, this function drops the dispatcher to keep those requests
+- * unrestricted.
++ * @see https://github.com/logto-io/node-oidc-provider/blob/513c523c0e68ee6112da8c871cce86204a136163/lib/helpers/fetch_request.js
+  */
+-const fetchWithoutSsrfDispatcher: typeof fetch = async (input, init) => {
++const fetchWithoutSsrfDispatcher: typeof fetch = async (input, init) =>
+   // eslint-disable-next-line no-restricted-syntax -- The `dispatcher` key is an undici extension absent from `RequestInit`
+-  const { dispatcher, ...safeInit } = (init ?? {}) as RequestInit & { dispatcher?: unknown };
+-  return fetch(input, safeInit);
+-};
++  fetch(input, { ...init, dispatcher: getUndiciGlobalDispatcher() } as RequestInit);
+ 
+-/**
+- * Replaces oidc-provider's dispatcher with ours, which applies the same special-use address check
+- * plus `SSRF_ALLOWED_ADDRESSES`. Needed because the provider's built-in guard hardcodes its check
+- * and has no hook for the allowlist, so a listed address would stay unreachable here while being
+- * reachable everywhere else.
+- */
+-const fetchWithAllowlistedDispatcher: typeof fetch = async (input, init) => {
+-  // eslint-disable-next-line no-restricted-syntax -- The `dispatcher` key is an undici extension absent from `RequestInit`
+-  const { dispatcher, ...safeInit } = (init ?? {}) as RequestInit & { dispatcher?: unknown };
+-  return ssrfProtectedFetch(input, safeInit);
+-};
++/** The provider's built-in guard has no hook for `SSRF_ALLOWED_ADDRESSES`. */
++const fetchWithAllowlistedDispatcher: typeof fetch = ssrfProtectedFetch;
+ 
+ /**
+  * Keep oidc-provider's native fetch implementation whenever the protection is enabled and no
+diff --git a/packages/core/src/utils/outbound-request.test.ts b/packages/core/src/utils/outbound-request.test.ts
+index 1f3f5c67f29137337a027b8642965d95f5a95584..7afbd0aa9718ceb3724f5ee25ab2a8483bf171a2 100644
+--- a/packages/core/src/utils/outbound-request.test.ts
++++ b/packages/core/src/utils/outbound-request.test.ts
+@@ -4,7 +4,12 @@ import Sinon from 'sinon';
+ 
+ import { EnvSet } from '#src/env-set/index.js';
+ 
+-import { guardSocket, ssrfProtectedFetch, ssrfProtectedGot } from './outbound-request.js';
++import {
++  getUndiciGlobalDispatcher,
++  guardSocket,
++  ssrfProtectedFetch,
++  ssrfProtectedGot,
++} from './outbound-request.js';
+ 
+ const stubSsrfProtection = (
+   isSsrfProtectionEnabled: boolean,
+@@ -109,6 +114,13 @@ describe('ssrfProtectedGot', () => {
+   });
+ });
+ 
++describe('getUndiciGlobalDispatcher', () => {
++  /** The premise of the fail-closed test below and of the stubs in the `oidc/fetch` suite. */
++  it('is undefined inside a Jest VM context', () => {
++    expect(getUndiciGlobalDispatcher()).toBeUndefined();
++  });
++});
++
+ describe('ssrfProtectedFetch', () => {
+   afterEach(() => {
+     Sinon.restore();
+diff --git a/packages/core/src/utils/outbound-request.ts b/packages/core/src/utils/outbound-request.ts
+index 792e4eee753a6a5f0b84a0a365a13c34118f07bb..8697c6fb6f1af1a70a4416fe757323d5449c54fa 100644
+--- a/packages/core/src/utils/outbound-request.ts
++++ b/packages/core/src/utils/outbound-request.ts
+@@ -140,28 +140,30 @@ class SsrfProtectedHttpsAgent extends https.Agent {
+  */
+ const isEnabled = () => EnvSet.values.isSsrfProtectionEnabled;
+ 
++/** The global dispatcher is an `Agent`; its class is what the guarded dispatcher is built from. */
++type UndiciGlobalDispatcher = { constructor?: new () => DispatcherEmitter };
++
+ /**
+- * `undici` `Agent` constructor, taken from the global dispatcher the way oidc-provider does, so the
+- * dispatcher is built from the same bundled `undici` that the global `fetch` dispatches through.
+- * Mixing an `undici` copy from `node_modules` with node's bundled one yields incompatible
+- * `Dispatcher` instances.
++ * Read from the symbols node's bundled `undici` sets rather than imported from `undici`: mixing a
++ * `node_modules` copy with the bundled one yields incompatible `Dispatcher` instances.
+  */
+-const getUndiciAgent = (): Optional<new () => DispatcherEmitter> => {
++export const getUndiciGlobalDispatcher = (): Optional<UndiciGlobalDispatcher> => {
+   // Referencing `Response` triggers node's lazy `undici` initialization that sets these symbols.
+   void Response;
+ 
+   // eslint-disable-next-line no-restricted-syntax -- internal `undici` symbols are untyped
+-  const globals = globalThis as Record<
+-    symbol,
+-    Optional<{ constructor?: new () => DispatcherEmitter }>
+-  >;
+-  const globalDispatcher =
+-    globals[Symbol.for('undici.globalDispatcher.2')] ??
+-    globals[Symbol.for('undici.globalDispatcher.1')];
++  const globals = globalThis as Record<symbol, Optional<UndiciGlobalDispatcher>>;
+ 
+-  return globalDispatcher?.constructor;
++  return (
++    globals[Symbol.for('undici.globalDispatcher.2')] ??
++    globals[Symbol.for('undici.globalDispatcher.1')]
++  );
+ };
+ 
++/** `undici` `Agent` constructor, taken from the global dispatcher the way oidc-provider does. */
++const getUndiciAgent = (): Optional<new () => DispatcherEmitter> =>
++  getUndiciGlobalDispatcher()?.constructor;
++
+ /**
+  * The socket an undici client holds is stored under a symbol-keyed property, the way
+  * oidc-provider's own guard reaches it.

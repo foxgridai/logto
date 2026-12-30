@@ -1,0 +1,1220 @@
+diff --git a/packages/core/src/oidc/grants/token-exchange/account.ts b/packages/core/src/oidc/grants/token-exchange/account.ts
+index 38f044809b65629634fa6717b460fc05edf79743..95daa281435809c6a96d9edbc7bda81444803b1c 100644
+--- a/packages/core/src/oidc/grants/token-exchange/account.ts
++++ b/packages/core/src/oidc/grants/token-exchange/account.ts
+@@ -1,35 +1,144 @@
+ import { trySafe } from '@silverhand/essentials';
+-import { errors } from 'oidc-provider';
++import { type JWSHeaderParameters, type FlattenedJWSInput, type KeyLike, jwtVerify } from 'jose';
++import { type Provider, errors } from 'oidc-provider';
+ 
+-import type Queries from '../../../tenants/Queries.js';
+-import assertThat from '../../../utils/assert-that.js';
++import { EnvSet } from '#src/env-set/index.js';
++import type Queries from '#src/tenants/Queries.js';
++import assertThat from '#src/utils/assert-that.js';
+ 
+ import { TokenExchangeTokenType } from './types.js';
+ 
+ const { InvalidGrant } = errors;
+ 
+-export const validateSubjectToken = async (
+-  queries: Queries,
++type ValidateSubjectTokenParams = {
++  queries: Queries;
++  subjectToken: string;
++  subjectTokenType: string;
++  /** The AccessToken class from oidc-provider for opaque token lookup. */
++  AccessToken: Provider['AccessToken'];
++  /** For JWT access token verification. Required when dev features are enabled. */
++  jwtVerificationOptions?: {
++    localJWKSet: (
++      protectedHeader: JWSHeaderParameters,
++      token: FlattenedJWSInput
++    ) => Promise<KeyLike | Uint8Array>;
++    issuer: string;
++  };
++};
++
++/**
++ * Validates an impersonation token (subject token created via impersonation API).
++ * These tokens start with "sub_" prefix and are stored in the database.
++ */
++const validateImpersonationToken = async (
++  findSubjectToken: Queries['subjectTokens']['findSubjectToken'],
++  subjectToken: string
++): Promise<{ userId: string; subjectTokenId: string }> => {
++  const token = await trySafe(async () => findSubjectToken(subjectToken));
++  assertThat(token, new InvalidGrant('subject token not found'));
++  assertThat(token.expiresAt > Date.now(), new InvalidGrant('subject token is expired'));
++  assertThat(!token.consumedAt, new InvalidGrant('subject token is already consumed'));
++
++  return {
++    userId: token.userId,
++    subjectTokenId: token.id,
++  };
++};
++
++/**
++ * Validates a JWT access token using the issuer's JWK set.
++ * JWT access tokens can be exchanged multiple times (not consumption-tracked).
++ */
++const validateJwtAccessToken = async (
+   subjectToken: string,
+-  type: string
+-): Promise<{ userId: string; subjectTokenId?: string }> => {
++  jwtVerificationOptions: NonNullable<ValidateSubjectTokenParams['jwtVerificationOptions']>
++): Promise<{ userId: string }> => {
++  const { localJWKSet, issuer } = jwtVerificationOptions;
++
++  try {
++    const { payload } = await jwtVerify(subjectToken, localJWKSet, { issuer });
++    assertThat(payload.sub, new InvalidGrant('subject token does not contain a valid `sub` claim'));
++
++    // JWT access tokens are not consumption-tracked, so no subjectTokenId is returned.
++    // This allows the same token to be exchanged multiple times (e.g., by different services).
++    return { userId: payload.sub };
++  } catch (error) {
++    if (error instanceof errors.OIDCProviderError) {
++      throw error;
++    }
++    throw new InvalidGrant('invalid subject token');
++  }
++};
++
++/**
++ * Validates an opaque access token by looking it up via oidc-provider's AccessToken.find.
++ * Opaque access tokens can be exchanged multiple times (not consumption-tracked).
++ */
++const validateOpaqueAccessToken = async (
++  subjectToken: string,
++  AccessToken: Provider['AccessToken']
++): Promise<{ userId: string } | undefined> => {
++  // eslint-disable-next-line unicorn/no-array-callback-reference -- AccessToken.find is not an array method
++  const token = await trySafe(async () => AccessToken.find(subjectToken));
++  if (!token?.accountId) {
++    return;
++  }
++
++  // Check if the token is expired
++  if (token.isExpired) {
++    throw new InvalidGrant('subject token is expired');
++  }
++
++  // Opaque access tokens are not consumption-tracked, so no subjectTokenId is returned.
++  // This allows the same token to be exchanged multiple times (e.g., by different services).
++  return { userId: token.accountId };
++};
++
++/** Prefix used by impersonation tokens. */
++const IMPERSONATION_TOKEN_PREFIX = 'sub_';
++
++export const validateSubjectToken = async ({
++  queries,
++  subjectToken,
++  subjectTokenType,
++  AccessToken,
++  jwtVerificationOptions,
++}: ValidateSubjectTokenParams): Promise<{ userId: string; subjectTokenId?: string }> => {
+   const {
+     subjectTokens: { findSubjectToken },
+     personalAccessTokens: { findByValue },
+   } = queries;
+ 
+-  if (type === TokenExchangeTokenType.AccessToken) {
+-    const token = await trySafe(async () => findSubjectToken(subjectToken));
+-    assertThat(token, new InvalidGrant('subject token not found'));
+-    assertThat(token.expiresAt > Date.now(), new InvalidGrant('subject token is expired'));
+-    assertThat(!token.consumedAt, new InvalidGrant('subject token is already consumed'));
++  // Handle impersonation token type (new explicit type)
++  if (subjectTokenType === TokenExchangeTokenType.ImpersonationToken) {
++    return validateImpersonationToken(findSubjectToken, subjectToken);
++  }
++
++  // Handle access token type - can be opaque token, JWT, or legacy impersonation token
++  if (subjectTokenType === TokenExchangeTokenType.AccessToken) {
++    // Backward compatibility: if token starts with "sub_", treat as impersonation token
++    if (subjectToken.startsWith(IMPERSONATION_TOKEN_PREFIX)) {
++      return validateImpersonationToken(findSubjectToken, subjectToken);
++    }
++
++    // TODO: Remove dev feature guard when access token exchange is ready for production
++    if (EnvSet.values.isDevFeaturesEnabled) {
++      // First, try to find the token as an opaque access token
++      const opaqueResult = await validateOpaqueAccessToken(subjectToken, AccessToken);
++      if (opaqueResult) {
++        return opaqueResult;
++      }
+ 
+-    return {
+-      userId: token.userId,
+-      subjectTokenId: token.id,
+-    };
++      // If not found as opaque token, try to verify as JWT
++      assertThat(jwtVerificationOptions, new InvalidGrant('JWT verification options are required'));
++      return validateJwtAccessToken(subjectToken, jwtVerificationOptions);
++    }
++
++    // When dev features are disabled and it's not a legacy token, reject
++    throw new InvalidGrant('unsupported subject token type');
+   }
+-  if (type === TokenExchangeTokenType.PersonalAccessToken) {
++
++  if (subjectTokenType === TokenExchangeTokenType.PersonalAccessToken) {
+     const token = await findByValue(subjectToken);
+     assertThat(token, new InvalidGrant('subject token not found'));
+     assertThat(
+@@ -39,5 +148,6 @@ export const validateSubjectToken = async (
+ 
+     return { userId: token.userId };
+   }
++
+   throw new InvalidGrant('unsupported subject token type');
+ };
+diff --git a/packages/core/src/oidc/grants/token-exchange/index.test.ts b/packages/core/src/oidc/grants/token-exchange/index.test.ts
+index 0f45a02396567ace95efef76d6a34f23471ac99d..1d73bdc329b1f0b143424d5238db4b35462fc4fd 100644
+--- a/packages/core/src/oidc/grants/token-exchange/index.test.ts
++++ b/packages/core/src/oidc/grants/token-exchange/index.test.ts
+@@ -3,6 +3,7 @@ import { type KoaContextWithOIDC, errors } from 'oidc-provider';
+ import Sinon from 'sinon';
+ 
+ import { mockApplication } from '#src/__mocks__/index.js';
++import { EnvSet } from '#src/env-set/index.js';
+ import { createOidcContext } from '#src/test-utils/oidc-provider.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ 
+@@ -10,6 +11,12 @@ import { TokenExchangeTokenType } from './types.js';
+ 
+ const { jest } = import.meta;
+ 
++const mockJwtVerify = jest.fn();
++
++jest.unstable_mockModule('jose', () => ({
++  jwtVerify: mockJwtVerify,
++}));
++
+ const { buildHandler } = await import('./index.js');
+ 
+ // eslint-disable-next-line @typescript-eslint/no-empty-function
+@@ -45,20 +52,21 @@ const validClient: Client = {
+   clientAuthMethod: 'none',
+ };
+ 
+-const validSubjectToken: SubjectToken = {
++const createValidSubjectToken = (): SubjectToken => ({
+   id: subjectTokenId,
+   userId: accountId,
+   context: {},
+-  expiresAt: Date.now() + 1000,
++  expiresAt: Date.now() + 3_600_000,
+   consumedAt: null,
+   tenantId: 'some_tenant_id',
+   creatorId: 'some_creator_id',
+   createdAt: Date.now(),
+-};
++});
+ 
+ const validOidcContext: Partial<KoaContextWithOIDC['oidc']> = {
+   params: {
+-    subject_token: 'some_subject_token',
++    // Using sub_ prefix for backward compatibility test - this should be treated as impersonation token
++    subject_token: 'sub_some_subject_token',
+     subject_token_type: TokenExchangeTokenType.AccessToken,
+   },
+   entities: {
+@@ -98,7 +106,9 @@ afterAll(() => {
+ 
+ describe('token exchange', () => {
+   afterEach(() => {
++    findSubjectToken.mockClear();
+     findApplicationById.mockClear();
++    updateSubjectTokenById.mockClear();
+   });
+ 
+   it('should throw when client is not available', async () => {
+@@ -131,7 +141,10 @@ describe('token exchange', () => {
+ 
+   it('should throw when subject token is expired', async () => {
+     const ctx = createOidcContext(validOidcContext);
+-    findSubjectToken.mockResolvedValueOnce({ ...validSubjectToken, expiresAt: Date.now() - 1000 });
++    findSubjectToken.mockResolvedValueOnce({
++      ...createValidSubjectToken(),
++      expiresAt: Date.now() - 1000,
++    });
+     await expect(mockHandler()(ctx, noop)).rejects.toMatchError(
+       new errors.InvalidGrant('subject token is expired')
+     );
+@@ -139,7 +152,10 @@ describe('token exchange', () => {
+ 
+   it('should throw when subject token has been consumed', async () => {
+     const ctx = createOidcContext(validOidcContext);
+-    findSubjectToken.mockResolvedValueOnce({ ...validSubjectToken, consumedAt: Date.now() - 1000 });
++    findSubjectToken.mockResolvedValueOnce({
++      ...createValidSubjectToken(),
++      consumedAt: Date.now() - 1000,
++    });
+     await expect(mockHandler()(ctx, noop)).rejects.toMatchError(
+       new errors.InvalidGrant('subject token is already consumed')
+     );
+@@ -147,7 +163,7 @@ describe('token exchange', () => {
+ 
+   it('should throw when account cannot be found', async () => {
+     const ctx = createOidcContext(validOidcContext);
+-    findSubjectToken.mockResolvedValueOnce(validSubjectToken);
++    findSubjectToken.mockResolvedValueOnce(createValidSubjectToken());
+     Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves();
+     await expect(mockHandler()(ctx, noop)).rejects.toThrow(errors.InvalidGrant);
+   });
+@@ -158,7 +174,7 @@ describe('token exchange', () => {
+   // integration tests.
+   it('should not explode when everything looks fine', async () => {
+     const ctx = createPreparedContext();
+-    findSubjectToken.mockResolvedValueOnce(validSubjectToken);
++    findSubjectToken.mockResolvedValueOnce(createValidSubjectToken());
+     Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
+ 
+     const entityStub = Sinon.stub(ctx.oidc, 'entity');
+@@ -181,7 +197,7 @@ describe('token exchange', () => {
+   describe('RFC 0001 organization token', () => {
+     it('should throw if the user is not a member of the organization', async () => {
+       const ctx = createPreparedOrganizationContext();
+-      findSubjectToken.mockResolvedValueOnce(validSubjectToken);
++      findSubjectToken.mockResolvedValueOnce(createValidSubjectToken());
+       Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
+ 
+       const tenant = new MockTenant(undefined, mockQueries);
+@@ -193,7 +209,7 @@ describe('token exchange', () => {
+ 
+     it('should throw if the organization requires MFA but the user has not configured it', async () => {
+       const ctx = createPreparedOrganizationContext();
+-      findSubjectToken.mockResolvedValueOnce(validSubjectToken);
++      findSubjectToken.mockResolvedValueOnce(createValidSubjectToken());
+       Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
+ 
+       const tenant = new MockTenant(undefined, mockQueries);
+@@ -209,7 +225,7 @@ describe('token exchange', () => {
+ 
+     it('should not explode when everything looks fine', async () => {
+       const ctx = createPreparedOrganizationContext();
+-      findSubjectToken.mockResolvedValueOnce(validSubjectToken);
++      findSubjectToken.mockResolvedValueOnce(createValidSubjectToken());
+       Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
+ 
+       const tenant = new MockTenant(undefined, mockQueries);
+@@ -241,4 +257,217 @@ describe('token exchange', () => {
+       });
+     });
+   });
++
++  describe('JWT access token exchange', () => {
++    // Stub EnvSet.values to enable dev features for JWT access token exchange
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      isDevFeaturesEnabled: true,
++    });
++
++    afterAll(() => {
++      stub.restore();
++    });
++
++    const jwtOidcContext: Partial<KoaContextWithOIDC['oidc']> = {
++      params: {
++        // JWT tokens don't start with sub_ prefix
++        subject_token: 'some_jwt_token',
++        subject_token_type: TokenExchangeTokenType.AccessToken,
++      },
++      entities: {
++        Client: validClient,
++      },
++      client: validClient,
++    };
++
++    const createPreparedJwtContext = () => {
++      const ctx = createOidcContext(jwtOidcContext);
++      // Mock AccessToken.find to return undefined (so it falls back to JWT verification)
++      Sinon.stub(ctx.oidc.provider.AccessToken, 'find').resolves();
++      return ctx;
++    };
++
++    afterEach(() => {
++      mockJwtVerify.mockClear();
++    });
++
++    it('should throw when JWT verification fails', async () => {
++      const ctx = createPreparedJwtContext();
++      mockJwtVerify.mockRejectedValueOnce(new Error('invalid signature'));
++      await expect(mockHandler()(ctx, noop)).rejects.toMatchError(
++        new errors.InvalidGrant('invalid subject token')
++      );
++    });
++
++    it('should throw when JWT does not contain sub claim', async () => {
++      const ctx = createPreparedJwtContext();
++      mockJwtVerify.mockResolvedValueOnce({ payload: {} });
++      await expect(mockHandler()(ctx, noop)).rejects.toMatchError(
++        new errors.InvalidGrant('subject token does not contain a valid `sub` claim')
++      );
++    });
++
++    it('should throw when account cannot be found', async () => {
++      const ctx = createPreparedJwtContext();
++      mockJwtVerify.mockResolvedValueOnce({ payload: { sub: accountId } });
++      Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves();
++      await expect(mockHandler()(ctx, noop)).rejects.toThrow(errors.InvalidGrant);
++    });
++
++    it('should not consume the token (allow multiple exchanges)', async () => {
++      const ctx = createPreparedJwtContext();
++      mockJwtVerify.mockResolvedValueOnce({ payload: { sub: accountId } });
++      Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
++
++      const entityStub = Sinon.stub(ctx.oidc, 'entity');
++      const noopStub = Sinon.stub().resolves();
++
++      await expect(mockHandler(mockTenant)(ctx, noopStub)).resolves.toBeUndefined();
++      expect(noopStub.callCount).toBe(1);
++      // JWT tokens should NOT be consumption-tracked
++      expect(updateSubjectTokenById).not.toHaveBeenCalled();
++
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
++      const [key, value] = entityStub.lastCall.args;
++      expect(key).toBe('AccessToken');
++      expect(value).toMatchObject({
++        accountId,
++        clientId,
++        gty: 'urn:ietf:params:oauth:grant-type:token-exchange',
++      });
++    });
++  });
++
++  describe('opaque access token exchange', () => {
++    // Stub EnvSet.values to enable dev features for access token exchange
++    const stub = Sinon.stub(EnvSet, 'values').value({
++      ...EnvSet.values,
++      isDevFeaturesEnabled: true,
++    });
++
++    afterAll(() => {
++      stub.restore();
++    });
++
++    const opaqueOidcContext: Partial<KoaContextWithOIDC['oidc']> = {
++      params: {
++        subject_token: 'opaque_access_token',
++        subject_token_type: TokenExchangeTokenType.AccessToken,
++      },
++      entities: {
++        Client: validClient,
++      },
++      client: validClient,
++    };
++
++    const createPreparedOpaqueContext = () => {
++      const ctx = createOidcContext(opaqueOidcContext);
++      return ctx;
++    };
++
++    it('should exchange opaque access token successfully', async () => {
++      const ctx = createPreparedOpaqueContext();
++      // Mock AccessToken.find to return a valid token
++      Sinon.stub(ctx.oidc.provider.AccessToken, 'find').resolves({
++        accountId,
++        isExpired: false,
++      });
++      Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
++
++      const entityStub = Sinon.stub(ctx.oidc, 'entity');
++      const noopStub = Sinon.stub().resolves();
++
++      await expect(mockHandler(mockTenant)(ctx, noopStub)).resolves.toBeUndefined();
++      expect(noopStub.callCount).toBe(1);
++      // Opaque tokens should NOT be consumption-tracked
++      expect(updateSubjectTokenById).not.toHaveBeenCalled();
++
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
++      const [key, value] = entityStub.lastCall.args;
++      expect(key).toBe('AccessToken');
++      expect(value).toMatchObject({
++        accountId,
++        clientId,
++        gty: 'urn:ietf:params:oauth:grant-type:token-exchange',
++      });
++    });
++
++    it('should throw when opaque token is expired', async () => {
++      const ctx = createPreparedOpaqueContext();
++      Sinon.stub(ctx.oidc.provider.AccessToken, 'find').resolves({
++        accountId,
++        isExpired: true,
++      });
++
++      await expect(mockHandler()(ctx, noop)).rejects.toMatchError(
++        new errors.InvalidGrant('subject token is expired')
++      );
++    });
++
++    it('should fallback to JWT when opaque token is not found', async () => {
++      const ctx = createPreparedOpaqueContext();
++      // Mock AccessToken.find to return undefined (not found)
++      Sinon.stub(ctx.oidc.provider.AccessToken, 'find').resolves();
++      // Mock jwtVerify to succeed
++      mockJwtVerify.mockResolvedValueOnce({ payload: { sub: accountId } });
++      Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
++
++      const entityStub = Sinon.stub(ctx.oidc, 'entity');
++      const noopStub = Sinon.stub().resolves();
++
++      await expect(mockHandler(mockTenant)(ctx, noopStub)).resolves.toBeUndefined();
++      expect(noopStub.callCount).toBe(1);
++      expect(mockJwtVerify).toHaveBeenCalled();
++
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
++      const [key, value] = entityStub.lastCall.args;
++      expect(key).toBe('AccessToken');
++      expect(value).toMatchObject({
++        accountId,
++        clientId,
++        gty: 'urn:ietf:params:oauth:grant-type:token-exchange',
++      });
++    });
++  });
++
++  describe('impersonation token with explicit type', () => {
++    const impersonationOidcContext: Partial<KoaContextWithOIDC['oidc']> = {
++      params: {
++        subject_token: 'sub_impersonation_token',
++        subject_token_type: TokenExchangeTokenType.ImpersonationToken,
++      },
++      entities: {
++        Client: validClient,
++      },
++      client: validClient,
++    };
++
++    const createPreparedImpersonationContext = () => {
++      const ctx = createOidcContext(impersonationOidcContext);
++      return ctx;
++    };
++
++    it('should validate impersonation token with explicit type', async () => {
++      const ctx = createPreparedImpersonationContext();
++      findSubjectToken.mockResolvedValueOnce(createValidSubjectToken());
++      Sinon.stub(ctx.oidc.provider.Account, 'findAccount').resolves({ accountId });
++
++      const entityStub = Sinon.stub(ctx.oidc, 'entity');
++      const noopStub = Sinon.stub().resolves();
++
++      await expect(mockHandler(mockTenant)(ctx, noopStub)).resolves.toBeUndefined();
++      expect(noopStub.callCount).toBe(1);
++      expect(updateSubjectTokenById).toHaveBeenCalled();
++
++      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
++      const [key, value] = entityStub.lastCall.args;
++      expect(key).toBe('AccessToken');
++      expect(value).toMatchObject({
++        accountId,
++        clientId,
++        gty: 'urn:ietf:params:oauth:grant-type:token-exchange',
++      });
++    });
++  });
+ });
+diff --git a/packages/core/src/oidc/grants/token-exchange/index.ts b/packages/core/src/oidc/grants/token-exchange/index.ts
+index f1aba4d57f3bee3947605fa0fded7bacf72a3c66..da40169213eb61c8b350125b7955527645b3850f 100644
+--- a/packages/core/src/oidc/grants/token-exchange/index.ts
++++ b/packages/core/src/oidc/grants/token-exchange/index.ts
+@@ -76,11 +76,16 @@ export const buildHandler: (
+     scopes: oidcScopes,
+   } = providerInstance.configuration();
+ 
+-  const { userId, subjectTokenId } = await validateSubjectToken(
++  const { userId, subjectTokenId } = await validateSubjectToken({
+     queries,
+-    String(params.subject_token),
+-    String(params.subject_token_type)
+-  );
++    subjectToken: String(params.subject_token),
++    subjectTokenType: String(params.subject_token_type),
++    AccessToken,
++    jwtVerificationOptions: {
++      localJWKSet: envSet.oidc.localJWKSet,
++      issuer: envSet.oidc.issuer,
++    },
++  });
+ 
+   const account = await Account.findAccount(ctx, userId);
+ 
+diff --git a/packages/core/src/oidc/grants/token-exchange/types.ts b/packages/core/src/oidc/grants/token-exchange/types.ts
+index a35f4991617f1d4b5b3b6b01fb37b0fbf3c68ceb..ecec49d516b4d8f142165681a546acb6619123a4 100644
+--- a/packages/core/src/oidc/grants/token-exchange/types.ts
++++ b/packages/core/src/oidc/grants/token-exchange/types.ts
+@@ -9,6 +9,19 @@ export const tokenExchangeActGuard = z.object({
+ export type TokenExchangeAct = z.infer<typeof tokenExchangeActGuard>;
+ 
+ export enum TokenExchangeTokenType {
++  /**
++   * Standard access token type. When receiving this type:
++   * - JWT tokens are verified using the issuer's JWK set
++   * - Legacy impersonation tokens (starting with "sub_") are handled for backward compatibility
++   * @see {@link https://datatracker.ietf.org/doc/html/rfc8693#section-3 | RFC 8693 Section 3}
++   */
+   AccessToken = 'urn:ietf:params:oauth:token-type:access_token',
+   PersonalAccessToken = 'urn:logto:token-type:personal_access_token',
++  /**
++   * Logto-specific impersonation token type.
++   * Used for subject tokens created via the impersonation API.
++   * @deprecated Use AccessToken type for new implementations. This type exists for backward
++   * compatibility with tokens that were created using the legacy impersonation flow.
++   */
++  ImpersonationToken = 'urn:logto:token-type:impersonation_token',
+ }
+diff --git a/packages/integration-tests/src/tests/api/oidc/token-exchange/access-token-exchange.test.ts b/packages/integration-tests/src/tests/api/oidc/token-exchange/access-token-exchange.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccee59e6c3d4641549726f2189d31ad74bc5e4e0
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/oidc/token-exchange/access-token-exchange.test.ts
+@@ -0,0 +1,186 @@
++import { ApplicationType, GrantType, InteractionEvent, type Resource } from '@logto/schemas';
++import { formUrlEncodedHeaders } from '@logto/shared';
++
++import { deleteUser } from '#src/api/admin-user.js';
++import { oidcApi } from '#src/api/api.js';
++import { createApplication, deleteApplication } from '#src/api/application.js';
++import { putInteraction } from '#src/api/interaction.js';
++import { createResource, deleteResource } from '#src/api/resource.js';
++import { initClient, processSession } from '#src/helpers/client.js';
++import { createUserByAdmin } from '#src/helpers/index.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import {
++  devFeatureTest,
++  generatePassword,
++  generateUsername,
++  getAccessTokenPayload,
++} from '#src/utils.js';
++
++const subjectTokenType = 'urn:ietf:params:oauth:token-type:access_token';
++
++devFeatureTest.describe('Token Exchange (Access Token)', () => {
++  const username = generateUsername();
++  const password = generatePassword();
++
++  const testApiResourceInfo: Pick<Resource, 'name' | 'indicator'> = {
++    name: 'test-token-exchange-resource',
++    indicator: 'https://token-exchange.logto.io/api',
++  };
++
++  const secondApiResourceInfo: Pick<Resource, 'name' | 'indicator'> = {
++    name: 'second-token-exchange-resource',
++    indicator: 'https://token-exchange-2.logto.io/api',
++  };
++
++  /* eslint-disable @silverhand/fp/no-let */
++  let testApiResourceId: string;
++  let secondApiResourceId: string;
++  let testApplicationId: string;
++  let testUserId: string;
++  let accessToken: string;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++
++    /* eslint-disable @silverhand/fp/no-mutation */
++    const resource = await createResource(testApiResourceInfo.name, testApiResourceInfo.indicator);
++    testApiResourceId = resource.id;
++
++    const secondResource = await createResource(
++      secondApiResourceInfo.name,
++      secondApiResourceInfo.indicator
++    );
++    secondApiResourceId = secondResource.id;
++
++    const applicationName = 'test-token-exchange-app';
++    const applicationType = ApplicationType.SPA;
++    const application = await createApplication(applicationName, applicationType, {
++      oidcClientMetadata: { redirectUris: ['http://localhost:3000'], postLogoutRedirectUris: [] },
++    });
++    testApplicationId = application.id;
++
++    const { id } = await createUserByAdmin({ username, password });
++    testUserId = id;
++
++    // Sign in and get an access token (JWT format when resource is specified)
++    const client = await initClient({
++      resources: [testApiResourceInfo.indicator],
++    });
++    await client.successSend(putInteraction, {
++      event: InteractionEvent.SignIn,
++      identifier: { username, password },
++    });
++    const { redirectTo } = await client.submitInteraction();
++    await processSession(client, redirectTo);
++    accessToken = await client.getAccessToken(testApiResourceInfo.indicator);
++    /* eslint-enable @silverhand/fp/no-mutation */
++  });
++
++  afterAll(async () => {
++    await deleteUser(testUserId);
++    await deleteResource(testApiResourceId);
++    await deleteResource(secondApiResourceId);
++    await deleteApplication(testApplicationId);
++  });
++
++  it('should exchange an access token for another access token', async () => {
++    const body = await oidcApi
++      .post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: accessToken,
++          subject_token_type: subjectTokenType,
++        }),
++      })
++      .json();
++
++    expect(body).toHaveProperty('access_token');
++    expect(body).toHaveProperty('token_type', 'Bearer');
++    expect(body).toHaveProperty('expires_in');
++  });
++
++  it('should exchange an access token for an access token with a different resource', async () => {
++    const { access_token } = await oidcApi
++      .post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: accessToken,
++          subject_token_type: subjectTokenType,
++          resource: secondApiResourceInfo.indicator,
++        }),
++      })
++      .json<{ access_token: string }>();
++
++    expect(getAccessTokenPayload(access_token)).toHaveProperty(
++      'aud',
++      secondApiResourceInfo.indicator
++    );
++  });
++
++  it('should allow the same access token to be exchanged multiple times', async () => {
++    // First exchange
++    const body1 = await oidcApi
++      .post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: accessToken,
++          subject_token_type: subjectTokenType,
++        }),
++      })
++      .json();
++    expect(body1).toHaveProperty('access_token');
++
++    // Second exchange with the same token should also succeed
++    const body2 = await oidcApi
++      .post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: accessToken,
++          subject_token_type: subjectTokenType,
++        }),
++      })
++      .json();
++    expect(body2).toHaveProperty('access_token');
++  });
++
++  it('should fail with an invalid access token', async () => {
++    await expect(
++      oidcApi.post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: 'invalid.access.token',
++          subject_token_type: subjectTokenType,
++        }),
++      })
++    ).rejects.toThrow();
++  });
++
++  it('should fail with an access token signed by a different issuer', async () => {
++    // Create a fake token with wrong signature (just modify the signature part)
++    const parts = accessToken.split('.');
++    const fakeToken = `${parts[0]}.${parts[1]}.invalid_signature`;
++
++    await expect(
++      oidcApi.post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: fakeToken,
++          subject_token_type: subjectTokenType,
++        }),
++      })
++    ).rejects.toThrow();
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/oidc/token-exchange/actor-token.test.ts b/packages/integration-tests/src/tests/api/oidc/token-exchange/actor-token.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aeb139ce44f90fab6453d1b0a50ffdfa857728bc
+--- /dev/null
++++ b/packages/integration-tests/src/tests/api/oidc/token-exchange/actor-token.test.ts
+@@ -0,0 +1,148 @@
++import { ApplicationType, GrantType, InteractionEvent, type Resource } from '@logto/schemas';
++import { formUrlEncodedHeaders } from '@logto/shared';
++
++import { deleteUser } from '#src/api/admin-user.js';
++import { oidcApi } from '#src/api/api.js';
++import { createApplication, deleteApplication } from '#src/api/application.js';
++import { putInteraction } from '#src/api/interaction.js';
++import { createResource, deleteResource } from '#src/api/resource.js';
++import { createSubjectToken } from '#src/api/subject-token.js';
++import type MockClient from '#src/client/index.js';
++import { initClient, processSession } from '#src/helpers/client.js';
++import { createUserByAdmin } from '#src/helpers/index.js';
++import { enableAllPasswordSignInMethods } from '#src/helpers/sign-in-experience.js';
++import { generatePassword, generateUsername, getAccessTokenPayload } from '#src/utils.js';
++
++describe('Token Exchange (Actor Token)', () => {
++  const username = generateUsername();
++  const password = generatePassword();
++
++  const testApiResourceInfo: Pick<Resource, 'name' | 'indicator'> = {
++    name: 'test-actor-token-resource',
++    indicator: 'https://actor-token.logto.io/api',
++  };
++
++  /* eslint-disable @silverhand/fp/no-let */
++  let testApiResourceId: string;
++  let testApplicationId: string;
++  let testUserId: string;
++  let testAccessToken: string;
++  let client: MockClient;
++  /* eslint-enable @silverhand/fp/no-let */
++
++  beforeAll(async () => {
++    await enableAllPasswordSignInMethods();
++
++    /* eslint-disable @silverhand/fp/no-mutation */
++    const resource = await createResource(testApiResourceInfo.name, testApiResourceInfo.indicator);
++    testApiResourceId = resource.id;
++
++    const applicationName = 'test-actor-token-app';
++    const applicationType = ApplicationType.SPA;
++    const application = await createApplication(applicationName, applicationType, {
++      oidcClientMetadata: { redirectUris: ['http://localhost:3000'], postLogoutRedirectUris: [] },
++    });
++    testApplicationId = application.id;
++
++    const { id } = await createUserByAdmin({ username, password });
++    testUserId = id;
++
++    client = await initClient({
++      resources: [testApiResourceInfo.indicator],
++    });
++    await client.successSend(putInteraction, {
++      event: InteractionEvent.SignIn,
++      identifier: { username, password },
++    });
++    const { redirectTo } = await client.submitInteraction();
++    await processSession(client, redirectTo);
++    testAccessToken = await client.getAccessToken();
++    /* eslint-enable @silverhand/fp/no-mutation */
++  });
++
++  afterAll(async () => {
++    await deleteUser(testUserId);
++    await deleteResource(testApiResourceId);
++    await deleteApplication(testApplicationId);
++  });
++
++  it('should exchange an access token with `act` claim', async () => {
++    const { subjectToken } = await createSubjectToken(testUserId);
++
++    const { access_token } = await oidcApi
++      .post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: subjectToken,
++          subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          actor_token: testAccessToken,
++          actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          resource: testApiResourceInfo.indicator,
++        }),
++      })
++      .json<{ access_token: string }>();
++
++    expect(getAccessTokenPayload(access_token)).toHaveProperty('act', { sub: testUserId });
++  });
++
++  it('should fail with invalid actor_token_type', async () => {
++    const { subjectToken } = await createSubjectToken(testUserId);
++
++    await expect(
++      oidcApi.post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: subjectToken,
++          subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          actor_token: testAccessToken,
++          actor_token_type: 'invalid_actor_token_type',
++          resource: testApiResourceInfo.indicator,
++        }),
++      })
++    ).rejects.toThrow();
++  });
++
++  it('should fail with invalid actor_token', async () => {
++    const { subjectToken } = await createSubjectToken(testUserId);
++
++    await expect(
++      oidcApi.post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: subjectToken,
++          subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          actor_token: 'invalid_actor_token',
++          actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          resource: testApiResourceInfo.indicator,
++        }),
++      })
++    ).rejects.toThrow();
++  });
++
++  it('should fail when the actor token do not have `openid` scope', async () => {
++    const { subjectToken } = await createSubjectToken(testUserId);
++    // Set `resource` to ensure that the access token is JWT, and then it won't have `openid` scope.
++    const accessToken = await client.getAccessToken(testApiResourceInfo.indicator);
++
++    await expect(
++      oidcApi.post('token', {
++        headers: formUrlEncodedHeaders,
++        body: new URLSearchParams({
++          client_id: testApplicationId,
++          grant_type: GrantType.TokenExchange,
++          subject_token: subjectToken,
++          subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          actor_token: accessToken,
++          actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          resource: testApiResourceInfo.indicator,
++        }),
++      })
++    ).rejects.toThrow();
++  });
++});
+diff --git a/packages/integration-tests/src/tests/api/oidc/token-exchange/index.test.ts b/packages/integration-tests/src/tests/api/oidc/token-exchange/index.test.ts
+index 930729f88a275e3a333db57de921742a80cc5c35..01367e370c2841d33558ac260a2ab251773ad72f 100644
+--- a/packages/integration-tests/src/tests/api/oidc/token-exchange/index.test.ts
++++ b/packages/integration-tests/src/tests/api/oidc/token-exchange/index.test.ts
+@@ -29,6 +29,9 @@ import {
+   generateUsername,
+ } from '#src/utils.js';
+ 
++const impersonationTokenType = 'urn:logto:token-type:impersonation_token';
++const legacyAccessTokenType = 'urn:ietf:params:oauth:token-type:access_token';
++
+ describe('Token Exchange', () => {
+   const username = generateUsername();
+   const password = generatePassword();
+@@ -43,7 +46,6 @@ describe('Token Exchange', () => {
+   let testApiResourceId: string;
+   let testApplicationId: string;
+   let testUserId: string;
+-  let testAccessToken: string;
+   let client: MockClient;
+   /* eslint-enable @silverhand/fp/no-let */
+ 
+@@ -70,7 +72,7 @@ describe('Token Exchange', () => {
+     });
+     const { redirectTo } = await client.submitInteraction();
+     await processSession(client, redirectTo);
+-    testAccessToken = await client.getAccessToken();
++    await client.getAccessToken();
+     /* eslint-enable @silverhand/fp/no-mutation */
+   });
+ 
+@@ -81,7 +83,7 @@ describe('Token Exchange', () => {
+   });
+ 
+   describe('Basic flow', () => {
+-    it('should exchange an access token by a subject token', async () => {
++    it('should exchange an access token by an impersonation token', async () => {
+       const { subjectToken } = await createSubjectToken(testUserId);
+ 
+       const body = await oidcApi
+@@ -91,7 +93,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+           }),
+         })
+         .json();
+@@ -102,6 +104,26 @@ describe('Token Exchange', () => {
+       expect(body).toHaveProperty('scope', '');
+     });
+ 
++    it('should exchange an access token using legacy access_token type for backward compatibility', async () => {
++      const { subjectToken } = await createSubjectToken(testUserId);
++
++      const body = await oidcApi
++        .post('token', {
++          headers: formUrlEncodedHeaders,
++          body: new URLSearchParams({
++            client_id: testApplicationId,
++            grant_type: GrantType.TokenExchange,
++            subject_token: subjectToken,
++            subject_token_type: legacyAccessTokenType,
++          }),
++        })
++        .json();
++
++      expect(body).toHaveProperty('access_token');
++      expect(body).toHaveProperty('token_type', 'Bearer');
++      expect(body).toHaveProperty('expires_in');
++    });
++
+     it('should fail without valid client_id', async () => {
+       const { subjectToken } = await createSubjectToken(testUserId);
+ 
+@@ -111,7 +133,7 @@ describe('Token Exchange', () => {
+           body: new URLSearchParams({
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+           }),
+         })
+       ).rejects.toThrow();
+@@ -124,8 +146,8 @@ describe('Token Exchange', () => {
+           body: new URLSearchParams({
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+-            subject_token: 'invalid_subject_token',
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token: 'sub_invalid_subject_token',
++            subject_token_type: impersonationTokenType,
+           }),
+         })
+       ).rejects.toThrow();
+@@ -140,7 +162,7 @@ describe('Token Exchange', () => {
+           client_id: testApplicationId,
+           grant_type: GrantType.TokenExchange,
+           subject_token: subjectToken,
+-          subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++          subject_token_type: impersonationTokenType,
+         }),
+       });
+       await expect(
+@@ -150,7 +172,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+           }),
+         })
+       ).rejects.toThrow();
+@@ -173,7 +195,7 @@ describe('Token Exchange', () => {
+             client_id: thirdPartyApplication.id,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+           }),
+         })
+       ).rejects.toThrow();
+@@ -191,7 +213,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+             scope: [UserScope.Profile, 'non-oidc-scope'].join(' '),
+           }),
+         })
+@@ -215,7 +237,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+             resource: testApiResourceInfo.indicator,
+           }),
+         })
+@@ -237,7 +259,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+             resource: 'invalid_resource',
+           }),
+         })
+@@ -249,26 +271,23 @@ describe('Token Exchange', () => {
+     const scopeName = `read:${randomString()}`;
+ 
+     /* eslint-disable @silverhand/fp/no-let */
+-    let testApiScopeId: string;
+     let testOrganizationId: string;
+     /* eslint-enable @silverhand/fp/no-let */
+ 
+     const organizationApi = new OrganizationApiTest();
+ 
+-    /* eslint-disable @silverhand/fp/no-mutation */
+     beforeAll(async () => {
++      /* eslint-disable @silverhand/fp/no-mutation */
+       const organization = await organizationApi.create({ name: 'org1' });
+       testOrganizationId = organization.id;
++      /* eslint-enable @silverhand/fp/no-mutation */
+       await organizationApi.addUsers(testOrganizationId, [testUserId]);
+ 
+       const scope = await organizationApi.scopeApi.create({ name: scopeName });
+-      testApiScopeId = scope.id;
+-
+       const role = await organizationApi.roleApi.create({ name: `role1:${randomString()}` });
+       await organizationApi.roleApi.addScopes(role.id, [scope.id]);
+       await organizationApi.addUserRoles(testOrganizationId, testUserId, [role.id]);
+     });
+-    /* eslint-enable @silverhand/fp/no-mutation */
+ 
+     afterAll(async () => {
+       await organizationApi.cleanUp();
+@@ -284,7 +303,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+             organization_id: testOrganizationId,
+             scope: scopeName,
+           }),
+@@ -308,7 +327,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+             organization_id: testOrganizationId,
+           }),
+         })
+@@ -325,7 +344,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+             organization_id: testOrganizationId,
+           }),
+         })
+@@ -337,88 +356,6 @@ describe('Token Exchange', () => {
+     });
+   });
+ 
+-  describe('with actor token', () => {
+-    it('should exchange an access token with `act` claim', async () => {
+-      const { subjectToken } = await createSubjectToken(testUserId);
+-
+-      const { access_token } = await oidcApi
+-        .post('token', {
+-          headers: formUrlEncodedHeaders,
+-          body: new URLSearchParams({
+-            client_id: testApplicationId,
+-            grant_type: GrantType.TokenExchange,
+-            subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+-            actor_token: testAccessToken,
+-            actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+-            resource: testApiResourceInfo.indicator,
+-          }),
+-        })
+-        .json<{ access_token: string }>();
+-
+-      expect(getAccessTokenPayload(access_token)).toHaveProperty('act', { sub: testUserId });
+-    });
+-
+-    it('should fail with invalid actor_token_type', async () => {
+-      const { subjectToken } = await createSubjectToken(testUserId);
+-
+-      await expect(
+-        oidcApi.post('token', {
+-          headers: formUrlEncodedHeaders,
+-          body: new URLSearchParams({
+-            client_id: testApplicationId,
+-            grant_type: GrantType.TokenExchange,
+-            subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+-            actor_token: testAccessToken,
+-            actor_token_type: 'invalid_actor_token_type',
+-            resource: testApiResourceInfo.indicator,
+-          }),
+-        })
+-      ).rejects.toThrow();
+-    });
+-
+-    it('should fail with invalid actor_token', async () => {
+-      const { subjectToken } = await createSubjectToken(testUserId);
+-
+-      await expect(
+-        oidcApi.post('token', {
+-          headers: formUrlEncodedHeaders,
+-          body: new URLSearchParams({
+-            client_id: testApplicationId,
+-            grant_type: GrantType.TokenExchange,
+-            subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+-            actor_token: 'invalid_actor_token',
+-            actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+-            resource: testApiResourceInfo.indicator,
+-          }),
+-        })
+-      ).rejects.toThrow();
+-    });
+-
+-    it('should fail when the actor token do not have `openid` scope', async () => {
+-      const { subjectToken } = await createSubjectToken(testUserId);
+-      // Set `resource` to ensure that the access token is JWT, and then it won't have `openid` scope.
+-      const accessToken = await client.getAccessToken(testApiResourceInfo.indicator);
+-
+-      await expect(
+-        oidcApi.post('token', {
+-          headers: formUrlEncodedHeaders,
+-          body: new URLSearchParams({
+-            client_id: testApplicationId,
+-            grant_type: GrantType.TokenExchange,
+-            subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+-            actor_token: accessToken,
+-            actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+-            resource: testApiResourceInfo.indicator,
+-          }),
+-        })
+-      ).rejects.toThrow();
+-    });
+-  });
+-
+   describe('custom jwt', () => {
+     it('should get context from subject token', async () => {
+       const { subjectToken } = await createSubjectToken(testUserId, { foo: 'bar' });
+@@ -435,7 +372,7 @@ describe('Token Exchange', () => {
+             client_id: testApplicationId,
+             grant_type: GrantType.TokenExchange,
+             subject_token: subjectToken,
+-            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
++            subject_token_type: impersonationTokenType,
+             resource: testApiResourceInfo.indicator,
+           }),
+         })

@@ -1,0 +1,708 @@
+diff --git a/packages/core/src/routes/authn.ts b/packages/core/src/routes/authn.ts
+index 6699e31a70b99cf1df7297b4125cc6f8ffe6884c..8edd18fd4fbf7ec18a009d978f8d217f868d9b00 100644
+--- a/packages/core/src/routes/authn.ts
++++ b/packages/core/src/routes/authn.ts
+@@ -6,12 +6,17 @@ import { z } from 'zod';
+ import RequestError from '#src/errors/RequestError/index.js';
+ import { verifyBearerTokenFromRequest } from '#src/middleware/koa-auth/index.js';
+ import koaGuard from '#src/middleware/koa-guard.js';
++import SamlConnector from '#src/sso/SamlConnector/index.js';
++import { ssoConnectorFactories } from '#src/sso/index.js';
+ import assertThat from '#src/utils/assert-that.js';
+ import {
+   getConnectorSessionResultFromJti,
+   assignConnectorSessionResultViaJti,
++  getSingleSignOnSessionResultByJti,
++  assignSamlAssertionResultViaJti,
+ } from '#src/utils/saml-assertion-handler.js';
+ 
++import { ssoPath } from './interaction/const.js';
+ import type { AnonymousRouter, RouterInitArgs } from './types.js';
+ 
+ /**
+@@ -19,11 +24,12 @@ import type { AnonymousRouter, RouterInitArgs } from './types.js';
+  * This router will have a route `/authn` to authenticate tokens with a general manner.
+  */
+ export default function authnRoutes<T extends AnonymousRouter>(
+-  ...[router, { envSet, provider, libraries }]: RouterInitArgs<T>
++  ...[router, { envSet, provider, libraries, id: tenantId }]: RouterInitArgs<T>
+ ) {
+   const {
+     users: { findUserRoles },
+     socials: { getConnector },
++    ssoConnectors: ssoConnectorsLibrary,
+   } = libraries;
+ 
+   const hasuraResponseGuard = z.object({
+@@ -90,7 +96,11 @@ export default function authnRoutes<T extends AnonymousRouter>(
+     }
+   );
+ 
+-  // Create an specialized API to handle SAML assertion
++  /**
++   * Standard SAML social connector's assertion consumer service endpoint
++   * @deprecated
++   * Will be replaced by the SSO SAML assertion consumer service endpoint bellow.
++   */
+   router.post(
+     '/authn/saml/:connectorId',
+     /**
+@@ -144,4 +154,74 @@ export default function authnRoutes<T extends AnonymousRouter>(
+       return next();
+     }
+   );
++
++  /**
++   * SAML SSO connector's assertion consumer service endpoint
++   *
++   * @param connectorId The connector id.
++   * @property body The SAML assertion response body.
++   * @property body.RelayState We use this to find the connector session.
++   *  RelayState is a SAML standard parameter that will be transmitted between the identity provider and the service provider.
++   * @returns Redirect to the redirect uri find in the connector session storage.
++   *
++   * @remark
++   * This API is used to handle SSO SAML assertion from the identity provider.
++   * Validate and parse the SAML assertion, then store the assertion data to the connector session storage.
++   * Redirect to the redirect uri find in the connector session storage.
++   */
++  router.post(
++    `/authn/${ssoPath}/saml/:connectorId`,
++    koaGuard({
++      body: z.object({ RelayState: z.string() }).catchall(z.unknown()),
++      params: z.object({ connectorId: z.string().min(1) }),
++      status: [302, 404],
++    }),
++    async (ctx, next) => {
++      const {
++        params: { connectorId },
++        body,
++      } = ctx.guard;
++
++      // Will throw 404 if connector not found, or not supported
++      const connectorData = await ssoConnectorsLibrary.getSsoConnectorById(connectorId);
++      const { providerName } = connectorData;
++
++      // Get relay state from the request body. We need to use it to find the connector session.
++      // All the rest of the request body will be validated and parsed by the connector.
++      const { RelayState: jti } = body;
++
++      // Retrieve the single sign on session data using the jti
++      const singleSignOnSession = await getSingleSignOnSessionResultByJti(jti, provider);
++
++      const { redirectUri, state, connectorId: sessionConnectorId } = singleSignOnSession;
++
++      assertThat(
++        connectorId === sessionConnectorId,
++        'session.connector_validation_session_not_found'
++      );
++
++      // Will throw ConnectorError if the config is invalid
++      const connectorInstance = new ssoConnectorFactories[providerName].constructor(
++        connectorData,
++        tenantId
++      );
++
++      assertThat(connectorInstance instanceof SamlConnector, 'connector.unexpected_type');
++
++      const userInfo = await connectorInstance.parseSamlAssertion(body);
++
++      await assignSamlAssertionResultViaJti(jti, provider, {
++        ...singleSignOnSession,
++        userInfo,
++      });
++
++      // Client side will verify the state to prevent CSRF attack.
++      const url = new URL(redirectUri);
++      url.searchParams.append('state', state);
++
++      ctx.redirect(url.toString());
++
++      return next();
++    }
++  );
+ }
+diff --git a/packages/core/src/routes/interaction/utils/single-sign-on-guard.ts b/packages/core/src/routes/interaction/utils/single-sign-on-guard.ts
+index 335e2380fa9820790199c63fa613f1597846e550..1abdf1132ced0871382eab82d91918780c671b0e 100644
+--- a/packages/core/src/routes/interaction/utils/single-sign-on-guard.ts
++++ b/packages/core/src/routes/interaction/utils/single-sign-on-guard.ts
+@@ -52,11 +52,6 @@ export const verifySsoOnlyEmailIdentifier = async (
+ /**
+  * Get the single sign on session data from the oidc provider session storage.
+  *
+- * @param ctx
+- * @param provider
+- * @param connectorId
+- * @returns The single sign on session data
+- *
+  * @remark Forked from ./social-verification.ts.
+  * Use SingleSignOnSession guard instead of ConnectorSession guard.
+  */
+diff --git a/packages/core/src/routes/interaction/utils/single-sign-on.test.ts b/packages/core/src/routes/interaction/utils/single-sign-on.test.ts
+index 77b4a45f697d89c8fbde5f7a14e1c7639cd006f9..4d3983ee3f7624f4aeb183325ee07f4fc08e51d3 100644
+--- a/packages/core/src/routes/interaction/utils/single-sign-on.test.ts
++++ b/packages/core/src/routes/interaction/utils/single-sign-on.test.ts
+@@ -3,6 +3,7 @@ import { createMockUtils } from '@logto/shared/esm';
+ import type Provider from 'oidc-provider';
+ 
+ import { mockSsoConnector, wellConfiguredSsoConnector } from '#src/__mocks__/sso.js';
++import RequestError from '#src/errors/RequestError/index.js';
+ import { type WithLogContext } from '#src/middleware/koa-audit-log.js';
+ import { OidcSsoConnector } from '#src/sso/OidcSsoConnector/index.js';
+ import { ssoConnectorFactories } from '#src/sso/index.js';
+@@ -27,6 +28,7 @@ const findUserByEmailMock = jest.fn();
+ const insertUserMock = jest.fn();
+ const storeInteractionResultMock = jest.fn();
+ const getAvailableSsoConnectorsMock = jest.fn();
++const getSingleSignOnSessionResultMock = jest.fn();
+ 
+ class MockOidcSsoConnector extends OidcSsoConnector {
+   override getAuthorizationUrl = getAuthorizationUrlMock;
+@@ -38,6 +40,10 @@ mockEsm('./interaction.js', () => ({
+   storeInteractionResult: storeInteractionResultMock,
+ }));
+ 
++mockEsm('./single-sign-on-guard.js', () => ({
++  getSingleSignOnSessionResult: getSingleSignOnSessionResultMock,
++}));
++
+ jest
+   .spyOn(ssoConnectorFactories.OIDC, 'constructor')
+   .mockImplementation((data: SsoConnector) => new MockOidcSsoConnector(data));
+@@ -109,6 +115,20 @@ describe('Single sign on util methods tests', () => {
+   });
+ 
+   describe('getSsoAuthentication tests', () => {
++    it('should throw an error if the connector config is invalid', async () => {
++      getSingleSignOnSessionResultMock.mockRejectedValueOnce(
++        new RequestError('session.connector_validation_session_not_found')
++      );
++
++      await expect(getSsoAuthentication(mockContext, tenant, mockSsoConnector, {})).rejects.toThrow(
++        // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
++        expect.objectContaining({
++          status: 400,
++          code: `session.connector_validation_session_not_found`,
++        })
++      );
++    });
++
+     it('should throw an error if the connector config is invalid', async () => {
+       await expect(getSsoAuthentication(mockContext, tenant, mockSsoConnector, {})).rejects.toThrow(
+         // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+@@ -117,6 +137,19 @@ describe('Single sign on util methods tests', () => {
+     });
+ 
+     it('should return the authentication result', async () => {
++      const session = {
++        connectorId: 'connectorId',
++        jti: 'jti',
++        redirectUri: 'https://example.com',
++        state: 'state',
++      };
++
++      const payload = {
++        code: 'code',
++      };
++
++      getSingleSignOnSessionResultMock.mockResolvedValueOnce(session);
++
+       getUserInfoMock.mockResolvedValueOnce({ id: 'id', email: 'email' });
+       getIssuerMock.mockReturnValueOnce('https://example.com');
+ 
+@@ -124,11 +157,11 @@ describe('Single sign on util methods tests', () => {
+         mockContext,
+         tenant,
+         wellConfiguredSsoConnector,
+-        {}
++        payload
+       );
+ 
+       expect(getIssuerMock).toBeCalled();
+-      expect(getUserInfoMock).toBeCalled();
++      expect(getUserInfoMock).toBeCalledWith(session, payload);
+ 
+       expect(result).toStrictEqual({
+         issuer: 'https://example.com',
+diff --git a/packages/core/src/routes/interaction/utils/single-sign-on.ts b/packages/core/src/routes/interaction/utils/single-sign-on.ts
+index 695b4369538b3a26df7a33a908d0c0fea9686af9..9ec65e9f3954eea82c03f3159e349c148821d500 100644
+--- a/packages/core/src/routes/interaction/utils/single-sign-on.ts
++++ b/packages/core/src/routes/interaction/utils/single-sign-on.ts
+@@ -90,6 +90,8 @@ export const getSsoAuthentication = async (
+   const log = createLog(`Interaction.SignIn.Identifier.SingleSignOn.Submit`);
+   log.append({ connectorId, data });
+ 
++  const singleSignOnSession = await getSingleSignOnSessionResult(ctx, provider);
++
+   try {
+     // Will throw ConnectorError if the config is invalid
+     const connectorInstance = new ssoConnectorFactories[providerName].constructor(
+@@ -98,9 +100,7 @@ export const getSsoAuthentication = async (
+     );
+ 
+     const issuer = await connectorInstance.getIssuer();
+-    const userInfo = await connectorInstance.getUserInfo(data, async () =>
+-      getSingleSignOnSessionResult(ctx, provider)
+-    );
++    const userInfo = await connectorInstance.getUserInfo(singleSignOnSession, data);
+ 
+     const result = {
+       issuer,
+diff --git a/packages/core/src/sso/OidcConnector/index.ts b/packages/core/src/sso/OidcConnector/index.ts
+index 92b01d446a82826f2e104125d8a0f6bbe5b52cee..496f2e6d5d7af980e1905c166a04f15d9da6d42c 100644
+--- a/packages/core/src/sso/OidcConnector/index.ts
++++ b/packages/core/src/sso/OidcConnector/index.ts
+@@ -4,7 +4,10 @@ import { assert, conditional } from '@silverhand/essentials';
+ import snakecaseKeys from 'snakecase-keys';
+ 
+ import { type BaseOidcConfig, type BasicOidcConnectorConfig } from '../types/oidc.js';
+-import { type CreateSingleSignOnSession, type GetSingleSignOnSession } from '../types/session.js';
++import {
++  type SingleSignOnConnectorSession,
++  type CreateSingleSignOnSession,
++} from '../types/session.js';
+ 
+ import { fetchOidcConfig, fetchToken, getIdTokenClaims } from './utils.js';
+ 
+@@ -91,21 +94,14 @@ class OidcConnector {
+    * Handle the sign-in callback from the OIDC provider and return the user info
+    *
+    * @param data unknown oidc authorization response
+-   * @param getSession Get the connector session data from the oidc provider session storage. @see @logto/connector-kit
++   * @param connectorSession The connector session data from the oidc provider session storage
+    * @returns The user info from the OIDC provider
+    * @remark Forked from @logto/oidc-connector
+    *
+    */
+-  getUserInfo = async (data: unknown, getSession: GetSingleSignOnSession) => {
+-    assert(
+-      getSession,
+-      new ConnectorError(ConnectorErrorCodes.NotImplemented, {
+-        message: 'Connector session storage not found',
+-      })
+-    );
+-
++  getUserInfo = async (connectorSession: SingleSignOnConnectorSession, data: unknown) => {
+     const oidcConfig = await this.getOidcConfig();
+-    const { nonce, redirectUri } = await getSession();
++    const { nonce, redirectUri } = connectorSession;
+ 
+     // Fetch token from the OIDC provider using authorization code
+     const { idToken } = await fetchToken(oidcConfig, data, redirectUri);
+diff --git a/packages/core/src/sso/SamlConnector/index.ts b/packages/core/src/sso/SamlConnector/index.ts
+index 093c671ed4e1ef98d90bade55bd066f1a795238f..8dfe9f9b6a2184cb22f0ac6051fc7f3e8a642f7e 100644
+--- a/packages/core/src/sso/SamlConnector/index.ts
++++ b/packages/core/src/sso/SamlConnector/index.ts
+@@ -4,8 +4,14 @@ import * as saml from 'samlify';
+ import { z } from 'zod';
+ 
+ import { EnvSet, getTenantEndpoint } from '#src/env-set/index.js';
++import { ssoPath } from '#src/routes/interaction/const.js';
+ 
+-import { type SamlConfig, type SamlConnectorConfig, samlMetadataGuard } from '../types/saml.js';
++import {
++  type SamlConfig,
++  type SamlConnectorConfig,
++  samlMetadataGuard,
++  type ExtendedSocialUserInfo,
++} from '../types/saml.js';
+ 
+ import {
+   parseXmlMetadata,
+@@ -23,7 +29,7 @@ import {
+  * All the SAML single sign-on connector should extend this class.
+  *
+  * @property config The SAML connector config
+- * @property acsUrl The SAML connector's assertion consumer service URL
++ * @property acsUrl The SAML connector's assertion consumer service URL {@link file://src/routes/authn.ts}
+  * @property _rawSamlMetadata The cached raw SAML metadata (in XML-format) from the raw SAML SSO connector config
+  * @property _parsedSamlMetadata The cached parsed SAML metadata from the raw SAML SSO connector config
+  * @property _samlAssertionContent The cached parsed SAML assertion from IdP (with attribute mapping applied)
+@@ -45,8 +51,7 @@ class SamlConnector {
+   ) {
+     this.acsUrl = appendPath(
+       getTenantEndpoint(tenantId, EnvSet.values),
+-      // TODO: update this endpoint
+-      `api/authn/saml/sso/${ssoConnectorId}`
++      `api/authn/${ssoPath}/saml/${ssoConnectorId}`
+     ).toString();
+   }
+ 
+@@ -93,7 +98,7 @@ class SamlConnector {
+    *
+    * @returns The parsed SAML assertion from IdP (with attribute mapping applied).
+    */
+-  async parseSamlAssertion(assertion: Record<string, unknown>) {
++  async parseSamlAssertion(assertion: Record<string, unknown>): Promise<ExtendedSocialUserInfo> {
+     const parsedConfig = await this.getSamlConfig();
+     const profileMap = attributeMappingPostProcessor(parsedConfig.attributeMapping);
+     const idpMetadataXml = await this.getIdpXmlMetadata();
+@@ -149,16 +154,15 @@ class SamlConnector {
+ 
+       // eslint-disable-next-line new-cap
+       const identityProvider = saml.IdentityProvider({
+-        wantAuthnRequestsSigned: true, // Sign auth request by default
+         metadata: idpMetadataXml,
+       });
++
+       // eslint-disable-next-line new-cap
+       const serviceProvider = saml.ServiceProvider({
+-        entityID,
++        entityID, // FIXME: @darcyYe
+         relayState,
+         nameIDFormat: nameIdFormat,
+         signingCert: x509Certificate,
+-        authnRequestsSigned: true, // Sign auth request by default
+         requestSignatureAlgorithm: signingAlgorithm,
+         assertionConsumerService: [
+           {
+diff --git a/packages/core/src/sso/SamlSsoConnector/index.ts b/packages/core/src/sso/SamlSsoConnector/index.ts
+index b938738189fa9fcfaf4b4711e3788fbac4909420..cb00e01d2a690711ed05d69cd361f4bd7372b604 100644
+--- a/packages/core/src/sso/SamlSsoConnector/index.ts
++++ b/packages/core/src/sso/SamlSsoConnector/index.ts
+@@ -2,12 +2,16 @@ import { ConnectorError, ConnectorErrorCodes } from '@logto/connector-kit';
+ import { type SsoConnector } from '@logto/schemas';
+ 
+ import { SsoProviderName } from '#src/sso/types/index.js';
++import assertThat from '#src/utils/assert-that.js';
+ 
+ import SamlConnector from '../SamlConnector/index.js';
+ import { type SingleSignOnFactory } from '../index.js';
+ import { type SingleSignOn } from '../types/index.js';
+ import { samlConnectorConfigGuard } from '../types/saml.js';
+-import { type CreateSingleSignOnSession } from '../types/session.js';
++import {
++  type SingleSignOnConnectorSession,
++  type CreateSingleSignOnSession,
++} from '../types/session.js';
+ 
+ /**
+  * SAML SSO connector
+@@ -75,12 +79,16 @@ export class SamlSsoConnector extends SamlConnector implements SingleSignOn {
+   /**
+    * Get social user info.
+    *
+-   * @param assertion The SAML assertion from IdP.
+-   *
++   * @param connectorSession The connector session data from interaction session storage.
+    * @returns The social user info extracted from SAML assertion.
++   *
++   * @remarks For SAML connector, userInfo will be extracted from the SAML assertion by ACS callback endpoint.
++   * This method only asserts the userInfo is not null and directly return it.
+    */
+-  async getUserInfo(assertion: Record<string, unknown>) {
+-    return this.parseSamlAssertion(assertion);
++  async getUserInfo({ userInfo }: SingleSignOnConnectorSession) {
++    assertThat(userInfo, 'session.connector_validation_session_not_found');
++
++    return userInfo;
+   }
+ }
+ 
+diff --git a/packages/core/src/utils/saml-assertion-handler.ts b/packages/core/src/utils/saml-assertion-handler.ts
+index d25641268fde98c4abc7e985e24dd3a5227225f1..507228625afc24caabbb00853ed87e4eed3ddb66 100644
+--- a/packages/core/src/utils/saml-assertion-handler.ts
++++ b/packages/core/src/utils/saml-assertion-handler.ts
+@@ -7,6 +7,11 @@ import {
+   getInteractionFromProviderByJti,
+   assignResultToInteraction,
+ } from '#src/routes/interaction/utils/interaction.js';
++import {
++  type SingleSignOnConnectorSession,
++  singleSignOnConnectorSessionGuard,
++} from '#src/sso/types/index.js';
++import { type ExtendedSocialUserInfo } from '#src/sso/types/saml.js';
+ 
+ import assertThat from './assert-that.js';
+ 
+@@ -39,6 +44,11 @@ export const assignConnectorSessionResultViaJti = async (
+   });
+ };
+ 
++/**
++ * Used by the standard SAML social connectors ACS endpoint.
++ * @deprecated
++ * Will be cleaned once the old SAML social connectors are removed.
++ */
+ export const getConnectorSessionResultFromJti = async (
+   jti: string,
+   provider: Provider
+@@ -60,3 +70,51 @@ export const getConnectorSessionResultFromJti = async (
+ 
+   return connectorSessionResult.data.connectorSession;
+ };
++
++/**
++ * Get the single sign on session data from the oidc provider session storage by the jti.
++ *
++ * @param jti The jti of the interaction session.
++ *
++ * @remark This method is used by the SSO SAML assertion consumer service endpoint.
++ * Since we do not have the interaction ctx under SAML ACS endpoint, we need to get the session data by the jti.
++ * Forked from the above {@link getConnectorSessionResultFromJti} method, with more detailed SingleSignOnConnectorSession type guard.
++ */
++export const getSingleSignOnSessionResultByJti = async (
++  jti: string,
++  provider: Provider
++): Promise<SingleSignOnConnectorSession> => {
++  const { result } = await getInteractionFromProviderByJti(jti, provider);
++
++  const singleSignOnSessionResult = z
++    .object({
++      connectorSession: singleSignOnConnectorSessionGuard,
++    })
++    .safeParse(result);
++
++  assertThat(singleSignOnSessionResult.success, 'session.connector_validation_session_not_found');
++
++  return singleSignOnSessionResult.data.connectorSession;
++};
++
++/**
++ * Assign the SAML assertion result to the interaction single sign-on session storage by the jti.
++ *
++ * @param jti The jti of the interaction session.
++ */
++export const assignSamlAssertionResultViaJti = async (
++  jti: string,
++  provider: Provider,
++  sessionResultWithAssertion: Omit<SingleSignOnConnectorSession, 'userInfo'> & {
++    userInfo: ExtendedSocialUserInfo;
++  }
++) => {
++  const interaction = await getInteractionFromProviderByJti(jti, provider);
++
++  const { result } = interaction;
++
++  await assignResultToInteraction(interaction, {
++    ...result,
++    connectorSession: sessionResultWithAssertion,
++  });
++};
+diff --git a/packages/integration-tests/src/__mocks__/sso-connectors-mock.ts b/packages/integration-tests/src/__mocks__/sso-connectors-mock.ts
+index 4bdf91036d3a61b5f72788e3d3e82f2bdfe9e5d5..30f04308048fdf0b5dd863f4adcab5b753e459f3 100644
+--- a/packages/integration-tests/src/__mocks__/sso-connectors-mock.ts
++++ b/packages/integration-tests/src/__mocks__/sso-connectors-mock.ts
+@@ -6,6 +6,50 @@ const logtoIssuer = `${logtoUrl}/oidc`;
+ 
+ const metadataXml = `<?xml version="1.0" encoding="utf-8"?><EntityDescriptor ID="_1b6871e0-2628-4596-bfc8-ef6c169d1d7f" entityID="https://sts.windows.net/ac016212-4f8d-46c6-892c-57c90a255a02/" xmlns="urn:oasis:names:tc:SAML:2.0:metadata"><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo><CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#" /><SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256" /><Reference URI="#_1b6871e0-2628-4596-bfc8-ef6c169d1d7f"><Transforms><Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature" /><Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#" /></Transforms><DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256" /><DigestValue>k0omv1kPQA+EPB8Q4VQ0JhEsnsAUuQIGcmHIINO0HEQ=</DigestValue></Reference></SignedInfo><SignatureValue>MDx2LNmZV1mrc8fCH43Gmz403A3ix8m5ahcj2wQJub2pvS4JZ8F4J2ZBQS5x3W+H+oxjbpeXBExjmNRFQgI2Y1wWuNZcGlv5v0Rzv1s4Nmc72w24k11GtHq+cU1YgSt23z112UWDsq/WPvPjRd1oXGLM/S56nfyaeR1ig1WoqVEs+T+8MEAbCEpidL9CK5oEmF4IqAy1VouRfHEwWF/BGXsdaDxad5cgLnvmPSdVojQYRQCQasy0o/JIeXQzsSLm4V9+U3InR4GqvuJDpdnJJ/tC7flYSqWaDcYmhV0UkkS7KUkf7C0CS08Mz8Jx6ukLpJ3BfSaqGCtxmmu1IJdg8g==</SignatureValue><KeyInfo><X509Data><X509Certificate>MIIC8DCCAdigAwIBAgIQcu5YCNUIL6JNotFNdirF2DANBgkqhkiG9w0BAQsFADA0MTIwMAYDVQQDEylNaWNyb3NvZnQgQXp1cmUgRmVkZXJhdGVkIFNTTyBDZXJ0aWZpY2F0ZTAeFw0yMzEwMjUwODAyMDNaFw0yNjEwMjUwODAyMDNaMDQxMjAwBgNVBAMTKU1pY3Jvc29mdCBBenVyZSBGZWRlcmF0ZWQgU1NPIENlcnRpZmljYXRlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2EC5TZmW2ePPI0Od2Z3qFykouY/R8SBVJDD9xUcAIocMSqMLsxqd9ydkjaNC+QLbBUnpCvUd7+7ZyVcABbr5ixIMU+yxKIoZQdchECyasrR4HHXHXMeijQ8ziyF3Ys1yRB+iVQd2wZI+26pXlq9/bmT/keqMqdbAFD78QAYVF0LniL+sQav9Y0tsgrqXaE0GzqpTUsUfEcc1kynIQQG4ltFAkMTqaDhgw44S1GErjYC91dPEZMj4Ywwf1FIfnNJaRZoG77F3SlWUg345z/kAHBzNKjFMq3deobCHDZCZBJ6a+ABzgqdunUo4xBFG/YHNjjGkZEImALwp+P45mF5OLQIDAQABMA0GCSqGSIb3DQEBCwUAA4IBAQAK7s967KnFm0d7R1HpTHhr6D+L/X2Ejmgawo2HlkFLsHXPgGkeogrXl0Fw6NImJ+Zo/ChE2Vb8ZeYoEz5mdAYc0hK4k4UWJkv3yZ0GPKOzEcIWZ8Q8WAKqqWnzaO8NmZKpdc/sk8PluKH/BJ7IjEHZUgzhmuRGuJGJhVn2EPLXFIxBubyRlyMhBEZvX4syeeiCwGzvZY9CoTUPqftlrvc1xs78GFN+8cT2+B0vjcbifMkZ1Hq0iPQLN/LotM1qGbSVu/OFhuA+8mnp3Acw3XNZPOy9dZdNiVBF8ZoUz0rAC64dKYROPEDJhBTF30UzDcq6lfLA9KAgzEzupAxB8D4N</X509Certificate></X509Data></KeyInfo></Signature><RoleDescriptor xsi:type="fed:SecurityTokenServiceType" protocolSupportEnumeration="http://docs.oasis-open.org/wsfed/federation/200706" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:fed="http://docs.oasis-open.org/wsfed/federation/200706"><KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>MIIC8DCCAdigAwIBAgIQcu5YCNUIL6JNotFNdirF2DANBgkqhkiG9w0BAQsFADA0MTIwMAYDVQQDEylNaWNyb3NvZnQgQXp1cmUgRmVkZXJhdGVkIFNTTyBDZXJ0aWZpY2F0ZTAeFw0yMzEwMjUwODAyMDNaFw0yNjEwMjUwODAyMDNaMDQxMjAwBgNVBAMTKU1pY3Jvc29mdCBBenVyZSBGZWRlcmF0ZWQgU1NPIENlcnRpZmljYXRlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2EC5TZmW2ePPI0Od2Z3qFykouY/R8SBVJDD9xUcAIocMSqMLsxqd9ydkjaNC+QLbBUnpCvUd7+7ZyVcABbr5ixIMU+yxKIoZQdchECyasrR4HHXHXMeijQ8ziyF3Ys1yRB+iVQd2wZI+26pXlq9/bmT/keqMqdbAFD78QAYVF0LniL+sQav9Y0tsgrqXaE0GzqpTUsUfEcc1kynIQQG4ltFAkMTqaDhgw44S1GErjYC91dPEZMj4Ywwf1FIfnNJaRZoG77F3SlWUg345z/kAHBzNKjFMq3deobCHDZCZBJ6a+ABzgqdunUo4xBFG/YHNjjGkZEImALwp+P45mF5OLQIDAQABMA0GCSqGSIb3DQEBCwUAA4IBAQAK7s967KnFm0d7R1HpTHhr6D+L/X2Ejmgawo2HlkFLsHXPgGkeogrXl0Fw6NImJ+Zo/ChE2Vb8ZeYoEz5mdAYc0hK4k4UWJkv3yZ0GPKOzEcIWZ8Q8WAKqqWnzaO8NmZKpdc/sk8PluKH/BJ7IjEHZUgzhmuRGuJGJhVn2EPLXFIxBubyRlyMhBEZvX4syeeiCwGzvZY9CoTUPqftlrvc1xs78GFN+8cT2+B0vjcbifMkZ1Hq0iPQLN/LotM1qGbSVu/OFhuA+8mnp3Acw3XNZPOy9dZdNiVBF8ZoUz0rAC64dKYROPEDJhBTF30UzDcq6lfLA9KAgzEzupAxB8D4N</X509Certificate></X509Data></KeyInfo></KeyDescriptor><fed:ClaimTypesOffered><auth:ClaimType Uri="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Name</auth:DisplayName><auth:Description>The mutable display name of the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Subject</auth:DisplayName><auth:Description>An immutable, globally unique, non-reusable identifier of the user that is unique to the application for which a token is issued.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/givenname" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Given Name</auth:DisplayName><auth:Description>First name of the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/surname" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Surname</auth:DisplayName><auth:Description>Last name of the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/identity/claims/displayname" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Display Name</auth:DisplayName><auth:Description>Display name of the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/identity/claims/nickname" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Nick Name</auth:DisplayName><auth:Description>Nick name of the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/ws/2008/06/identity/claims/authenticationinstant" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Authentication Instant</auth:DisplayName><auth:Description>The time (UTC) when the user is authenticated to Windows Azure Active Directory.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/ws/2008/06/identity/claims/authenticationmethod" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Authentication Method</auth:DisplayName><auth:Description>The method that Windows Azure Active Directory uses to authenticate users.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/identity/claims/objectidentifier" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>ObjectIdentifier</auth:DisplayName><auth:Description>Primary identifier for the user in the directory. Immutable, globally unique, non-reusable.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/identity/claims/tenantid" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>TenantId</auth:DisplayName><auth:Description>Identifier for the user's tenant.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/identity/claims/identityprovider" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>IdentityProvider</auth:DisplayName><auth:Description>Identity provider for the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Email</auth:DisplayName><auth:Description>Email address of the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/ws/2008/06/identity/claims/groups" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Groups</auth:DisplayName><auth:Description>Groups of the user.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/identity/claims/accesstoken" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>External Access Token</auth:DisplayName><auth:Description>Access token issued by external identity provider.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/ws/2008/06/identity/claims/expiration" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>External Access Token Expiration</auth:DisplayName><auth:Description>UTC expiration time of access token issued by external identity provider.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/identity/claims/openid2_id" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>External OpenID 2.0 Identifier</auth:DisplayName><auth:Description>OpenID 2.0 identifier issued by external identity provider.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/claims/groups.link" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>GroupsOverageClaim</auth:DisplayName><auth:Description>Issued when number of user's group claims exceeds return limit.</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/ws/2008/06/identity/claims/role" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>Role Claim</auth:DisplayName><auth:Description>Roles that the user or Service Principal is attached to</auth:Description></auth:ClaimType><auth:ClaimType Uri="http://schemas.microsoft.com/ws/2008/06/identity/claims/wids" xmlns:auth="http://docs.oasis-open.org/wsfed/authorization/200706"><auth:DisplayName>RoleTemplate Id Claim</auth:DisplayName><auth:Description>Role template id of the Built-in Directory Roles that the user is a member of</auth:Description></auth:ClaimType></fed:ClaimTypesOffered><fed:SecurityTokenServiceEndpoint><wsa:EndpointReference xmlns:wsa="http://www.w3.org/2005/08/addressing"><wsa:Address>https://login.microsoftonline.com/ac016212-4f8d-46c6-892c-57c90a255a02/wsfed</wsa:Address></wsa:EndpointReference></fed:SecurityTokenServiceEndpoint><fed:PassiveRequestorEndpoint><wsa:EndpointReference xmlns:wsa="http://www.w3.org/2005/08/addressing"><wsa:Address>https://login.microsoftonline.com/ac016212-4f8d-46c6-892c-57c90a255a02/wsfed</wsa:Address></wsa:EndpointReference></fed:PassiveRequestorEndpoint></RoleDescriptor><RoleDescriptor xsi:type="fed:ApplicationServiceType" protocolSupportEnumeration="http://docs.oasis-open.org/wsfed/federation/200706" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:fed="http://docs.oasis-open.org/wsfed/federation/200706"><KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>MIIC8DCCAdigAwIBAgIQcu5YCNUIL6JNotFNdirF2DANBgkqhkiG9w0BAQsFADA0MTIwMAYDVQQDEylNaWNyb3NvZnQgQXp1cmUgRmVkZXJhdGVkIFNTTyBDZXJ0aWZpY2F0ZTAeFw0yMzEwMjUwODAyMDNaFw0yNjEwMjUwODAyMDNaMDQxMjAwBgNVBAMTKU1pY3Jvc29mdCBBenVyZSBGZWRlcmF0ZWQgU1NPIENlcnRpZmljYXRlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2EC5TZmW2ePPI0Od2Z3qFykouY/R8SBVJDD9xUcAIocMSqMLsxqd9ydkjaNC+QLbBUnpCvUd7+7ZyVcABbr5ixIMU+yxKIoZQdchECyasrR4HHXHXMeijQ8ziyF3Ys1yRB+iVQd2wZI+26pXlq9/bmT/keqMqdbAFD78QAYVF0LniL+sQav9Y0tsgrqXaE0GzqpTUsUfEcc1kynIQQG4ltFAkMTqaDhgw44S1GErjYC91dPEZMj4Ywwf1FIfnNJaRZoG77F3SlWUg345z/kAHBzNKjFMq3deobCHDZCZBJ6a+ABzgqdunUo4xBFG/YHNjjGkZEImALwp+P45mF5OLQIDAQABMA0GCSqGSIb3DQEBCwUAA4IBAQAK7s967KnFm0d7R1HpTHhr6D+L/X2Ejmgawo2HlkFLsHXPgGkeogrXl0Fw6NImJ+Zo/ChE2Vb8ZeYoEz5mdAYc0hK4k4UWJkv3yZ0GPKOzEcIWZ8Q8WAKqqWnzaO8NmZKpdc/sk8PluKH/BJ7IjEHZUgzhmuRGuJGJhVn2EPLXFIxBubyRlyMhBEZvX4syeeiCwGzvZY9CoTUPqftlrvc1xs78GFN+8cT2+B0vjcbifMkZ1Hq0iPQLN/LotM1qGbSVu/OFhuA+8mnp3Acw3XNZPOy9dZdNiVBF8ZoUz0rAC64dKYROPEDJhBTF30UzDcq6lfLA9KAgzEzupAxB8D4N</X509Certificate></X509Data></KeyInfo></KeyDescriptor><fed:TargetScopes><wsa:EndpointReference xmlns:wsa="http://www.w3.org/2005/08/addressing"><wsa:Address>https://sts.windows.net/ac016212-4f8d-46c6-892c-57c90a255a02/</wsa:Address></wsa:EndpointReference></fed:TargetScopes><fed:ApplicationServiceEndpoint><wsa:EndpointReference xmlns:wsa="http://www.w3.org/2005/08/addressing"><wsa:Address>https://login.microsoftonline.com/ac016212-4f8d-46c6-892c-57c90a255a02/wsfed</wsa:Address></wsa:EndpointReference></fed:ApplicationServiceEndpoint><fed:PassiveRequestorEndpoint><wsa:EndpointReference xmlns:wsa="http://www.w3.org/2005/08/addressing"><wsa:Address>https://login.microsoftonline.com/ac016212-4f8d-46c6-892c-57c90a255a02/wsfed</wsa:Address></wsa:EndpointReference></fed:PassiveRequestorEndpoint></RoleDescriptor><IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>MIIC8DCCAdigAwIBAgIQcu5YCNUIL6JNotFNdirF2DANBgkqhkiG9w0BAQsFADA0MTIwMAYDVQQDEylNaWNyb3NvZnQgQXp1cmUgRmVkZXJhdGVkIFNTTyBDZXJ0aWZpY2F0ZTAeFw0yMzEwMjUwODAyMDNaFw0yNjEwMjUwODAyMDNaMDQxMjAwBgNVBAMTKU1pY3Jvc29mdCBBenVyZSBGZWRlcmF0ZWQgU1NPIENlcnRpZmljYXRlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2EC5TZmW2ePPI0Od2Z3qFykouY/R8SBVJDD9xUcAIocMSqMLsxqd9ydkjaNC+QLbBUnpCvUd7+7ZyVcABbr5ixIMU+yxKIoZQdchECyasrR4HHXHXMeijQ8ziyF3Ys1yRB+iVQd2wZI+26pXlq9/bmT/keqMqdbAFD78QAYVF0LniL+sQav9Y0tsgrqXaE0GzqpTUsUfEcc1kynIQQG4ltFAkMTqaDhgw44S1GErjYC91dPEZMj4Ywwf1FIfnNJaRZoG77F3SlWUg345z/kAHBzNKjFMq3deobCHDZCZBJ6a+ABzgqdunUo4xBFG/YHNjjGkZEImALwp+P45mF5OLQIDAQABMA0GCSqGSIb3DQEBCwUAA4IBAQAK7s967KnFm0d7R1HpTHhr6D+L/X2Ejmgawo2HlkFLsHXPgGkeogrXl0Fw6NImJ+Zo/ChE2Vb8ZeYoEz5mdAYc0hK4k4UWJkv3yZ0GPKOzEcIWZ8Q8WAKqqWnzaO8NmZKpdc/sk8PluKH/BJ7IjEHZUgzhmuRGuJGJhVn2EPLXFIxBubyRlyMhBEZvX4syeeiCwGzvZY9CoTUPqftlrvc1xs78GFN+8cT2+B0vjcbifMkZ1Hq0iPQLN/LotM1qGbSVu/OFhuA+8mnp3Acw3XNZPOy9dZdNiVBF8ZoUz0rAC64dKYROPEDJhBTF30UzDcq6lfLA9KAgzEzupAxB8D4N</X509Certificate></X509Data></KeyInfo></KeyDescriptor><SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://login.microsoftonline.com/ac016212-4f8d-46c6-892c-57c90a255a02/saml2" /><SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://login.microsoftonline.com/ac016212-4f8d-46c6-892c-57c90a255a02/saml2" /><SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://login.microsoftonline.com/ac016212-4f8d-46c6-892c-57c90a255a02/saml2" /></IDPSSODescriptor></EntityDescriptor>`;
+ 
++export const samlAssertion = `
++<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_8e8dc5f69a98cc4c1ff3427e5ce34606fd672f91e6" Version="2.0" IssueInstant="2014-07-17T01:01:48Z" Destination="http://sp.example.com/demo1/index.php?acs" InResponseTo="ONELOGIN_4fee3b046395c4e751011e97f8900b5273d56685">
++  <saml:Issuer>http://idp.example.com/metadata.php</saml:Issuer>
++  <samlp:Status>
++    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
++  </samlp:Status>
++  <saml:Assertion xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema" ID="pfx114d3ac4-3189-e63a-9fff-5b5ec60f8427" Version="2.0" IssueInstant="2014-07-17T01:01:48Z">
++    <saml:Issuer>http://idp.example.com/metadata.php</saml:Issuer><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
++  <ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
++    <ds:SignatureMethod Algorithm="http://www.w3.org/2000/09/xmldsig#rsa-sha1"/>
++  <ds:Reference URI="#pfx114d3ac4-3189-e63a-9fff-5b5ec60f8427"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/><ds:DigestValue>Nm1AlMpkTW9qo9jKUtSJBZZgQvU=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>DuSetp1ypZgPF2/+DJxeBSqtQiz669Fw0GcrqVjuXvSSgP997MLyXj3yZ6Szrc60WC5iCORn827rxQS4uxKtYdm6KunCv1GxckaIk49yo2uOblaXuAM69I2EffLL3vFLyyGv8zTFnTjNXU0M334pkN6DEj7LIdVA2Jdj/L/8ohU=</ds:SignatureValue>
++<ds:KeyInfo><ds:X509Data><ds:X509Certificate>MIICajCCAdOgAwIBAgIBADANBgkqhkiG9w0BAQ0FADBSMQswCQYDVQQGEwJ1czETMBEGA1UECAwKQ2FsaWZvcm5pYTEVMBMGA1UECgwMT25lbG9naW4gSW5jMRcwFQYDVQQDDA5zcC5leGFtcGxlLmNvbTAeFw0xNDA3MTcxNDEyNTZaFw0xNTA3MTcxNDEyNTZaMFIxCzAJBgNVBAYTAnVzMRMwEQYDVQQIDApDYWxpZm9ybmlhMRUwEwYDVQQKDAxPbmVsb2dpbiBJbmMxFzAVBgNVBAMMDnNwLmV4YW1wbGUuY29tMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDZx+ON4IUoIWxgukTb1tOiX3bMYzYQiwWPUNMp+Fq82xoNogso2bykZG0yiJm5o8zv/sd6pGouayMgkx/2FSOdc36T0jGbCHuRSbtia0PEzNIRtmViMrt3AeoWBidRXmZsxCNLwgIV6dn2WpuE5Az0bHgpZnQxTKFek0BMKU/d8wIDAQABo1AwTjAdBgNVHQ4EFgQUGHxYqZYyX7cTxKVODVgZwSTdCnwwHwYDVR0jBBgwFoAUGHxYqZYyX7cTxKVODVgZwSTdCnwwDAYDVR0TBAUwAwEB/zANBgkqhkiG9w0BAQ0FAAOBgQByFOl+hMFICbd3DJfnp2Rgd/dqttsZG/tyhILWvErbio/DEe98mXpowhTkC04ENprOyXi7ZbUqiicF89uAGyt1oqgTUCD1VsLahqIcmrzgumNyTwLGWo17WDAa1/usDhetWAMhgzF/Cnf5ek0nK00m0YZGyc4LzgD0CROMASTWNg==</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>
++    <saml:Subject>
++      <saml:NameID SPNameQualifier="http://sp.example.com/demo1/metadata.php" Format="urn:oasis:names:tc:SAML:2.0:nameid-format:transient">_ce3d2948b4cf20146dee0a0b3dd6f69b6cf86f62d7</saml:NameID>
++      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
++        <saml:SubjectConfirmationData NotOnOrAfter="2024-01-18T06:21:48Z" Recipient="http://sp.example.com/demo1/index.php?acs" InResponseTo="ONELOGIN_4fee3b046395c4e751011e97f8900b5273d56685"/>
++      </saml:SubjectConfirmation>
++    </saml:Subject>
++    <saml:Conditions NotBefore="2014-07-17T01:01:18Z" NotOnOrAfter="2024-01-18T06:21:48Z">
++      <saml:AudienceRestriction>
++        <saml:Audience>http://sp.example.com/demo1/metadata.php</saml:Audience>
++      </saml:AudienceRestriction>
++    </saml:Conditions>
++    <saml:AuthnStatement AuthnInstant="2014-07-17T01:01:48Z" SessionNotOnOrAfter="2024-07-17T09:01:48Z" SessionIndex="_be9967abd904ddcae3c0eb4189adbe3f71e327cf93">
++      <saml:AuthnContext>
++        <saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</saml:AuthnContextClassRef>
++      </saml:AuthnContext>
++    </saml:AuthnStatement>
++    <saml:AttributeStatement>
++      <saml:Attribute Name="uid" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic">
++        <saml:AttributeValue xsi:type="xs:string">test</saml:AttributeValue>
++      </saml:Attribute>
++      <saml:Attribute Name="mail" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic">
++        <saml:AttributeValue xsi:type="xs:string">test@example.com</saml:AttributeValue>
++      </saml:Attribute>
++      <saml:Attribute Name="eduPersonAffiliation" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic">
++        <saml:AttributeValue xsi:type="xs:string">users</saml:AttributeValue>
++        <saml:AttributeValue xsi:type="xs:string">examplerole1</saml:AttributeValue>
++      </saml:Attribute>
++    </saml:AttributeStatement>
++  </saml:Assertion>
++</samlp:Response>
++`;
++
+ export const providerNames = ['OIDC', 'SAML'];
+ export const partialConfigAndProviderNames: Array<{
+   providerName: string;
+diff --git a/packages/integration-tests/src/api/interaction-sso.ts b/packages/integration-tests/src/api/interaction-sso.ts
+index d60a2fc86a9d694e708f6cdc30ccd7210c9e292e..474b9e6852f2cf866333a17ad77a4f66cb75553d 100644
+--- a/packages/integration-tests/src/api/interaction-sso.ts
++++ b/packages/integration-tests/src/api/interaction-sso.ts
+@@ -35,3 +35,16 @@ export const getSsoConnectorsByEmail = async (
+     })
+     .json<string[]>();
+ };
++
++export const postSamlAssertion = async (data: {
++  connectorId: string;
++  RelayState: string;
++  SAMLResponse: string;
++}) => {
++  const { connectorId, ...payload } = data;
++  return api
++    .post(`authn/${ssoPath}/saml/${connectorId}`, {
++      json: payload,
++    })
++    .json();
++};
+diff --git a/packages/integration-tests/src/tests/api/interaction/single-sign-on/sad-path.test.ts b/packages/integration-tests/src/tests/api/interaction/single-sign-on/sad-path.test.ts
+index d4843aaf09398960ef7a134ae6fc4c1405bf736a..4f5a6db502d54f88f7816bdf011e7ef3fbdfd741 100644
+--- a/packages/integration-tests/src/tests/api/interaction/single-sign-on/sad-path.test.ts
++++ b/packages/integration-tests/src/tests/api/interaction/single-sign-on/sad-path.test.ts
+@@ -1,55 +1,116 @@
+ import { InteractionEvent } from '@logto/schemas';
+ 
+-import { getSsoAuthorizationUrl } from '#src/api/interaction-sso.js';
++import {
++  partialConfigAndProviderNames,
++  samlAssertion,
++} from '#src/__mocks__/sso-connectors-mock.js';
++import { getSsoAuthorizationUrl, postSamlAssertion } from '#src/api/interaction-sso.js';
+ import { putInteraction } from '#src/api/interaction.js';
+ import { createSsoConnector, deleteSsoConnectorById } from '#src/api/sso-connector.js';
+ import { SsoProviderName } from '#src/constants.js';
+ import { initClient } from '#src/helpers/client.js';
++import { expectRejects } from '#src/helpers/index.js';
+ 
+ describe('Single Sign On Sad Path', () => {
+   const state = 'foo_state';
+   const redirectUri = 'http://foo.dev/callback';
+ 
+-  it('should throw if connector not found', async () => {
+-    const client = await initClient();
++  describe('getAuthorizationUrl', () => {
++    it('should throw if connector not found', async () => {
++      const client = await initClient();
+ 
+-    await client.successSend(putInteraction, {
+-      event: InteractionEvent.SignIn,
++      await client.successSend(putInteraction, {
++        event: InteractionEvent.SignIn,
++      });
++
++      await expect(
++        client.send(getSsoAuthorizationUrl, {
++          connectorId: 'foo',
++          state,
++          redirectUri,
++        })
++      ).rejects.toThrow();
+     });
+ 
+-    await expect(
+-      client.send(getSsoAuthorizationUrl, {
+-        connectorId: 'foo',
+-        state,
+-        redirectUri,
+-      })
+-    ).rejects.toThrow();
++    it('should throw if connector config is invalid', async () => {
++      const { id } = await createSsoConnector({
++        providerName: SsoProviderName.OIDC,
++        connectorName: 'test-oidc',
++        config: {
++          clientId: 'foo',
++          clientSecret: 'bar',
++        },
++      });
++
++      const client = await initClient();
++
++      await client.successSend(putInteraction, {
++        event: InteractionEvent.SignIn,
++      });
++
++      await expect(
++        client.send(getSsoAuthorizationUrl, {
++          connectorId: id,
++          state,
++          redirectUri,
++        })
++      ).rejects.toThrow();
++
++      await deleteSsoConnectorById(id);
++    });
+   });
+ 
+-  it('should throw if connector config is invalid', async () => {
+-    const { id } = await createSsoConnector({
+-      providerName: SsoProviderName.OIDC,
+-      connectorName: 'test-oidc',
+-      config: {
+-        clientId: 'foo',
+-        clientSecret: 'bar',
+-      },
++  describe('postSamlAssertion', () => {
++    // eslint-disable-next-line @silverhand/fp/no-let
++    let connectorId: string;
++
++    beforeAll(async () => {
++      const mockSamlConnector = partialConfigAndProviderNames[1]!;
++
++      const { id } = await createSsoConnector({
++        connectorName: 'test-saml',
++        ...mockSamlConnector,
++      });
++
++      // eslint-disable-next-line @silverhand/fp/no-mutation
++      connectorId = id;
++    });
++
++    afterAll(async () => {
++      await deleteSsoConnectorById(connectorId);
+     });
+ 
+-    const client = await initClient();
++    it('should throw if the session dose not exist', async () => {
++      await initClient();
+ 
+-    await client.successSend(putInteraction, {
+-      event: InteractionEvent.SignIn,
++      await expectRejects(
++        postSamlAssertion({ connectorId, RelayState: 'foo', SAMLResponse: samlAssertion }),
++        {
++          code: 'session.not_found',
++          statusCode: 400,
++        }
++      );
+     });
+ 
+-    await expect(
+-      client.send(getSsoAuthorizationUrl, {
+-        connectorId: id,
++    it('should throw if the response is invalid', async () => {
++      const client = await initClient();
++
++      const { redirectTo } = await client.send(getSsoAuthorizationUrl, {
++        connectorId,
+         state,
+-        redirectUri,
+-      })
+-    ).rejects.toThrow();
++        redirectUri: 'http://foo.dev/callback',
++      });
++
++      const url = new URL(redirectTo);
++      const RelayState = url.searchParams.get('RelayState')!;
+ 
+-    await deleteSsoConnectorById(id);
++      await expectRejects(
++        postSamlAssertion({ connectorId, RelayState, SAMLResponse: samlAssertion }),
++        {
++          code: 'connector.general',
++          statusCode: 400,
++        }
++      );
++    });
+   });
+ });

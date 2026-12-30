@@ -1,0 +1,2500 @@
+diff --git a/.scripts/compare-database.js b/.scripts/compare-database.js
+index f582e96f2dbd727cfa51a6193f1732e4c1140f65..1ae2d4dd90fdcd0396ec2edac61f0cd80b141d4e 100644
+--- a/.scripts/compare-database.js
++++ b/.scripts/compare-database.js
+@@ -46,9 +46,35 @@ const queryDatabaseManifest = async (database) => {
+     select *
+     from pg_indexes
+     where schemaname='${schema}'
+-    order by tablename, indexname asc;
++    order by indexname asc;
+   `);
+ 
++  const { rows: funcs } = await pool.query(/* sql */`
++    select n.nspname as schema_name,
++      p.proname as specific_name,
++      case p.prokind 
++        when 'f' then 'FUNCTION'
++        when 'p' then 'PROCEDURE'
++        when 'a' then 'AGGREGATE'
++        when 'w' then 'WINDOW'
++        end as kind,
++      l.lanname as language,
++      case when l.lanname = 'internal' then p.prosrc
++        else pg_get_functiondef(p.oid)
++        end as definition,
++      pg_get_function_arguments(p.oid) as arguments,
++      t.typname as return_type
++    from pg_proc p
++    left join pg_namespace n on p.pronamespace = n.oid
++    left join pg_language l on p.prolang = l.oid
++    left join pg_type t on t.oid = p.prorettype 
++    where n.nspname not in ('pg_catalog', 'information_schema')
++    and l.lanname != 'c' -- Filter out c functions since we don't use them
++    order by schema_name, specific_name;
++  `);
++
++  const { rows: triggers } = await pool.query(/* sql */`select * from information_schema.triggers;`);
++
+   // Omit generated ids and values
+   return {
+     tables: omitArray(tables, 'table_catalog'),
+@@ -72,6 +98,8 @@ const queryDatabaseManifest = async (database) => {
+       'conexclop',
+     ),
+     indexes,
++    funcs,
++    triggers: omitArray(triggers, 'trigger_catalog', 'event_object_catalog'),
+   };
+ };
+ 
+diff --git a/packages/cli/src/commands/database/alteration/utils.ts b/packages/cli/src/commands/database/alteration/utils.ts
+index 660fcf26dfc4e8410c84c032bc78beef154906f1..25587dc388f520d86cb5f70147f850cea2753712 100644
+--- a/packages/cli/src/commands/database/alteration/utils.ts
++++ b/packages/cli/src/commands/database/alteration/utils.ts
+@@ -9,7 +9,7 @@ import { getPathInModule } from '../../../utilities.js';
+ import type { AlterationFile } from './type.js';
+ 
+ const currentDirname = path.dirname(fileURLToPath(import.meta.url));
+-const alterationFilenameRegex = /-(\d+)-?.*\.js$/;
++const alterationFilenameRegex = /-([\d.]+)-?.*\.js$/;
+ 
+ export const getTimestampFromFilename = (filename: string) => {
+   const match = alterationFilenameRegex.exec(filename);
+diff --git a/packages/cli/src/commands/database/seed/index.ts b/packages/cli/src/commands/database/seed/index.ts
+index 2ba55e6b39325873e76a68c4c51395a2b75c4ae3..64b201398b991de803598e9d812ba08bc090d627 100644
+--- a/packages/cli/src/commands/database/seed/index.ts
++++ b/packages/cli/src/commands/database/seed/index.ts
+@@ -12,8 +12,9 @@ import {
+   defaultRole,
+   managementResourceScope,
+   defaultRoleScopeRelation,
++  defaultTenant,
+ } from '@logto/schemas';
+-import { Hooks } from '@logto/schemas/models';
++import { Hooks, Tenants } from '@logto/schemas/models';
+ import chalk from 'chalk';
+ import type { DatabasePool, DatabaseTransactionConnection } from 'slonik';
+ import { sql } from 'slonik';
+@@ -33,6 +34,31 @@ import { getLatestAlterationTimestamp } from '../alteration/index.js';
+ import { getAlterationDirectory } from '../alteration/utils.js';
+ import { oidcConfigReaders } from './oidc-config.js';
+ 
++const getExplicitOrder = (query: string) => {
++  const matched = /\/\*\s*init_order\s*=\s*([\d.]+)\s*\*\//.exec(query)?.[1];
++
++  return matched ? Number(matched) : undefined;
++};
++
++const compareQuery = ([t1, q1]: [string, string], [t2, q2]: [string, string]) => {
++  const o1 = getExplicitOrder(q1);
++  const o2 = getExplicitOrder(q2);
++
++  if (o1 === undefined && o2 === undefined) {
++    return t1.localeCompare(t2);
++  }
++
++  if (o1 === undefined) {
++    return 1;
++  }
++
++  if (o2 === undefined) {
++    return -1;
++  }
++
++  return o1 - o2;
++};
++
+ const createTables = async (connection: DatabaseTransactionConnection) => {
+   const tableDirectory = getPathInModule('@logto/schemas', 'tables');
+   const directoryFiles = await readdir(tableDirectory);
+@@ -44,19 +70,22 @@ const createTables = async (connection: DatabaseTransactionConnection) => {
+     ])
+   );
+ 
+-  // Await in loop is intended for better error handling
+-  for (const [, query] of queries) {
+-    // eslint-disable-next-line no-await-in-loop
+-    await connection.query(sql`${raw(query)}`);
+-  }
++  const allQueries: Array<[string, string]> = [
++    [Hooks.tableName, Hooks.raw],
++    [Tenants.tableName, Tenants.raw],
++    ...queries,
++  ];
++  const sorted = allQueries.slice().sort(compareQuery);
+ 
+-  for (const table of [Hooks]) {
++  for (const [, query] of sorted) {
+     // eslint-disable-next-line no-await-in-loop
+-    await connection.query(sql`${raw(table.raw)}`);
++    await connection.query(sql`${raw(query)}`);
+   }
+ };
+ 
+ const seedTables = async (connection: DatabaseTransactionConnection, latestTimestamp: number) => {
++  await connection.query(insertInto(defaultTenant, 'tenants'));
++
+   await Promise.all([
+     connection.query(insertInto(managementResource, 'resources')),
+     connection.query(insertInto(managementResourceScope, 'scopes')),
+diff --git a/packages/core/src/__mocks__/connector-base-data.ts b/packages/core/src/__mocks__/connector-base-data.ts
+index 85911a7a363c07cd0ed3690ef9eabf512ff04eb6..2ce37dd062e1b0e68ef2238ed00340251f1a4c20 100644
+--- a/packages/core/src/__mocks__/connector-base-data.ts
++++ b/packages/core/src/__mocks__/connector-base-data.ts
+@@ -76,6 +76,7 @@ export const mockMetadata6: ConnectorMetadata = {
+ };
+ 
+ export const mockConnector0: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id0',
+   config: {},
+   createdAt: 1_234_567_890_123,
+@@ -85,6 +86,7 @@ export const mockConnector0: Connector = {
+ };
+ 
+ export const mockConnector1: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id1',
+   config: {},
+   createdAt: 1_234_567_890_234,
+@@ -94,6 +96,7 @@ export const mockConnector1: Connector = {
+ };
+ 
+ export const mockConnector2: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id2',
+   config: {},
+   createdAt: 1_234_567_890_345,
+@@ -103,6 +106,7 @@ export const mockConnector2: Connector = {
+ };
+ 
+ export const mockConnector3: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id3',
+   config: {},
+   createdAt: 1_234_567_890_456,
+@@ -112,6 +116,7 @@ export const mockConnector3: Connector = {
+ };
+ 
+ export const mockConnector4: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id4',
+   config: {},
+   createdAt: 1_234_567_890_567,
+@@ -121,6 +126,7 @@ export const mockConnector4: Connector = {
+ };
+ 
+ export const mockConnector5: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id5',
+   config: {},
+   createdAt: 1_234_567_890_567,
+@@ -130,6 +136,7 @@ export const mockConnector5: Connector = {
+ };
+ 
+ export const mockConnector6: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id6',
+   config: {},
+   createdAt: 1_234_567_890_567,
+diff --git a/packages/core/src/__mocks__/connector.ts b/packages/core/src/__mocks__/connector.ts
+index 63db4132daf05f7c2ec7d8ca768005972f3bff7f..b07ae8214eb4ce1f7d5699cb1bec497f98cbc967 100644
+--- a/packages/core/src/__mocks__/connector.ts
++++ b/packages/core/src/__mocks__/connector.ts
+@@ -36,6 +36,7 @@ export {
+ const { jest } = import.meta;
+ 
+ export const mockConnector: Connector = {
++  tenantId: 'fake_tenant',
+   id: 'id',
+   config: {},
+   createdAt: 1_234_567_890_123,
+@@ -235,6 +236,7 @@ export const socialTarget02 = 'socialTarget-id02';
+ export const mockSocialConnectors: LogtoConnector[] = [
+   {
+     dbEntry: {
++      tenantId: 'fake_tenant',
+       id: 'id0',
+       config: {},
+       createdAt: 1_234_567_890_123,
+@@ -251,6 +253,7 @@ export const mockSocialConnectors: LogtoConnector[] = [
+   },
+   {
+     dbEntry: {
++      tenantId: 'fake_tenant',
+       id: 'id1',
+       config: {},
+       createdAt: 1_234_567_890_123,
+diff --git a/packages/core/src/__mocks__/custom-phrase.ts b/packages/core/src/__mocks__/custom-phrase.ts
+index 6c2c848b55b873011a4ec0958a91801655096894..c367babd2997723adeeadf8f6141ae73e0934ee0 100644
+--- a/packages/core/src/__mocks__/custom-phrase.ts
++++ b/packages/core/src/__mocks__/custom-phrase.ts
+@@ -1,4 +1,7 @@
+ import en from '@logto/phrases-ui/lib/locales/en.js';
++import { CustomPhrase } from '@logto/schemas';
++
++import { mockId } from '#src/test-utils/nanoid.js';
+ 
+ export const enTag = 'en';
+ export const trTrTag = 'tr-TR';
+@@ -6,6 +9,8 @@ export const zhCnTag = 'zh-CN';
+ export const zhHkTag = 'zh-HK';
+ 
+ export const mockEnCustomPhrase = {
++  tenantId: 'fake_tenant',
++  id: mockId,
+   languageTag: enTag,
+   translation: {
+     input: {
+@@ -16,17 +21,21 @@ export const mockEnCustomPhrase = {
+       confirm_password: 'Confirm password 5',
+     },
+   },
+-};
++} satisfies CustomPhrase;
+ 
+ export const mockEnPhrase = {
++  tenantId: 'fake_tenant',
++  id: mockId,
+   languageTag: enTag,
+   translation: {
+     ...en.translation,
+     ...mockEnCustomPhrase.translation,
+   },
+-};
++} satisfies CustomPhrase;
+ 
+ export const mockTrTrCustomPhrase = {
++  tenantId: 'fake_tenant',
++  id: mockId,
+   languageTag: trTrTag,
+   translation: {
+     input: {
+@@ -37,9 +46,11 @@ export const mockTrTrCustomPhrase = {
+       confirm_password: 'Şifreyi Doğrula 5',
+     },
+   },
+-};
++} satisfies CustomPhrase;
+ 
+ export const mockZhCnCustomPhrase = {
++  tenantId: 'fake_tenant',
++  id: mockId,
+   languageTag: zhCnTag,
+   translation: {
+     input: {
+@@ -50,9 +61,11 @@ export const mockZhCnCustomPhrase = {
+       confirm_password: '确认密码 5',
+     },
+   },
+-};
++} satisfies CustomPhrase;
+ 
+ export const mockZhHkCustomPhrase = {
++  tenantId: 'fake_tenant',
++  id: mockId,
+   languageTag: zhHkTag,
+   translation: {
+     input: {
+@@ -63,4 +76,4 @@ export const mockZhHkCustomPhrase = {
+       confirm_password: '確認密碼 5',
+     },
+   },
+-};
++} satisfies CustomPhrase;
+diff --git a/packages/core/src/__mocks__/index.ts b/packages/core/src/__mocks__/index.ts
+index d5705058881d8b49db068533d41cb233b9484dc1..c1d316b6e034153926fee2cd859943ff34f3e841 100644
+--- a/packages/core/src/__mocks__/index.ts
++++ b/packages/core/src/__mocks__/index.ts
+@@ -7,6 +7,7 @@ export * from './sign-in-experience.js';
+ export * from './user.js';
+ 
+ export const mockApplication: Application = {
++  tenantId: 'fake_tenant',
+   id: 'foo',
+   secret: 'randomId',
+   name: 'foo',
+@@ -25,6 +26,7 @@ export const mockApplication: Application = {
+ };
+ 
+ export const mockResource: Resource = {
++  tenantId: 'fake_tenant',
+   id: 'logto_api',
+   name: 'management api',
+   indicator: 'logto.dev/api',
+@@ -32,6 +34,7 @@ export const mockResource: Resource = {
+ };
+ 
+ export const mockResource2: Resource = {
++  tenantId: 'fake_tenant',
+   id: 'logto_api2',
+   name: 'management api',
+   indicator: 'logto.dev/api',
+@@ -39,6 +42,7 @@ export const mockResource2: Resource = {
+ };
+ 
+ export const mockResource3: Resource = {
++  tenantId: 'fake_tenant',
+   id: 'logto_api3',
+   name: 'management api',
+   indicator: 'logto.dev/api',
+@@ -46,6 +50,7 @@ export const mockResource3: Resource = {
+ };
+ 
+ export const mockScope: Scope = {
++  tenantId: 'fake_tenant',
+   id: 'scope_id',
+   name: 'read:users',
+   description: 'read users',
+@@ -54,12 +59,14 @@ export const mockScope: Scope = {
+ };
+ 
+ export const mockRole: Role = {
++  tenantId: 'fake_tenant',
+   id: 'role_id',
+   name: 'admin',
+   description: 'admin',
+ };
+ 
+ export const mockSetting: Setting = {
++  tenantId: 'fake_tenant',
+   id: 'foo setting',
+   adminConsole: {
+     demoChecked: false,
+@@ -72,6 +79,7 @@ export const mockSetting: Setting = {
+ };
+ 
+ export const mockPasscode: Passcode = {
++  tenantId: 'fake_tenant',
+   id: 'foo',
+   interactionJti: 'jti',
+   phone: '888 888 8888',
+diff --git a/packages/core/src/__mocks__/sign-in-experience.ts b/packages/core/src/__mocks__/sign-in-experience.ts
+index 6ead6e85553c720645274a819ec696118b89b63d..9a7d872321abe255e504f61a8f493a956640c42d 100644
+--- a/packages/core/src/__mocks__/sign-in-experience.ts
++++ b/packages/core/src/__mocks__/sign-in-experience.ts
+@@ -45,6 +45,7 @@ export const mockSignIn = {
+ };
+ 
+ export const mockSignInExperience: SignInExperience = {
++  tenantId: 'fake_tenant',
+   id: 'foo',
+   color: {
+     primaryColor: '#000',
+diff --git a/packages/core/src/__mocks__/user.ts b/packages/core/src/__mocks__/user.ts
+index 557a8d8a8cb50c0cde5e373b832cc861f109c2d0..195eacc533f083e8aa1f3d0fdd88d890828e4844 100644
+--- a/packages/core/src/__mocks__/user.ts
++++ b/packages/core/src/__mocks__/user.ts
+@@ -3,6 +3,7 @@ import { userInfoSelectFields, UsersPasswordEncryptionMethod } from '@logto/sche
+ import { pick } from '@silverhand/essentials';
+ 
+ export const mockUser: User = {
++  tenantId: 'fake_tenant',
+   id: 'foo',
+   username: 'foo',
+   primaryEmail: 'foo@logto.io',
+@@ -25,6 +26,7 @@ export const mockUserResponse = pick(mockUser, ...userInfoSelectFields);
+ 
+ export const mockPasswordEncrypted = 'a1b2c3';
+ export const mockUserWithPassword: User = {
++  tenantId: 'fake_tenant',
+   id: 'id',
+   username: 'username',
+   primaryEmail: 'foo@logto.io',
+@@ -45,6 +47,7 @@ export const mockUserWithPassword: User = {
+ 
+ export const mockUserList: User[] = [
+   {
++    tenantId: 'fake_tenant',
+     id: '1',
+     username: 'foo1',
+     primaryEmail: 'foo1@logto.io',
+@@ -61,6 +64,7 @@ export const mockUserList: User[] = [
+     isSuspended: false,
+   },
+   {
++    tenantId: 'fake_tenant',
+     id: '2',
+     username: 'foo2',
+     primaryEmail: 'foo2@logto.io',
+@@ -77,6 +81,7 @@ export const mockUserList: User[] = [
+     isSuspended: false,
+   },
+   {
++    tenantId: 'fake_tenant',
+     id: '3',
+     username: 'foo3',
+     primaryEmail: 'foo3@logto.io',
+@@ -93,6 +98,7 @@ export const mockUserList: User[] = [
+     isSuspended: false,
+   },
+   {
++    tenantId: 'fake_tenant',
+     id: '4',
+     username: 'bar1',
+     primaryEmail: 'bar1@logto.io',
+@@ -109,6 +115,7 @@ export const mockUserList: User[] = [
+     isSuspended: false,
+   },
+   {
++    tenantId: 'fake_tenant',
+     id: '5',
+     username: 'bar2',
+     primaryEmail: 'bar2@logto.io',
+diff --git a/packages/core/src/libraries/connector.test.ts b/packages/core/src/libraries/connector.test.ts
+index 4914630d3020be6877e25fd66ee6276e60f13f8c..3c10a652fe479c30697fa81ff8117350af379c75 100644
+--- a/packages/core/src/libraries/connector.test.ts
++++ b/packages/core/src/libraries/connector.test.ts
+@@ -5,6 +5,7 @@ import { MockQueries } from '#src/test-utils/tenant.js';
+ 
+ const connectors: Connector[] = [
+   {
++    tenantId: 'fake_tenant',
+     id: 'id',
+     config: { foo: 'bar' },
+     createdAt: 0,
+diff --git a/packages/core/src/libraries/passcode.test.ts b/packages/core/src/libraries/passcode.test.ts
+index d5b2c7333c3b1155029ac720d8969c2125ec665c..027f1e6fa38aadebea7bb40172e5e176b8ee7efc 100644
+--- a/packages/core/src/libraries/passcode.test.ts
++++ b/packages/core/src/libraries/passcode.test.ts
+@@ -148,6 +148,7 @@ describe('createPasscode', () => {
+ describe('sendPasscode', () => {
+   it('should throw error when email and phone are both empty', async () => {
+     const passcode: Passcode = {
++      tenantId: 'fake_tenant',
+       id: 'id',
+       interactionJti: 'jti',
+       phone: null,
+@@ -181,6 +182,7 @@ describe('sendPasscode', () => {
+       },
+     ]);
+     const passcode: Passcode = {
++      tenantId: 'fake_tenant',
+       id: 'id',
+       interactionJti: 'jti',
+       phone: 'phone',
+@@ -232,6 +234,7 @@ describe('sendPasscode', () => {
+       },
+     ]);
+     const passcode: Passcode = {
++      tenantId: 'fake_tenant',
+       id: 'passcode_id',
+       interactionJti: 'jti',
+       phone: 'phone',
+@@ -255,6 +258,7 @@ describe('sendPasscode', () => {
+ 
+ describe('verifyPasscode', () => {
+   const passcode = {
++    tenantId: 'fake_tenant',
+     id: 'id',
+     interactionJti: 'jti',
+     phone: 'phone',
+diff --git a/packages/core/src/libraries/phrase.test.ts b/packages/core/src/libraries/phrase.test.ts
+index ac1cb79dfc0213cb40bd903fcbf427863cbc1353..f9faea10fb40e4a228a7511d54453f7e9118a1eb 100644
+--- a/packages/core/src/libraries/phrase.test.ts
++++ b/packages/core/src/libraries/phrase.test.ts
+@@ -1,5 +1,5 @@
+ import resource from '@logto/phrases-ui';
+-import type { CustomPhrase } from '@logto/schemas';
++import { CustomPhrase } from '@logto/schemas';
+ import deepmerge from 'deepmerge';
+ 
+ import {
+@@ -57,6 +57,8 @@ it('should ignore empty string values from the custom phrase', async () => {
+     confirm_password: 'Confirm password 5',
+   };
+   const mockEnCustomPhraseWithEmptyStringValues = {
++    tenantId: 'fake_tenant',
++    id: 'fake_id',
+     languageTag: enTag,
+     translation: {
+       input: {
+@@ -66,11 +68,13 @@ it('should ignore empty string values from the custom phrase', async () => {
+         password: '',
+       },
+     },
+-  };
++  } satisfies CustomPhrase;
+ 
+   findCustomPhraseByLanguageTag.mockResolvedValueOnce(mockEnCustomPhraseWithEmptyStringValues);
+   await expect(getPhrases(enTag, [enTag])).resolves.toEqual(
+     deepmerge(englishBuiltInPhrase, {
++      id: 'fake_id',
++      tenantId: 'fake_tenant',
+       languageTag: enTag,
+       translation: {
+         input: {
+diff --git a/packages/core/src/libraries/sign-in-experience/index.ts b/packages/core/src/libraries/sign-in-experience/index.ts
+index 3d10096708320c78f848c0b07cef91e10b6383bc..74c3150a3b777923682dd5d89ae764e16ae59862 100644
+--- a/packages/core/src/libraries/sign-in-experience/index.ts
++++ b/packages/core/src/libraries/sign-in-experience/index.ts
+@@ -1,6 +1,7 @@
+ import { builtInLanguages } from '@logto/phrases-ui';
+ import type { Branding, LanguageInfo, SignInExperience } from '@logto/schemas';
+ import {
++  defaultTenantId,
+   SignInMode,
+   ConnectorType,
+   BrandingStyle,
+@@ -73,9 +74,12 @@ export const createSignInExperienceLibrary = (
+   ): Promise<SignInExperience & { notification?: string }> => {
+     const signInExperience = await findDefaultSignInExperience();
+ 
+-    // Hard code AdminConsole sign-in methods settings.
++    // Hard code Admin Console sign-in methods settings.
+     if (applicationId === adminConsoleApplicationId) {
+       return {
++        // If we need to hard code, it implies Logto is running in the single-tenant mode;
++        // Thus we can hard code Tenant ID as well.
++        tenantId: defaultTenantId,
+         ...adminConsoleSignInExperience,
+         branding: {
+           ...adminConsoleSignInExperience.branding,
+diff --git a/packages/core/src/libraries/user.ts b/packages/core/src/libraries/user.ts
+index bf3271611b970ca8ec36be9cabd5983075edb6ab..24f6fe5f9e5eacd7ef55f102f94a388453099270 100644
+--- a/packages/core/src/libraries/user.ts
++++ b/packages/core/src/libraries/user.ts
+@@ -1,4 +1,4 @@
+-import { buildIdGenerator } from '@logto/core-kit';
++import { buildIdGenerator, generateStandardId } from '@logto/core-kit';
+ import type { User, CreateUser, Scope } from '@logto/schemas';
+ import { Users, UsersPasswordEncryptionMethod, defaultRole } from '@logto/schemas';
+ import type { OmitAutoSetFields } from '@logto/shared';
+@@ -95,7 +95,9 @@ export const createUserLibrary = (queries: Queries) => {
+     const user = await insertUserQuery(data);
+ 
+     if (roles.length > 0) {
+-      await insertUsersRoles(roles.map(({ id }) => ({ userId: user.id, roleId: id })));
++      await insertUsersRoles(
++        roles.map(({ id }) => ({ id: generateStandardId(), userId: user.id, roleId: id }))
++      );
+     }
+ 
+     return user;
+diff --git a/packages/core/src/queries/applications-roles.ts b/packages/core/src/queries/applications-roles.ts
+index c6008a0da379b6347ce64726840b61ee11a036a6..1ff3fe1157e0c0645f550981b946320b89001d0d 100644
+--- a/packages/core/src/queries/applications-roles.ts
++++ b/packages/core/src/queries/applications-roles.ts
+@@ -1,4 +1,4 @@
+-import type { ApplicationsRole } from '@logto/schemas';
++import type { ApplicationsRole, CreateApplicationsRole } from '@logto/schemas';
+ import { ApplicationsRoles, RolesScopes } from '@logto/schemas';
+ import { convertToIdentifiers } from '@logto/shared';
+ import type { CommonQueryMethods } from 'slonik';
+@@ -16,7 +16,7 @@ export const createApplicationsRolesQueries = (pool: CommonQueryMethods) => {
+       where ${fields.applicationId}=${applicationId}
+     `);
+ 
+-  const insertApplicationsRoles = async (applicationsRoles: ApplicationsRole[]) =>
++  const insertApplicationsRoles = async (applicationsRoles: CreateApplicationsRole[]) =>
+     pool.query(sql`
+       insert into ${table} (${fields.applicationId}, ${fields.roleId}) values
+       ${sql.join(
+diff --git a/packages/core/src/queries/connector.test.ts b/packages/core/src/queries/connector.test.ts
+index bb82d241adafc50c77381e847690d956a45674de..8a66f13f042766510181fe24d844d6b3e547b2ad 100644
+--- a/packages/core/src/queries/connector.test.ts
++++ b/packages/core/src/queries/connector.test.ts
+@@ -191,7 +191,8 @@ describe('connector queries', () => {
+       return createMockQueryResult([connector]);
+     });
+ 
+-    await expect(insertConnector(mockConnector)).resolves.toEqual(connector);
++    const { tenantId, ...data } = mockConnector;
++    await expect(insertConnector(data)).resolves.toEqual(connector);
+   });
+ 
+   it('updateConnector (with id)', async () => {
+diff --git a/packages/core/src/queries/custom-phrase.ts b/packages/core/src/queries/custom-phrase.ts
+index a100e24068baf250156ad6d5f139ac8dcc9d5c5b..b6061822e1ec54c4117ca19bb7a4f2db30ba95ed 100644
+--- a/packages/core/src/queries/custom-phrase.ts
++++ b/packages/core/src/queries/custom-phrase.ts
+@@ -43,7 +43,7 @@ export const createCustomPhraseQueries = (pool: CommonQueryMethods) => {
+     {
+       returning: true,
+       onConflict: {
+-        fields: [fields.languageTag],
++        fields: [fields.tenantId, fields.languageTag],
+         setExcludedFields: [fields.translation],
+       },
+     }
+diff --git a/packages/core/src/queries/oidc-model-instance.test.ts b/packages/core/src/queries/oidc-model-instance.test.ts
+index abbdc047d41b1b3e7ece4ba5d387d8647c5be86e..e6f9065e581b664b777b86fad917608fb984177a 100644
+--- a/packages/core/src/queries/oidc-model-instance.test.ts
++++ b/packages/core/src/queries/oidc-model-instance.test.ts
+@@ -44,7 +44,7 @@ describe('oidc-model-instance query', () => {
+     const expectSql = sql`
+       insert into ${table} ("model_name", "id", "payload", "expires_at")
+       values ($1, $2, $3, to_timestamp($4::double precision / 1000))
+-      on conflict ("model_name", "id") do update
++      on conflict ("tenant_id", "model_name", "id") do update
+       set "payload"=excluded."payload", "expires_at"=excluded."expires_at"
+     `;
+ 
+diff --git a/packages/core/src/queries/oidc-model-instance.ts b/packages/core/src/queries/oidc-model-instance.ts
+index b08006f7d0998fea958d520931edc614ff2f3ad4..076eb05b41a272e514ed76e9e34c7016b11f9bda 100644
+--- a/packages/core/src/queries/oidc-model-instance.ts
++++ b/packages/core/src/queries/oidc-model-instance.ts
+@@ -63,7 +63,7 @@ export const createOidcModelInstanceQueries = (pool: CommonQueryMethods) => {
+     OidcModelInstances,
+     {
+       onConflict: {
+-        fields: [fields.modelName, fields.id],
++        fields: [fields.tenantId, fields.modelName, fields.id],
+         setExcludedFields: [fields.payload, fields.expiresAt],
+       },
+     }
+diff --git a/packages/core/src/queries/roles-scopes.ts b/packages/core/src/queries/roles-scopes.ts
+index 23d75290fed6dd85fd8a5fae9ef18151f3783fad..e9d974d94bba362872b40025e3fbccfefd47bb54 100644
+--- a/packages/core/src/queries/roles-scopes.ts
++++ b/packages/core/src/queries/roles-scopes.ts
+@@ -1,4 +1,4 @@
+-import type { RolesScope } from '@logto/schemas';
++import type { CreateRolesScope, RolesScope } from '@logto/schemas';
+ import { RolesScopes } from '@logto/schemas';
+ import { convertToIdentifiers } from '@logto/shared';
+ import type { CommonQueryMethods } from 'slonik';
+@@ -9,11 +9,11 @@ import { DeletionError } from '#src/errors/SlonikError/index.js';
+ const { table, fields } = convertToIdentifiers(RolesScopes);
+ 
+ export const createRolesScopesQueries = (pool: CommonQueryMethods) => {
+-  const insertRolesScopes = async (rolesScopes: RolesScope[]) =>
++  const insertRolesScopes = async (rolesScopes: CreateRolesScope[]) =>
+     pool.query(sql`
+-      insert into ${table} (${fields.scopeId}, ${fields.roleId}) values
++      insert into ${table} (${fields.id}, ${fields.scopeId}, ${fields.roleId}) values
+       ${sql.join(
+-        rolesScopes.map(({ scopeId, roleId }) => sql`(${scopeId}, ${roleId})`),
++        rolesScopes.map(({ id, scopeId, roleId }) => sql`(${id}, ${scopeId}, ${roleId})`),
+         sql`, `
+       )}
+     `);
+diff --git a/packages/core/src/queries/roles.test.ts b/packages/core/src/queries/roles.test.ts
+index e7376dbeb1df714d9f3086042ae34977916d6188..f1e7fffe125eb168b24b8c0f45ac59773bbc244a 100644
+--- a/packages/core/src/queries/roles.test.ts
++++ b/packages/core/src/queries/roles.test.ts
+@@ -125,7 +125,7 @@ describe('roles query', () => {
+     const keys = excludeAutoSetFields(Roles.fieldKeys);
+ 
+     const expectSql = `
+-      insert into "roles" ("id", "name", "description")
++      insert into "roles" ("tenant_id", "id", "name", "description")
+       values (${keys.map((_, index) => `$${index + 1}`).join(', ')})
+       returning *
+     `;
+diff --git a/packages/core/src/queries/roles.ts b/packages/core/src/queries/roles.ts
+index cdfcad2ab0fcb98b6081874ca53eb749a7cf09d9..beeb5f1c770dc60ec234a4bb9a318a4dd1c6a2e6 100644
+--- a/packages/core/src/queries/roles.ts
++++ b/packages/core/src/queries/roles.ts
+@@ -99,7 +99,7 @@ export const createRolesQueries = (pool: CommonQueryMethods) => {
+       ${conditionalSql(excludeRoleId, (id) => sql`and ${fields.id}<>${id}`)}
+     `);
+ 
+-  const insertRoles = async (roles: Role[]) =>
++  const insertRoles = async (roles: CreateRole[]) =>
+     pool.query(sql`
+       insert into ${table} (${fields.id}, ${fields.name}, ${fields.description}) values
+       ${sql.join(
+diff --git a/packages/core/src/queries/sign-in-experience.test.ts b/packages/core/src/queries/sign-in-experience.test.ts
+index 1f64c06d2d7e6dd0833b8673361523286ffd2a25..51e5048ac4ff38ccc1a0dd5667b691e43b3f8141 100644
+--- a/packages/core/src/queries/sign-in-experience.test.ts
++++ b/packages/core/src/queries/sign-in-experience.test.ts
+@@ -21,7 +21,7 @@ const { findDefaultSignInExperience, updateDefaultSignInExperience } =
+ describe('sign-in-experience query', () => {
+   const id = 'default';
+ 
+-  const dbvalue = {
++  const databaseValue = {
+     ...mockSignInExperience,
+     color: JSON.stringify(mockSignInExperience.color),
+     branding: JSON.stringify(mockSignInExperience.branding),
+@@ -35,7 +35,7 @@ describe('sign-in-experience query', () => {
+   it('findDefaultSignInExperience', async () => {
+     /* eslint-disable sql/no-unsafe-query */
+     const expectSql = `
+-      select "id", "color", "branding", "language_info", "terms_of_use_url", "sign_in", "sign_up", "social_sign_in_connector_targets", "sign_in_mode"
++      select "tenant_id", "id", "color", "branding", "language_info", "terms_of_use_url", "sign_in", "sign_up", "social_sign_in_connector_targets", "sign_in_mode"
+       from "sign_in_experiences"
+       where "id"=$1
+     `;
+@@ -45,10 +45,10 @@ describe('sign-in-experience query', () => {
+       expectSqlAssert(sql, expectSql);
+       expect(values).toEqual([id]);
+ 
+-      return createMockQueryResult([dbvalue]);
++      return createMockQueryResult([databaseValue]);
+     });
+ 
+-    await expect(findDefaultSignInExperience()).resolves.toEqual(dbvalue);
++    await expect(findDefaultSignInExperience()).resolves.toEqual(databaseValue);
+   });
+ 
+   it('updateDefaultSignInExperience', async () => {
+@@ -67,9 +67,9 @@ describe('sign-in-experience query', () => {
+       expectSqlAssert(sql, expectSql);
+       expect(values).toEqual([termsOfUseUrl, id]);
+ 
+-      return createMockQueryResult([dbvalue]);
++      return createMockQueryResult([databaseValue]);
+     });
+ 
+-    await expect(updateDefaultSignInExperience({ termsOfUseUrl })).resolves.toEqual(dbvalue);
++    await expect(updateDefaultSignInExperience({ termsOfUseUrl })).resolves.toEqual(databaseValue);
+   });
+ });
+diff --git a/packages/core/src/queries/users-roles.ts b/packages/core/src/queries/users-roles.ts
+index 2caf5dbd50e01117f8e3f7ebbb76b9cea01a4aba..a49c915c8aee3d34c8a25832f5bd826b38b27ce8 100644
+--- a/packages/core/src/queries/users-roles.ts
++++ b/packages/core/src/queries/users-roles.ts
+@@ -1,4 +1,4 @@
+-import type { UsersRole } from '@logto/schemas';
++import type { CreateUsersRole, UsersRole } from '@logto/schemas';
+ import { RolesScopes, UsersRoles } from '@logto/schemas';
+ import { conditionalSql, convertToIdentifiers } from '@logto/shared';
+ import type { CommonQueryMethods } from 'slonik';
+@@ -42,11 +42,11 @@ export const createUsersRolesQueries = (pool: CommonQueryMethods) => {
+       ${conditionalSql(limit, (value) => sql`limit ${value}`)}
+     `);
+ 
+-  const insertUsersRoles = async (usersRoles: UsersRole[]) =>
++  const insertUsersRoles = async (usersRoles: CreateUsersRole[]) =>
+     pool.query(sql`
+-      insert into ${table} (${fields.userId}, ${fields.roleId}) values
++      insert into ${table} (${fields.id}, ${fields.userId}, ${fields.roleId}) values
+       ${sql.join(
+-        usersRoles.map(({ userId, roleId }) => sql`(${userId}, ${roleId})`),
++        usersRoles.map(({ id, userId, roleId }) => sql`(${id}, ${userId}, ${roleId})`),
+         sql`, `
+       )}
+     `);
+diff --git a/packages/core/src/routes/admin-user-role.test.ts b/packages/core/src/routes/admin-user-role.test.ts
+index 2b1853a74442dabe68be30c81c40be2238e43301..6122a767a88730777e3cee7ceb3adfee56aa83e1 100644
+--- a/packages/core/src/routes/admin-user-role.test.ts
++++ b/packages/core/src/routes/admin-user-role.test.ts
+@@ -1,11 +1,14 @@
+ import { pickDefault } from '@logto/shared/esm';
+ 
+ import { mockRole, mockUser } from '#src/__mocks__/index.js';
++import { mockId, mockStandardId } from '#src/test-utils/nanoid.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
+ const { jest } = import.meta;
+ 
++await mockStandardId();
++
+ const users = { findUserById: jest.fn() };
+ 
+ const roles = {
+@@ -14,7 +17,6 @@ const roles = {
+   countRoles: jest.fn(async () => ({ count: 1 })),
+   findRoles: jest.fn(async () => [mockRole]),
+ };
+-const { findRolesByRoleIds } = roles;
+ 
+ const usersRoles = {
+   findUsersRolesByUserId: jest.fn(),
+@@ -43,7 +45,9 @@ describe('user role routes', () => {
+       roleIds: [mockRole.id],
+     });
+     expect(response.status).toEqual(201);
+-    expect(insertUsersRoles).toHaveBeenCalledWith([{ userId: mockUser.id, roleId: mockRole.id }]);
++    expect(insertUsersRoles).toHaveBeenCalledWith([
++      { id: mockId, userId: mockUser.id, roleId: mockRole.id },
++    ]);
+   });
+ 
+   it('DELETE /users/:id/roles/:roleId', async () => {
+diff --git a/packages/core/src/routes/admin-user-role.ts b/packages/core/src/routes/admin-user-role.ts
+index 7f25819403ecea1bfbd1c726111bec15f9b74555..bc126fd917ab9a118256a0184c87e425a11c15ea 100644
+--- a/packages/core/src/routes/admin-user-role.ts
++++ b/packages/core/src/routes/admin-user-role.ts
+@@ -1,3 +1,4 @@
++import { generateStandardId } from '@logto/core-kit';
+ import { tryThat } from '@logto/shared';
+ import { object, string } from 'zod';
+ 
+@@ -89,7 +90,9 @@ export default function adminUserRoleRoutes<T extends AuthedRouter>(
+       }
+ 
+       await Promise.all(roleIds.map(async (roleId) => findRoleById(roleId)));
+-      await insertUsersRoles(roleIds.map((roleId) => ({ userId, roleId })));
++      await insertUsersRoles(
++        roleIds.map((roleId) => ({ id: generateStandardId(), userId, roleId }))
++      );
+       ctx.status = 201;
+ 
+       return next();
+diff --git a/packages/core/src/routes/admin-user.test.ts b/packages/core/src/routes/admin-user.test.ts
+index 2a91976db9416017a179f510a44dea29095d10f8..2ebe72f6fde8838c017c95cc1d9f44cebd34e86a 100644
+--- a/packages/core/src/routes/admin-user.test.ts
++++ b/packages/core/src/routes/admin-user.test.ts
+@@ -67,7 +67,9 @@ const mockedQueries = {
+   },
+   roles: {
+     findRolesByRoleNames: jest.fn(
+-      async (): Promise<Role[]> => [{ id: 'role_id', name: 'admin', description: 'none' }]
++      async (): Promise<Role[]> => [
++        { tenantId: 'fake_tenant', id: 'role_id', name: 'admin', description: 'none' },
++      ]
+     ),
+   },
+   usersRoles: {
+diff --git a/packages/core/src/routes/application.ts b/packages/core/src/routes/application.ts
+index 3a6f120ad7eb6f0d33b9a7eafaecbfce4ce3336c..b292f44670500f42f03218f15e6427c4ab138dc1 100644
+--- a/packages/core/src/routes/application.ts
++++ b/packages/core/src/routes/application.ts
+@@ -112,7 +112,9 @@ export default function applicationRoutes<T extends AuthedRouter>(
+         );
+ 
+         if (isAdmin && !originalIsAdmin) {
+-          await insertApplicationsRoles([{ applicationId: id, roleId: adminConsoleAdminRoleId }]);
++          await insertApplicationsRoles([
++            { id: generateStandardId(), applicationId: id, roleId: adminConsoleAdminRoleId },
++          ]);
+         } else if (!isAdmin && originalIsAdmin) {
+           await deleteApplicationRole(id, adminConsoleAdminRoleId);
+         }
+diff --git a/packages/core/src/routes/custom-phrase.test.ts b/packages/core/src/routes/custom-phrase.test.ts
+index 4d1439df543af7ed84b4a85df6aaac6b18a00d2a..03760168badcaa5f7506db06c6a35f1ba6871e30 100644
+--- a/packages/core/src/routes/custom-phrase.test.ts
++++ b/packages/core/src/routes/custom-phrase.test.ts
+@@ -1,16 +1,20 @@
+ import en from '@logto/phrases-ui/lib/locales/en.js';
+-import type { CustomPhrase, SignInExperience } from '@logto/schemas';
++import { CustomPhrase } from '@logto/schemas';
++import type { SignInExperience } from '@logto/schemas';
+ import { pickDefault, createMockUtils } from '@logto/shared/esm';
+ 
+ import { mockZhCnCustomPhrase, trTrTag, zhCnTag } from '#src/__mocks__/custom-phrase.js';
+ import { mockSignInExperience } from '#src/__mocks__/index.js';
+ import RequestError from '#src/errors/RequestError/index.js';
++import { mockId, mockStandardId } from '#src/test-utils/nanoid.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
+ const { jest } = import.meta;
+ const { mockEsm } = createMockUtils(jest);
+ 
++await mockStandardId();
++
+ const mockLanguageTag = zhCnTag;
+ const mockPhrase = mockZhCnCustomPhrase;
+ const mockCustomPhrases: Record<string, CustomPhrase> = {
+@@ -78,11 +82,13 @@ describe('customPhraseRoutes', () => {
+ 
+     it('should return all custom phrases', async () => {
+       const mockCustomPhrase = {
++        tenantId: 'fake_tenant',
++        id: 'fake_id',
+         languageTag: 'zh-HK',
+         translation: {
+           input: { username: '用戶名', password: '密碼' },
+         },
+-      };
++      } satisfies CustomPhrase;
+       findAllCustomPhrases.mockImplementationOnce(async () => [mockCustomPhrase]);
+       const response = await customPhraseRequest.get('/custom-phrases');
+       expect(response.status).toEqual(200);
+@@ -123,6 +129,7 @@ describe('customPhraseRoutes', () => {
+         input: { ...inputTranslation, password: '' },
+       });
+       expect(upsertCustomPhrase).toBeCalledWith({
++        id: mockId,
+         languageTag: mockLanguageTag,
+         translation: { input: inputTranslation },
+       });
+@@ -143,7 +150,9 @@ describe('customPhraseRoutes', () => {
+ 
+     it('should call upsertCustomPhrase with specified language tag', async () => {
+       await customPhraseRequest.put(`/custom-phrases/${mockLanguageTag}`).send(translation);
+-      expect(upsertCustomPhrase).toBeCalledWith(mockCustomPhrases[mockLanguageTag]);
++      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
++      const { tenantId, ...phrase } = mockCustomPhrases[mockLanguageTag]!;
++      expect(upsertCustomPhrase).toBeCalledWith(phrase);
+     });
+ 
+     it('should return custom phrase after upserting', async () => {
+diff --git a/packages/core/src/routes/custom-phrase.ts b/packages/core/src/routes/custom-phrase.ts
+index 4e1f0a0b2ede21e60b19a284fa2f9ba2175c1453..e3cf1496da547157bbcee4e23090c3222bb62323 100644
+--- a/packages/core/src/routes/custom-phrase.ts
++++ b/packages/core/src/routes/custom-phrase.ts
+@@ -1,3 +1,4 @@
++import { generateStandardId } from '@logto/core-kit';
+ import { languageTagGuard } from '@logto/language-kit';
+ import resource from '@logto/phrases-ui';
+ import type { Translation } from '@logto/schemas';
+@@ -79,7 +80,7 @@ export default function customPhraseRoutes<T extends AuthedRouter>(
+         new RequestError('localization.invalid_translation_structure')
+       );
+ 
+-      ctx.body = await upsertCustomPhrase({ languageTag, translation });
++      ctx.body = await upsertCustomPhrase({ id: generateStandardId(), languageTag, translation });
+ 
+       return next();
+     }
+diff --git a/packages/core/src/routes/interaction/actions/submit-interaction.ts b/packages/core/src/routes/interaction/actions/submit-interaction.ts
+index dc025cb0a1ba6b58f840016236dc2f3643ad6178..5ccc1f6ce9d550d2f2fc854db41add7d958739fa 100644
+--- a/packages/core/src/routes/interaction/actions/submit-interaction.ts
++++ b/packages/core/src/routes/interaction/actions/submit-interaction.ts
+@@ -143,7 +143,6 @@ export default async function submitInteraction(
+   log?: LogEntry
+ ) {
+   const { hasActiveUsers, findUserById, updateUserById } = queries.users;
+-  const { insertUsersRoles } = queries.usersRoles;
+ 
+   const {
+     users: { generateUserId, insertUser },
+diff --git a/packages/core/src/routes/log.test.ts b/packages/core/src/routes/log.test.ts
+index 10b64635beb1d67a8f0f06be7e1fde88ee0bb3b6..dffd14c3be36d24c4a31971f6c740f8485d488d0 100644
+--- a/packages/core/src/routes/log.test.ts
++++ b/packages/core/src/routes/log.test.ts
+@@ -8,7 +8,7 @@ import { createRequester } from '#src/utils/test-utils.js';
+ const { jest } = import.meta;
+ 
+ const mockBody = { key: 'a', payload: { key: 'a', result: LogResult.Success }, createdAt: 123 };
+-const mockLog: Log = { id: '1', ...mockBody };
++const mockLog: Log = { tenantId: 'fake_tenant', id: '1', ...mockBody };
+ const mockLogs = [mockLog, { id: '2', ...mockBody }];
+ 
+ const logs = {
+diff --git a/packages/core/src/routes/phrase.test.ts b/packages/core/src/routes/phrase.test.ts
+index 2c78b3c7365e80eec3ca593b732b8023a595aec9..dfb1746c57e6965001ff06fdea3486c0859a1d53 100644
+--- a/packages/core/src/routes/phrase.test.ts
++++ b/packages/core/src/routes/phrase.test.ts
+@@ -32,7 +32,12 @@ const { default: detectLanguageSpy } = mockEsm('#src/i18n/detect-language.js', (
+ const customPhrases = {
+   findAllCustomLanguageTags: jest.fn(async () => [customizedLanguage]),
+   findCustomPhraseByLanguageTag: jest.fn(
+-    async (tag: string): Promise<CustomPhrase> => ({ languageTag: tag, translation: {} })
++    async (tag: string): Promise<CustomPhrase> => ({
++      tenantId: 'fake_tenant',
++      id: 'fake_id',
++      languageTag: tag,
++      translation: {},
++    })
+   ),
+ } satisfies Partial<Queries['customPhrases']>;
+ const { findAllCustomLanguageTags } = customPhrases;
+diff --git a/packages/core/src/routes/resource.test.ts b/packages/core/src/routes/resource.test.ts
+index d72b064eba86c0c459c26d29a83675ac71a18d23..1829f3aac8a00f23093164227653529d96cc415f 100644
+--- a/packages/core/src/routes/resource.test.ts
++++ b/packages/core/src/routes/resource.test.ts
+@@ -90,6 +90,7 @@ describe('resource routes', () => {
+ 
+     expect(response.status).toEqual(200);
+     expect(response.body).toEqual({
++      tenantId: 'fake_tenant',
+       id: 'randomId',
+       name,
+       indicator,
+diff --git a/packages/core/src/routes/role.scope.test.ts b/packages/core/src/routes/role.scope.test.ts
+index 50f7ef108dd80d474170639795c3ebe0c35526bd..5a9056401835b649c6fd4a5196cfeac4bd7fa35e 100644
+--- a/packages/core/src/routes/role.scope.test.ts
++++ b/packages/core/src/routes/role.scope.test.ts
+@@ -2,11 +2,14 @@ import type { Role } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
+ 
+ import { mockRole, mockScope, mockResource } from '#src/__mocks__/index.js';
++import { mockId, mockStandardId } from '#src/test-utils/nanoid.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
+ const { jest } = import.meta;
+ 
++await mockStandardId();
++
+ const roles = {
+   findRoles: jest.fn(async (): Promise<Role[]> => [mockRole]),
+   countRoles: jest.fn(async () => ({ count: 10 })),
+@@ -77,7 +80,7 @@ describe('role scope routes', () => {
+     });
+     expect(response.status).toEqual(200);
+     expect(insertRolesScopes).toHaveBeenCalledWith([
+-      { roleId: mockRole.id, scopeId: mockScope.id },
++      { id: mockId, roleId: mockRole.id, scopeId: mockScope.id },
+     ]);
+   });
+ 
+diff --git a/packages/core/src/routes/role.scope.ts b/packages/core/src/routes/role.scope.ts
+index dff3f986e6adc86e42d5595eef895153a7e11b74..b609c0785d1d03eb5987e3afca3c3b9013bb292b 100644
+--- a/packages/core/src/routes/role.scope.ts
++++ b/packages/core/src/routes/role.scope.ts
+@@ -1,3 +1,4 @@
++import { generateStandardId } from '@logto/core-kit';
+ import type { ScopeResponse } from '@logto/schemas';
+ import { tryThat } from '@logto/shared';
+ import { object, string } from 'zod';
+@@ -110,7 +111,9 @@ export default function roleScopeRoutes<T extends AuthedRouter>(
+       }
+ 
+       await Promise.all(scopeIds.map(async (scopeId) => findScopeById(scopeId)));
+-      await insertRolesScopes(scopeIds.map((scopeId) => ({ roleId: id, scopeId })));
++      await insertRolesScopes(
++        scopeIds.map((scopeId) => ({ id: generateStandardId(), roleId: id, scopeId }))
++      );
+ 
+       const newRolesScopes = await findRolesScopesByRoleId(id);
+       const scopes = await findScopesByIds(newRolesScopes.map(({ scopeId }) => scopeId));
+diff --git a/packages/core/src/routes/role.test.ts b/packages/core/src/routes/role.test.ts
+index cbbc7e70314c480f7b61e3546293c550ad7aa600..5c64dafe55ceb6320ca6477dafc83aa8c0a9f624 100644
+--- a/packages/core/src/routes/role.test.ts
++++ b/packages/core/src/routes/role.test.ts
+@@ -2,11 +2,14 @@ import type { Role } from '@logto/schemas';
+ import { pickDefault } from '@logto/shared/esm';
+ 
+ import { mockRole, mockScope, mockUser, mockResource } from '#src/__mocks__/index.js';
++import { mockId, mockStandardId } from '#src/test-utils/nanoid.js';
+ import { MockTenant } from '#src/test-utils/tenant.js';
+ import { createRequester } from '#src/utils/test-utils.js';
+ 
+ const { jest } = import.meta;
+ 
++await mockStandardId();
++
+ const roles = {
+   findRoles: jest.fn(async (): Promise<Role[]> => [mockRole]),
+   countRoles: jest.fn(async () => ({ count: 10 })),
+@@ -15,12 +18,14 @@ const roles = {
+   insertRole: jest.fn(async (data) => ({
+     ...data,
+     id: mockRole.id,
++    tenantId: 'fake_tenant',
+   })),
+   deleteRoleById: jest.fn(),
+   findRoleById: jest.fn(),
+   updateRoleById: jest.fn(async (id, data) => ({
+     ...mockRole,
+     ...data,
++    tenantId: 'fake_tenant',
+   })),
+   findRolesByRoleIds: jest.fn(),
+ };
+@@ -172,7 +177,9 @@ describe('role routes', () => {
+       userIds: [mockUser.id],
+     });
+     expect(response.status).toEqual(201);
+-    expect(insertUsersRoles).toHaveBeenCalledWith([{ userId: mockUser.id, roleId: mockRole.id }]);
++    expect(insertUsersRoles).toHaveBeenCalledWith([
++      { id: mockId, userId: mockUser.id, roleId: mockRole.id },
++    ]);
+   });
+ 
+   it('DELETE /roles/:id/users/:userId', async () => {
+diff --git a/packages/core/src/routes/role.ts b/packages/core/src/routes/role.ts
+index aa80efd8d276d22f6242e3d310e3007b99a62a60..2e51cfd4ed7a4711ec1d63aaa11da1f7f868c579 100644
+--- a/packages/core/src/routes/role.ts
++++ b/packages/core/src/routes/role.ts
+@@ -1,4 +1,4 @@
+-import { buildIdGenerator } from '@logto/core-kit';
++import { generateStandardId } from '@logto/core-kit';
+ import type { RoleResponse } from '@logto/schemas';
+ import { userInfoSelectFields, Roles } from '@logto/schemas';
+ import { tryThat } from '@logto/shared';
+@@ -13,8 +13,6 @@ import { parseSearchParamsForSearch } from '#src/utils/search.js';
+ 
+ import type { AuthedRouter, RouterInitArgs } from './types.js';
+ 
+-const roleId = buildIdGenerator(21);
+-
+ export default function roleRoutes<T extends AuthedRouter>(
+   ...[router, { queries }]: RouterInitArgs<T>
+ ) {
+@@ -108,12 +106,14 @@ export default function roleRoutes<T extends AuthedRouter>(
+ 
+       const role = await insertRole({
+         ...roleBody,
+-        id: roleId(),
++        id: generateStandardId(),
+       });
+ 
+       if (scopeIds) {
+         await Promise.all(scopeIds.map(async (scopeId) => findScopeById(scopeId)));
+-        await insertRolesScopes(scopeIds.map((scopeId) => ({ roleId: role.id, scopeId })));
++        await insertRolesScopes(
++          scopeIds.map((scopeId) => ({ id: generateStandardId(), roleId: role.id, scopeId }))
++        );
+       }
+ 
+       ctx.body = role;
+@@ -250,7 +250,9 @@ export default function roleRoutes<T extends AuthedRouter>(
+       }
+ 
+       await Promise.all(userIds.map(async (userId) => findUserById(userId)));
+-      await insertUsersRoles(userIds.map((userId) => ({ roleId: id, userId })));
++      await insertUsersRoles(
++        userIds.map((userId) => ({ id: generateStandardId(), roleId: id, userId }))
++      );
+       ctx.status = 201;
+ 
+       return next();
+diff --git a/packages/core/src/routes/setting.test.ts b/packages/core/src/routes/setting.test.ts
+index 3065c29d7597657a490d7891559742de368703af..216b5fb1bca37f4a68d931f379019f0acd19a932 100644
+--- a/packages/core/src/routes/setting.test.ts
++++ b/packages/core/src/routes/setting.test.ts
+@@ -37,6 +37,7 @@ describe('settings routes', () => {
+ 
+     expect(response.status).toEqual(200);
+     expect(response.body).toEqual({
++      tenantId: 'fake_tenant',
+       adminConsole,
+     });
+   });
+diff --git a/packages/core/src/test-utils/nanoid.ts b/packages/core/src/test-utils/nanoid.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e719e802712d49635979026da696cc612f712a8
+--- /dev/null
++++ b/packages/core/src/test-utils/nanoid.ts
+@@ -0,0 +1,9 @@
++import { createMockUtils } from '@logto/shared/esm';
++
++const { mockEsmWithActual } = createMockUtils(import.meta.jest);
++
++export const mockId = 'mockId';
++export const mockStandardId = async () =>
++  mockEsmWithActual('@logto/core-kit', () => ({
++    generateStandardId: () => mockId,
++  }));
+diff --git a/packages/schemas/alterations/next-1674032095.1-dedup-resources-constraint.ts b/packages/schemas/alterations/next-1674032095.1-dedup-resources-constraint.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..53083993f474fcac5d012abefb17dc759a4c6c33
+--- /dev/null
++++ b/packages/schemas/alterations/next-1674032095.1-dedup-resources-constraint.ts
+@@ -0,0 +1,21 @@
++import { sql } from 'slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++/** Drop `resources_indicator_key` unique constraint since it's duplicated with the unique index. */
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    await pool.query(sql`
++      alter table resources
++        drop constraint resources_indicator_key;
++    `);
++  },
++  down: async (pool) => {
++    await pool.query(sql`
++      alter table resources
++        add constraint resources_indicator_key unique (indicator);
++    `);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1674032095.2-oidc-model-pkey.ts b/packages/schemas/alterations/next-1674032095.2-oidc-model-pkey.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..080881e19aca40d36586ba4971944d2401dfff7a
+--- /dev/null
++++ b/packages/schemas/alterations/next-1674032095.2-oidc-model-pkey.ts
+@@ -0,0 +1,25 @@
++import { sql } from 'slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    await pool.query(sql`
++      alter table oidc_model_instances
++        drop constraint oidc_model_instances_pkey,
++        add primary key (id),
++        add constraint oidc_model_instances__model_name_id
++          unique (model_name, id);
++    `);
++  },
++  down: async (pool) => {
++    await pool.query(sql`
++      alter table oidc_model_instances
++        drop constraint oidc_model_instances_pkey,
++        drop constraint oidc_model_instances__model_name_id,
++        add primary key (model_name, id);
++    `);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1674032095.3-tenant-table.ts b/packages/schemas/alterations/next-1674032095.3-tenant-table.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..184afe09e3b005d60dc9c6dcc64e510377d48801
+--- /dev/null
++++ b/packages/schemas/alterations/next-1674032095.3-tenant-table.ts
+@@ -0,0 +1,28 @@
++import { sql } from 'slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++const defaultTenantId = 'default';
++const getId = (value: string) => sql.identifier([value]);
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    await pool.query(sql`
++      create table tenants (
++        id varchar(21) not null,
++        db_user_password varchar(128),
++        primary key (id)
++      );
++    `);
++
++    await pool.query(sql`
++      insert into tenants (${getId('id')}, ${getId('db_user_password')})
++      values (${defaultTenantId}, null);
++    `);
++  },
++  down: async (pool) => {
++    await pool.query(sql`drop table tenants;`);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1674032095.4-add-id-column.ts b/packages/schemas/alterations/next-1674032095.4-add-id-column.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5bfded998a93ea3d5e8eac9ea8f9560f7215812
+--- /dev/null
++++ b/packages/schemas/alterations/next-1674032095.4-add-id-column.ts
+@@ -0,0 +1,134 @@
++import { sql } from 'slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++// https://github.com/viascom/nanoid-postgres/blob/main/nanoid.sql
++// Removed `_-` from the default alphabet to match our JS ID generator.
++const createNanoId = sql`
++  /*
++   * Copyright 2022 Viascom Ltd liab. Co
++   *
++   * Licensed to the Apache Software Foundation (ASF) under one
++   * or more contributor license agreements.  See the NOTICE file
++   * distributed with this work for additional information
++   * regarding copyright ownership.  The ASF licenses this file
++   * to you under the Apache License, Version 2.0 (the
++   * "License"); you may not use this file except in compliance
++   * with the License.  You may obtain a copy of the License at
++   *
++   *   http://www.apache.org/licenses/LICENSE-2.0
++   *
++   * Unless required by applicable law or agreed to in writing,
++   * software distributed under the License is distributed on an
++   * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++   * KIND, either express or implied.  See the License for the
++   * specific language governing permissions and limitations
++   * under the License.
++   */
++
++  CREATE EXTENSION IF NOT EXISTS pgcrypto;
++
++  CREATE OR REPLACE FUNCTION nanoid(size int DEFAULT 21, alphabet text DEFAULT '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')
++      RETURNS text
++      LANGUAGE plpgsql
++      volatile
++  AS
++  $$
++  DECLARE
++      idBuilder     text := '';
++      i             int  := 0;
++      bytes         bytea;
++      alphabetIndex int;
++      mask          int;
++      step          int;
++  BEGIN
++      mask := (2 << cast(floor(log(length(alphabet) - 1) / log(2)) as int)) - 1;
++      step := cast(ceil(1.6 * mask * size / length(alphabet)) AS int);
++
++      while true
++          loop
++              bytes := gen_random_bytes(size);
++              while i < size
++                  loop
++                      alphabetIndex := (get_byte(bytes, i) & mask) + 1;
++                      if alphabetIndex <= length(alphabet) then
++                          idBuilder := idBuilder || substr(alphabet, alphabetIndex, 1);
++                          if length(idBuilder) = size then
++                              return idBuilder;
++                          end if;
++                      end if;
++                      i = i + 1;
++                  end loop;
++
++              i := 0;
++          end loop;
++  END
++  $$;
++`;
++
++const getId = (value: string) => sql.identifier([value]);
++
++type TableInfo = {
++  table: string;
++  primaryKeys: string[];
++};
++
++const tablesWithId: TableInfo[] = [
++  { table: 'applications_roles', primaryKeys: ['application_id', 'role_id'] },
++  { table: 'custom_phrases', primaryKeys: ['language_tag'] },
++  { table: 'roles_scopes', primaryKeys: ['role_id', 'scope_id'] },
++  { table: 'users_roles', primaryKeys: ['user_id', 'role_id'] },
++];
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    await pool.query(createNanoId);
++
++    // Add id column to tables
++    await Promise.all(
++      tablesWithId.map(async ({ table, primaryKeys }) =>
++        pool.query(sql`
++          alter table ${getId(table)}
++            add column id varchar(21) not null default nanoid(),
++            drop constraint ${getId(table + '_pkey')},
++            add primary key (id),
++            add constraint ${getId(table + '__' + primaryKeys.join('_'))}
++              unique (${sql.join(
++                primaryKeys.map((key) => getId(key)),
++                sql`, `
++              )});
++        `)
++      )
++    );
++
++    // Nano IDs should be generated by JS to align with other tables, so we drop the default value here.
++    // Also usually backend server has a better specification. :-)
++    await Promise.all(
++      tablesWithId.map(async ({ table }) =>
++        pool.query(sql`
++          alter table ${getId(table)} alter column id drop default;
++        `)
++      )
++    );
++
++    await pool.query(sql`drop function nanoid;`);
++  },
++  down: async (pool) => {
++    // Add id column to tables
++    await Promise.all(
++      tablesWithId.map(async ({ table, primaryKeys }) =>
++        pool.query(sql`
++          alter table ${getId(table)}
++            drop column id,
++            drop constraint ${getId(table + '__' + primaryKeys.join('_'))},
++            add primary key (${sql.join(
++              primaryKeys.map((key) => getId(key)),
++              sql`, `
++            )});
++        `)
++      )
++    );
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1674032095.5-multi-tenancy.ts b/packages/schemas/alterations/next-1674032095.5-multi-tenancy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b993328da1a1cf51994266e0a8b6c57039362ef6
+--- /dev/null
++++ b/packages/schemas/alterations/next-1674032095.5-multi-tenancy.ts
+@@ -0,0 +1,229 @@
++import { sql } from 'slonik';
++import { raw } from 'slonik-sql-tag-raw';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++const getId = (value: string) => sql.identifier([value]);
++const tenantId = sql.identifier(['tenant_id']);
++
++const tables: string[] = [
++  'applications',
++  'applications_roles',
++  'connectors',
++  'custom_phrases',
++  'logs',
++  'oidc_model_instances',
++  'passcodes',
++  'resources',
++  'roles_scopes',
++  'roles',
++  'scopes',
++  'settings',
++  'sign_in_experiences',
++  'users_roles',
++  'users',
++];
++
++type IndexInfo = {
++  table: string;
++  indexes: Array<{ name?: string; columns: string[]; strategy?: 'drop-only' }>;
++};
++
++const indexes: IndexInfo[] = [
++  {
++    table: 'logs',
++    indexes: [
++      { columns: ['key'] },
++      { columns: ['created_at'], strategy: 'drop-only' },
++      { name: 'user_id', columns: ["(payload->>'user_id') nulls last"] },
++      { name: 'application_id', columns: ["(payload->>'application_id') nulls last"] },
++    ],
++  },
++  {
++    table: 'oidc_model_instances',
++    indexes: [
++      { name: 'model_name_payload_user_code', columns: ['model_name', "(payload->>'userCode')"] },
++      { name: 'model_name_payload_uid', columns: ['model_name', "(payload->>'uid')"] },
++      { name: 'model_name_payload_grant_id', columns: ['model_name', "(payload->>'grantId')"] },
++    ],
++  },
++  {
++    table: 'passcodes',
++    indexes: [
++      { columns: ['interaction_jti', 'type'] },
++      { columns: ['email', 'type'] },
++      { columns: ['phone', 'type'] },
++    ],
++  },
++  {
++    table: 'users',
++    indexes: [{ columns: ['name'] }, { columns: ['created_at'], strategy: 'drop-only' }],
++  },
++];
++
++type ConstraintInfo = {
++  table: string;
++  columns: string[];
++  original?: 'index';
++};
++
++const constraints: ConstraintInfo[] = [
++  { table: 'applications_roles', columns: ['application_id', 'role_id'] },
++  { table: 'custom_phrases', columns: ['language_tag'] },
++  { table: 'oidc_model_instances', columns: ['model_name', 'id'] },
++  { table: 'roles_scopes', columns: ['role_id', 'scope_id'] },
++  { table: 'users_roles', columns: ['user_id', 'role_id'] },
++  { table: 'resources', columns: ['indicator'], original: 'index' },
++  { table: 'roles', columns: ['name'], original: 'index' },
++  { table: 'scopes', columns: ['resource_id', 'name'], original: 'index' },
++];
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    // Add `tenant_id` column and create index accordingly
++    await Promise.all(
++      tables.map(async (tableName) => {
++        // Add `tenant_id` column and set existing data to the default tenant
++        await pool.query(sql`
++          alter table ${getId(tableName)}
++            add column ${tenantId} varchar(21) not null default 'default'
++              references tenants (id) on update cascade on delete cascade;
++        `);
++
++        // Column should not have a default tenant ID, it should be always assigned manually or by a trigger
++        await pool.query(sql`
++          alter table ${getId(tableName)}
++            alter column ${tenantId} drop default;
++        `);
++
++        // Skip OIDC model instances since we always query them with a model name
++        if (tableName !== 'oidc_model_instances') {
++          // Add ID index for better RLS query performance
++          await pool.query(sql`
++            create index ${getId(`${tableName}__id`)}
++              on ${getId(tableName)} (${tenantId}, id);
++          `);
++        }
++      })
++    );
++
++    // Update indexes
++    await Promise.all(
++      indexes.flatMap(({ table, indexes }) =>
++        indexes.map(async ({ name, columns, strategy }) => {
++          const indexName = getId(`${table}__${name ?? columns.join('_')}`);
++          await pool.query(sql`drop index ${indexName}`);
++
++          if (strategy !== 'drop-only') {
++            await pool.query(
++              sql`
++                create index ${indexName} 
++                  on ${getId(table)} (
++                    ${tenantId},
++                    ${sql.join(
++                      columns.map((column) => raw(column)),
++                      sql`, `
++                    )}
++                  );
++              `
++            );
++          }
++        })
++      )
++    );
++
++    // Update constraints
++    await Promise.all(
++      constraints.map(async ({ table, columns, original }) => {
++        const indexName = getId(`${table}__${columns.join('_')}`);
++
++        if (original === 'index') {
++          await pool.query(sql`drop index ${indexName}`);
++        }
++
++        await pool.query(sql`
++          alter table ${getId(table)}
++            ${original === 'index' ? sql`` : sql`drop constraint ${indexName},`}
++            add constraint ${indexName} unique (
++              ${tenantId},
++              ${sql.join(
++                columns.map((column) => raw(column)),
++                sql`, `
++              )}
++            );
++        `);
++      })
++    );
++  },
++  down: async (pool) => {
++    // Restore constraints
++    await Promise.all(
++      constraints.map(async ({ table, columns, original }) => {
++        const indexName = getId(`${table}__${columns.join('_')}`);
++
++        await pool.query(sql`
++          alter table ${getId(table)}
++            drop constraint ${indexName};
++        `);
++
++        await (original === 'index'
++          ? pool.query(sql`
++            create unique index ${indexName}
++              on ${getId(table)} (
++                ${sql.join(
++                  columns.map((column) => raw(column)),
++                  sql`, `
++                )}
++              )
++          `)
++          : pool.query(sql`
++            alter table ${getId(table)}
++              add constraint ${indexName} unique (
++                ${sql.join(
++                  columns.map((column) => raw(column)),
++                  sql`, `
++                )}
++              );
++          `));
++      })
++    );
++
++    // Restore indexes
++    await Promise.all(
++      indexes.flatMap(({ table, indexes }) =>
++        indexes.map(async ({ name, columns, strategy }) => {
++          const indexName = getId(`${table}__${name ?? columns.join('_')}`);
++
++          if (strategy !== 'drop-only') {
++            await pool.query(sql`drop index ${indexName}`);
++          }
++
++          await pool.query(
++            sql`
++              create index ${indexName} 
++                on ${getId(table)} (
++                  ${sql.join(
++                    columns.map((column) => raw(column)),
++                    sql`, `
++                  )}
++                );
++            `
++          );
++        })
++      )
++    );
++
++    // Drop `tenant_id` column cascade
++    await Promise.all(
++      tables.map(async (tableName) => {
++        // Add `tenant_id` column and set existing data to the default tenant
++        await pool.query(sql`
++          alter table ${getId(tableName)}
++            drop column ${tenantId} cascade;
++        `);
++      })
++    );
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/alterations/next-1674032095.6-add-tenant-id-trigger.ts b/packages/schemas/alterations/next-1674032095.6-add-tenant-id-trigger.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f40d0305cc432724b19146fe11e95a44fccf065
+--- /dev/null
++++ b/packages/schemas/alterations/next-1674032095.6-add-tenant-id-trigger.ts
+@@ -0,0 +1,62 @@
++import { sql } from 'slonik';
++
++import type { AlterationScript } from '../lib/types/alteration.js';
++
++const tables: string[] = [
++  'applications',
++  'applications_roles',
++  'connectors',
++  'custom_phrases',
++  'logs',
++  'oidc_model_instances',
++  'passcodes',
++  'resources',
++  'roles_scopes',
++  'roles',
++  'scopes',
++  'settings',
++  'sign_in_experiences',
++  'users_roles',
++  'users',
++];
++
++const alteration: AlterationScript = {
++  up: async (pool) => {
++    await pool.query(sql`
++      create function set_tenant_id() returns trigger as
++      $$ begin
++        select tenants.id into new.tenant_id
++            from tenants
++            where ('tenant_user_' || tenants.id) = current_user;
++
++        if new.tenant_id is null then
++            new.tenant_id := 'default';
++        end if;
++
++        return new;
++      end; $$ language plpgsql;
++    `);
++
++    await Promise.all(
++      tables.map(async (table) =>
++        pool.query(sql`
++          create trigger set_tenant_id before insert on ${sql.identifier([table])}
++          for each row execute procedure set_tenant_id();
++        `)
++      )
++    );
++  },
++  down: async (pool) => {
++    await Promise.all(
++      tables.map(async (table) =>
++        pool.query(sql`
++          drop trigger set_tenant_id on ${sql.identifier([table])};
++        `)
++      )
++    );
++
++    await pool.query(sql`drop function set_tenant_id;`);
++  },
++};
++
++export default alteration;
+diff --git a/packages/schemas/package.json b/packages/schemas/package.json
+index 8082e719b931d6a28e5eddf803ee80672835ddbd..863cb7f7beb211bb585e6cd055e49146885bf682 100644
+--- a/packages/schemas/package.json
++++ b/packages/schemas/package.json
+@@ -52,7 +52,9 @@
+     "lint-staged": "^13.0.0",
+     "pluralize": "^8.0.0",
+     "prettier": "^2.8.1",
++    "roarr": "^7.11.0",
+     "slonik": "^30.0.0",
++    "slonik-sql-tag-raw": "^1.1.4",
+     "typescript": "^4.9.4"
+   },
+   "eslintConfig": {
+diff --git a/packages/schemas/src/gen/index.ts b/packages/schemas/src/gen/index.ts
+index 566ba98d08917215228f92cf688612336090ef19..dace4a1b11e20da634f7eba57be6dd0857b49fbe 100644
+--- a/packages/schemas/src/gen/index.ts
++++ b/packages/schemas/src/gen/index.ts
+@@ -44,8 +44,8 @@ const generate = async () => {
+         // Get statements
+         const statements = paragraph
+           .split(';')
+-          .map((value) => normalizeWhitespaces(value))
+-          .map((value) => removeUnrecognizedComments(value));
++          .map((value) => removeUnrecognizedComments(value))
++          .map((value) => normalizeWhitespaces(value));
+ 
+         // Parse Table statements
+         const tables = statements
+diff --git a/packages/schemas/src/gen/schema.ts b/packages/schemas/src/gen/schema.ts
+index 73213cd661b495a2140beafe4a4231b5321b426e..964441d8e648df9eb2a772f3af4eebe3f359c833 100644
+--- a/packages/schemas/src/gen/schema.ts
++++ b/packages/schemas/src/gen/schema.ts
+@@ -6,6 +6,9 @@ import pluralize from 'pluralize';
+ 
+ import type { TableWithType } from './types.js';
+ 
++// Tenant ID should be optional for create types since it'll be generated by the database trigger
++const tenantId = 'tenant_id';
++
+ export const generateSchema = ({ name, fields }: TableWithType) => {
+   const modelName = pluralize(camelcase(name, { pascalCase: true }), 1);
+   const databaseEntryType = `Create${modelName}`;
+@@ -15,7 +18,7 @@ export const generateSchema = ({ name, fields }: TableWithType) => {
+     ...fields.map(
+       ({ name, type, isArray, nullable, hasDefaultValue }) =>
+         `  ${camelcase(name)}${conditionalString(
+-          (nullable || hasDefaultValue) && '?'
++          (nullable || hasDefaultValue || name === tenantId) && '?'
+         )}: ${type}${conditionalString(isArray && '[]')}${conditionalString(
+           nullable && !hasDefaultValue && ' | null'
+         )};`
+@@ -47,7 +50,7 @@ export const generateSchema = ({ name, fields }: TableWithType) => {
+         }${conditionalString(isString && maxLength && `.max(${maxLength})`)}${conditionalString(
+           isArray && '.array()'
+         )}${conditionalString(nullable && '.nullable()')}${conditionalString(
+-          (nullable || hasDefaultValue) && '.optional()'
++          (nullable || hasDefaultValue || name === tenantId) && '.optional()'
+         )},`;
+       }
+     ),
+diff --git a/packages/schemas/src/models/tenants.ts b/packages/schemas/src/models/tenants.ts
+index abc8353ca24e67650a21fefcd1c009abddf1aafe..454680c5231aa4f39f14b553bfab8ff4f502c96f 100644
+--- a/packages/schemas/src/models/tenants.ts
++++ b/packages/schemas/src/models/tenants.ts
+@@ -1,9 +1,10 @@
+ import { createModel } from '@withtyped/server';
+ 
+ export const Tenants = createModel(/* sql */ `
++  /* init_order = 0 */
+   create table tenants (
+-    id varchar(32) not null,
+-    db_user_password varchar(128) not null,
++    id varchar(21) not null,
++    db_user_password varchar(128),
+     primary key (id)
+   );
+ `);
+diff --git a/packages/schemas/src/seeds/application.ts b/packages/schemas/src/seeds/application.ts
+index c3214b82b1ed89466c981b6ead7ced40f4c07b46..e76cd5332ae8c7a9f01cac79ea51f9382b45e85c 100644
+--- a/packages/schemas/src/seeds/application.ts
++++ b/packages/schemas/src/seeds/application.ts
+@@ -1,5 +1,6 @@
+ import type { CreateApplication } from '../db-entries/index.js';
+ import { ApplicationType } from '../db-entries/index.js';
++import { defaultTenantId } from './tenant.js';
+ 
+ /**
+  * The fixed application ID for Admin Console.
+@@ -11,6 +12,7 @@ export const adminConsoleApplicationId = 'admin-console';
+ export const demoAppApplicationId = 'demo-app';
+ 
+ export const createDemoAppApplication = (secret: string): Readonly<CreateApplication> => ({
++  tenantId: defaultTenantId,
+   id: demoAppApplicationId,
+   secret,
+   name: 'Demo App',
+diff --git a/packages/schemas/src/seeds/index.ts b/packages/schemas/src/seeds/index.ts
+index 490bb7bd4a33504e0d573428c5d6399957ad00cc..63017e9debc501ee17ba141877c2b64c267c2e96 100644
+--- a/packages/schemas/src/seeds/index.ts
++++ b/packages/schemas/src/seeds/index.ts
+@@ -4,3 +4,4 @@ export * from './setting.js';
+ export * from './sign-in-experience.js';
+ export * from './roles.js';
+ export * from './scope.js';
++export * from './tenant.js';
+diff --git a/packages/schemas/src/seeds/resource.ts b/packages/schemas/src/seeds/resource.ts
+index 34bb5c676b65640c1eb43229b307bed279ede38e..d1f4bfff6a7e4f8156a36198ea8b231f95d9bd2d 100644
+--- a/packages/schemas/src/seeds/resource.ts
++++ b/packages/schemas/src/seeds/resource.ts
+@@ -1,8 +1,10 @@
+ import type { CreateResource } from '../db-entries/index.js';
++import { defaultTenantId } from './tenant.js';
+ 
+ export const managementResourceId = 'management-api';
+ 
+ export const managementResource: Readonly<CreateResource> = Object.freeze({
++  tenantId: defaultTenantId,
+   id: managementResourceId,
+   /**
+    * The fixed resource indicator for Management APIs.
+diff --git a/packages/schemas/src/seeds/roles.ts b/packages/schemas/src/seeds/roles.ts
+index d67d2eb86d14eb87f434fa30d5ec2190fc4cc81c..ed98c3153e5ac59df46fbb5e7591879ab70cb537 100644
+--- a/packages/schemas/src/seeds/roles.ts
++++ b/packages/schemas/src/seeds/roles.ts
+@@ -1,6 +1,9 @@
++import { generateStandardId } from '@logto/core-kit';
++
+ import type { CreateRole, CreateRolesScope } from '../db-entries/index.js';
+ import { UserRole } from '../types/index.js';
+ import { managementResourceScopeId } from './scope.js';
++import { defaultTenantId } from './tenant.js';
+ 
+ export const adminConsoleAdminRoleId = 'ac-admin-id';
+ 
+@@ -8,12 +11,15 @@ export const adminConsoleAdminRoleId = 'ac-admin-id';
+  * Default Admin Role for Admin Console.
+  */
+ export const defaultRole: Readonly<CreateRole> = {
++  tenantId: defaultTenantId,
+   id: adminConsoleAdminRoleId,
+   name: UserRole.Admin,
+   description: 'Admin role for Logto.',
+ };
+ 
+ export const defaultRoleScopeRelation: Readonly<CreateRolesScope> = {
++  id: generateStandardId(),
++  tenantId: defaultTenantId,
+   roleId: adminConsoleAdminRoleId,
+   scopeId: managementResourceScopeId,
+ };
+diff --git a/packages/schemas/src/seeds/scope.ts b/packages/schemas/src/seeds/scope.ts
+index 7eb942d37701658c52f67f25bc8383d43eb96b3a..8b3258b2ddc6d0b9ccad20356639afb365c8785c 100644
+--- a/packages/schemas/src/seeds/scope.ts
++++ b/packages/schemas/src/seeds/scope.ts
+@@ -1,9 +1,11 @@
+ import type { CreateScope } from '../db-entries/index.js';
+ import { managementResourceId } from './resource.js';
++import { defaultTenantId } from './tenant.js';
+ 
+ export const managementResourceScopeId = 'management-api-scope';
+ 
+ export const managementResourceScope: Readonly<CreateScope> = Object.freeze({
++  tenantId: defaultTenantId,
+   id: managementResourceScopeId,
+   name: 'management-api:default',
+   description: 'Default scope for management API',
+diff --git a/packages/schemas/src/seeds/setting.ts b/packages/schemas/src/seeds/setting.ts
+index 10a321e868363c267fee52d23e7ef3ae450c9a3b..24d543b49c4f8a61e9836109f7064ca7ddc87412 100644
+--- a/packages/schemas/src/seeds/setting.ts
++++ b/packages/schemas/src/seeds/setting.ts
+@@ -1,10 +1,12 @@
+ import type { CreateSetting } from '../db-entries/index.js';
+ import { AppearanceMode } from '../foundations/index.js';
++import { defaultTenantId } from './tenant.js';
+ 
+ export const defaultSettingId = 'default';
+ 
+ export const createDefaultSetting = (): Readonly<CreateSetting> =>
+   Object.freeze({
++    tenantId: defaultTenantId,
+     id: defaultSettingId,
+     adminConsole: {
+       language: 'en',
+diff --git a/packages/schemas/src/seeds/sign-in-experience.ts b/packages/schemas/src/seeds/sign-in-experience.ts
+index 4ac4a73456d1168700377236a2200eb4e886f466..1deac85e1442a926bf389f1d356c7f21e28b7310 100644
+--- a/packages/schemas/src/seeds/sign-in-experience.ts
++++ b/packages/schemas/src/seeds/sign-in-experience.ts
+@@ -3,10 +3,12 @@ import { generateDarkColor } from '@logto/core-kit';
+ import type { CreateSignInExperience } from '../db-entries/index.js';
+ import { SignInMode } from '../db-entries/index.js';
+ import { BrandingStyle, SignInIdentifier } from '../foundations/index.js';
++import { defaultTenantId } from './tenant.js';
+ 
+ const defaultPrimaryColor = '#6139F6';
+ 
+ export const defaultSignInExperience: Readonly<CreateSignInExperience> = {
++  tenantId: defaultTenantId,
+   id: 'default',
+   color: {
+     primaryColor: defaultPrimaryColor,
+@@ -52,5 +54,6 @@ export const adminConsoleSignInExperience: CreateSignInExperience = {
+     style: BrandingStyle.Logo_Slogan,
+     logoUrl: 'https://logto.io/logo.svg',
+     darkLogoUrl: 'https://logto.io/logo-dark.svg',
++    slogan: 'admin_console.welcome.title', // TODO: @simeng should we programmatically support an i18n key for slogan?
+   },
+ };
+diff --git a/packages/schemas/src/seeds/tenant.ts b/packages/schemas/src/seeds/tenant.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd733880dac2c5246d1a556fce118ec3f701423f
+--- /dev/null
++++ b/packages/schemas/src/seeds/tenant.ts
+@@ -0,0 +1,11 @@
++import type { InferModelType } from '@withtyped/server';
++
++import type { Tenants } from '../models/tenants.js';
++
++export const defaultTenantId = 'default';
++export const adminTenantId = 'admin';
++
++export const defaultTenant: InferModelType<typeof Tenants> = {
++  id: defaultTenantId,
++  dbUserPassword: null,
++};
+diff --git a/packages/schemas/tables/_functions.sql b/packages/schemas/tables/_functions.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b914d443bb290b0b6f2ccf8e092166bd894164f
+--- /dev/null
++++ b/packages/schemas/tables/_functions.sql
+@@ -0,0 +1,14 @@
++/* init_order = 0.5 */
++
++create function set_tenant_id() returns trigger as
++$$ begin
++  select tenants.id into new.tenant_id
++      from tenants
++      where ('tenant_user_' || tenants.id) = current_user;
++
++  if new.tenant_id is null then
++      new.tenant_id := 'default';
++  end if;
++
++  return new;
++end; $$ language plpgsql;
+diff --git a/packages/schemas/tables/logto_configs.sql b/packages/schemas/tables/_logto_configs.sql
+similarity index 100%
+rename from packages/schemas/tables/logto_configs.sql
+rename to packages/schemas/tables/_logto_configs.sql
+diff --git a/packages/schemas/tables/applications.sql b/packages/schemas/tables/applications.sql
+index 507bc8013eb223eaaf94bff5b02e05336950a452..3177140beef36d1d413beeb3f93ee9381b5e3c0c 100644
+--- a/packages/schemas/tables/applications.sql
++++ b/packages/schemas/tables/applications.sql
+@@ -1,6 +1,10 @@
++/* init_order = 1 */
++
+ create type application_type as enum ('Native', 'SPA', 'Traditional', 'MachineToMachine');
+ 
+ create table applications (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(21) not null,
+   name varchar(256) not null,
+   secret varchar(64) not null,
+@@ -11,3 +15,9 @@ create table applications (
+   created_at timestamptz not null default(now()),
+   primary key (id)
+ );
++
++create index applications__id
++  on applications (tenant_id, id);
++
++create trigger set_tenant_id before insert on applications
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/applications_roles.sql b/packages/schemas/tables/applications_roles.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..35a60c1c752e25085f0895e770fd8b0194a68777
+--- /dev/null
++++ b/packages/schemas/tables/applications_roles.sql
+@@ -0,0 +1,18 @@
++create table applications_roles (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
++  id varchar(21) not null,
++  application_id varchar(21) not null
++    references applications (id) on update cascade on delete cascade,
++  role_id varchar(21) not null
++    references roles (id) on update cascade on delete cascade,
++  primary key (id),
++  constraint applications_roles__application_id_role_id
++    unique (tenant_id, application_id, role_id)
++);
++
++create index applications_roles__id
++  on applications_roles (tenant_id, id);
++
++create trigger set_tenant_id before insert on applications_roles
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/connectors.sql b/packages/schemas/tables/connectors.sql
+index d8d5396f4a49e00b96f5a91c5819bd9b41fa08b7..626be2b6f5fff6e9c5a4973ccb196cb08d7139c0 100644
+--- a/packages/schemas/tables/connectors.sql
++++ b/packages/schemas/tables/connectors.sql
+@@ -1,4 +1,6 @@
+ create table connectors (
++  tenant_id varchar(21) not null 
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(128) not null,
+   sync_profile boolean not null default FALSE,
+   connector_id varchar(128) not null,
+@@ -7,3 +9,9 @@ create table connectors (
+   created_at timestamptz not null default(now()),
+   primary key (id)
+ );
++
++create index connectors__id
++  on connectors (tenant_id, id);
++
++create trigger set_tenant_id before insert on connectors
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/custom_phrases.sql b/packages/schemas/tables/custom_phrases.sql
+index 43a00c1aca8c23a14379b178af880755b79b118e..5fee2305fffd38204ede0eafa894b35007a8619d 100644
+--- a/packages/schemas/tables/custom_phrases.sql
++++ b/packages/schemas/tables/custom_phrases.sql
+@@ -1,5 +1,16 @@
+ create table custom_phrases (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
++  id varchar(21) not null,
+   language_tag varchar(16) not null,
+   translation jsonb /* @use Translation */ not null,
+-  primary key(language_tag)
++  primary key (id),
++  constraint custom_phrases__language_tag
++    unique (tenant_id, language_tag)
+ );
++
++create index custom_phrases__id
++  on custom_phrases (tenant_id, id);
++
++create trigger set_tenant_id before insert on custom_phrases
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/logs.sql b/packages/schemas/tables/logs.sql
+index 2f82b564865aace4e59ff7fcd9216222d146f152..2c4c6e6c94b7dc9340aa0a3b5bca4c584ca3e552 100644
+--- a/packages/schemas/tables/logs.sql
++++ b/packages/schemas/tables/logs.sql
+@@ -1,5 +1,6 @@
+-create table logs
+-(
++create table logs (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(21) not null,
+   key varchar(128) not null,
+   payload jsonb /* @use LogContextPayload */ not null default '{}'::jsonb,
+@@ -7,7 +8,17 @@ create table logs
+   primary key (id)
+ );
+ 
+-create index logs__key on logs (key);
+-create index logs__created_at on logs (created_at);
+-create index logs__user_id on logs ((payload->>'user_id') nulls last);
+-create index logs__application_id on logs ((payload->>'application_id') nulls last);
++create index logs__id
++  on logs (tenant_id, id);
++
++create index logs__key
++  on logs (tenant_id, key);
++
++create index logs__user_id
++  on logs (tenant_id, (payload->>'user_id') nulls last);
++
++create index logs__application_id
++  on logs (tenant_id, (payload->>'application_id') nulls last);
++
++create trigger set_tenant_id before insert on logs
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/oidc_model_instances.sql b/packages/schemas/tables/oidc_model_instances.sql
+index 6f198918c1e872a334c5b394b79bcd1e8c95a0d2..dba788edc8fea2b64827ac263cdaf6404c7c9a03 100644
+--- a/packages/schemas/tables/oidc_model_instances.sql
++++ b/packages/schemas/tables/oidc_model_instances.sql
+@@ -1,26 +1,36 @@
+ create table oidc_model_instances (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   model_name varchar(64) not null,
+   id varchar(128) not null,
+   payload jsonb /* @use OidcModelInstancePayload */ not null,
+   expires_at timestamptz not null,
+   consumed_at timestamptz,
+-  primary key (model_name, id)
++  primary key (id),
++  constraint oidc_model_instances__model_name_id
++    unique (tenant_id, model_name, id)
+ );
+ 
+ create index oidc_model_instances__model_name_payload_user_code
+-on oidc_model_instances (
+-  model_name,
+-  (payload->>'userCode')
+-);
++  on oidc_model_instances (
++    tenant_id,
++    model_name,
++    (payload->>'userCode')
++  );
+ 
+ create index oidc_model_instances__model_name_payload_uid
+-on oidc_model_instances (
+-  model_name,
+-  (payload->>'uid')
+-);
++  on oidc_model_instances (
++    tenant_id,
++    model_name,
++    (payload->>'uid')
++  );
+ 
+ create index oidc_model_instances__model_name_payload_grant_id
+-on oidc_model_instances (
+-  model_name,
+-  (payload->>'grantId')
+-);
++  on oidc_model_instances (
++    tenant_id,
++    model_name,
++    (payload->>'grantId')
++  );
++
++create trigger set_tenant_id before insert on oidc_model_instances
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/passcodes.sql b/packages/schemas/tables/passcodes.sql
+index b5f48c3b34c099dbccb6b68f2514a07f131b73bc..c88742784ffc9c42a0a6d428a569720eaf1092e1 100644
+--- a/packages/schemas/tables/passcodes.sql
++++ b/packages/schemas/tables/passcodes.sql
+@@ -1,4 +1,6 @@
+ create table passcodes (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(21) not null,
+   interaction_jti varchar(128),
+   phone varchar(32),
+@@ -11,20 +13,17 @@ create table passcodes (
+   primary key (id)
+ );
+ 
++create index passcodes__id
++  on passcodes (tenant_id, id);
++
+ create index passcodes__interaction_jti_type
+-on passcodes (
+-  interaction_jti,
+-  type
+-);
++  on passcodes (tenant_id, interaction_jti, type);
+ 
+ create index passcodes__email_type
+-on passcodes (
+-  email,
+-  type
+-);
++  on passcodes (tenant_id, email, type);
+ 
+ create index passcodes__phone_type
+-on passcodes (
+-  phone,
+-  type
+-);
++  on passcodes (tenant_id, phone, type);
++
++create trigger set_tenant_id before insert on passcodes
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/resources.sql b/packages/schemas/tables/resources.sql
+index 9c73a0cbf6c7781920ed79f9e734e1f3dd6b1150..8527d439caa59c24ce70bf8582d54d084bd6f90b 100644
+--- a/packages/schemas/tables/resources.sql
++++ b/packages/schemas/tables/resources.sql
+@@ -1,12 +1,19 @@
++/* init_order = 1 */
++
+ create table resources (
+-    id varchar(21) not null,
+-    name text not null,
+-    indicator text not null unique, /* resource indicator also used as audience */
+-    access_token_ttl bigint not null default(3600), /* expiration value in seconds, default is 1h */
+-    primary key (id)
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
++  id varchar(21) not null,
++  name text not null,
++  indicator text not null, /* resource indicator also used as audience */
++  access_token_ttl bigint not null default(3600), /* expiration value in seconds, default is 1h */
++  primary key (id),
++  constraint resources__indicator
++    unique (tenant_id, indicator)
+ );
+ 
+-create unique index resources__indicator
+-on resources (
+-    indicator
+-);
++create index resources__id
++  on resources (tenant_id, id);
++
++create trigger set_tenant_id before insert on resources
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/roles.sql b/packages/schemas/tables/roles.sql
+index f08ba85d1d73822d7c85698fe30257909cab8c55..1afb103e948609785ffe05e01db8be35db5d5ffd 100644
+--- a/packages/schemas/tables/roles.sql
++++ b/packages/schemas/tables/roles.sql
+@@ -1,11 +1,18 @@
++/* init_order = 1 */
++
+ create table roles (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(21) not null,
+   name varchar(128) not null,
+   description varchar(128) not null,
+-  primary key (id)
++  primary key (id),
++  constraint roles__name
++    unique (tenant_id, name)
+ );
+ 
+-create unique index roles__name
+-on roles (
+-  name
+-);
++create index roles__id
++  on roles (tenant_id, id);
++
++create trigger set_tenant_id before insert on roles
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/roles_scopes.sql b/packages/schemas/tables/roles_scopes.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c4386f182fb534f5e9aab7bd1b519302c03a70d
+--- /dev/null
++++ b/packages/schemas/tables/roles_scopes.sql
+@@ -0,0 +1,18 @@
++create table roles_scopes (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
++  id varchar(21) not null,
++  role_id varchar(21) not null
++    references roles (id) on update cascade on delete cascade,
++  scope_id varchar(21) not null
++    references scopes (id) on update cascade on delete cascade,
++  primary key (id),
++  constraint roles_scopes__role_id_scope_id
++    unique (tenant_id, role_id, scope_id)
++);
++
++create index roles_scopes__id
++  on roles_scopes (tenant_id, id);
++
++create trigger set_tenant_id before insert on roles_scopes
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/rolesapplications.sql b/packages/schemas/tables/rolesapplications.sql
+deleted file mode 100644
+index 88728f9e004aba708818a97163db5079f03dbdbd..0000000000000000000000000000000000000000
+--- a/packages/schemas/tables/rolesapplications.sql
++++ /dev/null
+@@ -1,5 +0,0 @@
+-create table applications_roles (
+-  application_id varchar(21) not null references applications (id) on update cascade on delete cascade,
+-  role_id varchar(21) not null references roles (id) on update cascade on delete cascade,
+-  primary key (application_id, role_id)
+-);
+diff --git a/packages/schemas/tables/scopes.sql b/packages/schemas/tables/scopes.sql
+index f8f68a586d671992b30ef104cf85350be20f5028..1946919edf1506fe5ea62085117b75377e8f2f6f 100644
+--- a/packages/schemas/tables/scopes.sql
++++ b/packages/schemas/tables/scopes.sql
+@@ -1,14 +1,21 @@
++/* init_order = 2 */
++
+ create table scopes (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(21) not null,
+-  resource_id varchar(21) not null references resources (id) on update cascade on delete cascade,
++  resource_id varchar(21) not null
++    references resources (id) on update cascade on delete cascade,
+   name varchar(256) not null,
+   description text not null,
+   created_at timestamptz not null default(now()),
+-  primary key (id)
++  primary key (id),
++  constraint scopes__resource_id_name
++    unique (tenant_id, resource_id, name)
+ );
+ 
+-create index scopes__resource_id_name
+-on scopes (
+-  resource_id,
+-  name
+-);
++create index scopes__id
++  on scopes (tenant_id, id);
++
++create trigger set_tenant_id before insert on scopes
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/scopesroles.sql b/packages/schemas/tables/scopesroles.sql
+deleted file mode 100644
+index 227f7271b0c30ad7a62f1131dd07997c987bb6d1..0000000000000000000000000000000000000000
+--- a/packages/schemas/tables/scopesroles.sql
++++ /dev/null
+@@ -1,5 +0,0 @@
+-create table roles_scopes (
+-  role_id varchar(21) not null references roles (id) on update cascade on delete cascade,
+-  scope_id varchar(21) not null references scopes (id) on update cascade on delete cascade,
+-  primary key (role_id, scope_id)
+-);
+diff --git a/packages/schemas/tables/settings.sql b/packages/schemas/tables/settings.sql
+index 329956779a0f67450053f3a3fd73ba0a6e66e47f..731b33ffde1398bc54f869604443cb9c450e12ab 100644
+--- a/packages/schemas/tables/settings.sql
++++ b/packages/schemas/tables/settings.sql
+@@ -1,5 +1,13 @@
+ create table settings (
+-    id varchar(21) not null,
+-    admin_console jsonb /* @use AdminConsoleConfig */ not null,
+-    primary key (id)
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
++  id varchar(21) not null,
++  admin_console jsonb /* @use AdminConsoleConfig */ not null,
++  primary key (id)
+ );
++
++create index settings__id
++  on settings (tenant_id, id);
++
++create trigger set_tenant_id before insert on settings
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/sign_in_experiences.sql b/packages/schemas/tables/sign_in_experiences.sql
+index c0f7ce15431e388211b995f1511bde8df4e05ebe..c53a80b2745d2b6727169061669fbcbc3e06f9e1 100644
+--- a/packages/schemas/tables/sign_in_experiences.sql
++++ b/packages/schemas/tables/sign_in_experiences.sql
+@@ -1,6 +1,8 @@
+ create type sign_in_mode as enum ('SignIn', 'Register', 'SignInAndRegister');
+ 
+ create table sign_in_experiences (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(21) not null,
+   color jsonb /* @use Color */ not null,
+   branding jsonb /* @use Branding */ not null,
+@@ -12,3 +14,9 @@ create table sign_in_experiences (
+   sign_in_mode sign_in_mode not null default 'SignInAndRegister',
+   primary key (id)
+ );
++
++create index sign_in_experiences__id
++  on sign_in_experiences (tenant_id, id);
++
++create trigger set_tenant_id before insert on sign_in_experiences
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/users.sql b/packages/schemas/tables/users.sql
+index 0d01e28e0873f8fe898416e1e926d8efa8e999c4..eac5ba9d360fe0e8ea53266e8e30bc8c222b67d8 100644
+--- a/packages/schemas/tables/users.sql
++++ b/packages/schemas/tables/users.sql
+@@ -1,6 +1,10 @@
++/* init_order = 1 */
++
+ create type users_password_encryption_method as enum ('Argon2i');
+ 
+ create table users (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
+   id varchar(12) not null,
+   username varchar(128) unique,
+   primary_email varchar(128) unique,
+@@ -18,5 +22,11 @@ create table users (
+   primary key (id)
+ );
+ 
+-create index users__created_at on users (created_at);
+-create index users__name on users (name);
++create index users__id
++  on users (tenant_id, id);
++
++create index users__name
++  on users (tenant_id, name);
++
++create trigger set_tenant_id before insert on users
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/users_roles.sql b/packages/schemas/tables/users_roles.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..a063360b2a0bd8949f885cc34aea69771b90d039
+--- /dev/null
++++ b/packages/schemas/tables/users_roles.sql
+@@ -0,0 +1,18 @@
++create table users_roles (
++  tenant_id varchar(21) not null
++    references tenants (id) on update cascade on delete cascade,
++  id varchar(21) not null,
++  user_id varchar(21) not null
++    references users (id) on update cascade on delete cascade,
++  role_id varchar(21) not null
++    references roles (id) on update cascade on delete cascade,
++  primary key (id),
++  constraint users_roles__user_id_role_id
++    unique (tenant_id, user_id, role_id)
++);
++
++create index users_roles__id
++  on users_roles (tenant_id, id);
++
++create trigger set_tenant_id before insert on users_roles
++  for each row execute procedure set_tenant_id();
+diff --git a/packages/schemas/tables/usersroles.sql b/packages/schemas/tables/usersroles.sql
+deleted file mode 100644
+index 7cb88d9cbc668c8280136ce691945e534b37de60..0000000000000000000000000000000000000000
+--- a/packages/schemas/tables/usersroles.sql
++++ /dev/null
+@@ -1,5 +0,0 @@
+-create table users_roles (
+-  user_id varchar(21) not null references users (id) on update cascade on delete cascade,
+-  role_id varchar(21) not null references roles (id) on update cascade on delete cascade,
+-  primary key (user_id, role_id)
+-);
+diff --git a/packages/ui/src/__mocks__/logto.tsx b/packages/ui/src/__mocks__/logto.tsx
+index 35b438c031cf3b9c23e57baee86f7322690fa3ae..433c4c502ef9f44f9a54534ccc9ed7d0697794db 100644
+--- a/packages/ui/src/__mocks__/logto.tsx
++++ b/packages/ui/src/__mocks__/logto.tsx
+@@ -181,6 +181,7 @@ export const usernameSignInMethod = {
+ };
+ 
+ export const mockSignInExperience: SignInExperience = {
++  tenantId: 'default',
+   id: 'foo',
+   color: {
+     primaryColor: '#000',
+@@ -210,6 +211,7 @@ export const mockSignInExperience: SignInExperience = {
+ };
+ 
+ export const mockSignInExperienceSettings: SignInExperienceResponse = {
++  tenantId: 'default',
+   id: mockSignInExperience.id,
+   color: mockSignInExperience.color,
+   branding: mockSignInExperience.branding,
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 69cbc48bcb04e44936b316c547b972dad12873bc..3fff578dac84dd4750268558feee85dac5a55efa 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -590,7 +590,9 @@ importers:
+       lint-staged: ^13.0.0
+       pluralize: ^8.0.0
+       prettier: ^2.8.1
++      roarr: ^7.11.0
+       slonik: ^30.0.0
++      slonik-sql-tag-raw: ^1.1.4
+       typescript: ^4.9.4
+       zod: ^3.20.2
+     dependencies:
+@@ -614,7 +616,9 @@ importers:
+       lint-staged: 13.0.0
+       pluralize: 8.0.0
+       prettier: 2.8.1
++      roarr: 7.11.0
+       slonik: 30.1.2
++      slonik-sql-tag-raw: 1.1.4_roarr@7.11.0+slonik@30.1.2
+       typescript: 4.9.4
+ 
+   packages/shared:
+@@ -5893,19 +5897,12 @@ packages:
+     engines: {node: '>=8'}
+     dev: true
+ 
+-  /define-properties/1.1.3:
+-    resolution: {integrity: sha512-3MqfYKj2lLzdMSf8ZIZE/V+Zuy+BgD6f164e8K2w7dgnpKArBDerGYpM46IYYcjnkdPNMjPk9A6VFB8+3SKlXQ==}
+-    engines: {node: '>= 0.4'}
+-    dependencies:
+-      object-keys: 1.1.1
+-
+   /define-properties/1.1.4:
+     resolution: {integrity: sha512-uckOqKcfaVvtBdsVkdPv3XjveQJsNQqmhXgRi8uhvWWuPYZCNlzT8qAyblUgNoXdHdjMTzAqeGjAoli8f+bzPA==}
+     engines: {node: '>= 0.4'}
+     dependencies:
+       has-property-descriptors: 1.0.0
+       object-keys: 1.1.1
+-    dev: true
+ 
+   /delay/4.4.1:
+     resolution: {integrity: sha512-aL3AhqtfhOlT/3ai6sWXeqwnw63ATNpnUiN4HL7x9q+My5QtHlO3OIkasmug9LKzpheLdmUKGRKnYXYAS7FQkQ==}
+@@ -7388,7 +7385,7 @@ packages:
+     resolution: {integrity: sha512-ZQnSFO1la8P7auIOQECnm0sSuoMeaSq0EEdXMBFF2QJO4uNcwbyhSgG3MruWNbFTqCLmxVwGOl7LZ9kASvHdeQ==}
+     engines: {node: '>= 0.4'}
+     dependencies:
+-      define-properties: 1.1.3
++      define-properties: 1.1.4
+ 
+   /globalyzer/0.1.0:
+     resolution: {integrity: sha512-40oNTM9UfG6aBmuKxk/giHn5nQ8RVz/SS4Ir6zgzOv9/qC3kKZ9v4etGTcJbEl/NyVQH7FGU7d+X1egr57Md2Q==}
+@@ -7486,7 +7483,6 @@ packages:
+     resolution: {integrity: sha512-62DVLZGoiEBDHQyqG4w9xCuZ7eJEwNmJRWw2VY84Oedb7WFcA27fiEVe8oUQx9hAUJ4ekurquucTGwsyO1XGdQ==}
+     dependencies:
+       get-intrinsic: 1.1.3
+-    dev: true
+ 
+   /has-symbols/1.0.3:
+     resolution: {integrity: sha512-l3LCuF6MgDNwTDKkdYGEihYjt5pRPbEg46rtlmnSPlUbgmB8LOIrKJbYYFBSbnPaJexMKtiPO8hmeRjRz2Td+A==}
+@@ -13177,7 +13173,6 @@ packages:
+       roarr: 7.11.0
+       serialize-error: 8.1.0
+       slonik: 30.1.2
+-    dev: false
+ 
+   /slonik/22.7.1:
+     resolution: {integrity: sha512-88GidNOWv4Bg0CqYLXajqcD0bbLip2soY6B4JzHP7EGDrWUb1WSlu7mIppTJVfcK99mx+jnX3xQq3FJ0DoOXag==}
