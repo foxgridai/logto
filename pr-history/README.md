@@ -2,7 +2,13 @@
 
 This snapshot of [logto-io/logto](https://github.com/logto-io/logto/pulls) covers 9,297 pull requests through December 30, 2026 at 13:05 UTC. Of those, 8,354 merged, 904 closed without merging, and 39 remained open.
 
-Choose the month the PR opened, then select its number for the description, commit IDs, comments, reviews, and inline threads. Select **Diff** for the patch or **Original** for the live discussion. All numbers refer to the upstream repository.
+Choose the month the PR opened, then select its number for the description, commit IDs, comments, reviews, and inline threads. Select **Diff** for the patch or **Original** for the live discussion. PR numbers refer to the upstream repository. Issue numbers link to [foxgridai/logto](https://github.com/foxgridai/logto/issues).
+
+[Download the PR-to-issue mapping](issue-links.csv)
+
+Each PR has one related issue in its JSON record under `related_issue`. Of the 9,297 links, 8,991 are **inferred** demo matches based on topic or project area. Some use a broad planning or maintenance issue. They do not establish that a PR addressed the issue.
+
+The remaining 306 links come from upstream records. `reference` indicates a mention, `closing_reference` records an intent to close, and `closed_by` records a closure on GitHub. These labels describe the upstream history only.
 
 [Browse open pull requests](open.md)
 
